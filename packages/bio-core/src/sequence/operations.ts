@@ -5,6 +5,7 @@
 
 import type {
   AlignmentRecord,
+  CloningHistoryNode,
   Construct,
   CrisprGuide,
   Feature,
@@ -463,6 +464,96 @@ export function rotateOrigin(construct: Construct, newOrigin: number): Construct
     metadata: {
       ...construct.metadata,
       updatedAt: nowIso(),
+    },
+  };
+}
+
+/**
+ * Reverse-complement an entire circular or linear construct immutably.
+ *
+ * Accurately mirrors all feature segments (including spliced exons and origin-wrapping
+ * intervals), flips all strands (`+1 <-> -1`, keeping `0` unchanged), remaps primers,
+ * sequencing alignments, and CRISPR guides, and appends a provenance history entry.
+ */
+export function reverseComplementConstruct(construct: Construct): Construct {
+  const len = construct.sequence.length;
+  const timestamp = nowIso();
+  const isRna = construct.moleculeType === "RNA";
+  const newSeq = len > 0 ? reverseComplement(construct.sequence, isRna) : "";
+
+  const features: Feature[] = construct.features.map((f) => {
+    const expanded = f.segments.flatMap((s) => expandSegment(s, len));
+    const flippedSegments = expanded
+      .map((s) => ({ start: len - s.end, end: len - s.start }))
+      .reverse();
+    const flippedStrand: Feature["strand"] =
+      f.strand === 1 ? -1 : f.strand === -1 ? 1 : 0;
+
+    return {
+      ...f,
+      segments: mergeAdjacentSegments(flippedSegments),
+      strand: flippedStrand,
+    };
+  });
+
+  const primers: Primer[] = construct.primers.map((p) => ({
+    ...p,
+    start: len - p.end,
+    end: len - p.start,
+    strand: p.strand === 1 ? -1 : 1,
+  }));
+
+  const alignments: AlignmentRecord[] = construct.alignments.map((a) => ({
+    ...a,
+    refStart: len - a.refEnd,
+    refEnd: len - a.refStart,
+    strand: a.strand === 1 ? -1 : 1,
+    variants: a.variants.map((v) => ({
+      ...v,
+      refPos: len - v.refEnd,
+      refEnd: len - v.refPos,
+    })),
+  }));
+
+  const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides?.map((g) => ({
+    ...g,
+    start: len - g.end,
+    end: len - g.start,
+    strand: g.strand === 1 ? -1 : 1,
+    cutPosition:
+      construct.topology === "circular" && len > 0
+        ? mod(len - g.cutPosition, len)
+        : Math.max(0, Math.min(len, len - g.cutPosition)),
+  }));
+
+  const historyNode: CloningHistoryNode = {
+    id: `hist-rc-${Date.now()}-${construct.history.length + 1}`,
+    timestamp,
+    operation: "edit",
+    summary: `Reverse-complemented ${construct.topology} construct (${len.toLocaleString()} bp, 5'↔3' flip)`,
+    parentIds:
+      construct.history.length > 0
+        ? [construct.history[construct.history.length - 1].id]
+        : [construct.id],
+    parentNames: [construct.name],
+    parameters: {
+      action: "reverse_complement",
+      topology: construct.topology,
+      lengthBp: len,
+    },
+  };
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    features,
+    primers,
+    alignments,
+    crisprGuides,
+    history: [...construct.history, historyNode],
+    metadata: {
+      ...construct.metadata,
+      updatedAt: timestamp,
     },
   };
 }

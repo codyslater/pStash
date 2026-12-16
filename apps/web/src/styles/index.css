@@ -1,0 +1,286 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Dark Mode (Default — Obsidian Slate) */
+  --cg-bg: #0B0D12;
+  --cg-panel: #12151E;
+  --cg-panel-frosted: rgba(18, 21, 30, 0.86);
+  --cg-elevated: #1A1E2B;
+  --cg-hover: rgba(255, 255, 255, 0.05);
+  --cg-border: rgba(255, 255, 255, 0.07);
+  --cg-border-strong: rgba(255, 255, 255, 0.14);
+  --cg-text: #F1F5F9;
+  --cg-text-secondary: #94A3B8;
+  --cg-text-muted: #64748B;
+  --cg-accent: #6366F1;
+  --cg-accent-cyan: #06B6D4;
+  --cg-accent-emerald: #10B981;
+  --cg-accent-amber: #F59E0B;
+  --cg-accent-rose: #F43F5E;
+  --cg-scrollbar-thumb: rgba(148, 163, 184, 0.22);
+  --cg-scrollbar-hover: rgba(148, 163, 184, 0.38);
+
+  /* Motion Tokens (60/120fps-safe GPU curves) */
+  --cg-ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --cg-ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --cg-dur-fast: 120ms;
+  --cg-dur-med: 190ms;
+  --cg-dur-slow: 250ms;
+
+  color-scheme: dark;
+}
+
+html.light {
+  --cg-bg: #FFFFFF;
+  --cg-panel: #F8FAFC;
+  --cg-panel-frosted: rgba(248, 250, 252, 0.88);
+  --cg-elevated: #FFFFFF;
+  --cg-hover: rgba(15, 23, 42, 0.05);
+  --cg-border: rgba(15, 23, 42, 0.09);
+  --cg-border-strong: rgba(15, 23, 42, 0.16);
+  --cg-text: #0F172A;
+  --cg-text-secondary: #475569;
+  --cg-text-muted: #64748B;
+  --cg-accent: #4F46E5;
+  --cg-accent-cyan: #0891B2;
+  --cg-accent-emerald: #059669;
+  --cg-accent-amber: #D97706;
+  --cg-accent-rose: #E11D48;
+  --cg-scrollbar-thumb: rgba(100, 116, 139, 0.25);
+  --cg-scrollbar-hover: rgba(100, 116, 139, 0.45);
+
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--cg-bg);
+    color: var(--cg-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Crisp custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--cg-scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: var(--cg-scrollbar-thumb);
+  border-radius: 9999px;
+  border: 1.5px solid transparent;
+  background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--cg-scrollbar-hover);
+}
+
+/* macOS Overlay Titlebar / Tauri drag regions */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select,
+[data-tauri-drag-region] a,
+[data-tauri-drag-region] [data-no-drag] {
+  -webkit-app-region: no-drag;
+}
+
+/* Tabular-nums monospace utilities for bp, Tm, GC%, fidelity */
+.cg-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.cg-hairline {
+  border-color: var(--cg-border);
+}
+
+.cg-surface-canvas {
+  background-color: var(--cg-bg);
+}
+
+.cg-surface-panel {
+  background-color: var(--cg-panel);
+}
+
+.cg-surface-frosted {
+  background-color: var(--cg-panel-frosted);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.cg-surface-elevated {
+  background-color: var(--cg-elevated);
+}
+
+/* Subtle glass entrance animations (GPU-composited: transform & opacity only) */
+@keyframes cg-fade-scale {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cg-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cg-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cg-hud-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cg-drawer-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cg-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes cg-panel-fade {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cg-animate-in {
+  animation: cg-fade-scale 140ms var(--cg-ease-out-expo) both;
+}
+
+.cg-modal-in {
+  animation: cg-modal-in var(--cg-dur-med) var(--cg-ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.cg-backdrop-in {
+  animation: cg-backdrop-in var(--cg-dur-fast) ease-out both;
+}
+
+.cg-hud-rise {
+  animation: cg-hud-rise var(--cg-dur-med) var(--cg-ease-out-expo) both;
+}
+
+.cg-drawer-up {
+  animation: cg-drawer-up var(--cg-dur-med) var(--cg-ease-out-expo) both;
+}
+
+.cg-toast-in {
+  animation: cg-toast-in 210ms var(--cg-ease-spring) both;
+}
+
+.cg-panel-fade {
+  animation: cg-panel-fade var(--cg-dur-fast) var(--cg-ease-out-expo) both;
+}
+
+.cg-press {
+  transition: transform 100ms var(--cg-ease-out-expo), background-color 140ms ease, border-color 140ms ease;
+}
+
+.cg-press:active {
+  transform: scale(0.97);
+}
+
+/* Scoped smooth Dark <-> Light crossfade (applied for 220ms ONLY during theme switch) */
+html.cg-theme-transitioning,
+html.cg-theme-transitioning body,
+html.cg-theme-transitioning header,
+html.cg-theme-transitioning aside,
+html.cg-theme-transitioning footer,
+html.cg-theme-transitioning main {
+  transition: background-color 200ms ease, border-color 200ms ease, color 180ms ease !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Ensure xterm fits cleanly inside terminal drawer */
+.xterm {
+  padding: 6px 10px;
+}

@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@crackgene/bio-core": "0.1.0",
+    "@crackgene/mcp-server": "0.1.0",
     "commander": "^13.1.0",
     "ws": "^8.18.1"
   },
@@ -19,7 +20,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:commander --external:ws",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:commander --external:ws --external:@crackgene/mcp-server",
     "test": "vitest run"
   }
 }

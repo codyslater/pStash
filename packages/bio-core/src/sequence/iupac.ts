@@ -268,6 +268,149 @@ export function normalizeSequence(seq: string, moleculeType: MoleculeType = "dsD
   return upper.replace(/U/g, "T").replace(/[^ACGTRYSWKMBDHVN]/g, "");
 }
 
+export interface CleanedDnaResult {
+  /** Pure uppercase IUPAC (or strict ACGT) DNA sequence with U converted to T. */
+  sequence: string;
+  /** Total number of non-DNA characters (headers, digits, polarity markers, whitespace, punctuation) removed. */
+  strippedCount: number;
+  /** True if one or more FASTA header lines (`>...`) were detected and stripped. */
+  hadFastaHeader: boolean;
+  /** Primary identifier extracted from the first FASTA header line (`>name ...` -> `"name"`). */
+  extractedName?: string;
+  /** Alias for `extractedName`. */
+  headerName?: string;
+  /** True if RNA uracil (`U`/`u`) bases were converted to thymine (`T`). */
+  convertedRnaU: boolean;
+  /** Human-readable notes describing hygiene transformations applied. */
+  notes: string[];
+}
+
+/**
+ * Smart wet-lab DNA paste sanitizer.
+ *
+ * Strips FASTA header lines (`>name ...` without leaking header letters into DNA),
+ * GenBank `ORIGIN` / `//` wrappers and line coordinate numbers, `5'-`/`-3'` polarity
+ * annotations, whitespace, and punctuation; converts RNA `U -> T`; and returns pure
+ * uppercase IUPAC DNA (or strict `ACGT` when `allowAmbiguous` is `false`).
+ */
+export function cleanPastedDna(raw: string, allowAmbiguous = true): CleanedDnaResult {
+  if (!raw || raw.length === 0) {
+    return {
+      sequence: "",
+      strippedCount: 0,
+      hadFastaHeader: false,
+      convertedRnaU: false,
+      notes: [],
+    };
+  }
+
+  const notes: string[] = [];
+  let hadFastaHeader = false;
+  let extractedName: string | undefined;
+  let strippedGenBankWrapper = false;
+  let strippedPolarity = false;
+
+  const rawLines = raw.replace(/\r\n?/g, "\n").split("\n");
+
+  // If a full GenBank block with an ORIGIN line is pasted, discard metadata headers above ORIGIN
+  // and stop at the `//` record terminator so metadata prose never leaks IUPAC letters.
+  const originIdx = rawLines.findIndex((line) => /^\s*ORIGIN\s*$/i.test(line));
+  let workingLines = rawLines;
+  if (originIdx !== -1) {
+    strippedGenBankWrapper = true;
+    const afterOrigin = rawLines.slice(originIdx + 1);
+    const termIdx = afterOrigin.findIndex((line) => /^\s*\/\/\s*$/.test(line));
+    workingLines = termIdx !== -1 ? afterOrigin.slice(0, termIdx) : afterOrigin;
+  }
+
+  const seqLines: string[] = [];
+  for (const line of workingLines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+
+    // Strip FASTA header lines (`>seq_name description...`)
+    if (trimmed.startsWith(">")) {
+      hadFastaHeader = true;
+      if (!extractedName) {
+        const headerBody = trimmed.slice(1).trim();
+        if (headerBody.length > 0) {
+          const firstToken = headerBody.split(/\s+/)[0];
+          if (firstToken) {
+            extractedName = firstToken;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Strip standalone GenBank record terminators
+    if (/^\/\/$/.test(trimmed)) {
+      strippedGenBankWrapper = true;
+      continue;
+    }
+
+    // Strip 5'- / -3' / 5′ / 3′ / 5p- / -3p polarity markers cleanly before base extraction
+    let cleanedLine = line;
+    const withoutPolarity = cleanedLine
+      .replace(/(?:^|[\s\-–—,;:])[53](?:['′`´]|p)?\s*[-–—]+/gi, " ")
+      .replace(/[-–—]+\s*[53](?:['′`´]|p)?(?=$|[\s\-–—,;:])/gi, " ")
+      .replace(/(?:^|\s)[53]['′`´](?=$|\s)/g, " ");
+    if (withoutPolarity !== cleanedLine) {
+      strippedPolarity = true;
+      cleanedLine = withoutPolarity;
+    }
+
+    seqLines.push(cleanedLine);
+  }
+
+  const joinedUpper = seqLines.join("").toUpperCase();
+  const allowedPattern = allowAmbiguous ? /^[ACGTRYSWKMBDHVN]$/ : /^[ACGT]$/;
+
+  let convertedRnaU = false;
+  let sequence = "";
+  for (let i = 0; i < joinedUpper.length; i++) {
+    let ch = joinedUpper[i];
+    if (ch === "U") {
+      ch = "T";
+      convertedRnaU = true;
+    }
+    if (allowedPattern.test(ch)) {
+      sequence += ch;
+    }
+  }
+
+  const strippedCount = Math.max(0, raw.length - sequence.length);
+
+  if (hadFastaHeader) {
+    notes.push(
+      extractedName
+        ? `Stripped FASTA header (>${extractedName})`
+        : "Stripped FASTA header line",
+    );
+  }
+  if (strippedGenBankWrapper) {
+    notes.push("Stripped GenBank ORIGIN/metadata wrapper");
+  }
+  if (strippedPolarity) {
+    notes.push("Stripped 5'/3' polarity markers");
+  }
+  if (convertedRnaU) {
+    notes.push("Converted RNA uracil (U) to DNA thymine (T)");
+  }
+  if (strippedCount > 0 && notes.length === 0) {
+    notes.push(`Removed ${strippedCount} non-DNA character${strippedCount === 1 ? "" : "s"}`);
+  }
+
+  return {
+    sequence,
+    strippedCount,
+    hadFastaHeader,
+    ...(extractedName ? { extractedName, headerName: extractedName } : {}),
+    convertedRnaU,
+    notes,
+  };
+}
+
 /**
  * Validate whether a sequence contains only valid DNA bases (strict ACGT or full IUPAC).
  */

@@ -1,0 +1,175 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CrackGene",
+  "version": "0.1.0",
+  "identifier": "org.crackgene.app",
+  "build": {
+    "beforeDevCommand": "npm run dev --workspace=@crackgene/web",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm run build --workspace=@crackgene/web",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "CrackGene",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true,
+        "decorations": true,
+        "transparent": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "Native Molecular Biology & Plasmid Cloning IDE",
+    "longDescription": "CrackGene is a local-first native molecular biology IDE with SnapGene/GenBank/ApE/Geneious compatibility, virtual cloning, Sanger verification, and live CLI/MCP sync.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["cgene.json", "cgene"],
+        "name": "CrackGene Construct",
+        "description": "CrackGene Native Molecular Construct",
+        "role": "Editor",
+        "mimeType": "application/vnd.crackgene.construct+json"
+      },
+      {
+        "ext": ["dna"],
+        "name": "SnapGene DNA",
+        "description": "SnapGene DNA Sequence File",
+        "role": "Editor",
+        "mimeType": "application/x-snapgene-dna"
+      },
+      {
+        "ext": ["rna"],
+        "name": "SnapGene RNA",
+        "description": "SnapGene RNA Sequence File",
+        "role": "Editor",
+        "mimeType": "application/x-snapgene-rna"
+      },
+      {
+        "ext": ["prot"],
+        "name": "SnapGene Protein",
+        "description": "SnapGene Protein Sequence File",
+        "role": "Editor",
+        "mimeType": "application/x-snapgene-prot"
+      },
+      {
+        "ext": ["gb", "gbk"],
+        "name": "GenBank Sequence",
+        "description": "GenBank Flat Sequence File",
+        "role": "Editor",
+        "mimeType": "chemical/x-genbank"
+      },
+      {
+        "ext": ["ape"],
+        "name": "ApE Plasmid",
+        "description": "A Plasmid Editor Sequence File",
+        "role": "Editor",
+        "mimeType": "text/x-ape"
+      },
+      {
+        "ext": ["fa", "fasta"],
+        "name": "FASTA Sequence",
+        "description": "FASTA Nucleotide or Protein Sequence",
+        "role": "Editor",
+        "mimeType": "text/x-fasta"
+      },
+      {
+        "ext": ["embl"],
+        "name": "EMBL Sequence",
+        "description": "EMBL / ENA Flat Sequence File",
+        "role": "Editor",
+        "mimeType": "chemical/x-embl-dl-nucleotide"
+      },
+      {
+        "ext": ["ab1"],
+        "name": "ABIF Sanger Trace",
+        "description": "Applied Biosystems Sanger Chromatogram",
+        "role": "Viewer",
+        "mimeType": "application/x-ab1"
+      },
+      {
+        "ext": ["scf"],
+        "name": "Staden SCF Trace",
+        "description": "Standard Chromatogram Format Trace",
+        "role": "Viewer",
+        "mimeType": "application/x-scf"
+      },
+      {
+        "ext": ["ztr"],
+        "name": "Staden ZTR Trace",
+        "description": "Compressed ZTR Chromatogram Trace",
+        "role": "Viewer",
+        "mimeType": "application/x-ztr"
+      },
+      {
+        "ext": ["fastq"],
+        "name": "FASTQ Reads",
+        "description": "FASTQ Sequencing Reads",
+        "role": "Viewer",
+        "mimeType": "text/x-fastq"
+      },
+      {
+        "ext": ["xdna"],
+        "name": "DNA Strider / SerialCloner",
+        "description": "DNA Strider Binary Sequence File",
+        "role": "Viewer",
+        "mimeType": "application/x-xdna"
+      },
+      {
+        "ext": ["geneious"],
+        "name": "Geneious Archive",
+        "description": "Geneious Prime Sequence Archive",
+        "role": "Viewer",
+        "mimeType": "application/x-geneious"
+      }
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 170
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 170
+        }
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+export type {
+  InspectorPanelProps,
+  InspectorTab,
+  RightInspectorPanelProps,
+} from "./types";
+
+export { FeaturesPanel } from "./FeaturesPanel";
+export { EnzymesPanel, type EnzymesPanelProps } from "./EnzymesPanel";
+export { PrimersPanel } from "./PrimersPanel";
+export { VerificationPanel } from "./VerificationPanel";
+export { CrisprPanel } from "./CrisprPanel";
+export { CodonOptPanel } from "./CodonOptPanel";
+export { AgaroseGelPanel, type AgaroseGelPanelProps } from "./AgaroseGelPanel";
+export { HistoryDagPanel } from "./HistoryDagPanel";
+export { RightInspectorPanel } from "./RightInspectorPanel";

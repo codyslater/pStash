@@ -1,0 +1,273 @@
+pub mod fs_vault;
+pub mod mcp_bridge;
+pub mod migration_probe;
+pub mod pty_terminal;
+
+use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
+use pty_terminal::PtyManager;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const SUPPORTED_OPEN_EXTS: &[&str] = &[
+    "dna", "rna", "prot", "ftrs", "gb", "gbk", "ape", "fa", "fasta", "embl", "ab1", "scf", "ztr",
+    "fastq", "xdna", "geneious", "json",
+];
+
+#[derive(Default)]
+pub struct PendingOpenFiles(Mutex<Vec<String>>);
+
+impl PendingOpenFiles {
+    fn push_paths(&self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.0.lock() {
+            for p in paths {
+                if !guard.contains(&p) {
+                    guard.push(p);
+                }
+            }
+        }
+    }
+
+    fn drain(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+}
+
+/// Returns and clears any file paths passed via OS file associations or CLI argv at startup.
+#[tauri::command]
+fn get_pending_open_files(state: State<'_, PendingOpenFiles>) -> Vec<String> {
+    state.drain()
+}
+
+fn is_supported_open_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.ends_with(".cgene.json") {
+        return true;
+    }
+    path.extension()
+        .map(|ext| SUPPORTED_OPEN_EXTS.contains(&ext.to_string_lossy().to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn collect_cli_open_files() -> Vec<String> {
+    std::env::args()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(PathBuf::from)
+        .filter(|p| is_supported_open_file(p))
+        .map(|p| {
+            p.canonicalize()
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+fn apply_native_vibrancy(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
+        // Native translucent macOS window vibrancy matching Sidebar / UnderWindowBackground
+        let _ = apply_vibrancy(window, NSVisualEffectMaterial::UnderWindowBackground, None, None);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use window_vibrancy::{apply_acrylic, apply_mica};
+        if apply_mica(window, None).is_err() {
+            let _ = apply_acrylic(window, Some((18, 21, 30, 215)));
+        }
+    }
+}
+
+fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let new_construct = MenuItem::with_id(app, "file.new", "New Construct", true, Some("CmdOrCtrl+N"))?;
+    let open_file = MenuItem::with_id(app, "file.open", "Open Sequence File…", true, Some("CmdOrCtrl+O"))?;
+    let open_vault = MenuItem::with_id(app, "file.open_vault", "Open Vault Folder…", true, Some("CmdOrCtrl+Shift+O"))?;
+    let migrate_setup = MenuItem::with_id(app, "file.migrate", "Migrate from SnapGene / Benchling / ApE…", true, None::<&str>)?;
+
+    let file_menu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_construct,
+            &open_file,
+            &open_vault,
+            &PredefinedMenuItem::separator(app)?,
+            &migrate_setup,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let cmd_palette = MenuItem::with_id(app, "view.command_palette", "Command Palette…", true, Some("CmdOrCtrl+K"))?;
+    let toggle_split = MenuItem::with_id(app, "view.split", "Toggle Split View", true, Some("CmdOrCtrl+E"))?;
+    let toggle_console = MenuItem::with_id(app, "view.terminal", "Toggle Bio Console / Shell PTY", true, Some("Ctrl+`"))?;
+    let toggle_sidebar = MenuItem::with_id(app, "view.sidebar", "Toggle Vault Sidebar", true, Some("CmdOrCtrl+B"))?;
+
+    let view_menu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &cmd_palette,
+            &PredefinedMenuItem::separator(app)?,
+            &toggle_split,
+            &toggle_sidebar,
+            &toggle_console,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    let window_menu = Submenu::with_items(
+        app,
+        "Window",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, None)?,
+            &PredefinedMenuItem::maximize(app, None)?,
+        ],
+    )?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = Submenu::with_items(
+            app,
+            "CrackGene",
+            true,
+            &[
+                &PredefinedMenuItem::about(app, None, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::hide(app, None)?,
+                &PredefinedMenuItem::hide_others(app, None)?,
+                &PredefinedMenuItem::show_all(app, None)?,
+                &PredefinedMenuItem::separator(app)?,
+                &PredefinedMenuItem::quit(app, None)?,
+            ],
+        )?;
+        Menu::with_items(app, &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Menu::with_items(app, &[&file_menu, &edit_menu, &view_menu, &window_menu])
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let ws_port = std::env::var("CRACKGENE_WS_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_WS_BRIDGE_PORT);
+
+    let bridge_state = Arc::new(BridgeState::new(ws_port));
+    let bridge_for_setup = Arc::clone(&bridge_state);
+    let cli_files = collect_cli_open_files();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_shell::init())
+        .manage(PtyManager::new())
+        .manage(bridge_state)
+        .manage(PendingOpenFiles::default())
+        .setup(move |app| {
+            // Attach native menu bar
+            if let Ok(menu) = build_native_menu(app.handle()) {
+                let _ = app.set_menu(menu);
+            }
+
+            app.on_menu_event(|app_handle, event| {
+                let id = event.id().as_ref();
+                let _ = app_handle.emit("crackgene://menu", id);
+            });
+
+            // Apply native macOS vibrancy or Windows Mica/Acrylic
+            if let Some(window) = app.get_webview_window("main") {
+                apply_native_vibrancy(&window);
+            }
+
+            // Start local loopback WebSocket bridge (ws://127.0.0.1:47821)
+            mcp_bridge::start_ws_bridge(app.handle().clone(), bridge_for_setup);
+
+            // Queue & emit any CLI argv files passed on launch
+            if !cli_files.is_empty() {
+                app.state::<PendingOpenFiles>().push_paths(cli_files.clone());
+                let _ = app.emit("crackgene://open-files", &cli_files);
+            }
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_pending_open_files,
+            fs_vault::vault_pick_folder,
+            fs_vault::vault_read_dir,
+            fs_vault::vault_read_file,
+            fs_vault::vault_write_file,
+            fs_vault::vault_delete_file,
+            migration_probe::probe_local_setups,
+            migration_probe::probe_legacy_apps,
+            migration_probe::read_migration_files,
+            mcp_bridge::ws_bridge_status,
+            mcp_bridge::ws_bridge_broadcast,
+            pty_terminal::pty_spawn,
+            pty_terminal::pty_write,
+            pty_terminal::pty_resize,
+            pty_terminal::pty_kill,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building CrackGene desktop application");
+
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Opened { urls } => {
+            let paths: Vec<String> = urls
+                .into_iter()
+                .filter_map(|url| url.to_file_path().ok())
+                .filter(|p| is_supported_open_file(p))
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !paths.is_empty() {
+                app_handle.state::<PendingOpenFiles>().push_paths(paths.clone());
+                let _ = app_handle.emit("crackgene://open-files", &paths);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        }
+        tauri::RunEvent::Exit => {
+            app_handle.state::<PtyManager>().kill_all();
+        }
+        _ => {}
+    });
+}

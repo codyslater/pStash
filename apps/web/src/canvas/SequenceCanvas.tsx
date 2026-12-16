@@ -62,6 +62,7 @@ import {
   rowColToBp,
   translateCodon,
 } from "./geometry";
+import { computeFrameDtSec, damp } from "./motion";
 
 export type TranslationTrackMode = "none" | "cds" | "frames_forward" | "frames_6";
 export type AminoAcidFormat = "1-letter" | "3-letter";
@@ -191,6 +192,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const sizeRef = useRef({ width: 760, height: 520 });
     const rafIdRef = useRef<number | null>(null);
+    const lastFrameTsRef = useRef<number>(0);
 
     const scrollRef = useRef<ScrollState>({ scrollTop: 0, targetScrollTop: 0 });
     const dragRef = useRef<DragState>({
@@ -440,7 +442,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       onHoverPositionChange,
     };
 
-    const drawFrame = useCallback(() => {
+    const drawFrame = useCallback((nowTs?: number) => {
       rafIdRef.current = null;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -450,6 +452,10 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       const ctx = setupRetinaCanvas(canvas, width, height);
       if (!ctx) return;
 
+      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+      const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+      lastFrameTsRef.current = frameNow;
+
       const p = propsRef.current;
       const t = p.theme;
       const m = p.rowMetrics;
@@ -458,14 +464,18 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       const totalHeight = totalRows * m.rowHeight;
       const maxScroll = Math.max(0, totalHeight - height);
 
-      // Smooth scroll damping
+      // Frame-rate-independent smooth scroll damping (identical on 60Hz & 120Hz displays)
       const sc = scrollRef.current;
       sc.targetScrollTop = Math.max(0, Math.min(maxScroll, sc.targetScrollTop));
       const dScroll = sc.targetScrollTop - sc.scrollTop;
       let needsAnotherFrame = false;
       if (Math.abs(dScroll) > 0.35) {
-        sc.scrollTop += dScroll * 0.28;
-        needsAnotherFrame = true;
+        sc.scrollTop = damp(sc.scrollTop, sc.targetScrollTop, 16, dt);
+        if (Math.abs(sc.targetScrollTop - sc.scrollTop) > 0.35) {
+          needsAnotherFrame = true;
+        } else {
+          sc.scrollTop = sc.targetScrollTop;
+        }
       } else {
         sc.scrollTop = sc.targetScrollTop;
       }
@@ -1204,6 +1214,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
       if (needsAnotherFrame) {
         rafIdRef.current = requestAnimationFrame(drawFrame);
+      } else {
+        lastFrameTsRef.current = 0;
       }
     }, [getBasesPerRow]);
 

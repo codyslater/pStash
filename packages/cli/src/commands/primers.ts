@@ -1,0 +1,251 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Command } from "commander";
+import {
+  type PolymeraseId,
+  type PrimerOrderEntry,
+  type PrimerOrderFormat,
+  analyzeHeteroDimer,
+  analyzeSecondaryStructure,
+  calculatePairTa,
+  calculateTm,
+  designPcrPrimers,
+  exportPrimerOrder,
+  parseOligoTable,
+} from "@crackgene/bio-core";
+import { ansi, printError, printJson, renderTable } from "../formatters";
+import { findFeatureByName, loadConstructFromArg } from "../io-helpers";
+
+export function registerPrimersCommand(program: Command): void {
+  const primers = program
+    .command("primers")
+    .description("Design PCR primers, check thermodynamics/dimers, and generate IDT/Twist order sheets");
+
+  primers
+    .command("design <file>")
+    .description("Design polymerase-calibrated PCR primer pairs for a coordinate range or feature")
+    .option("--start <bp>", "0-indexed target start coordinate")
+    .option("--end <bp>", "0-indexed target end coordinate")
+    .option("--feature <name>", "Target feature name to amplify")
+    .option("--polymerase <pol>", "Polymerase profile: q5|phusion|taq|basic", "q5")
+    .option("--target-tm <temp>", "Target annealing Tm (°C)")
+    .option("--fwd-tail <seq>", "5' non-annealing tail for forward primer")
+    .option("--rev-tail <seq>", "5' non-annealing tail for reverse primer")
+    .option("--top <n>", "Number of candidate pairs to return", "5")
+    .option("--json", "Output strict JSON")
+    .action(
+      (
+        file: string,
+        opts: {
+          start?: string;
+          end?: string;
+          feature?: string;
+          polymerase: PolymeraseId;
+          targetTm?: string;
+          fwdTail?: string;
+          revTail?: string;
+          top: string;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          const { construct } = loadConstructFromArg(file);
+          let start = opts.start !== undefined ? Number.parseInt(opts.start, 10) : undefined;
+          let end = opts.end !== undefined ? Number.parseInt(opts.end, 10) : undefined;
+          if ((start === undefined || end === undefined) && opts.feature) {
+            const feat = findFeatureByName(construct, opts.feature);
+            if (!feat || feat.segments.length === 0) {
+              throw new Error(`Feature "${opts.feature}" not found on "${construct.name}".`);
+            }
+            start = feat.segments[0].start;
+            end = feat.segments[feat.segments.length - 1].end;
+          }
+          if (start === undefined || end === undefined) {
+            start = 0;
+            end = Math.min(construct.sequence.length, 500);
+          }
+
+          const pairs = designPcrPrimers(construct, start, end, {
+            targetTm: opts.targetTm ? Number.parseFloat(opts.targetTm) : undefined,
+            forwardTail: opts.fwdTail,
+            reverseTail: opts.revTail,
+            thermo: { polymerase: opts.polymerase },
+            maxPairs: Number.parseInt(opts.top, 10) || 5,
+          });
+
+          const payload = {
+            ok: true,
+            constructName: construct.name,
+            targetStart: start,
+            targetEnd: end,
+            polymerase: opts.polymerase,
+            pairCount: pairs.length,
+            pairs,
+          };
+
+          if (opts.json) {
+            printJson(payload);
+            return;
+          }
+
+          console.log(
+            `${ansi.boldCyan("PCR Primers")} for ${construct.name} [${start + 1}..${end}] (${opts.polymerase.toUpperCase()})`,
+          );
+          console.log(
+            renderTable(
+              [
+                { header: "#", align: "right" },
+                { header: "Score", align: "right" },
+                { header: "Ta °C", align: "right" },
+                { header: "Amplicon", align: "right" },
+                { header: "Fwd (5'→3')" },
+                { header: "Rev (5'→3')" },
+              ],
+              pairs.map((p, i) => [
+                String(i + 1),
+                p.score.toFixed(1),
+                p.recommendedTa.toFixed(1),
+                `${p.ampliconLength} bp`,
+                p.forward.sequence,
+                p.reverse.sequence,
+              ]),
+            ),
+          );
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  primers
+    .command("check <seq> [pairSeq]")
+    .description("Calculate SantaLucia/Owczarzy Tm, Ta, hairpins, self-dimers, and hetero-dimers")
+    .option("--polymerase <pol>", "Polymerase profile: q5|phusion|taq|basic", "q5")
+    .option("--json", "Output strict JSON")
+    .action((seq: string, pairSeq: string | undefined, opts: { polymerase: PolymeraseId; json?: boolean }) => {
+      try {
+        const thermo = { polymerase: opts.polymerase };
+        const tm = calculateTm(seq, thermo);
+        const secondary = analyzeSecondaryStructure(seq, thermo);
+        const pair = pairSeq
+          ? {
+              tm: calculateTm(pairSeq, thermo),
+              secondary: analyzeSecondaryStructure(pairSeq, thermo),
+              pairTa: calculatePairTa(seq, pairSeq, thermo),
+              heteroDimer: analyzeHeteroDimer(seq, pairSeq, thermo),
+            }
+          : undefined;
+
+        const payload = { ok: true, polymerase: opts.polymerase, tm, secondary, pair };
+        if (opts.json) {
+          printJson(payload);
+          return;
+        }
+
+        console.log(
+          `${ansi.boldCyan("Primer 1:")} ${tm.sequence} (${tm.length} nt · GC ${tm.gcPercent.toFixed(1)}% · ${opts.polymerase.toUpperCase()} Tm ${ansi.bold(`${tm.tm.toFixed(1)}°C`)})`,
+        );
+        console.log(
+          `  Hairpin: ΔG ${secondary.hairpin.deltaG.toFixed(2)} kcal/mol (${secondary.hairpin.severity})  |  Self-dimer: ΔG ${secondary.selfDimer.deltaG.toFixed(2)} kcal/mol (${secondary.selfDimer.severity})`,
+        );
+        if (pair) {
+          console.log(
+            `${ansi.boldCyan("Primer 2:")} ${pair.tm.sequence} (${pair.tm.length} nt · GC ${pair.tm.gcPercent.toFixed(1)}% · Tm ${ansi.bold(`${pair.tm.tm.toFixed(1)}°C`)})`,
+          );
+          console.log(
+            `  Recommended Ta: ${ansi.boldGreen(`${pair.pairTa.recommendedTa.toFixed(1)}°C`)}  |  Hetero-dimer: ΔG ${pair.heteroDimer.deltaG.toFixed(2)} kcal/mol (${pair.heteroDimer.severity})`,
+          );
+        }
+      } catch (err) {
+        printError(err instanceof Error ? err.message : String(err), opts.json);
+        process.exitCode = 1;
+      }
+    });
+
+  primers
+    .command("order <input>")
+    .description("Export primers from a construct or CSV/TSV oligo list to IDT / Twist / GenScript format")
+    .option(
+      "--format <fmt>",
+      "Order format: idt_bulk_tsv|idt_bulk_csv|idt_plate|twist_csv|genscript_csv",
+      "idt_bulk_tsv",
+    )
+    .option("-o, --output <out>", "Optional output file path")
+    .option("--polymerase <pol>", "Polymerase for Tm calculation: q5|phusion|taq|basic", "q5")
+    .option("--json", "Output strict JSON")
+    .action(
+      (
+        input: string,
+        opts: { format: PrimerOrderFormat; output?: string; polymerase: PolymeraseId; json?: boolean },
+      ) => {
+        try {
+          const abs = path.resolve(input);
+          const entries: PrimerOrderEntry[] = [];
+          const lower = abs.toLowerCase();
+
+          if (lower.endsWith(".csv") || lower.endsWith(".tsv") || lower.endsWith(".txt")) {
+            const rows = parseOligoTable(new Uint8Array(fs.readFileSync(abs)));
+            for (const row of rows) {
+              const tm = calculateTm(row.sequence, { polymerase: opts.polymerase });
+              entries.push({
+                name: row.name,
+                sequence: tm.sequence,
+                length: tm.length,
+                scale: tm.length > 60 ? "100nm" : "25nm",
+                purification: tm.length > 60 ? "PAGE" : "STD",
+                tm: tm.tm,
+                gcPercent: tm.gcPercent,
+                notes: row.notes,
+              });
+            }
+          } else {
+            const { construct } = loadConstructFromArg(input);
+            for (const p of construct.primers) {
+              const tm = calculateTm(p.sequence, { polymerase: opts.polymerase });
+              entries.push({
+                name: p.name,
+                sequence: tm.sequence,
+                length: tm.length,
+                scale: tm.length > 60 ? "100nm" : "25nm",
+                purification: tm.length > 60 ? "PAGE" : "STD",
+                tm: p.tm ?? tm.tm,
+                gcPercent: p.gcPercent ?? tm.gcPercent,
+                notes: p.notes,
+              });
+            }
+          }
+
+          const content = exportPrimerOrder(entries, opts.format);
+          let outputPath: string | undefined;
+          if (opts.output) {
+            outputPath = path.resolve(opts.output);
+            fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+            fs.writeFileSync(outputPath, content, "utf8");
+          }
+
+          const payload = {
+            ok: true,
+            format: opts.format,
+            count: entries.length,
+            outputPath,
+            content,
+          };
+
+          if (opts.json) {
+            printJson(payload);
+            return;
+          }
+
+          if (outputPath) {
+            console.log(`${ansi.boldGreen("Exported")} ${entries.length} primer(s) → ${outputPath}`);
+          } else {
+            process.stdout.write(`${content}\n`);
+          }
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+}

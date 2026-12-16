@@ -11,6 +11,9 @@ import type {
 import type {
   Ab1TraceData,
   AlignmentOptions,
+  BaseChannel,
+  MixedPeakCall,
+  MixedPeakSummary,
   VariantCall,
   VerificationReport,
 } from "../types/alignment";
@@ -91,6 +94,174 @@ export function trimByMottQuality(
   };
 }
 
+export interface DetectMixedPeaksOptions {
+  /** Minimum `secondaryHeight / primaryHeight` ratio to call a mixed peak (default: 0.25). */
+  secondaryRatioThreshold?: number;
+  /** Minimum Phred quality score at a base to consider it (default: 0, evaluating all bases inside trim window). */
+  minPhred?: number;
+  /** Minimum primary peak fluorescence height to filter baseline noise (auto-scaled if omitted; 150 for standard ABIF traces). */
+  minPrimaryHeight?: number;
+  /** Half-window in trace samples around each `peakLocation` to measure peak maxima (default: 2). */
+  windowHalfWidth?: number;
+  /** Sliding window size in bp for indel-onset decomposition detection (default: 10). */
+  indelWindowSize?: number;
+  /** Minimum mixed peaks within `indelWindowSize` bp to flag sustained indel onset (default: 5). */
+  indelMinPeaksInWindow?: number;
+}
+
+const BASE_CHANNELS: readonly BaseChannel[] = ["A", "C", "G", "T"];
+
+const MIXED_PAIR_TO_IUPAC: Readonly<Record<string, string>> = {
+  AC: "M",
+  AG: "R",
+  AT: "W",
+  CG: "S",
+  CT: "Y",
+  GT: "K",
+};
+
+function pairToIupac(b1: BaseChannel, b2: BaseChannel): string {
+  const key = b1 < b2 ? `${b1}${b2}` : `${b2}${b1}`;
+  return MIXED_PAIR_TO_IUPAC[key] ?? "N";
+}
+
+/**
+ * Analyze 4-dye Sanger fluorescence traces at each `peakLocation` to detect heterozygous
+ * or mixed-colony double peaks (`secondaryHeight / primaryHeight >= 0.25`), assign IUPAC
+ * ambiguity codes (`R/Y/S/W/K/M`), and detect sustained >=10-bp indel-onset trace decomposition.
+ */
+export function detectMixedPeaks(
+  trace: Ab1TraceData,
+  options: DetectMixedPeaksOptions = {},
+): MixedPeakSummary {
+  const secondaryRatioThreshold = options.secondaryRatioThreshold ?? 0.25;
+  const minPhred = options.minPhred ?? 0;
+  const windowHalfWidth = Math.max(0, options.windowHalfWidth ?? 2);
+  const indelWindowSize = Math.max(3, options.indelWindowSize ?? 10);
+  const indelMinPeaksInWindow = Math.max(2, options.indelMinPeaksInWindow ?? 5);
+
+  const baseCount = Math.min(trace.sequence.length, trace.peakLocations.length);
+  if (baseCount === 0) {
+    return {
+      peaks: [],
+      indelOnsetPosition: null,
+      indelOnsetReadPos: null,
+      mixedPeakRate: 0,
+      evaluatedBases: 0,
+    };
+  }
+
+  const evalStart = Math.max(0, Math.min(baseCount, trace.trimStart));
+  const evalEnd =
+    trace.trimEnd > evalStart
+      ? Math.max(evalStart, Math.min(baseCount, trace.trimEnd))
+      : baseCount;
+
+  // Estimate signal scale if minPrimaryHeight not explicitly set so both standard ABIF (500-4000)
+  // and normalized synthetic traces work accurately without calling baseline noise.
+  let minPrimaryHeight = options.minPrimaryHeight;
+  if (minPrimaryHeight === undefined) {
+    let maxSignal = 0;
+    for (const ch of BASE_CHANNELS) {
+      const arr = trace.traces[ch];
+      if (!arr) continue;
+      for (let i = evalStart; i < evalEnd; i++) {
+        const loc = trace.peakLocations[i];
+        if (loc >= 0 && loc < arr.length && arr[loc] > maxSignal) {
+          maxSignal = arr[loc];
+        }
+      }
+    }
+    minPrimaryHeight = maxSignal > 300 ? 150 : maxSignal * 0.15;
+  }
+
+  const peaks: MixedPeakCall[] = [];
+  let evaluatedBases = 0;
+
+  for (let i = evalStart; i < evalEnd; i++) {
+    const phred = i < trace.qualities.length ? trace.qualities[i] : undefined;
+    if (phred !== undefined && phred < minPhred) continue;
+
+    const sampleIndex = trace.peakLocations[i];
+    if (sampleIndex === undefined || sampleIndex < 0) continue;
+
+    evaluatedBases++;
+
+    let primaryBase: BaseChannel = "A";
+    let primaryHeight = -1;
+    let secondaryBase: BaseChannel = "C";
+    let secondaryHeight = -1;
+
+    for (const ch of BASE_CHANNELS) {
+      const channelData = trace.traces[ch];
+      if (!channelData || channelData.length === 0) continue;
+
+      const lo = Math.max(0, sampleIndex - windowHalfWidth);
+      const hi = Math.min(channelData.length - 1, sampleIndex + windowHalfWidth);
+      let maxVal = 0;
+      for (let s = lo; s <= hi; s++) {
+        if (channelData[s] > maxVal) maxVal = channelData[s];
+      }
+
+      if (maxVal > primaryHeight) {
+        secondaryBase = primaryBase;
+        secondaryHeight = primaryHeight;
+        primaryBase = ch;
+        primaryHeight = maxVal;
+      } else if (maxVal > secondaryHeight) {
+        secondaryBase = ch;
+        secondaryHeight = maxVal;
+      }
+    }
+
+    if (primaryHeight < minPrimaryHeight || primaryHeight <= 0 || secondaryHeight <= 0) {
+      continue;
+    }
+
+    const ratio = secondaryHeight / primaryHeight;
+    if (ratio >= secondaryRatioThreshold) {
+      peaks.push({
+        readPos: i,
+        sampleIndex,
+        primaryBase,
+        secondaryBase,
+        iupacCode: pairToIupac(primaryBase, secondaryBase),
+        secondaryRatio: Math.round(ratio * 1000) / 1000,
+        primaryHeight: Math.round(primaryHeight * 100) / 100,
+        secondaryHeight: Math.round(secondaryHeight * 100) / 100,
+        ...(phred !== undefined ? { phred } : {}),
+      });
+    }
+  }
+
+  // Detect sustained indel-onset trace decomposition: first mixed peak starting a
+  // `indelWindowSize`-bp window containing at least `indelMinPeaksInWindow` mixed peaks.
+  let indelOnsetPosition: number | null = null;
+  for (let i = 0; i < peaks.length; i++) {
+    const startPos = peaks[i].readPos;
+    const windowEnd = startPos + indelWindowSize;
+    let countInWindow = 0;
+    for (let j = i; j < peaks.length && peaks[j].readPos < windowEnd; j++) {
+      countInWindow++;
+    }
+    if (countInWindow >= indelMinPeaksInWindow) {
+      indelOnsetPosition = startPos;
+      break;
+    }
+  }
+
+  const mixedPeakRate =
+    evaluatedBases > 0 ? Math.round((peaks.length / evaluatedBases) * 10000) / 10000 : 0;
+
+  return {
+    peaks,
+    indelOnsetPosition,
+    indelOnsetReadPos: indelOnsetPosition,
+    mixedPeakRate,
+    evaluatedBases,
+  };
+}
+
 export interface SangerVerifyOptions extends AlignmentOptions {
   /** Mott error probability cutoff (default: 0.05; overridden by `trimQualityThreshold` if provided without `errorProbCutoff`). */
   errorProbCutoff?: number;
@@ -111,6 +282,14 @@ export interface SangerVerificationReport extends VerificationReport {
   verifiedPercent: number;
   /** Construct-level verification status ready for `Construct.metadata.inventory.sequenceVerified`. */
   verificationStatus: VerificationStatus;
+  /** Heterozygous / mixed-peak summary across evaluated Sanger trace(s). */
+  mixedPeaks?: MixedPeakSummary;
+  /** Per-trace mixed-peak summaries keyed by trace index order. */
+  mixedPeaksByTrace?: Array<{
+    fileName: string;
+    sampleName?: string;
+    summary: MixedPeakSummary;
+  }>;
 }
 
 function resolveTraceTrim(
@@ -395,6 +574,43 @@ export function verifySangerTraces(
         ? `${variants.length} variant${variants.length === 1 ? "" : "s"} detected across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`
         : `Insufficient coverage (${coveragePercent}%, ${acceptedReads}/${traces.length} traces aligned)`;
 
+  const mixedPeaksByTrace = traces.map((trace) => ({
+    fileName: trace.fileName,
+    ...(trace.sampleName ? { sampleName: trace.sampleName } : {}),
+    summary: detectMixedPeaks(trace),
+  }));
+
+  const combinedPeaks: MixedPeakCall[] = [];
+  let earliestIndelOnset: number | null = null;
+  let totalEvaluatedBases = 0;
+
+  for (const entry of mixedPeaksByTrace) {
+    totalEvaluatedBases += entry.summary.evaluatedBases;
+    for (const p of entry.summary.peaks) {
+      combinedPeaks.push(p);
+    }
+    if (
+      entry.summary.indelOnsetPosition !== null &&
+      (earliestIndelOnset === null || entry.summary.indelOnsetPosition < earliestIndelOnset)
+    ) {
+      earliestIndelOnset = entry.summary.indelOnsetPosition;
+    }
+  }
+
+  const mixedPeaks: MixedPeakSummary =
+    mixedPeaksByTrace.length === 1
+      ? mixedPeaksByTrace[0].summary
+      : {
+          peaks: combinedPeaks,
+          indelOnsetPosition: earliestIndelOnset,
+          indelOnsetReadPos: earliestIndelOnset,
+          mixedPeakRate:
+            totalEvaluatedBases > 0
+              ? Math.round((combinedPeaks.length / totalEvaluatedBases) * 10000) / 10000
+              : 0,
+          evaluatedBases: totalEvaluatedBases,
+        };
+
   return {
     constructId: reference.id,
     constructName: reference.name,
@@ -411,5 +627,7 @@ export function verifySangerTraces(
     variants,
     impactSummary,
     summary,
+    mixedPeaks,
+    mixedPeaksByTrace,
   };
 }

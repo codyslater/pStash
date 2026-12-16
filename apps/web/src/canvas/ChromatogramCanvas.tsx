@@ -34,11 +34,23 @@ import {
   traceRoundedRect,
   withAlpha,
 } from "./theme";
+import { computeFrameDtSec, damp } from "./motion";
+
+/** Structural mixed-peak / heterozygous base marker rendered on the chromatogram. */
+export interface ChromatogramMixedPeak {
+  readPos: number;
+  sampleIndex?: number;
+  primaryBase: BaseChannel | string;
+  secondaryBase: BaseChannel | string;
+  iupacCode: string;
+  secondaryRatio: number;
+}
 
 export interface ChromatogramCanvasProps {
   trace: Ab1TraceData;
   alignment?: AlignmentResult | null;
   variants?: AlignmentVariant[];
+  mixedPeaks?: ChromatogramMixedPeak[];
   referenceSequence?: string;
   referenceOffset?: number;
   theme?: CanvasThemeMode;
@@ -80,6 +92,7 @@ export const ChromatogramCanvas = forwardRef<
     trace,
     alignment = null,
     variants: variantsProp,
+    mixedPeaks = [],
     referenceSequence,
     referenceOffset = 0,
     theme: themeMode = "dark",
@@ -96,8 +109,17 @@ export const ChromatogramCanvas = forwardRef<
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sizeRef = useRef({ width: 780, height: 280 });
   const rafIdRef = useRef<number | null>(null);
+  const lastFrameTsRef = useRef<number>(0);
 
   const theme = useMemo(() => getCanvasTheme(themeMode), [themeMode]);
+
+  const mixedPeakByReadIdx = useMemo(() => {
+    const map = new Map<number, ChromatogramMixedPeak>();
+    for (const mp of mixedPeaks) {
+      map.set(mp.readPos, mp);
+    }
+    return map;
+  }, [mixedPeaks]);
 
   // Compute trace length and robust 98th-percentile signal max for crisp auto-scaling
   const traceStats = useMemo(() => {
@@ -228,6 +250,8 @@ export const ChromatogramCanvas = forwardRef<
     mismatchList,
     variantByReadIdx,
     refBaseByReadIdx,
+    mixedPeaks,
+    mixedPeakByReadIdx,
     showQualityBars,
     showTrimRegions,
     showReferenceRow,
@@ -242,6 +266,8 @@ export const ChromatogramCanvas = forwardRef<
     mismatchList,
     variantByReadIdx,
     refBaseByReadIdx,
+    mixedPeaks,
+    mixedPeakByReadIdx,
     showQualityBars,
     showTrimRegions,
     showReferenceRow,
@@ -249,7 +275,7 @@ export const ChromatogramCanvas = forwardRef<
     onVariantSelect,
   };
 
-  const drawFrame = useCallback(() => {
+  const drawFrame = useCallback((nowTs?: number) => {
     rafIdRef.current = null;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -258,6 +284,10 @@ export const ChromatogramCanvas = forwardRef<
 
     const ctx = setupRetinaCanvas(canvas, width, height);
     if (!ctx) return;
+
+    const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+    const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+    lastFrameTsRef.current = frameNow;
 
     const p = propsRef.current;
     const t = p.theme;
@@ -271,14 +301,21 @@ export const ChromatogramCanvas = forwardRef<
     cam.targetSampleStart = Math.max(0, Math.min(maxStart, cam.targetSampleStart));
 
     let needsAnotherFrame = false;
-    const lerp = 0.25;
     if (
       Math.abs(cam.targetSampleStart - cam.sampleStart) > 0.3 ||
       Math.abs(cam.targetSamplesPerPx - cam.samplesPerPx) > 0.002
     ) {
-      cam.sampleStart += (cam.targetSampleStart - cam.sampleStart) * lerp;
-      cam.samplesPerPx += (cam.targetSamplesPerPx - cam.samplesPerPx) * lerp;
-      needsAnotherFrame = true;
+      cam.sampleStart = damp(cam.sampleStart, cam.targetSampleStart, 15, dt);
+      cam.samplesPerPx = damp(cam.samplesPerPx, cam.targetSamplesPerPx, 15, dt);
+      if (
+        Math.abs(cam.targetSampleStart - cam.sampleStart) > 0.3 ||
+        Math.abs(cam.targetSamplesPerPx - cam.samplesPerPx) > 0.002
+      ) {
+        needsAnotherFrame = true;
+      } else {
+        cam.sampleStart = cam.targetSampleStart;
+        cam.samplesPerPx = cam.targetSamplesPerPx;
+      }
     } else {
       cam.sampleStart = cam.targetSampleStart;
       cam.samplesPerPx = cam.targetSamplesPerPx;
@@ -485,6 +522,7 @@ export const ChromatogramCanvas = forwardRef<
       }
 
       // Mismatch vertical highlight column
+      const mixedPeak = p.mixedPeakByReadIdx.get(i);
       if (variant) {
         const vColor =
           variant.type === "deletion"
@@ -498,6 +536,41 @@ export const ChromatogramCanvas = forwardRef<
         // Top callout pill indicator
         ctx.fillStyle = vColor;
         ctx.fillRect(x - 4, baseRowY - 3, 8, 2.5);
+      }
+
+      // Heterozygous / Mixed-Peak Amber Diamond Marker + IUPAC Code
+      if (mixedPeak) {
+        const amber = t.verificationWarn;
+        if (!variant) {
+          ctx.fillStyle = withAlpha(amber, t.mode === "dark" ? 0.1 : 0.08);
+          ctx.fillRect(
+            x - Math.max(4, pxPerBaseEstimate * 0.42),
+            traceTop,
+            Math.max(8, pxPerBaseEstimate * 0.84),
+            traceBottom - traceTop
+          );
+        }
+        const dy = traceTop + 7;
+        const r = 4;
+        ctx.beginPath();
+        ctx.moveTo(x, dy - r);
+        ctx.lineTo(x + r, dy);
+        ctx.lineTo(x, dy + r);
+        ctx.lineTo(x - r, dy);
+        ctx.closePath();
+        ctx.fillStyle = amber;
+        ctx.fill();
+        ctx.strokeStyle = t.bg;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        if (showBaseChars) {
+          ctx.font = `700 9px ${FONT_MONO}`;
+          ctx.fillStyle = amber;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.fillText(mixedPeak.iupacCode, x, dy + r + 1.5);
+        }
       }
 
       if (showBaseChars) {
@@ -557,12 +630,18 @@ export const ChromatogramCanvas = forwardRef<
         const q = quals[bi] ?? 0;
         const refB = p.refBaseByReadIdx.get(bi);
         const variant = p.variantByReadIdx.get(bi);
+        const mp = p.mixedPeakByReadIdx.get(bi);
         const sampleIdx = peaks[bi] ?? Math.round(hover.sample);
 
         const lines = [
           `Called: ${base} · Phred Q${q} · Peak #${sampleIdx}`,
           `A:${p.trace.traces.A[sampleIdx] ?? 0} C:${p.trace.traces.C[sampleIdx] ?? 0} G:${p.trace.traces.G[sampleIdx] ?? 0} T:${p.trace.traces.T[sampleIdx] ?? 0}`,
         ];
+        if (mp) {
+          lines.unshift(
+            `Mixed Peak: ${mp.primaryBase}/${mp.secondaryBase} (${mp.iupacCode}, ${Math.round(mp.secondaryRatio * 100)}%)`
+          );
+        }
         if (refB) {
           lines.unshift(
             variant
@@ -580,7 +659,11 @@ export const ChromatogramCanvas = forwardRef<
           hover.y,
           `Base ${bi + 1} (${p.trace.sampleName || p.trace.fileName})`,
           lines,
-          variant ? t.verificationErr : dyeColors[base as BaseChannel] ?? t.bases.N
+          variant
+            ? t.verificationErr
+            : mp
+              ? t.verificationWarn
+              : dyeColors[base as BaseChannel] ?? t.bases.N
         );
       }
     }
@@ -605,6 +688,15 @@ export const ChromatogramCanvas = forwardRef<
     ctx.fillStyle = t.selectionStroke;
     ctx.fill();
 
+    // Mark mixed peaks on bottom minimap scrubber in amber
+    for (const mp of p.mixedPeaks) {
+      const s = mp.sampleIndex ?? peaks[mp.readPos];
+      if (s === undefined) continue;
+      const mx = 12 + (s / totalSamples) * scrubW;
+      ctx.fillStyle = t.verificationWarn;
+      ctx.fillRect(mx - 1, scrubY - 1.5, 2, 8);
+    }
+
     // Mark mismatches on bottom minimap scrubber
     for (const v of p.mismatchList) {
       const s = peaks[v.readPos];
@@ -616,6 +708,8 @@ export const ChromatogramCanvas = forwardRef<
 
     if (needsAnotherFrame) {
       rafIdRef.current = requestAnimationFrame(drawFrame);
+    } else {
+      lastFrameTsRef.current = 0;
     }
   }, []);
 
@@ -631,6 +725,7 @@ export const ChromatogramCanvas = forwardRef<
     trace,
     alignment,
     variantsProp,
+    mixedPeaks,
     referenceSequence,
     referenceOffset,
     themeMode,

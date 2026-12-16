@@ -52,3 +52,11 @@ export {
   designPcrPrimers,
   type DesignPcrOptions,
 } from "./primer-design";
+
+export {
+  scanPrimerBindings,
+  type PredictedAmplicon,
+  type PrimerBindingHit,
+  type ScanPrimerBindingsOptions,
+  type ScanPrimerBindingsResult,
+} from "./freezer-scan";

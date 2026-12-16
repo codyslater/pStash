@@ -1,0 +1,1775 @@
+/**
+ * Registration of all 27 typed, Zod-validated CrackGene MCP tools.
+ *
+ * Every tool wraps deterministic `@crackgene/bio-core` algorithms, reads/writes
+ * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
+ */
+
+import path from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import {
+  type CloningPart,
+  type Construct,
+  type ExportFormat,
+  type GoldenGateEnzyme,
+  type MigrationCategory,
+  type NanoporeReadInput,
+  type PolymeraseId,
+  type TargetOrganism,
+  analyzeHeteroDimer,
+  analyzeProtein,
+  analyzeSecondaryStructure,
+  autoAnnotateConstruct,
+  bytesToBase64,
+  calculatePairTa,
+  calculateTm,
+  cloneGibsonAssembly,
+  cloneGoldenGate,
+  cloneRestrictionLigation,
+  createBaseConstruct,
+  deleteRange,
+  designCrisprGuides,
+  designMutagenesis,
+  designPcrPrimers,
+  diffConstructs,
+  domesticateSequence,
+  exportCircularMapSvg,
+  exportLinearMapSvg,
+  exportPrimerOrder,
+  findOrfs,
+  findRestrictionSites,
+  gcContent,
+  insertSequence,
+  mergeMigrationBundle,
+  migrateFromFiles,
+  normalizeSequence,
+  optimizeCodons,
+  replaceRange,
+  rotateOrigin,
+  runCombinatorialBatch,
+  searchMotif,
+  serializeConstruct,
+  simulateAgaroseGel,
+  simulateDigest,
+  simulatePcr,
+  translateDna,
+  translateFeature,
+  verifySangerTraces,
+  verifyWholePlasmid,
+} from "@crackgene/bio-core";
+import type { SyncBridge } from "../sync-bridge";
+import type { VaultManager } from "../vault-io";
+
+export const ALL_TOOL_NAMES = [
+  "vault_list_constructs",
+  "construct_get",
+  "construct_create",
+  "construct_edit_sequence",
+  "construct_search_motif",
+  "construct_export",
+  "construct_auto_annotate",
+  "construct_find_orfs",
+  "construct_find_restriction_sites",
+  "construct_simulate_digest",
+  "construct_simulate_gel",
+  "protein_analyze",
+  "clone_restriction_ligation",
+  "clone_gibson_assembly",
+  "clone_golden_gate",
+  "sequence_domesticate",
+  "pcr_design_primers",
+  "pcr_amplify",
+  "mutagenesis_design",
+  "clone_combinatorial_batch",
+  "oligo_thermodynamics",
+  "verify_sanger_ab1",
+  "verify_whole_plasmid",
+  "crispr_design_guides",
+  "codon_optimize",
+  "construct_diff",
+  "vault_migrate_import",
+] as const;
+
+export type CrackGeneToolName = (typeof ALL_TOOL_NAMES)[number];
+
+const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
+const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
+const GoldenGateEnzymeEnum = z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"]);
+const CasEnzymeEnum = z.enum(["SpCas9", "SaCas9", "Cas12a", "SpRY", "xCas9"]);
+
+const CloningPartInputSchema = z.object({
+  construct: z.string().describe("Construct name, ID, or path inside the vault"),
+  start: z.number().int().min(0).optional().describe("Optional 0-indexed start coordinate"),
+  end: z.number().int().min(0).optional().describe("Optional 0-indexed exclusive end coordinate"),
+  reverseComplement: z.boolean().optional().describe("Reverse-complement this part"),
+  label: z.string().optional().describe("Optional display label for provenance/primers"),
+});
+
+function okResult(payload: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function errResult(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify({ ok: false, error: message }, null, 2),
+      },
+    ],
+  };
+}
+
+function resolveCloningPart(
+  vault: VaultManager,
+  input: z.infer<typeof CloningPartInputSchema>,
+): CloningPart {
+  const { construct } = vault.loadConstruct(input.construct);
+  return {
+    construct,
+    start: input.start,
+    end: input.end,
+    reverseComplement: input.reverseComplement,
+    label: input.label,
+  };
+}
+
+function normalizeExportFormat(fmt: string): ExportFormat | "svg" {
+  switch (fmt.toLowerCase()) {
+    case "gb":
+    case "gbk":
+    case "genbank":
+      return "genbank";
+    case "fa":
+    case "fasta":
+      return "fasta";
+    case "cgene":
+    case "cgene.json":
+    case "json":
+      return "cgene";
+    case "dna":
+      return "dna";
+    case "rna":
+      return "rna";
+    case "prot":
+      return "prot";
+    case "ape":
+      return "ape";
+    case "embl":
+      return "embl";
+    case "gff":
+    case "gff3":
+      return "gff3";
+    case "svg":
+      return "svg";
+    default:
+      throw new Error(`Unsupported export format "${fmt}"`);
+  }
+}
+
+function findFeatureByName(construct: Construct, name: string) {
+  const lower = name.toLowerCase();
+  return (
+    construct.features.find((f) => f.name.toLowerCase() === lower) ??
+    construct.features.find((f) => f.label?.toLowerCase() === lower) ??
+    construct.features.find((f) => f.name.toLowerCase().includes(lower))
+  );
+}
+
+export function registerAllTools(
+  server: McpServer,
+  vault: VaultManager,
+  sync: SyncBridge,
+): void {
+  // 1. vault_list_constructs
+  server.registerTool(
+    "vault_list_constructs",
+    {
+      title: "List Vault Constructs",
+      description:
+        "List all sequence constructs (.cgene.json, .dna, .gb, .ape, .fa, .embl, .gff3) in the CrackGene vault with optional folder, tag, or text filters.",
+      inputSchema: {
+        folder: z.string().optional().describe("Optional subfolder relative to vault root"),
+        tag: z.string().optional().describe("Filter constructs by metadata tag"),
+        query: z.string().optional().describe("Case-insensitive substring search across name/id/path"),
+      },
+    },
+    async (args) => {
+      try {
+        const constructs = vault.listConstructs(args);
+        return okResult({
+          ok: true,
+          vaultPath: vault.rootDir,
+          count: constructs.length,
+          constructs,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 2. construct_get
+  server.registerTool(
+    "construct_get",
+    {
+      title: "Get Construct",
+      description:
+        "Load a construct from the vault by name, ID, or file path, returning metadata, features, primers, history, and optionally the full or sliced sequence.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or file path"),
+        includeSequence: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Include full nucleotide/protein sequence (default: true)"),
+        start: z.number().int().min(0).optional().describe("Optional 0-indexed slice start"),
+        end: z.number().int().min(0).optional().describe("Optional 0-indexed exclusive slice end"),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.construct);
+        const c = loaded.construct;
+        const seq = args.includeSequence
+          ? args.start !== undefined || args.end !== undefined
+            ? c.sequence.slice(args.start ?? 0, args.end ?? c.sequence.length)
+            : c.sequence
+          : undefined;
+        return okResult({
+          ok: true,
+          relativePath: loaded.relativePath,
+          absolutePath: loaded.absolutePath,
+          construct: {
+            ...c,
+            sequence: seq,
+            sequenceLength: c.sequence.length,
+            gcPercent:
+              c.moleculeType === "protein" ? undefined : Number(gcContent(c.sequence).toFixed(2)),
+          },
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 3. construct_create
+  server.registerTool(
+    "construct_create",
+    {
+      title: "Create Construct",
+      description:
+        "Create a new canonical CrackGene construct from a sequence, save it to the vault, and notify any live desktop window.",
+      inputSchema: {
+        name: z.string().min(1).describe("Construct name"),
+        sequence: z.string().min(1).describe("DNA, RNA, or protein sequence"),
+        topology: z.enum(["circular", "linear"]).optional().default("circular"),
+        moleculeType: z.enum(["dsDNA", "ssDNA", "RNA", "protein"]).optional().default("dsDNA"),
+        description: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        folder: z.string().optional().describe("Optional vault subfolder"),
+        format: z
+          .enum(["cgene", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
+          .optional()
+          .default("cgene"),
+        autoAnnotate: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Automatically run common-feature annotation on creation"),
+      },
+    },
+    async (args) => {
+      try {
+        const cleanedSeq = normalizeSequence(args.sequence, args.moleculeType);
+        if (!cleanedSeq) {
+          throw new Error("Sequence contains no valid residues after normalization.");
+        }
+        let construct = createBaseConstruct({
+          name: args.name,
+          description: args.description,
+          sequence: cleanedSeq,
+          topology: args.topology,
+          moleculeType: args.moleculeType,
+          tags: args.tags ?? [],
+        });
+
+        let annotatedFeatureCount = 0;
+        if (args.autoAnnotate && construct.moleculeType !== "protein") {
+          const ann = autoAnnotateConstruct(construct);
+          construct = ann.construct;
+          annotatedFeatureCount = ann.newFeatures.length;
+        }
+
+        const saved = vault.saveConstruct(construct, {
+          folder: args.folder,
+          format: args.format,
+        });
+        sync.emitConstructCreated(construct, saved.absolutePath, true);
+
+        return okResult({
+          ok: true,
+          id: construct.id,
+          name: construct.name,
+          length: construct.sequence.length,
+          topology: construct.topology,
+          moleculeType: construct.moleculeType,
+          gcPercent:
+            construct.moleculeType === "protein"
+              ? undefined
+              : Number(gcContent(construct.sequence).toFixed(2)),
+          annotatedFeatureCount,
+          relativePath: saved.relativePath,
+          absolutePath: saved.absolutePath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 4. construct_edit_sequence
+  server.registerTool(
+    "construct_edit_sequence",
+    {
+      title: "Edit Construct Sequence",
+      description:
+        "Perform circular-aware feature-preserving edits (insert, delete, replace, or rotate_origin) on a vault construct.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        operation: z.enum(["insert", "delete", "replace", "rotate_origin"]),
+        position: z.number().int().min(0).optional().describe("0-indexed position for insert or rotate_origin"),
+        start: z.number().int().min(0).optional().describe("0-indexed start for delete/replace"),
+        end: z.number().int().min(0).optional().describe("0-indexed exclusive end for delete/replace"),
+        sequence: z.string().optional().describe("Inserted or replacement sequence"),
+        save: z.boolean().optional().default(true),
+        outputPath: z.string().optional().describe("Optional alternative vault output path"),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.construct);
+        let updated: Construct;
+        let summary: string;
+
+        switch (args.operation) {
+          case "insert": {
+            const pos = args.position ?? args.start;
+            if (pos === undefined || !args.sequence) {
+              throw new Error("insert requires `position` and `sequence`.");
+            }
+            updated = insertSequence(loaded.construct, pos, args.sequence);
+            summary = `Inserted ${args.sequence.length} bp at position ${pos}`;
+            break;
+          }
+          case "delete": {
+            if (args.start === undefined || args.end === undefined) {
+              throw new Error("delete requires `start` and `end`.");
+            }
+            updated = deleteRange(loaded.construct, args.start, args.end);
+            summary = `Deleted range [${args.start}, ${args.end})`;
+            break;
+          }
+          case "replace": {
+            if (args.start === undefined || args.end === undefined || args.sequence === undefined) {
+              throw new Error("replace requires `start`, `end`, and `sequence`.");
+            }
+            updated = replaceRange(loaded.construct, args.start, args.end, args.sequence);
+            summary = `Replaced [${args.start}, ${args.end}) with ${args.sequence.length} bp`;
+            break;
+          }
+          case "rotate_origin": {
+            const pos = args.position ?? args.start;
+            if (pos === undefined) {
+              throw new Error("rotate_origin requires `position`.");
+            }
+            updated = rotateOrigin(loaded.construct, pos);
+            summary = `Rotated circular origin to ${pos}`;
+            break;
+          }
+        }
+
+        let savedPath = loaded.relativePath;
+        if (args.save) {
+          const saved = vault.saveConstruct(updated, {
+            relativePath: args.outputPath ?? (vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined),
+          });
+          savedPath = saved.relativePath;
+          sync.emitConstructUpdated(updated, saved.absolutePath, summary);
+        }
+
+        return okResult({
+          ok: true,
+          summary,
+          name: updated.name,
+          oldLength: loaded.construct.sequence.length,
+          newLength: updated.sequence.length,
+          featureCount: updated.features.length,
+          savedPath: args.save ? savedPath : undefined,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 5. construct_search_motif
+  server.registerTool(
+    "construct_search_motif",
+    {
+      title: "Search Sequence Motif",
+      description:
+        "Search a construct for IUPAC nucleotide motifs, regular expressions, or 6-frame translated protein motifs with circular wrap-around support.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        query: z.string().min(1).describe("IUPAC pattern, regex, or amino acid query"),
+        mode: z.enum(["iupac", "regex", "protein"]).optional().default("iupac"),
+        strand: z.union([z.literal("both"), z.literal(1), z.literal(-1)]).optional().default("both"),
+        maxMismatches: z.number().int().min(0).max(5).optional().default(0),
+        allowOverlaps: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const matches = searchMotif(construct, args.query, {
+          mode: args.mode,
+          strand: args.strand,
+          maxMismatches: args.maxMismatches,
+          allowOverlaps: args.allowOverlaps,
+        });
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          query: args.query,
+          mode: args.mode,
+          matchCount: matches.length,
+          matches,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 6. construct_export
+  server.registerTool(
+    "construct_export",
+    {
+      title: "Export Construct",
+      description:
+        "Export a construct to SnapGene (.dna/.rna/.prot), GenBank (.gb), ApE (.ape), FASTA (.fa), EMBL (.embl), GFF3 (.gff3), CrackGene (.cgene.json), or publication SVG (.svg).",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        format: z
+          .enum(["dna", "rna", "prot", "gb", "genbank", "ape", "fa", "fasta", "embl", "gff3", "cgene", "svg"])
+          .describe("Target export format"),
+        outputPath: z.string().optional().describe("Optional output path (relative to vault or absolute)"),
+        theme: z.enum(["dark", "light"]).optional().default("light").describe("SVG theme"),
+        mapType: z.enum(["circular", "linear"]).optional().describe("SVG map layout (defaults to construct topology)"),
+        includeContent: z
+          .boolean()
+          .optional()
+          .describe("Include exported text/base64 content in tool response (default: true when no outputPath)"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const normalized = normalizeExportFormat(args.format);
+        let data: string | Uint8Array;
+        let isBinary = false;
+
+        if (normalized === "svg") {
+          const layout = args.mapType ?? construct.topology;
+          data =
+            layout === "circular"
+              ? exportCircularMapSvg(construct, { theme: args.theme })
+              : exportLinearMapSvg(construct, { theme: args.theme });
+        } else {
+          data = serializeConstruct(construct, normalized);
+          isBinary = data instanceof Uint8Array;
+        }
+
+        let writtenPath: string | undefined;
+        if (args.outputPath) {
+          writtenPath = vault.writeOutputFile(args.outputPath, data, true);
+        }
+
+        const shouldInclude = args.includeContent ?? !args.outputPath;
+        const sizeBytes =
+          typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength;
+
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          format: normalized,
+          isBinary,
+          sizeBytes,
+          outputPath: writtenPath,
+          ...(shouldInclude
+            ? isBinary
+              ? { contentBase64: bytesToBase64(data as Uint8Array) }
+              : { content: data as string }
+            : {}),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 7. construct_auto_annotate
+  server.registerTool(
+    "construct_auto_annotate",
+    {
+      title: "Auto-Annotate Construct",
+      description:
+        "Auto-annotate a construct against the curated CrackGene common-features database plus any custom vault features.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        minIdentity: z.number().min(0.5).max(1).optional().default(0.95),
+        minCoverage: z.number().min(0.5).max(1).optional().default(0.85),
+        preserveExisting: z.boolean().optional().default(true),
+        save: z.boolean().optional().default(false),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.construct);
+        const customVaultFeatures = vault
+          .readCustomFeatures()
+          .filter((f) => f.moleculeType !== "protein")
+          .map((f) => ({
+            id: f.id,
+            name: f.name,
+            type: f.type,
+            sequence: f.sequence,
+            color: f.color,
+            description: f.notes,
+            strand: f.strand,
+          }));
+
+        const result = autoAnnotateConstruct(loaded.construct, {
+          customFeatures: customVaultFeatures.length > 0 ? customVaultFeatures : undefined,
+          minIdentity: args.minIdentity,
+          minCoverage: args.minCoverage,
+          preserveExisting: args.preserveExisting,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save || args.outputPath) {
+          const saved = vault.saveConstruct(result.construct, {
+            relativePath:
+              args.outputPath ??
+              (vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined),
+          });
+          savedPath = saved.relativePath;
+          sync.emitConstructUpdated(
+            result.construct,
+            saved.absolutePath,
+            `Auto-annotated ${result.newFeatures.length} features`,
+          );
+        }
+
+        return okResult({
+          ok: true,
+          constructName: result.construct.name,
+          newFeatureCount: result.newFeatures.length,
+          totalFeatureCount: result.construct.features.length,
+          newFeatures: result.newFeatures.map((f) => ({
+            name: f.name,
+            type: f.type,
+            strand: f.strand,
+            segments: f.segments,
+            color: f.color,
+          })),
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 8. construct_find_orfs
+  server.registerTool(
+    "construct_find_orfs",
+    {
+      title: "Find Open Reading Frames (ORFs)",
+      description:
+        "Scan all 6 reading frames (circular-aware) for open reading frames meeting a minimum amino-acid length.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        minAaLength: z.number().int().min(10).optional().default(75),
+        startCodons: z.array(z.string()).optional().default(["ATG"]),
+        table: z.number().int().min(1).max(33).optional().default(1),
+        nested: z.enum(["longest", "all"]).optional().default("longest"),
+        strand: z.union([z.literal("both"), z.literal(1), z.literal(-1)]).optional().default("both"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const orfs = findOrfs(construct, {
+          minAaLength: args.minAaLength,
+          startCodons: args.startCodons,
+          table: args.table,
+          nested: args.nested,
+          strand: args.strand,
+        });
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          orfCount: orfs.length,
+          orfs: orfs.map((o) => ({
+            start: o.start,
+            end: o.end,
+            strand: o.strand,
+            frame: o.frame,
+            lengthBp: o.lengthBp,
+            lengthAa: o.lengthAa,
+            startCodon: o.startCodon,
+            stopCodon: o.stopCodon,
+            wrapsOrigin: o.wrapsOrigin,
+            proteinPreview:
+              o.proteinSequence.length > 40
+                ? `${o.proteinSequence.slice(0, 40)}...`
+                : o.proteinSequence,
+          })),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 9. construct_find_restriction_sites
+  server.registerTool(
+    "construct_find_restriction_sites",
+    {
+      title: "Find Restriction Sites",
+      description:
+        "Find restriction enzyme cut sites on a construct with Dam/Dcm/CpG methylation blocking and unique-cutter filtering.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        enzymes: z.array(z.string()).optional().describe("Optional list of enzyme names (default: all REBASE)"),
+        uniqueOnly: z.boolean().optional().default(false),
+        minCuts: z.number().int().min(0).optional(),
+        maxCuts: z.number().int().min(0).optional(),
+        includeBlocked: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const sites = findRestrictionSites(construct, {
+          enzymeNames: args.enzymes,
+          uniqueOnly: args.uniqueOnly,
+          minCuts: args.minCuts,
+          maxCuts: args.maxCuts,
+          includeBlocked: args.includeBlocked,
+        });
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          siteCount: sites.length,
+          sites,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 10. construct_simulate_digest
+  server.registerTool(
+    "construct_simulate_digest",
+    {
+      title: "Simulate Restriction Digest",
+      description:
+        "Perform an in-silico restriction digest with one or more enzymes, returning fragment coordinates, lengths, overhangs, and GC%.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        enzymes: z.array(z.string()).min(1).describe("Restriction enzyme names (e.g. ['EcoRI', 'HindIII'])"),
+        includeSequences: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const fragments = simulateDigest(construct, args.enzymes);
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          enzymes: args.enzymes,
+          fragmentCount: fragments.length,
+          fragmentSizesBp: fragments.map((f) => f.length).sort((a, b) => b - a),
+          fragments: fragments.map((f) => ({
+            index: f.index,
+            length: f.length,
+            start: f.start,
+            end: f.end,
+            wrapsOrigin: f.wrapsOrigin,
+            leftEnzyme: f.leftEnzyme,
+            rightEnzyme: f.rightEnzyme,
+            leftEnd: f.leftEnd,
+            rightEnd: f.rightEnd,
+            gcPercent: f.gcPercent,
+            ...(args.includeSequences ? { sequence: f.sequence } : {}),
+          })),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 11. construct_simulate_gel
+  server.registerTool(
+    "construct_simulate_gel",
+    {
+      title: "Simulate Virtual Agarose Gel",
+      description:
+        "Simulate multi-lane agarose gel electrophoresis using a Ferguson-plot mobility model with commercial DNA ladders.",
+      inputSchema: {
+        lanes: z
+          .array(
+            z.object({
+              label: z.string(),
+              construct: z.string().describe("Construct name, ID, or path"),
+              enzymes: z
+                .array(z.string())
+                .optional()
+                .describe("Enzyme names to digest with; omit for undigested supercoiled/nicked lane"),
+            }),
+          )
+          .min(1),
+        agarosePercent: z.number().min(0.5).max(3.0).optional().default(1.0),
+        voltageV: z.number().min(20).max(300).optional().default(100),
+        runTimeMin: z.number().min(5).max(240).optional().default(45),
+        ladderId: z.string().optional().default("neb_1kb_plus"),
+      },
+    },
+    async (args) => {
+      try {
+        const gelLanes = args.lanes.map((lane) => {
+          const { construct } = vault.loadConstruct(lane.construct);
+          if (lane.enzymes && lane.enzymes.length > 0) {
+            return {
+              label: lane.label,
+              kind: "digest" as const,
+              construct,
+              enzymes: lane.enzymes,
+            };
+          }
+          return {
+            label: lane.label,
+            kind: "undigested" as const,
+            construct,
+          };
+        });
+
+        const simulation = simulateAgaroseGel(gelLanes, {
+          agarosePercent: args.agarosePercent,
+          voltageV: args.voltageV,
+          runTimeMin: args.runTimeMin,
+          ladderId: args.ladderId,
+          includeLadder: true,
+        });
+
+        return okResult({ ok: true, simulation });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 12. protein_analyze
+  server.registerTool(
+    "protein_analyze",
+    {
+      title: "Analyze Protein Properties",
+      description:
+        "Compute molecular weight (Da/kDa), isoelectric point (pI), A280 extinction coefficients, GRAVY hydropathy, instability index, aliphatic index, and net charge at pH 7.4.",
+      inputSchema: {
+        proteinSequence: z.string().optional().describe("Raw amino acid sequence (single-letter)"),
+        construct: z.string().optional().describe("Optional construct name/path to translate from"),
+        featureName: z.string().optional().describe("Optional CDS feature name inside `construct`"),
+        table: z.number().int().min(1).max(33).optional().default(1),
+      },
+    },
+    async (args) => {
+      try {
+        let aaSeq = args.proteinSequence?.trim() ?? "";
+        let sourceLabel = "raw_protein";
+
+        if (!aaSeq && args.construct) {
+          const { construct } = vault.loadConstruct(args.construct);
+          if (construct.moleculeType === "protein") {
+            aaSeq = construct.sequence;
+            sourceLabel = construct.name;
+          } else if (args.featureName) {
+            const feat = findFeatureByName(construct, args.featureName);
+            if (!feat) {
+              throw new Error(`Feature "${args.featureName}" not found on construct "${construct.name}".`);
+            }
+            aaSeq = translateFeature(construct, feat, { table: args.table, stopAtFirstStop: true });
+            sourceLabel = `${construct.name}:${feat.name}`;
+          } else {
+            aaSeq = translateDna(construct.sequence, { table: args.table, stopAtFirstStop: true });
+            sourceLabel = construct.name;
+          }
+        }
+
+        if (!aaSeq) {
+          throw new Error("Provide either `proteinSequence` or `construct` (with optional `featureName`).");
+        }
+
+        const analysis = analyzeProtein(aaSeq);
+        return okResult({
+          ok: true,
+          source: sourceLabel,
+          analysis,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 13. clone_restriction_ligation
+  server.registerTool(
+    "clone_restriction_ligation",
+    {
+      title: "Clone via Restriction & Ligation",
+      description:
+        "Digest a vector and one or more inserts with restriction enzymes, verify overhang compatibility, ligate in-silico with cloning history, and save the product.",
+      inputSchema: {
+        vector: z.string().describe("Vector construct name, ID, or path"),
+        inserts: z.array(CloningPartInputSchema).min(1),
+        vectorEnzymes: z.array(z.string()).min(1),
+        insertEnzymes: z.array(z.string()).optional(),
+        dephosphorylateVector: z.boolean().optional().default(false),
+        productName: z.string().optional(),
+        save: z.boolean().optional().default(true),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const vector = vault.loadConstruct(args.vector).construct;
+        const inserts = args.inserts.map((p) => resolveCloningPart(vault, p));
+        const result = cloneRestrictionLigation({
+          vector,
+          inserts,
+          vectorEnzymes: args.vectorEnzymes,
+          insertEnzymes: args.insertEnzymes,
+          dephosphorylateVector: args.dephosphorylateVector,
+          productName: args.productName,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct, { relativePath: args.outputPath });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          productName: result.construct.name,
+          productId: result.construct.id,
+          productLength: result.construct.sequence.length,
+          topology: result.construct.topology,
+          featureCount: result.construct.features.length,
+          junctions: result.junctions,
+          warnings: result.warnings,
+          protocolMarkdown: result.protocolMarkdown,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 14. clone_gibson_assembly
+  server.registerTool(
+    "clone_gibson_assembly",
+    {
+      title: "Clone via Gibson / NEBuilder HiFi Assembly",
+      description:
+        "Design seamless Gibson/HiFi assembly primers with controlled overlap length and Tm, assemble the product construct, and generate primer orders & protocol.",
+      inputSchema: {
+        parts: z.array(CloningPartInputSchema).min(2),
+        overlapLength: z.number().int().min(15).max(60).optional().default(25),
+        targetOverlapTm: z.number().min(40).max(72).optional().default(52),
+        outputTopology: z.enum(["circular", "linear"]).optional().default("circular"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        productName: z.string().optional(),
+        save: z.boolean().optional().default(true),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const parts = args.parts.map((p) => resolveCloningPart(vault, p));
+        const result = cloneGibsonAssembly({
+          parts,
+          overlapLength: args.overlapLength,
+          targetOverlapTm: args.targetOverlapTm,
+          outputTopology: args.outputTopology,
+          thermo: { polymerase: args.polymerase as PolymeraseId },
+          productName: args.productName,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct, { relativePath: args.outputPath });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          productName: result.construct.name,
+          productId: result.construct.id,
+          productLength: result.construct.sequence.length,
+          topology: result.construct.topology,
+          primers: result.primers,
+          primerOrders: result.primerOrders,
+          junctions: result.junctions,
+          warnings: result.warnings,
+          protocolMarkdown: result.protocolMarkdown,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 15. clone_golden_gate
+  server.registerTool(
+    "clone_golden_gate",
+    {
+      title: "Clone via Golden Gate Assembly (Potapov Fidelity)",
+      description:
+        "Design a Type IIS Golden Gate assembly (BsaI/BsmBI/BbsI/SapI/PaqCI) with Potapov overhang fidelity scoring, optional 1-click silent domestication, tailed PCR primers, and assembled construct.",
+      inputSchema: {
+        backbone: CloningPartInputSchema,
+        inserts: z.array(CloningPartInputSchema).min(1),
+        enzyme: GoldenGateEnzymeEnum.optional().default("BsaI"),
+        overhangs: z.array(z.string()).optional(),
+        autoDomesticate: z.boolean().optional().default(true),
+        organism: OrganismEnum.optional().default("ecoli"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        productName: z.string().optional(),
+        save: z.boolean().optional().default(true),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const backbone = resolveCloningPart(vault, args.backbone);
+        const inserts = args.inserts.map((p) => resolveCloningPart(vault, p));
+        const result = cloneGoldenGate({
+          backbone,
+          inserts,
+          enzyme: args.enzyme as GoldenGateEnzyme,
+          overhangs: args.overhangs,
+          autoDomesticate: args.autoDomesticate,
+          organism: args.organism as TargetOrganism,
+          thermo: { polymerase: args.polymerase as PolymeraseId },
+          productName: args.productName,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct, { relativePath: args.outputPath });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          productName: result.construct.name,
+          productId: result.construct.id,
+          productLength: result.construct.sequence.length,
+          topology: result.construct.topology,
+          fidelityReport: result.goldenGateReport,
+          primers: result.primers,
+          primerOrders: result.primerOrders,
+          junctions: result.junctions,
+          warnings: result.warnings,
+          protocolMarkdown: result.protocolMarkdown,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 16. sequence_domesticate
+  server.registerTool(
+    "sequence_domesticate",
+    {
+      title: "Domesticate Internal Restriction Sites",
+      description:
+        "Eliminate internal Type IIS (or Type II) restriction sites via silent synonymous codon substitutions while preserving 100% protein translation identity.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        enzyme: z.string().optional().default("BsaI"),
+        enzymes: z.array(z.string()).optional().describe("Multiple enzymes to remove simultaneously"),
+        organism: OrganismEnum.optional().default("ecoli"),
+        save: z.boolean().optional().default(false),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.construct);
+        const result = domesticateSequence(loaded.construct, {
+          enzyme: args.enzyme,
+          enzymes: args.enzymes,
+          organism: args.organism as TargetOrganism,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save || args.outputPath) {
+          const saved = vault.saveConstruct(result.domesticatedConstruct, {
+            relativePath: args.outputPath,
+          });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.domesticatedConstruct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          constructName: result.domesticatedConstruct.name,
+          enzyme: result.enzyme,
+          organism: result.organism,
+          sitesRemoved: result.sitesRemoved,
+          sitesRemaining: result.sitesRemaining,
+          proteinIdentityPreserved: result.proteinIdentityPreserved,
+          mutations: result.mutations,
+          warnings: result.warnings,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 17. pcr_design_primers
+  server.registerTool(
+    "pcr_design_primers",
+    {
+      title: "Design PCR Primers",
+      description:
+        "Design ranked polymerase-calibrated (Q5/Phusion/Taq) PCR primer pairs for a target region or named feature, checking hairpins, dimers, GC clamp, and off-targets.",
+      inputSchema: {
+        construct: z.string().describe("Template construct name, ID, or path"),
+        targetStart: z.number().int().min(0).optional(),
+        targetEnd: z.number().int().min(0).optional(),
+        featureName: z.string().optional().describe("Optional feature name to amplify instead of start/end"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        targetTm: z.number().optional(),
+        forwardTail: z.string().optional(),
+        reverseTail: z.string().optional(),
+        maxPairs: z.number().int().min(1).max(20).optional().default(5),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        let start = args.targetStart;
+        let end = args.targetEnd;
+        if ((start === undefined || end === undefined) && args.featureName) {
+          const feat = findFeatureByName(construct, args.featureName);
+          if (!feat || feat.segments.length === 0) {
+            throw new Error(`Feature "${args.featureName}" not found on "${construct.name}".`);
+          }
+          start = feat.segments[0].start;
+          end = feat.segments[feat.segments.length - 1].end;
+        }
+        if (start === undefined || end === undefined) {
+          throw new Error("Specify either (`targetStart` and `targetEnd`) or `featureName`.");
+        }
+
+        const pairs = designPcrPrimers(construct, start, end, {
+          targetTm: args.targetTm,
+          forwardTail: args.forwardTail,
+          reverseTail: args.reverseTail,
+          thermo: { polymerase: args.polymerase as PolymeraseId },
+          maxPairs: args.maxPairs,
+        });
+
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          targetStart: start,
+          targetEnd: end,
+          polymerase: args.polymerase,
+          pairCount: pairs.length,
+          pairs,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 18. pcr_amplify
+  server.registerTool(
+    "pcr_amplify",
+    {
+      title: "Simulate In-Silico PCR Amplification",
+      description:
+        "Amplify a template construct with forward and reverse primers (supporting 5' tails and circular wrap-around), returning the linear amplicon construct and recommended Ta.",
+      inputSchema: {
+        template: z.string().describe("Template construct name, ID, or path"),
+        forwardPrimer: z.string().min(10).describe("5'->3' forward primer sequence"),
+        reversePrimer: z.string().min(10).describe("5'->3' reverse primer sequence"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        productName: z.string().optional(),
+        save: z.boolean().optional().default(false),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const template = vault.loadConstruct(args.template).construct;
+        const result = simulatePcr(template, args.forwardPrimer, args.reversePrimer, {
+          thermo: { polymerase: args.polymerase as PolymeraseId },
+          productName: args.productName,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save || args.outputPath) {
+          const saved = vault.saveConstruct(result.construct, { relativePath: args.outputPath });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          productName: result.construct.name,
+          ampliconLength: result.ampliconLength,
+          recommendedTa: result.recommendedTa,
+          forwardTm: result.forwardTm,
+          reverseTm: result.reverseTm,
+          forwardBinding: result.forwardBinding,
+          reverseBinding: result.reverseBinding,
+          warnings: result.warnings,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 19. mutagenesis_design
+  server.registerTool(
+    "mutagenesis_design",
+    {
+      title: "Design Site-Directed Mutagenesis (SDM)",
+      description:
+        "Design Q5 back-to-back or QuikChange overlapping primers for substitutions, insertions, deletions, or codon-aware amino-acid mutations (e.g. Y66H on eGFP).",
+      inputSchema: {
+        template: z.string().describe("Template construct name, ID, or path"),
+        mode: z.enum(["substitution", "insertion", "deletion", "codon_change"]),
+        position: z.number().int().min(0).optional(),
+        length: z.number().int().min(1).optional(),
+        newSequence: z.string().optional(),
+        cdsFeatureName: z.string().optional().describe("CDS feature name for codon_change mode (e.g. 'eGFP')"),
+        aaMutation: z.string().optional().describe("Amino acid mutation notation (e.g. 'Y66H')"),
+        strategy: z
+          .enum(["q5_back_to_back", "quikchange_overlapping"])
+          .optional()
+          .default("q5_back_to_back"),
+        organism: OrganismEnum.optional().default("ecoli"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        productName: z.string().optional(),
+        save: z.boolean().optional().default(true),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const template = vault.loadConstruct(args.template).construct;
+        const result = designMutagenesis(template, {
+          mode: args.mode,
+          position: args.position,
+          length: args.length,
+          newSequence: args.newSequence,
+          cdsFeatureName: args.cdsFeatureName,
+          aaMutation: args.aaMutation,
+          strategy: args.strategy,
+          organism: args.organism as TargetOrganism,
+          thermo: { polymerase: args.polymerase as PolymeraseId },
+          productName: args.productName,
+        });
+
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct, { relativePath: args.outputPath });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+
+        return okResult({
+          ok: true,
+          productName: result.construct.name,
+          productLength: result.construct.sequence.length,
+          strategy: result.strategy,
+          mutationSummary: result.mutationSummary,
+          codonChange: result.codonChange,
+          recommendedTa: result.recommendedTa,
+          forwardTm: result.forwardTm,
+          reverseTm: result.reverseTm,
+          primers: result.primers,
+          primerOrders: result.primerOrders,
+          warnings: result.warnings,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 20. clone_combinatorial_batch
+  server.registerTool(
+    "clone_combinatorial_batch",
+    {
+      title: "Run Combinatorial Batch Assembly",
+      description:
+        "Generate the Cartesian product of combinatorial Golden Gate or Gibson constructs across part slots with a deduplicated 96-well primer order sheet.",
+      inputSchema: {
+        method: z.enum(["golden_gate", "gibson"]),
+        backbone: CloningPartInputSchema,
+        slots: z
+          .array(
+            z.object({
+              slotName: z.string(),
+              parts: z.array(CloningPartInputSchema).min(1),
+            }),
+          )
+          .min(1),
+        goldenGateEnzyme: GoldenGateEnzymeEnum.optional().default("BsaI"),
+        overlapLength: z.number().int().min(15).max(60).optional().default(25),
+        organism: OrganismEnum.optional().default("ecoli"),
+        namePrefix: z.string().optional(),
+        saveFolder: z.string().optional().describe("Optional vault subfolder to save all generated constructs"),
+        save: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const backbone = resolveCloningPart(vault, args.backbone);
+        const slots = args.slots.map((s) => ({
+          slotName: s.slotName,
+          parts: s.parts.map((p) => resolveCloningPart(vault, p)),
+        }));
+        const result = runCombinatorialBatch({
+          method: args.method,
+          backbone,
+          slots,
+          goldenGateEnzyme: args.goldenGateEnzyme as GoldenGateEnzyme,
+          overlapLength: args.overlapLength,
+          organism: args.organism as TargetOrganism,
+          namePrefix: args.namePrefix,
+        });
+
+        const savedPaths: string[] = [];
+        if (args.save || args.saveFolder) {
+          for (const c of result.constructs) {
+            const saved = vault.saveConstruct(c, { folder: args.saveFolder });
+            savedPaths.push(saved.relativePath);
+          }
+          if (result.constructs[0]) {
+            sync.emitConstructCreated(result.constructs[0], savedPaths[0], false);
+          }
+        }
+
+        return okResult({
+          ok: true,
+          totalCombinations: result.totalCombinations,
+          meanFidelity: result.meanFidelity,
+          constructs: result.constructs.map((c) => ({
+            id: c.id,
+            name: c.name,
+            length: c.sequence.length,
+          })),
+          deduplicatedPrimerCount: result.deduplicatedPrimers.length,
+          deduplicatedPrimers: result.deduplicatedPrimers,
+          plateMapCsv: result.plateMapCsv,
+          warnings: result.warnings,
+          savedPaths: savedPaths.length > 0 ? savedPaths : undefined,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 21. oligo_thermodynamics
+  server.registerTool(
+    "oligo_thermodynamics",
+    {
+      title: "Analyze Oligo Thermodynamics",
+      description:
+        "Calculate SantaLucia+Owczarzy Tm, GC%, MW, ε260, hairpins, self-dimers, and optional pair Ta + hetero-dimer for 1 or 2 primers.",
+      inputSchema: {
+        sequence: z.string().min(5).describe("5'->3' oligo sequence"),
+        pairSequence: z.string().min(5).optional().describe("Optional second oligo to evaluate pair Ta and hetero-dimer"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        primerConcentrationNm: z.number().positive().optional(),
+        monovalentMm: z.number().nonnegative().optional(),
+        mg2Mm: z.number().nonnegative().optional(),
+        dntpMm: z.number().nonnegative().optional(),
+        exportOrderFormat: z
+          .enum(["idt_bulk_tsv", "idt_bulk_csv", "idt_plate", "twist_csv", "genscript_csv"])
+          .optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const thermo = {
+          polymerase: args.polymerase as PolymeraseId,
+          primerConcentrationNm: args.primerConcentrationNm,
+          monovalentMm: args.monovalentMm,
+          mg2Mm: args.mg2Mm,
+          dntpMm: args.dntpMm,
+        };
+        const tm = calculateTm(args.sequence, thermo);
+        const secondary = analyzeSecondaryStructure(args.sequence, thermo);
+
+        let pairAnalysis:
+          | {
+              tm: ReturnType<typeof calculateTm>;
+              secondary: ReturnType<typeof analyzeSecondaryStructure>;
+              pairTa: ReturnType<typeof calculatePairTa>;
+              heteroDimer: ReturnType<typeof analyzeHeteroDimer>;
+            }
+          | undefined;
+
+        if (args.pairSequence) {
+          pairAnalysis = {
+            tm: calculateTm(args.pairSequence, thermo),
+            secondary: analyzeSecondaryStructure(args.pairSequence, thermo),
+            pairTa: calculatePairTa(args.sequence, args.pairSequence, thermo),
+            heteroDimer: analyzeHeteroDimer(args.sequence, args.pairSequence, thermo),
+          };
+        }
+
+        let orderSheet: string | undefined;
+        if (args.exportOrderFormat) {
+          const entries = [
+            {
+              name: "oligo_1",
+              sequence: tm.sequence,
+              length: tm.length,
+              scale: "25nm" as const,
+              purification: "STD" as const,
+              tm: tm.tm,
+              gcPercent: tm.gcPercent,
+            },
+            ...(pairAnalysis
+              ? [
+                  {
+                    name: "oligo_2",
+                    sequence: pairAnalysis.tm.sequence,
+                    length: pairAnalysis.tm.length,
+                    scale: "25nm" as const,
+                    purification: "STD" as const,
+                    tm: pairAnalysis.tm.tm,
+                    gcPercent: pairAnalysis.tm.gcPercent,
+                  },
+                ]
+              : []),
+          ];
+          orderSheet = exportPrimerOrder(entries, args.exportOrderFormat);
+        }
+
+        return okResult({
+          ok: true,
+          tm,
+          secondary,
+          pairAnalysis,
+          orderSheet,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 22. verify_sanger_ab1
+  server.registerTool(
+    "verify_sanger_ab1",
+    {
+      title: "Verify Sanger Sequencing (.ab1/.scf/.ztr)",
+      description:
+        "Align one or more Sanger chromatogram trace files against a reference construct with Mott quality trimming, circular origin wrap-around, and CDS variant classification.",
+      inputSchema: {
+        reference: z.string().describe("Reference construct name, ID, or path"),
+        tracePaths: z.array(z.string()).min(1).describe("Paths to .ab1, .scf, or .ztr chromatogram files"),
+        minCoveragePercent: z.number().min(0).max(100).optional(),
+        updateConstruct: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.reference);
+        const traces = args.tracePaths.map((p) => vault.loadTrace(p));
+        const report = verifySangerTraces(loaded.construct, traces, {
+          minCoveragePercent: args.minCoveragePercent,
+        });
+
+        if (args.updateConstruct) {
+          const updated: Construct = {
+            ...loaded.construct,
+            alignments: [...loaded.construct.alignments, ...report.alignments],
+            metadata: {
+              ...loaded.construct.metadata,
+              updatedAt: new Date().toISOString(),
+              inventory: {
+                ...loaded.construct.metadata.inventory,
+                sequenceVerified: report.passed ? "verified" : "mismatches",
+              },
+            },
+          };
+          vault.saveConstruct(updated, {
+            relativePath: vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined,
+          });
+        }
+
+        sync.emitVerificationCompleted(report);
+        return okResult({ ok: true, report });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 23. verify_whole_plasmid
+  server.registerTool(
+    "verify_whole_plasmid",
+    {
+      title: "Verify Whole-Plasmid Sequencing (Nanopore / Plasmidsaurus)",
+      description:
+        "Verify a circular or linear plasmid against Plasmidsaurus assembled FASTA consensus or Nanopore FASTQ read piles, classifying every SNP/indel inside CDS features.",
+      inputSchema: {
+        reference: z.string().describe("Reference construct name, ID, or path"),
+        readPaths: z.array(z.string()).optional().describe("Paths to .fastq, .fastq.gz, or .fasta read files"),
+        inlineReads: z
+          .array(
+            z.object({
+              id: z.string(),
+              sequence: z.string(),
+              qualities: z.array(z.number()).optional(),
+            }),
+          )
+          .optional()
+          .describe("Optional inline read records"),
+        minCoveragePercent: z.number().min(0).max(100).optional().default(95),
+        minAlleleFraction: z.number().min(0).max(1).optional().default(0.35),
+        minDepth: z.number().int().min(1).optional().default(5),
+        verificationMode: z.enum(["auto", "consensus", "read_pile"]).optional().default("auto"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.reference);
+        const reads: NanoporeReadInput[] = [];
+        for (const p of args.readPaths ?? []) {
+          reads.push(...vault.loadSequencingReads(p));
+        }
+        for (const r of args.inlineReads ?? []) {
+          reads.push(r);
+        }
+        if (reads.length === 0) {
+          throw new Error("Provide at least one sequencing read via `readPaths` or `inlineReads`.");
+        }
+
+        const report = verifyWholePlasmid(construct, reads, {
+          minCoveragePercent: args.minCoveragePercent,
+          minAlleleFraction: args.minAlleleFraction,
+          minDepth: args.minDepth,
+          verificationMode: args.verificationMode,
+        });
+
+        sync.emitVerificationCompleted(report);
+        return okResult({
+          ok: true,
+          report: {
+            ...report,
+            // Omit huge per-base depth array from compact MCP payload; preserve summary stats & intervals
+            coverageByBase: undefined,
+          },
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 24. crispr_design_guides
+  server.registerTool(
+    "crispr_design_guides",
+    {
+      title: "Design CRISPR Guide RNAs",
+      description:
+        "Scan a construct or feature for SpCas9, SaCas9, Cas12a, SpRY, or xCas9 PAM sites, rank by Doench 2016 score and specificity, and generate cloning duplex oligos.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        casEnzyme: CasEnzymeEnum.optional().default("SpCas9"),
+        targetFeatureName: z.string().optional().describe("Restrict search to a named feature (e.g. 'eGFP')"),
+        targetStart: z.number().int().min(0).optional(),
+        targetEnd: z.number().int().min(0).optional(),
+        maxGuides: z.number().int().min(1).max(100).optional().default(15),
+        excludePolyT: z.boolean().optional().default(true),
+        includeBaseEditing: z.boolean().optional().default(true),
+        cloningVector: z.enum(["pX330_BbsI", "lentiCRISPRv2_BsmBI", "none"]).optional().default("pX330_BbsI"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const result = designCrisprGuides(construct, {
+          casEnzyme: args.casEnzyme,
+          targetFeatureName: args.targetFeatureName,
+          targetStart: args.targetStart,
+          targetEnd: args.targetEnd,
+          maxGuides: args.maxGuides,
+          excludePolyT: args.excludePolyT,
+          includeBaseEditing: args.includeBaseEditing,
+          cloningVector: args.cloningVector,
+        });
+        return okResult({ ok: true, result });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 25. codon_optimize
+  server.registerTool(
+    "codon_optimize",
+    {
+      title: "Codon Optimize CDS",
+      description:
+        "Optimize a coding sequence for a target host organism (E. coli, Human, Mouse, Yeast, CHO, Insect) while eliminating forbidden restriction sites and guaranteeing 100% protein identity.",
+      inputSchema: {
+        construct: z.string().optional().describe("Construct name, ID, or path"),
+        sequence: z.string().optional().describe("Raw DNA coding sequence (if not using `construct`)"),
+        featureName: z.string().optional().describe("Optional CDS feature name inside `construct`"),
+        cdsStart: z.number().int().min(0).optional(),
+        cdsEnd: z.number().int().min(0).optional(),
+        organism: OrganismEnum,
+        avoidEnzymes: z.array(z.string()).optional(),
+        avoidMotifs: z.array(z.string()).optional(),
+        maxHomopolymer: z.number().int().min(3).max(12).optional().default(5),
+        seed: z.number().int().optional(),
+        save: z.boolean().optional().default(false),
+        outputPath: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        let input: string | Construct;
+        let cdsStart = args.cdsStart;
+        let cdsEnd = args.cdsEnd;
+        let loadedRelPath: string | undefined;
+
+        if (args.construct) {
+          const loaded = vault.loadConstruct(args.construct);
+          input = loaded.construct;
+          loadedRelPath = loaded.relativePath;
+          if (args.featureName && (cdsStart === undefined || cdsEnd === undefined)) {
+            const feat = findFeatureByName(loaded.construct, args.featureName);
+            if (!feat || feat.segments.length === 0) {
+              throw new Error(`Feature "${args.featureName}" not found on "${loaded.construct.name}".`);
+            }
+            cdsStart = feat.segments[0].start;
+            cdsEnd = feat.segments[feat.segments.length - 1].end;
+          }
+        } else if (args.sequence) {
+          input = args.sequence;
+        } else {
+          throw new Error("Provide either `construct` or `sequence`.");
+        }
+
+        const result = optimizeCodons(input, {
+          organism: args.organism as TargetOrganism,
+          avoidEnzymes: args.avoidEnzymes,
+          avoidMotifs: args.avoidMotifs,
+          maxHomopolymer: args.maxHomopolymer,
+          cdsStart,
+          cdsEnd,
+          seed: args.seed,
+        });
+
+        let savedPath: string | undefined;
+        if ((args.save || args.outputPath) && result.updatedConstruct) {
+          const saved = vault.saveConstruct(result.updatedConstruct, {
+            relativePath: args.outputPath ?? loadedRelPath,
+          });
+          savedPath = saved.relativePath;
+          sync.emitConstructUpdated(
+            result.updatedConstruct,
+            saved.absolutePath,
+            `Codon-optimized for ${args.organism}`,
+          );
+        }
+
+        return okResult({
+          ok: true,
+          organism: result.organism,
+          proteinIdentityVerified: result.proteinIdentityVerified,
+          originalCai: result.originalCai,
+          optimizedCai: result.optimizedCai,
+          originalGcPercent: result.originalGcPercent,
+          optimizedGcPercent: result.optimizedGcPercent,
+          codonsChanged: result.codonsChanged,
+          remainingForbiddenSites: result.remainingForbiddenSites,
+          optimizedSequenceLength: result.optimizedSequence.length,
+          optimizedSequence: result.optimizedSequence,
+          warnings: result.warnings,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 26. construct_diff
+  server.registerTool(
+    "construct_diff",
+    {
+      title: "Diff Two Constructs",
+      description:
+        "Compute a semantic circular-aware DNA, amino-acid (CDS), and feature diff between two constructs.",
+      inputSchema: {
+        constructA: z.string().describe("First construct name, ID, or path"),
+        constructB: z.string().describe("Second construct name, ID, or path"),
+      },
+    },
+    async (args) => {
+      try {
+        const a = vault.loadConstruct(args.constructA).construct;
+        const b = vault.loadConstruct(args.constructB).construct;
+        const diff = diffConstructs(a, b);
+        return okResult({ ok: true, diff });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 27. vault_migrate_import
+  server.registerTool(
+    "vault_migrate_import",
+    {
+      title: "Migrate & Import from SnapGene / Benchling / ApE / Geneious",
+      description:
+        "Batch-import constructs, custom feature libraries, enzyme sets, oligos, preferences, CRISPR guides, and lab notes from SnapGene, Benchling, ApE, or Geneious files, folders, or ZIP archives into the vault.",
+      inputSchema: {
+        paths: z
+          .array(z.string())
+          .min(1)
+          .describe("File, folder, or ZIP paths to import from"),
+        source: z
+          .enum(["snapgene", "benchling", "ape", "geneious", "auto"])
+          .optional()
+          .default("auto"),
+        conflictStrategy: z.enum(["skip", "rename", "overwrite"]).optional().default("skip"),
+        include: z
+          .array(
+            z.enum([
+              "constructs",
+              "customFeatures",
+              "enzymeSets",
+              "oligos",
+              "preferences",
+              "crisprGuides",
+              "labNotes",
+            ]),
+          )
+          .optional(),
+        extractEmbeddedPrimers: z.boolean().optional().default(false),
+        dryRun: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const { entries, scannedPaths, missingPaths } = vault.collectMigrationFiles(args.paths);
+        if (entries.length === 0) {
+          throw new Error(
+            missingPaths.length > 0
+              ? `No files found. Missing paths: ${missingPaths.join(", ")}`
+              : "No files discovered in the provided migration paths.",
+          );
+        }
+
+        const bundle = migrateFromFiles(entries, {
+          source: args.source,
+          extractEmbeddedPrimers: args.extractEmbeddedPrimers,
+        });
+
+        const existingState = vault.loadExistingVaultState();
+        const merged = mergeMigrationBundle(existingState, bundle, args.conflictStrategy, {
+          dryRun: args.dryRun,
+          include: args.include as MigrationCategory[] | undefined,
+        });
+
+        let writtenConstructs: string[] = [];
+        if (!args.dryRun) {
+          const folderMap = new Map<string, string>();
+          for (const item of bundle.constructs) {
+            if (item.folder) {
+              folderMap.set(item.construct.name, item.folder);
+            }
+          }
+          const applied = vault.applyMergedVaultState(merged.mergedState, folderMap);
+          writtenConstructs = applied.writtenConstructs;
+          sync.emitMigrationCompleted(vault.rootDir, bundle.source, merged.summary);
+        }
+
+        return okResult({
+          ok: true,
+          dryRun: args.dryRun,
+          source: bundle.source,
+          vaultPath: vault.rootDir,
+          scannedPaths: scannedPaths.map((p) => path.resolve(p)),
+          missingPaths,
+          counts: merged.summary.counts,
+          renamedItems: merged.summary.renamedItems,
+          writtenConstructs: args.dryRun ? undefined : writtenConstructs,
+          diagnostics: merged.diagnostics,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+}

@@ -11,6 +11,7 @@ out/
 
 # Tauri / Rust
 apps/desktop/src-tauri/target/
+*.dmg
 
 # Testing & Coverage
 coverage/

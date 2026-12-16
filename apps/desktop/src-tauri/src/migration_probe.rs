@@ -1,0 +1,651 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per file cap
+const DEFAULT_MAX_FILES: usize = 500;
+
+const SUPPORTED_MIGRATION_EXTENSIONS: &[&str] = &[
+    "ftrs",
+    "ini",
+    "plist",
+    "dna",
+    "rna",
+    "prot",
+    "gb",
+    "gbk",
+    "genbank",
+    "ape",
+    "fa",
+    "fasta",
+    "fna",
+    "faa",
+    "embl",
+    "gff",
+    "gff3",
+    "geneious",
+    "xdna",
+    "sbol",
+    "xml",
+    "zip",
+    "csv",
+    "tsv",
+    "txt",
+    "html",
+    "htm",
+    "md",
+    "json",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbedPathInfo {
+    pub source: String,
+    pub kind: String,
+    pub path: String,
+    pub display_path: String,
+    pub description: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedSetupReport {
+    pub platform: String,
+    pub source_filter: String,
+    pub probed_paths: Vec<ProbedPathInfo>,
+    pub found_count: usize,
+    pub total_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationFilePayload {
+    pub relative_path: String,
+    pub source_path: String,
+    pub bytes_base64: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else {
+        "linux"
+    }
+}
+
+fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn format_iso_utc(time: std::io::Result<SystemTime>) -> String {
+    let secs = time
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Lightweight civil-date conversion (Howard Hinnant algorithm) without chrono dep
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, min, sec
+    )
+}
+
+fn measure_path(path: &Path) -> (bool, bool, u64, usize) {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (false, false, 0, 0),
+    };
+    if meta.is_file() {
+        return (true, false, meta.len(), 1);
+    }
+    if meta.is_dir() {
+        let mut total_size = 0u64;
+        let mut count = 0usize;
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                if let Ok(m) = entry.metadata() {
+                    if m.is_file() {
+                        total_size = total_size.saturating_add(m.len());
+                        count += 1;
+                    } else if m.is_dir() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        return (true, true, total_size, count);
+    }
+    (false, false, 0, 0)
+}
+
+fn push_probe(
+    out: &mut Vec<ProbedPathInfo>,
+    source: &str,
+    kind: &str,
+    path: PathBuf,
+    display_path: String,
+    description: &str,
+) {
+    let (exists, is_dir, size_bytes, file_count) = measure_path(&path);
+    out.push(ProbedPathInfo {
+        source: source.to_string(),
+        kind: kind.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        display_path,
+        description: description.to_string(),
+        exists,
+        is_dir,
+        size_bytes,
+        file_count,
+    });
+}
+
+fn discover_geneious_data_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs_found = Vec::new();
+    if let Ok(rd) = fs::read_dir(home) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Geneious") && name.ends_with("Data") {
+                if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                    dirs_found.push(entry.path());
+                }
+            }
+        }
+    }
+    dirs_found.sort();
+    dirs_found.reverse(); // Newest version first (e.g. Geneious 2025.0 Data before 2024.0)
+    dirs_found
+}
+
+fn build_candidate_probes(source_filter: &str) -> Vec<ProbedPathInfo> {
+    let mut out = Vec::new();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let include = |suite: &str| source_filter == "auto" || source_filter == suite;
+
+    // 1. SnapGene
+    if include("snapgene") {
+        #[cfg(target_os = "macos")]
+        {
+            push_probe(
+                &mut out,
+                "snapgene",
+                "customFeatures",
+                home.join("Library/Application Support/SnapGene/customCommonFeatures.ftrs"),
+                "~/Library/Application Support/SnapGene/customCommonFeatures.ftrs".to_string(),
+                "SnapGene Custom Common Features database",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "dataDir",
+                home.join("Library/Application Support/SnapGene"),
+                "~/Library/Application Support/SnapGene/".to_string(),
+                "SnapGene Application Support directory",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                home.join(".config/GSLBiotech/SnapGene.ini"),
+                "~/.config/GSLBiotech/SnapGene.ini".to_string(),
+                "SnapGene Qt QSettings INI",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                home.join("Library/Preferences/com.gslbiotech.SnapGene.plist"),
+                "~/Library/Preferences/com.gslbiotech.SnapGene.plist".to_string(),
+                "SnapGene macOS Preferences plist",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                home.join("Library/Preferences/com.snapgene.SnapGene.plist"),
+                "~/Library/Preferences/com.snapgene.SnapGene.plist".to_string(),
+                "SnapGene (Dotmatics) macOS Preferences plist",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "collections",
+                home.join("Documents/SnapGene"),
+                "~/Documents/SnapGene/".to_string(),
+                "SnapGene Collections & Documents folder",
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let appdata = dirs::config_dir().unwrap_or_else(|| home.join("AppData\\Roaming"));
+            let local_appdata =
+                dirs::data_local_dir().unwrap_or_else(|| home.join("AppData\\Local"));
+            push_probe(
+                &mut out,
+                "snapgene",
+                "customFeatures",
+                appdata.join("SnapGene\\customCommonFeatures.ftrs"),
+                "%APPDATA%\\SnapGene\\customCommonFeatures.ftrs".to_string(),
+                "SnapGene Custom Common Features database",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "dataDir",
+                appdata.join("SnapGene"),
+                "%APPDATA%\\SnapGene\\".to_string(),
+                "SnapGene AppData directory",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "dataDir",
+                local_appdata.join("SnapGene"),
+                "%LOCALAPPDATA%\\SnapGene\\".to_string(),
+                "SnapGene LocalAppData directory",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                appdata.join("GSLBiotech\\SnapGene.ini"),
+                "%APPDATA%\\GSLBiotech\\SnapGene.ini".to_string(),
+                "SnapGene INI settings",
+            );
+        }
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            push_probe(
+                &mut out,
+                "snapgene",
+                "customFeatures",
+                home.join(".local/share/SnapGene/customCommonFeatures.ftrs"),
+                "~/.local/share/SnapGene/customCommonFeatures.ftrs".to_string(),
+                "SnapGene Custom Common Features database",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "dataDir",
+                home.join(".local/share/SnapGene"),
+                "~/.local/share/SnapGene/".to_string(),
+                "SnapGene data directory",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                home.join(".snapgene/SnapGene.ini"),
+                "~/.snapgene/SnapGene.ini".to_string(),
+                "SnapGene INI settings",
+            );
+            push_probe(
+                &mut out,
+                "snapgene",
+                "preferences",
+                home.join(".config/GSLBiotech/SnapGene.ini"),
+                "~/.config/GSLBiotech/SnapGene.ini".to_string(),
+                "SnapGene Qt QSettings INI",
+            );
+        }
+    }
+
+    // 2. ApE (A Plasmid Editor)
+    if include("ape") {
+        #[cfg(target_os = "macos")]
+        {
+            push_probe(
+                &mut out,
+                "ape",
+                "dataDir",
+                home.join("Library/Preferences/ApE"),
+                "~/Library/Preferences/ApE/".to_string(),
+                "ApE Preferences & Accessory Files (Default_Features.txt, Default_Enzymes.txt)",
+            );
+            push_probe(
+                &mut out,
+                "ape",
+                "dataDir",
+                home.join("Library/Application Support/ApE"),
+                "~/Library/Application Support/ApE/".to_string(),
+                "ApE Application Support directory",
+            );
+            push_probe(
+                &mut out,
+                "ape",
+                "customFeatures",
+                PathBuf::from("/Applications/ApE.app/Contents/Resources/Scripts/Accessory Files/Features/Default_Features.txt"),
+                "/Applications/ApE.app/.../Default_Features.txt".to_string(),
+                "ApE bundled default features",
+            );
+            push_probe(
+                &mut out,
+                "ape",
+                "enzymeSets",
+                PathBuf::from("/Applications/ApE.app/Contents/Resources/Scripts/Accessory Files/Enzymes/Default_Enzymes.txt"),
+                "/Applications/ApE.app/.../Default_Enzymes.txt".to_string(),
+                "ApE bundled default enzymes",
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let appdata = dirs::config_dir().unwrap_or_else(|| home.join("AppData\\Roaming"));
+            push_probe(
+                &mut out,
+                "ape",
+                "dataDir",
+                appdata.join("ApE"),
+                "%APPDATA%\\ApE\\".to_string(),
+                "ApE AppData directory (Default_Features.txt, Default_Enzymes.txt)",
+            );
+        }
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            push_probe(
+                &mut out,
+                "ape",
+                "dataDir",
+                home.join(".ApE"),
+                "~/.ApE/".to_string(),
+                "ApE user configuration directory",
+            );
+        }
+    }
+
+    // 3. Geneious Prime
+    if include("geneious") {
+        let found_geneious_dirs = discover_geneious_data_dirs(&home);
+        if found_geneious_dirs.is_empty() {
+            push_probe(
+                &mut out,
+                "geneious",
+                "dataDir",
+                home.join("Geneious 2024.0 Data"),
+                "~/Geneious * Data/".to_string(),
+                "Geneious Prime local workspace directory",
+            );
+        } else {
+            for dir in found_geneious_dirs {
+                let display = format!(
+                    "~/{}/",
+                    dir.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "Geneious Data".to_string())
+                );
+                push_probe(
+                    &mut out,
+                    "geneious",
+                    "dataDir",
+                    dir,
+                    display,
+                    "Geneious Prime local workspace directory",
+                );
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        push_probe(
+            &mut out,
+            "geneious",
+            "preferences",
+            home.join("Library/Application Support/Geneious"),
+            "~/Library/Application Support/Geneious/".to_string(),
+            "Geneious Prime Application Support directory",
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            let appdata = dirs::config_dir().unwrap_or_else(|| home.join("AppData\\Roaming"));
+            push_probe(
+                &mut out,
+                "geneious",
+                "preferences",
+                appdata.join("Geneious"),
+                "%APPDATA%\\Geneious\\".to_string(),
+                "Geneious Prime AppData directory",
+            );
+        }
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        push_probe(
+            &mut out,
+            "geneious",
+            "preferences",
+            home.join(".geneious"),
+            "~/.geneious/".to_string(),
+            "Geneious Prime user config directory",
+        );
+    }
+
+    out
+}
+
+/// Explicit-consent OS probe for SnapGene, ApE, and Geneious Prime local installations.
+/// Only reads filesystem metadata (`stat`) on verified application paths when triggered by the user.
+#[tauri::command]
+pub fn probe_local_setups(source: Option<String>) -> Result<DetectedSetupReport, String> {
+    let source_filter = source
+        .unwrap_or_else(|| "auto".to_string())
+        .trim()
+        .to_lowercase();
+    let probed_paths = build_candidate_probes(&source_filter);
+    let found_count = probed_paths.iter().filter(|p| p.exists).count();
+    let total_size_bytes = probed_paths
+        .iter()
+        .filter(|p| p.exists)
+        .map(|p| p.size_bytes)
+        .sum();
+
+    Ok(DetectedSetupReport {
+        platform: current_platform().to_string(),
+        source_filter,
+        probed_paths,
+        found_count,
+        total_size_bytes,
+    })
+}
+
+/// Alias matching `MigrationWizardModal.tsx`'s `tauri.invoke("probe_legacy_apps", { source })`.
+#[tauri::command]
+pub fn probe_legacy_apps(source: Option<String>) -> Result<DetectedSetupReport, String> {
+    probe_local_setups(source)
+}
+
+fn is_supported_migration_file(path: &Path) -> bool {
+    let ext = match path.extension() {
+        Some(e) => e.to_string_lossy().to_lowercase(),
+        None => return false,
+    };
+    SUPPORTED_MIGRATION_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn read_single_migration_file(path: &Path, relative_path: String) -> Option<MigrationFilePayload> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+
+    let mut bytes = fs::read(path).ok()?;
+
+    // On macOS, convert binary plists (`bplist00`) to XML1 via `plutil` so the pure-TS parser reads them cleanly.
+    #[cfg(target_os = "macos")]
+    {
+        let is_plist = path
+            .extension()
+            .map(|e| e.to_string_lossy().eq_ignore_ascii_case("plist"))
+            .unwrap_or(false);
+        if is_plist && bytes.starts_with(b"bplist00") {
+            if let Ok(output) = std::process::Command::new("plutil")
+                .args(["-convert", "xml1", "-o", "-"])
+                .arg(path)
+                .output()
+            {
+                if output.status.success() && !output.stdout.is_empty() {
+                    bytes = output.stdout;
+                }
+            }
+        }
+    }
+
+    let size_bytes = bytes.len() as u64;
+    Some(MigrationFilePayload {
+        relative_path,
+        source_path: path.to_string_lossy().into_owned(),
+        bytes_base64: BASE64.encode(&bytes),
+        size_bytes,
+        modified_at: format_iso_utc(meta.modified()),
+    })
+}
+
+fn collect_migration_files_from_dir(
+    root: &Path,
+    current: &Path,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<MigrationFilePayload>,
+) {
+    if depth > 6 || out.len() >= max_files {
+        return;
+    }
+    let rd = match fs::read_dir(current) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for entry in rd.flatten() {
+        if out.len() >= max_files {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            collect_migration_files_from_dir(root, &path, depth + 1, max_files, out);
+        } else if meta.is_file() && is_supported_migration_file(&path) {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(payload) = read_single_migration_file(&path, rel) {
+                out.push(payload);
+            }
+        }
+    }
+}
+
+/// Reads user-confirmed migration file/folder paths and returns base64 payloads for `bio-core`'s `migrateFromFiles()`.
+#[tauri::command]
+pub fn read_migration_files(
+    paths: Vec<String>,
+    max_files: Option<usize>,
+) -> Result<Vec<MigrationFilePayload>, String> {
+    let limit = max_files.unwrap_or(DEFAULT_MAX_FILES).clamp(1, 2000);
+    let mut payloads = Vec::new();
+
+    for raw in paths {
+        if payloads.len() >= limit {
+            break;
+        }
+        let target = expand_home(&raw);
+        if !target.exists() {
+            continue;
+        }
+        if target.is_file() {
+            let rel = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.clone());
+            if let Some(payload) = read_single_migration_file(&target, rel) {
+                payloads.push(payload);
+            }
+        } else if target.is_dir() {
+            let root_prefix = target.parent().unwrap_or(&target);
+            collect_migration_files_from_dir(root_prefix, &target, 0, limit, &mut payloads);
+        }
+    }
+
+    Ok(payloads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_known_os_paths_and_reads_files() {
+        let report = probe_local_setups(Some("auto".to_string())).expect("probe auto");
+        assert!(!report.probed_paths.is_empty());
+        assert!(report.probed_paths.iter().any(|p| p.source == "snapgene"));
+        assert!(report.probed_paths.iter().any(|p| p.source == "ape"));
+        assert!(report.probed_paths.iter().any(|p| p.source == "geneious"));
+
+        let legacy_alias = probe_legacy_apps(Some("snapgene".to_string())).expect("legacy alias");
+        assert!(legacy_alias
+            .probed_paths
+            .iter()
+            .all(|p| p.source == "snapgene"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "crackgene_migration_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let sample_ini = tmp_dir.join("SnapGene.ini");
+        fs::write(&sample_ini, "[Enzymes]\nPreferredSuppliers=NEB\n").expect("write ini");
+
+        let files =
+            read_migration_files(vec![tmp_dir.to_string_lossy().into_owned()], Some(10))
+                .expect("read migration files");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].relative_path.ends_with("SnapGene.ini"));
+        let decoded = BASE64
+            .decode(files[0].bytes_base64.as_bytes())
+            .expect("decode b64");
+        assert!(String::from_utf8(decoded).unwrap().contains("NEB"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

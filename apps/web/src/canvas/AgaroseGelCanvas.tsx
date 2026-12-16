@@ -36,6 +36,7 @@ import {
   withAlpha,
 } from "./theme";
 import { formatBp } from "./geometry";
+import { prefersReducedMotion } from "./motion";
 
 export type GelDyePreset = "sybr_safe" | "ethidium" | "cyan_amber";
 
@@ -60,12 +61,15 @@ export interface AgaroseGelCanvasProps {
   exposure?: number;
   showLadderLabels?: boolean;
   showDyeFront?: boolean;
+  /** Incrementing trigger counter that plays the electrophoretic migration animation from wells. */
+  runTrigger?: number;
   className?: string;
   onBandClick?: (hit: GelBandHit) => void;
   onBandHover?: (hit: GelBandHit | null) => void;
 }
 
 export interface AgaroseGelCanvasHandle {
+  runAnimation: () => void;
   exportPng: () => string | null;
 }
 
@@ -239,6 +243,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       exposure = 1.0,
       showLadderLabels = true,
       showDyeFront = true,
+      runTrigger,
       className = "",
       onBandClick,
       onBandHover,
@@ -253,6 +258,12 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
     const bandRectsRef = useRef<BandRect[]>([]);
     const hoverRef = useRef<{ hit: GelBandHit; x: number; y: number } | null>(null);
     const lastHoverKeyRef = useRef<string | null>(null);
+    const migrationRef = useRef<{ active: boolean; startTs: number; durationMs: number }>({
+      active: false,
+      startTs: 0,
+      durationMs: 850,
+    });
+    const lastRunTriggerRef = useRef<number | undefined>(runTrigger);
 
     const theme = useMemo(() => getCanvasTheme(themeMode), [themeMode]);
     const dye = useMemo(() => getDyePalette(themeMode, dyePreset), [themeMode, dyePreset]);
@@ -283,7 +294,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       onBandHover,
     };
 
-    const drawFrame = useCallback(() => {
+    const drawFrame = useCallback((nowTs?: number) => {
       rafIdRef.current = null;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -292,6 +303,30 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
 
       const ctx = setupRetinaCanvas(canvas, width, height);
       if (!ctx) return;
+
+      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+      let migrationProgress = 1;
+      let fadeAlpha = 1;
+      let needsAnotherFrame = false;
+
+      if (migrationRef.current.active) {
+        if (prefersReducedMotion()) {
+          migrationRef.current.active = false;
+        } else {
+          const elapsed = Math.max(0, frameNow - migrationRef.current.startTs);
+          const rawT = Math.min(1, elapsed / migrationRef.current.durationMs);
+          // Physically-inspired logarithmic-feel electrophoretic deceleration
+          migrationProgress = 1 - Math.pow(1 - rawT, 3.2);
+          fadeAlpha = Math.min(1, rawT / 0.14);
+          if (rawT < 1) {
+            needsAnotherFrame = true;
+          } else {
+            migrationRef.current.active = false;
+            migrationProgress = 1;
+            fadeAlpha = 1;
+          }
+        }
+      }
 
       const p = propsRef.current;
       const t = p.theme;
@@ -380,10 +415,13 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       const runBottom = gelBottom - 16;
       const runH = Math.max(60, runBottom - runTop);
 
-      // Optional tracking dye front band near bottom
+      // Optional tracking dye front band gliding smoothly down from wells
       if (p.showDyeFront) {
-        const frontY = runTop + runH * 0.94;
+        const startFrontY = wellY + wellH + 8;
+        const targetFrontY = runTop + runH * 0.94;
+        const frontY = startFrontY + (targetFrontY - startFrontY) * migrationProgress;
         ctx.save();
+        ctx.globalAlpha = fadeAlpha;
         const frontGrad = ctx.createLinearGradient(0, frontY - 8, 0, frontY + 8);
         frontGrad.addColorStop(0, "rgba(0,0,0,0)");
         frontGrad.addColorStop(0.5, d.dyeFront);
@@ -429,16 +467,18 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
 
         const laneFragments = p.fragmentsByLane?.[lane.id];
 
-        // Bands in this lane
+        // Bands in this lane (migrate from well bottom to equilibrium Y)
+        const startBandY = wellY + wellH + 4;
         lane.bands.forEach((band, bandIdx) => {
           const mig = Math.max(0.02, Math.min(0.98, band.relativeMigration));
-          const bandY = runTop + mig * runH;
+          const targetBandY = runTop + mig * runH;
+          const bandY = startBandY + (targetBandY - startBandY) * migrationProgress;
           const bandW = wellW * 0.96;
           const bandX = centerX - bandW / 2;
 
           // Larger fragments form slightly sharper/thinner bands; smaller fragments diffuse slightly wider
           const baseThickness = Math.max(2.6, Math.min(5.5, 2.8 + mig * 2.2));
-          const effIntensity = band.intensity * p.exposure;
+          const effIntensity = band.intensity * p.exposure * fadeAlpha;
 
           drawRealisticBand(
             ctx,
@@ -583,6 +623,9 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
           t.mode === "dark" ? d.glow : t.selectionStroke
         );
       }
+      if (needsAnotherFrame) {
+        rafIdRef.current = requestAnimationFrame(drawFrame);
+      }
     }, []);
 
     const scheduleRender = useCallback(() => {
@@ -590,6 +633,27 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
         rafIdRef.current = requestAnimationFrame(drawFrame);
       }
     }, [drawFrame]);
+
+    const runAnimation = useCallback(() => {
+      if (prefersReducedMotion()) {
+        migrationRef.current.active = false;
+        scheduleRender();
+        return;
+      }
+      migrationRef.current = {
+        active: true,
+        startTs: performance.now(),
+        durationMs: 850,
+      };
+      scheduleRender();
+    }, [scheduleRender]);
+
+    useEffect(() => {
+      if (runTrigger !== undefined && runTrigger !== lastRunTriggerRef.current) {
+        lastRunTriggerRef.current = runTrigger;
+        runAnimation();
+      }
+    }, [runTrigger, runAnimation]);
 
     useEffect(() => {
       scheduleRender();
@@ -630,9 +694,10 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
     useImperativeHandle(
       ref,
       () => ({
+        runAnimation,
         exportPng: () => canvasRef.current?.toDataURL("image/png") ?? null,
       }),
-      []
+      [runAnimation]
     );
 
     const findBandAt = useCallback((x: number, y: number): GelBandHit | null => {

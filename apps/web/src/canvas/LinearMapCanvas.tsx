@@ -42,6 +42,12 @@ import {
   normalizeCircularRange,
   packIntervalsIntoLanes,
 } from "./geometry";
+import {
+  type SpringValue,
+  computeFrameDtSec,
+  damp,
+  stepSpring,
+} from "./motion";
 
 export interface LinearMapCanvasProps {
   construct: Construct;
@@ -52,6 +58,7 @@ export interface LinearMapCanvasProps {
   showEnzymes?: boolean;
   uniqueCuttersOnly?: boolean;
   showPrimers?: boolean;
+  publicationMode?: boolean;
   className?: string;
   onSelectionChange?: (selection: SequenceSelection | null) => void;
   onFeatureClick?: (feature: Feature) => void;
@@ -146,6 +153,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       showEnzymes = true,
       uniqueCuttersOnly = false,
       showPrimers = true,
+      publicationMode = false,
       className = "",
       onSelectionChange,
       onFeatureClick,
@@ -159,9 +167,12 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const sizeRef = useRef({ width: 720, height: 180 });
     const rafIdRef = useRef<number | null>(null);
+    const lastFrameTsRef = useRef<number>(0);
+    const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
 
     const seqLength = Math.max(1, construct.sequence.length);
-    const theme = useMemo(() => getCanvasTheme(themeMode), [themeMode]);
+    const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
+    const theme = useMemo(() => getCanvasTheme(effectiveThemeMode), [effectiveThemeMode]);
 
     const cameraRef = useRef<LinearCamera>({
       viewStart: 0,
@@ -252,11 +263,22 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
 
     const visibleCutSites = useMemo(() => {
       if (!showEnzymes) return [];
-      const list = uniqueCuttersOnly
-        ? cutSites.filter((s) => (s.totalCutsForEnzyme ?? 1) === 1)
-        : cutSites;
-      return [...list].sort((a, b) => a.topCut - b.topCut);
-    }, [cutSites, showEnzymes, uniqueCuttersOnly]);
+      const list =
+        publicationMode || uniqueCuttersOnly
+          ? cutSites.filter((s) => (s.totalCutsForEnzyme ?? 1) === 1)
+          : cutSites;
+      const sorted = [...list].sort((a, b) => a.topCut - b.topCut);
+      if (!publicationMode || sorted.length <= 10) return sorted;
+      const picked: CutSite[] = [];
+      const minSpacing = seqLength / 11;
+      for (const site of sorted) {
+        if (picked.length === 0 || site.topCut - picked[picked.length - 1].topCut >= minSpacing) {
+          picked.push(site);
+          if (picked.length >= 10) break;
+        }
+      }
+      return picked;
+    }, [cutSites, showEnzymes, uniqueCuttersOnly, publicationMode, seqLength]);
 
     const propsRef = useRef({
       construct,
@@ -268,6 +290,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selectedFeatureId,
       showEnzymes,
       showPrimers,
+      publicationMode,
       onSelectionChange,
       onFeatureClick,
       onCutSiteClick,
@@ -285,6 +308,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selectedFeatureId,
       showEnzymes,
       showPrimers,
+      publicationMode,
       onSelectionChange,
       onFeatureClick,
       onCutSiteClick,
@@ -308,7 +332,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       return clampBp(raw, propsRef.current.seqLength);
     }, []);
 
-    const drawFrame = useCallback(() => {
+    const drawFrame = useCallback((nowTs?: number) => {
       rafIdRef.current = null;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -318,17 +342,28 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       const ctx = setupRetinaCanvas(canvas, width, height);
       if (!ctx) return;
 
+      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+      const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+      lastFrameTsRef.current = frameNow;
+
       const cam = cameraRef.current;
-      const lerp = 0.25;
       let needsAnotherFrame = false;
 
       if (
         Math.abs(cam.targetStart - cam.viewStart) > 0.25 ||
         Math.abs(cam.targetEnd - cam.viewEnd) > 0.25
       ) {
-        cam.viewStart += (cam.targetStart - cam.viewStart) * lerp;
-        cam.viewEnd += (cam.targetEnd - cam.viewEnd) * lerp;
-        needsAnotherFrame = true;
+        cam.viewStart = damp(cam.viewStart, cam.targetStart, 15, dt);
+        cam.viewEnd = damp(cam.viewEnd, cam.targetEnd, 15, dt);
+        if (
+          Math.abs(cam.targetStart - cam.viewStart) > 0.25 ||
+          Math.abs(cam.targetEnd - cam.viewEnd) > 0.25
+        ) {
+          needsAnotherFrame = true;
+        } else {
+          cam.viewStart = cam.targetStart;
+          cam.viewEnd = cam.targetEnd;
+        }
       } else {
         cam.viewStart = cam.targetStart;
         cam.viewEnd = cam.targetEnd;
@@ -337,6 +372,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       const p = propsRef.current;
       const t = p.theme;
       const len = p.seqLength;
+      const pub = p.publicationMode;
       const visibleSpan = Math.max(1, cam.viewEnd - cam.viewStart);
       const usableW = Math.max(1, width - padLeft - padRight);
       const lod = computeLinearLod(visibleSpan, usableW);
@@ -353,9 +389,9 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       const rulerY = enzymeBandY + 14;
       const backboneY = rulerY + 14;
 
-      // 1. Selection Brush Overlay (supports split origin-wrapping ranges on linear strip!)
+      // 1. Selection Brush Overlay (supports split origin-wrapping ranges on linear strip; hidden in publication mode)
       const sel = activeSelectionRef.current;
-      if (sel) {
+      if (!pub && sel) {
         const norm = normalizeCircularRange(
           sel.start,
           sel.end,
@@ -489,7 +525,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       ctx.moveTo(padLeft, backboneY);
       ctx.lineTo(width - padRight, backboneY);
       ctx.strokeStyle = t.ringBackbone;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = pub ? 2.2 : 2;
       ctx.stroke();
 
       const firstMinor = Math.ceil(cam.viewStart / lod.minorTickStep) * lod.minorTickStep;
@@ -530,26 +566,47 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       const lanePitch = Math.min(24, Math.max(14, availFeatureH / laneCount));
       const barH = Math.max(10, lanePitch - 5);
 
+      const hoverSprings = hoverSpringsRef.current;
+      const seenFeatIds = new Set<string>();
+
       for (const item of p.packedFeatures.items) {
         if (item.end < cam.viewStart || item.start > cam.viewEnd) continue;
         const feat = item.data;
+        seenFeatIds.add(feat.id);
         const x1 = Math.max(padLeft, bpToX(item.start, width, cam));
         const x2 = Math.min(width - padRight, bpToX(item.end, width, cam));
         const w = Math.max(3, x2 - x1);
-        const y = lanesTop + item.lane * lanePitch;
+        const baseY = lanesTop + item.lane * lanePitch;
         const color = getFeatureColor(feat, t);
-        const isHovered = hover?.kind === "feature" && hover.feature.id === feat.id;
-        const isSelected = p.selectedFeatureId === feat.id;
+        const isHovered = !pub && hover?.kind === "feature" && hover.feature.id === feat.id;
+        const isSelected = !pub && p.selectedFeatureId === feat.id;
+
+        let sp = hoverSprings.get(feat.id);
+        if (isHovered && !sp) {
+          sp = { value: 0, velocity: 0 };
+          hoverSprings.set(feat.id, sp);
+        }
+        let hoverVal = 0;
+        if (sp) {
+          const target = isHovered ? 1 : 0;
+          const moving = stepSpring(sp, target, 320, 26, dt);
+          if (moving) needsAnotherFrame = true;
+          hoverVal = Math.max(0, Math.min(1.2, sp.value));
+          if (!moving && target === 0) hoverSprings.delete(feat.id);
+        }
+        const y = baseY - hoverVal * 1.6;
 
         ctx.save();
         traceHorizontalArrow(ctx, x1, y, w, barH, feat.strand);
-        if (isHovered || isSelected) {
+        const glowBlur = isSelected ? 10 : 10 * hoverVal;
+        if (glowBlur > 0.2) {
           ctx.shadowColor = withAlpha(color, 0.55);
-          ctx.shadowBlur = 10;
+          ctx.shadowBlur = glowBlur;
         }
+        const baseAlpha = pub ? 0.92 : t.mode === "dark" ? 0.85 : 0.88;
         ctx.fillStyle = withAlpha(
           color,
-          isHovered || isSelected ? 0.96 : t.mode === "dark" ? 0.85 : 0.88
+          isSelected ? 0.97 : baseAlpha + (0.97 - baseAlpha) * Math.min(1, hoverVal)
         );
         ctx.fill();
         ctx.shadowColor = "transparent";
@@ -559,8 +616,10 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           ? t.mode === "dark"
             ? "#FFFFFF"
             : "#0F172A"
-          : withAlpha(color, 1);
-        ctx.lineWidth = isSelected ? 1.8 : 0.85;
+          : hoverVal > 0.15
+            ? t.hoverGlow
+            : withAlpha(color, 1);
+        ctx.lineWidth = isSelected ? 1.8 : 0.85 + 0.55 * Math.min(1, hoverVal);
         ctx.stroke();
 
         // Inline feature name when wide enough
@@ -577,15 +636,19 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         featureRects.push({
           id: feat.id,
           x: x1,
-          y,
+          y: baseY,
           width: w,
           height: barH,
           data: feat,
         });
       }
 
+      for (const id of hoverSprings.keys()) {
+        if (!seenFeatIds.has(id)) hoverSprings.delete(id);
+      }
+
       // 5. Primer Arrows with 5' Flap Tails
-      if (p.showPrimers && p.packedPrimers.items.length > 0) {
+      if (!pub && p.showPrimers && p.packedPrimers.items.length > 0) {
         const primerBaseY = lanesTop + laneCount * lanePitch + 6;
         for (const item of p.packedPrimers.items) {
           if (item.end < cam.viewStart || item.start > cam.viewEnd) continue;
@@ -705,6 +768,8 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
 
       if (needsAnotherFrame) {
         rafIdRef.current = requestAnimationFrame(drawFrame);
+      } else {
+        lastFrameTsRef.current = 0;
       }
     }, [bpToX]);
 
@@ -725,6 +790,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       showEnzymes,
       uniqueCuttersOnly,
       showPrimers,
+      publicationMode,
       scheduleRender,
     ]);
 

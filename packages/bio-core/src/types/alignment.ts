@@ -26,6 +26,36 @@ export interface Ab1TraceData {
   meanQuality: number;
 }
 
+export interface MixedPeakCall {
+  /** 0-indexed base index in the Sanger trace (`trace.sequence[readPos]`). */
+  readPos: number;
+  /** Fluorescence sample index (`trace.peakLocations[readPos]`). */
+  sampleIndex: number;
+  primaryBase: BaseChannel;
+  secondaryBase: BaseChannel;
+  /** IUPAC ambiguity code for the primary + secondary base pair (R, Y, S, W, K, M). */
+  iupacCode: string;
+  /** Ratio `secondaryHeight / primaryHeight` in `(0, 1]`. */
+  secondaryRatio: number;
+  primaryHeight: number;
+  secondaryHeight: number;
+  /** Phred quality score at `readPos`, if available. */
+  phred?: number;
+}
+
+export interface MixedPeakSummary {
+  /** All detected heterozygous / mixed-colony double peaks within the evaluated trace window. */
+  peaks: MixedPeakCall[];
+  /** First 0-indexed base position where sustained (>= 10-bp window) indel trace decomposition begins, or `null`. */
+  indelOnsetPosition: number | null;
+  /** Alias for `indelOnsetPosition`. */
+  indelOnsetReadPos: number | null;
+  /** Fraction of evaluated bases exhibiting mixed peaks (0..1). */
+  mixedPeakRate: number;
+  /** Number of trace bases evaluated. */
+  evaluatedBases: number;
+}
+
 export interface FastqRead {
   id: string;
   description?: string;

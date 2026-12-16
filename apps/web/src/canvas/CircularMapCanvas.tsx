@@ -60,6 +60,14 @@ import {
   polarToCartesian,
   traceCurvedArrowArc,
 } from "./geometry";
+import {
+  type SpringValue,
+  computeFrameDtSec,
+  damp,
+  easeOutCubic,
+  prefersReducedMotion,
+  stepSpring,
+} from "./motion";
 
 export interface CircularMapCanvasProps {
   construct: Construct;
@@ -77,6 +85,10 @@ export interface CircularMapCanvasProps {
   showGcRing?: boolean;
   showVerificationRing?: boolean;
   showLabels?: boolean;
+  /** Timestamp (e.g. Date.now()) triggering a 650ms luminous live-sync ripple pulse. */
+  syncPulseAt?: number;
+  /** Clean print-white manuscript publication mode (<=10 unique cutters, zero UI overlays). */
+  publicationMode?: boolean;
   className?: string;
   onSelectionChange?: (selection: SequenceSelection | null) => void;
   onFeatureClick?: (feature: Feature) => void;
@@ -160,6 +172,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showGcRing = true,
       showVerificationRing = true,
       showLabels = true,
+      syncPulseAt,
+      publicationMode = false,
       className = "",
       onSelectionChange,
       onFeatureClick,
@@ -199,6 +213,11 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     const lastNotifiedFeatureIdRef = useRef<string | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
     const rafIdRef = useRef<number | null>(null);
+    const lastFrameTsRef = useRef<number>(0);
+    const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
+    const selRevealRef = useRef<SpringValue>({ value: 1, velocity: 0 });
+    const pulseStartRef = useRef<number | null>(null);
+    const lastSyncPulsePropRef = useRef<number | undefined>(syncPulseAt);
 
     // Hit-test caches rebuilt on each render frame (zero React state!)
     const featureTargetsRef = useRef<CircularArcHitTarget<Feature>[]>([]);
@@ -210,13 +229,26 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     // Sync incoming controlled selection prop into ref without clobbering active drag
     useEffect(() => {
       if (dragRef.current.mode !== "select") {
+        const prev = activeSelectionRef.current;
+        const changed =
+          selection !== null &&
+          (!prev ||
+            prev.start !== selection.start ||
+            prev.end !== selection.end ||
+            Boolean(prev.wrapsOrigin) !== Boolean(selection.wrapsOrigin));
         activeSelectionRef.current = selection;
+        if (changed) {
+          selRevealRef.current = prefersReducedMotion()
+            ? { value: 1, velocity: 0 }
+            : { value: 0.15, velocity: 0 };
+        }
       }
     }, [selection]);
 
     const seqLength = Math.max(1, construct.sequence.length);
     const activeGuides = crisprGuides ?? construct.crisprGuides ?? [];
-    const theme = useMemo(() => getCanvasTheme(themeMode), [themeMode]);
+    const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
+    const theme = useMemo(() => getCanvasTheme(effectiveThemeMode), [effectiveThemeMode]);
 
     // Precompute GC% and radial GC profile (memoized on sequence)
     const gcPercent = useMemo(
@@ -304,14 +336,31 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       );
     }, [construct.primers, seqLength]);
 
-    // Filter cut sites
+    // Filter cut sites (in publication mode: <=10 cleanly spaced unique cutters)
     const visibleCutSites = useMemo(() => {
       if (!showEnzymes || cutSites.length === 0) return [];
-      const filtered = uniqueCuttersOnly
-        ? cutSites.filter((s) => (s.totalCutsForEnzyme ?? 1) === 1)
-        : cutSites;
-      return filtered;
-    }, [cutSites, showEnzymes, uniqueCuttersOnly]);
+      const filtered =
+        publicationMode || uniqueCuttersOnly
+          ? cutSites.filter((s) => (s.totalCutsForEnzyme ?? 1) === 1)
+          : cutSites;
+      if (!publicationMode || filtered.length <= 10) return filtered;
+      const sorted = [...filtered].sort((a, b) => a.topCut - b.topCut);
+      const picked: CutSite[] = [];
+      const minSpacing = seqLength / 11;
+      for (const site of sorted) {
+        if (picked.length === 0 || site.topCut - picked[picked.length - 1].topCut >= minSpacing) {
+          picked.push(site);
+          if (picked.length >= 10) break;
+        }
+      }
+      if (picked.length < 10) {
+        for (const site of sorted) {
+          if (picked.length >= 10) break;
+          if (!picked.includes(site)) picked.push(site);
+        }
+      }
+      return picked;
+    }, [cutSites, showEnzymes, uniqueCuttersOnly, publicationMode, seqLength]);
 
     // Latest props stored in ref for rAF draw loop (avoids re-binding listeners)
     const propsRef = useRef({
@@ -333,6 +382,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showGcRing,
       showVerificationRing,
       showLabels,
+      publicationMode,
       onSelectionChange,
       onFeatureClick,
       onFeatureHover,
@@ -360,6 +410,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showGcRing,
       showVerificationRing,
       showLabels,
+      publicationMode,
       onSelectionChange,
       onFeatureClick,
       onFeatureHover,
@@ -368,7 +419,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       onCrisprClick,
     };
 
-    const drawFrame = useCallback(() => {
+    const drawFrame = useCallback((nowTs?: number) => {
       rafIdRef.current = null;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -378,19 +429,32 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       const ctx = setupRetinaCanvas(canvas, width, height);
       if (!ctx) return;
 
+      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+      const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+      lastFrameTsRef.current = frameNow;
+
       const cam = cameraRef.current;
-      // Smooth exponential camera damping for buttery 120fps pinch/zoom/pan
-      const lerp = 0.24;
+      // Frame-rate-independent exponential camera damping (identical feel on 60Hz & 120Hz ProMotion)
       const dz = cam.targetZoom - cam.zoom;
       const dx = cam.targetPanX - cam.panX;
       const dy = cam.targetPanY - cam.panY;
       let needsAnotherFrame = false;
 
       if (Math.abs(dz) > 0.0008 || Math.abs(dx) > 0.15 || Math.abs(dy) > 0.15) {
-        cam.zoom += dz * lerp;
-        cam.panX += dx * lerp;
-        cam.panY += dy * lerp;
-        needsAnotherFrame = true;
+        cam.zoom = damp(cam.zoom, cam.targetZoom, 14, dt);
+        cam.panX = damp(cam.panX, cam.targetPanX, 14, dt);
+        cam.panY = damp(cam.panY, cam.targetPanY, 14, dt);
+        if (
+          Math.abs(cam.targetZoom - cam.zoom) > 0.0008 ||
+          Math.abs(cam.targetPanX - cam.panX) > 0.15 ||
+          Math.abs(cam.targetPanY - cam.panY) > 0.15
+        ) {
+          needsAnotherFrame = true;
+        } else {
+          cam.zoom = cam.targetZoom;
+          cam.panX = cam.targetPanX;
+          cam.panY = cam.targetPanY;
+        }
       } else {
         cam.zoom = cam.targetZoom;
         cam.panX = cam.targetPanX;
@@ -401,13 +465,14 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       const t = p.theme;
       const len = p.seqLength;
       const hover = hoverRef.current;
+      const pub = p.publicationMode;
 
       // Clear background
       ctx.fillStyle = t.bg;
       ctx.fillRect(0, 0, width, height);
 
-      // Subtle radial ambient glow in Dark Mode for depth
-      if (t.mode === "dark") {
+      // Subtle radial ambient glow in Dark Mode for depth (hidden in publication mode)
+      if (!pub && t.mode === "dark") {
         const glow = ctx.createRadialGradient(
           width / 2 + cam.panX,
           height / 2 + cam.panY,
@@ -424,7 +489,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       }
 
       const minDim = Math.min(width, height);
-      const baseRadius = Math.max(58, minDim * 0.285) * cam.zoom;
+      const radiusFactor = width < 480 ? 0.245 : 0.285;
+      const baseRadius = Math.max(58, Math.min(width * radiusFactor, height * 0.285, minDim * 0.285)) * cam.zoom;
       const cx = width / 2 + cam.panX;
       const cy = height / 2 + cam.panY;
       geomCacheRef.current = { cx, cy, baseRadius };
@@ -443,7 +509,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       const innerLanes = Math.max(1, p.packedFeatures.inner.laneCount);
       const innerFeatureFloor =
         baseRadius - 8 - innerLanes * (trackThickness + trackGap);
-      if (p.showGcRing && innerFeatureFloor > 52) {
+      if (!pub && p.showGcRing && innerFeatureFloor > 52) {
         const gcMidR = Math.max(44, innerFeatureFloor - 14);
         const gcAmp = Math.min(10, Math.max(5, baseRadius * 0.048));
 
@@ -484,7 +550,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
       let outerCursorR = outerFeatureCeiling;
 
-      if (p.showVerificationRing && p.verification) {
+      if (!pub && p.showVerificationRing && p.verification) {
         const verR = outerCursorR + 8;
         outerCursorR = verR + 7;
 
@@ -525,9 +591,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         ctx.restore();
       }
 
-      // 3. Interactive Selection Arc (translucent luminous wedge + crisp radial boundary lines)
+      // 3. Interactive Selection Arc (translucent luminous wedge + smooth reveal sweep)
       const sel = activeSelectionRef.current;
-      if (sel) {
+      if (!pub && sel) {
         const norm = normalizeCircularRange(
           sel.start,
           sel.end,
@@ -536,8 +602,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           sel.wrapsOrigin
         );
         if (norm.length > 0) {
+          if (stepSpring(selRevealRef.current, 1, 260, 24, dt)) {
+            needsAnotherFrame = true;
+          }
+          const reveal = Math.max(0.05, Math.min(1, selRevealRef.current.value));
           const aStart = bpToAngle(norm.start, len);
-          const sweep = (norm.length / len) * TWO_PI;
+          const sweep = (norm.length / len) * TWO_PI * reveal;
           const aEnd = aStart + sweep;
           const wedgeInner = Math.max(36, innerFeatureFloor - 4);
           const wedgeOuter = outerCursorR + 10;
@@ -586,8 +656,36 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       ctx.beginPath();
       ctx.arc(cx, cy, baseRadius, 0, TWO_PI);
       ctx.strokeStyle = t.ringBackbone;
-      ctx.lineWidth = 2;
+      ctx.lineWidth = pub ? 2.2 : 2;
       ctx.stroke();
+
+      // Optional 650ms CLI/MCP Live-Sync Concentric Ripple Pulse
+      if (!pub && pulseStartRef.current !== null) {
+        const elapsed = frameNow - pulseStartRef.current;
+        const duration = 650;
+        if (elapsed < duration) {
+          const rawP = Math.max(0, Math.min(1, elapsed / duration));
+          const eased = easeOutCubic(rawP);
+          const rippleR = baseRadius + 48 * eased;
+          const opacity = (1 - eased) * 0.52;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, rippleR, 0, TWO_PI);
+          ctx.strokeStyle = withAlpha(t.mode === "dark" ? "#22D3EE" : "#4F46E5", opacity);
+          ctx.lineWidth = 3 * (1 - rawP) + 0.8;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, baseRadius + 24 * eased, 0, TWO_PI);
+          ctx.strokeStyle = withAlpha("#6366F1", opacity * 0.65);
+          ctx.lineWidth = 1.6 * (1 - rawP) + 0.5;
+          ctx.stroke();
+          ctx.restore();
+          needsAnotherFrame = true;
+        } else {
+          pulseStartRef.current = null;
+        }
+      }
 
       // Subtle concentric inner/outer track guide rings
       ctx.beginPath();
@@ -649,6 +747,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       ctx.restore();
 
       // 5. Concentric Feature Tracks (outer = forward/undirected, inner = reverse)
+      const hoverSprings = hoverSpringsRef.current;
+      const activeFeatureIds = new Set<string>();
+
       const drawFeatureTrack = (
         packed: PackedInterval<Feature>[],
         direction: "outer" | "inner"
@@ -658,34 +759,57 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           const sweep = (item.length / len) * TWO_PI;
           if (sweep < lod.minFeatureArcRad && feat.id !== p.selectedFeatureId) continue;
 
+          activeFeatureIds.add(feat.id);
           const startAngle = bpToAngle(item.start, len);
           const endAngle = startAngle + Math.max(sweep, 0.014);
 
-          const innerR =
+          const baseInnerR =
             direction === "outer"
               ? baseRadius + 7 + item.lane * (trackThickness + trackGap)
               : Math.max(
                   28,
                   baseRadius - 7 - (item.lane + 1) * trackThickness - item.lane * trackGap
                 );
-          const outerR = innerR + trackThickness;
+          const baseOuterR = baseInnerR + trackThickness;
 
           const color = getFeatureColor(feat, t);
-          const isHovered = hover?.kind === "feature" && hover.feature.id === feat.id;
-          const isSelected = p.selectedFeatureId === feat.id;
+          const isHovered = !pub && hover?.kind === "feature" && hover.feature.id === feat.id;
+          const isSelected = !pub && p.selectedFeatureId === feat.id;
+
+          let spring = hoverSprings.get(feat.id);
+          if (isHovered && !spring) {
+            spring = { value: 0, velocity: 0 };
+            hoverSprings.set(feat.id, spring);
+          }
+          let hoverProgress = 0;
+          if (spring) {
+            const target = isHovered ? 1 : 0;
+            const moving = stepSpring(spring, target, 320, 26, dt);
+            if (moving) needsAnotherFrame = true;
+            hoverProgress = Math.max(0, Math.min(1.25, spring.value));
+            if (!moving && target === 0) {
+              hoverSprings.delete(feat.id);
+            }
+          }
+
+          const liftPx = hoverProgress * 3.5 * (direction === "outer" ? 1 : -1);
+          const innerR = Math.max(22, baseInnerR + liftPx);
+          const outerR = Math.max(innerR + 4, baseOuterR + liftPx);
 
           ctx.save();
           traceCurvedArrowArc(ctx, cx, cy, innerR, outerR, startAngle, endAngle, feat.strand);
 
-          if (isHovered || isSelected) {
-            ctx.shadowColor = withAlpha(color, 0.65);
-            ctx.shadowBlur = isSelected ? 14 : 10;
+          const glowBlur = isSelected ? Math.max(14, 13 * hoverProgress) : 13 * hoverProgress;
+          if (glowBlur > 0.2) {
+            ctx.shadowColor = withAlpha(color, 0.45 + 0.25 * Math.min(1, hoverProgress));
+            ctx.shadowBlur = glowBlur;
           }
 
-          ctx.fillStyle = withAlpha(
-            color,
-            isHovered || isSelected ? 0.96 : t.mode === "dark" ? 0.84 : 0.88
-          );
+          const baseAlpha = pub ? 0.92 : t.mode === "dark" ? 0.84 : 0.88;
+          const fillAlpha = isSelected
+            ? 0.98
+            : baseAlpha + (0.98 - baseAlpha) * Math.min(1, hoverProgress);
+          ctx.fillStyle = withAlpha(color, fillAlpha);
           ctx.fill();
 
           ctx.shadowColor = "transparent";
@@ -695,10 +819,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             ? t.mode === "dark"
               ? "#FFFFFF"
               : "#0F172A"
-            : isHovered
+            : hoverProgress > 0.15
               ? t.hoverGlow
               : withAlpha(color, 1);
-          ctx.lineWidth = isSelected ? 2 : isHovered ? 1.5 : 0.9;
+          ctx.lineWidth = isSelected ? 2 : 0.9 + 0.65 * Math.min(1, hoverProgress);
           ctx.stroke();
           ctx.restore();
 
@@ -707,8 +831,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             start: item.start,
             end: item.end,
             wrapsOrigin: Boolean(item.wrapsOrigin),
-            innerRadius: innerR,
-            outerRadius: outerR,
+            innerRadius: baseInnerR,
+            outerRadius: baseOuterR,
             data: feat,
           });
         }
@@ -717,8 +841,13 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       drawFeatureTrack(p.packedFeatures.outer.items, "outer");
       drawFeatureTrack(p.packedFeatures.inner.items, "inner");
 
+      // Clean up stale feature hover springs (e.g., after construct switch)
+      for (const id of hoverSprings.keys()) {
+        if (!activeFeatureIds.has(id)) hoverSprings.delete(id);
+      }
+
       // 6. Primer Binding Arrows with 5' Flap Tails
-      if (p.showPrimers && p.packedPrimers.items.length > 0) {
+      if (!pub && p.showPrimers && p.packedPrimers.items.length > 0) {
         const primerBaseR = outerCursorR + 9;
         const primerStep = 8;
         outerCursorR = primerBaseR + p.packedPrimers.laneCount * primerStep + 4;
@@ -784,7 +913,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       }
 
       // 7. Optional CRISPR gRNA Pins
-      if (p.showCrispr && p.activeGuides.length > 0) {
+      if (!pub && p.showCrispr && p.activeGuides.length > 0) {
         const pinR = baseRadius + 4;
         for (const guide of p.activeGuides.slice(0, 40)) {
           const a = bpToAngle(guide.cutPosition, len);
@@ -907,22 +1036,25 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       }
 
       if (p.showLabels && labelInputs.length > 0) {
-        const labelRadius = outerCursorR + 24;
+        const isCompact = width < 480;
+        const labelRadius = outerCursorR + (isCompact ? 16 : 24);
+        const elbowLen = isCompact ? 8 : 14;
         const positioned: PositionedRadialLabel<
           { kind: "feature"; feature: Feature } | { kind: "enzyme"; site: CutSite }
         >[] = layoutRadialLabels(labelInputs, {
           cx,
           cy,
           labelRadius,
-          elbowLength: 14,
+          elbowLength: elbowLen,
           minVerticalGap: 16,
-          minY: 22,
-          maxY: height - 22,
+          minY: 46,
+          maxY: height - 42,
           maxLabels: lod.maxFeatureLabels + lod.maxEnzymeLabels,
         });
 
         ctx.save();
         ctx.textBaseline = "middle";
+        const edgePad = 8;
         for (const lbl of positioned) {
           const isFeat = lbl.data?.kind === "feature";
           const isHovered =
@@ -933,11 +1065,21 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               lbl.data?.kind === "enzyme" &&
               getCutSiteKey(hover.site) === getCutSiteKey(lbl.data.site));
 
+          // Clamp label anchor inside horizontal viewport so callout labels never clip off canvas edges
+          const clampedLabelX =
+            lbl.side === "right"
+              ? Math.min(lbl.labelPoint.x, width - 58)
+              : Math.max(lbl.labelPoint.x, 58);
+          const clampedKneeX =
+            lbl.side === "right"
+              ? Math.min(lbl.knee.x, clampedLabelX - 4)
+              : Math.max(lbl.knee.x, clampedLabelX + 4);
+
           // Elbow leader line: anchor -> knee -> labelPoint
           ctx.beginPath();
           ctx.moveTo(lbl.anchor.x, lbl.anchor.y);
-          ctx.lineTo(lbl.knee.x, lbl.knee.y);
-          ctx.lineTo(lbl.labelPoint.x, lbl.labelPoint.y);
+          ctx.lineTo(clampedKneeX, lbl.knee.y);
+          ctx.lineTo(clampedLabelX, lbl.labelPoint.y);
           ctx.strokeStyle = isHovered
             ? lbl.color
             : lbl.warning
@@ -951,22 +1093,27 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           // Small anchor dot for features
           if (isFeat) {
             ctx.beginPath();
-            ctx.arc(lbl.labelPoint.x, lbl.labelPoint.y, 2.5, 0, TWO_PI);
+            ctx.arc(clampedLabelX, lbl.labelPoint.y, 2.5, 0, TWO_PI);
             ctx.fillStyle = lbl.color;
             ctx.fill();
           }
 
           // Text label
-          ctx.font = `${lbl.bold ? 600 : 400} ${isFeat ? 11.5 : 10.5}px ${
+          ctx.font = `${pub || lbl.bold ? 600 : 400} ${isFeat ? 11 : 10}px ${
             isFeat ? FONT_SANS : FONT_MONO
           }`;
           ctx.textAlign = lbl.align;
-          const textX = lbl.labelPoint.x + (lbl.side === "right" ? 6 : -6);
-          const textWidth = ctx.measureText(lbl.text).width;
+          const textX = clampedLabelX + (lbl.side === "right" ? 5 : -5);
+          const availW = Math.max(
+            32,
+            lbl.side === "right" ? width - edgePad - textX : textX - edgePad
+          );
+          const measuredW = ctx.measureText(lbl.text).width;
+          const renderedW = Math.min(measuredW, availW);
 
           if (isHovered) {
-            const pillX = lbl.side === "right" ? textX - 4 : textX - textWidth - 4;
-            traceRoundedRect(ctx, pillX, lbl.y - 8, textWidth + 8, 16, 4);
+            const pillX = lbl.side === "right" ? textX - 4 : textX - renderedW - 4;
+            traceRoundedRect(ctx, pillX, lbl.y - 8, renderedW + 8, 16, 4);
             ctx.fillStyle = withAlpha(lbl.color, t.mode === "dark" ? 0.18 : 0.12);
             ctx.fill();
           }
@@ -976,22 +1123,25 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               ? t.textPrimary
               : t.textSecondary
             : lbl.color;
-          ctx.fillText(lbl.text, textX, lbl.y);
+          ctx.fillText(lbl.text, textX, lbl.y, availW);
 
           if (lbl.subtext && baseRadius > 105) {
             ctx.font = `400 9px ${FONT_MONO}`;
-            ctx.fillStyle = t.textMuted;
-            const subX =
-              lbl.side === "right" ? textX + textWidth + 5 : textX - textWidth - 5;
-            ctx.fillText(lbl.subtext, subX, lbl.y);
+            const subW = ctx.measureText(lbl.subtext).width;
+            if (renderedW + 5 + subW <= availW) {
+              ctx.fillStyle = t.textMuted;
+              const subX =
+                lbl.side === "right" ? textX + renderedW + 5 : textX - renderedW - 5;
+              ctx.fillText(lbl.subtext, subX, lbl.y);
+            }
           }
 
           if (lbl.data) {
-            const hitX = lbl.side === "right" ? textX - 4 : textX - textWidth - 4;
+            const hitX = lbl.side === "right" ? textX - 4 : textX - renderedW - 4;
             labelHits.push({
               x: hitX,
               y: lbl.y - 8,
-              width: textWidth + 8,
+              width: renderedW + 8,
               height: 16,
               payload: lbl.data,
             });
@@ -1035,8 +1185,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         ctx.fillStyle = t.textMuted;
         ctx.fillText(badgeText, cx, badgeY + 8.5);
 
-        // Optional verification status micro-pill
-        if (p.verification && innerFeatureFloor > 78) {
+        // Optional verification status micro-pill (hidden in publication mode)
+        if (!pub && p.verification && innerFeatureFloor > 78) {
           const vText = p.verification.passed
             ? `✓ VERIFIED ${p.verification.coveragePercent.toFixed(0)}%`
             : `${p.verification.variants.length} VARIANT${p.verification.variants.length === 1 ? "" : "S"}`;
@@ -1056,8 +1206,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         ctx.restore();
       }
 
-      // 10. Live Selection HUD Pill (top-left of canvas when selection is active)
-      if (sel) {
+      // 10. Live Selection HUD Pill (top-left of canvas when selection is active; hidden in publication mode)
+      if (!pub && sel) {
         const norm = normalizeCircularRange(
           sel.start,
           sel.end,
@@ -1149,6 +1299,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
       if (needsAnotherFrame) {
         rafIdRef.current = requestAnimationFrame(drawFrame);
+      } else {
+        lastFrameTsRef.current = 0;
       }
     }, []);
 
@@ -1157,6 +1309,17 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         rafIdRef.current = requestAnimationFrame(drawFrame);
       }
     }, [drawFrame]);
+
+    // Trigger 650ms luminous live-sync ripple pulse when CLI/MCP updates construct
+    useEffect(() => {
+      if (syncPulseAt && syncPulseAt !== lastSyncPulsePropRef.current) {
+        lastSyncPulsePropRef.current = syncPulseAt;
+        if (!prefersReducedMotion()) {
+          pulseStartRef.current = performance.now();
+          scheduleRender();
+        }
+      }
+    }, [syncPulseAt, scheduleRender]);
 
     // Trigger redraw when reactive props change
     useEffect(() => {
@@ -1177,6 +1340,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showGcRing,
       showVerificationRing,
       showLabels,
+      publicationMode,
       scheduleRender,
     ]);
 
@@ -1506,36 +1670,38 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           aria-label={`Circular plasmid map of ${construct.name}`}
         />
 
-        {/* Minimal Floating Zoom/Reset Controls */}
-        <div className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => zoomBy(1.25)}
-            className={btnClass}
-            title="Zoom in"
-            aria-label="Zoom in"
-          >
-            +
-          </button>
-          <button
-            type="button"
-            onClick={() => zoomBy(0.8)}
-            className={btnClass}
-            title="Zoom out"
-            aria-label="Zoom out"
-          >
-            −
-          </button>
-          <button
-            type="button"
-            onClick={resetView}
-            className={`${btnClass} w-auto px-2 font-mono text-[11px]`}
-            title="Reset view (double-click)"
-            aria-label="Reset view"
-          >
-            1:1
-          </button>
-        </div>
+        {/* Minimal Floating Zoom/Reset Controls (hidden in Publication Mode for clean figures) */}
+        {!publicationMode && (
+          <div className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => zoomBy(1.25)}
+              className={btnClass}
+              title="Zoom in"
+              aria-label="Zoom in"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomBy(0.8)}
+              className={btnClass}
+              title="Zoom out"
+              aria-label="Zoom out"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              onClick={resetView}
+              className={`${btnClass} w-auto px-2 font-mono text-[11px]`}
+              title="Reset view (double-click)"
+              aria-label="Reset view"
+            >
+              1:1
+            </button>
+          </div>
+        )}
       </div>
     );
   }

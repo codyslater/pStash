@@ -1,0 +1,99 @@
+import type { Construct, Primer, VerificationStatus } from "@crackgene/bio-core";
+
+export type SidebarTab = "vault" | "oligos" | "notes";
+
+export type ConstructExportFormat = "dna" | "gb" | "ape" | "fasta" | "cgene" | "svg";
+
+export interface LabNote {
+  id: string;
+  title: string;
+  content: string;
+  tags: string[];
+  updatedAt: string;
+  linkedConstructNames?: string[];
+}
+
+export interface LeftSidebarRailProps {
+  activeTab: SidebarTab;
+  onTabChange: (tab: SidebarTab) => void;
+  constructs: Construct[];
+  activeConstructId: string | null;
+  oligos: Primer[];
+  notes: LabNote[];
+  activeNoteId: string | null;
+  theme: "dark" | "light";
+  onSelectConstruct: (id: string) => void;
+  onImportFiles: (files: FileList | File[]) => void;
+  onCreateConstruct: () => void;
+  onDeleteConstruct: (id: string) => void;
+  onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
+  onOpenMigrationWizard: () => void;
+  onAddOligo: (oligo: Primer) => void;
+  onDeleteOligo: (id: string) => void;
+  onSelectNote: (id: string) => void;
+  onCreateNote: () => void;
+  onUpdateNote: (note: LabNote) => void;
+  onDeleteNote: (id: string) => void;
+  onOpenConstructByName: (name: string) => void;
+}
+
+export interface VaultExplorerProps {
+  constructs: Construct[];
+  activeConstructId: string | null;
+  theme: "dark" | "light";
+  onSelectConstruct: (id: string) => void;
+  onImportFiles: (files: FileList | File[]) => void;
+  onCreateConstruct: () => void;
+  onDeleteConstruct: (id: string) => void;
+  onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
+  onOpenMigrationWizard: () => void;
+}
+
+export interface OligoLibraryPanelProps {
+  oligos: Primer[];
+  constructs: Construct[];
+  theme: "dark" | "light";
+  onAddOligo: (oligo: Primer) => void;
+  onDeleteOligo: (id: string) => void;
+  onOpenConstructByName: (name: string) => void;
+}
+
+export interface LabNotesPanelProps {
+  notes: LabNote[];
+  activeNoteId: string | null;
+  constructs: Construct[];
+  theme: "dark" | "light";
+  onSelectNote: (id: string) => void;
+  onCreateNote: () => void;
+  onUpdateNote: (note: LabNote) => void;
+  onDeleteNote: (id: string) => void;
+  onOpenConstructByName: (name: string) => void;
+}
+
+/**
+ * Derive effective sequence verification status for a construct, prioritizing
+ * explicit inventory metadata and falling back to attached alignment records.
+ */
+export function resolveVerificationStatus(construct: Construct): VerificationStatus {
+  const explicit = construct.metadata.inventory?.sequenceVerified;
+  if (explicit) return explicit;
+  if (construct.alignments.length > 0) {
+    const hasFailure = construct.alignments.some(
+      (a) => !a.passed || a.variants.some((v) => v.impact !== "exact"),
+    );
+    return hasFailure ? "mismatches" : "verified";
+  }
+  return "unverified";
+}
+
+/**
+ * Format construct length in bp with locale separators (e.g. `2,686 bp`).
+ */
+export function formatBpLength(construct: Construct): string {
+  const len = construct.sequence.length.toLocaleString();
+  if (construct.moleculeType === "protein") return `${len} aa`;
+  if (construct.moleculeType === "ssDNA" || construct.moleculeType === "RNA") {
+    return `${len} nt`;
+  }
+  return `${len} bp`;
+}

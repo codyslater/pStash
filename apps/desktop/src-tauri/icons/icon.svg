@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141927"/>
+      <stop offset="55%" stop-color="#0D111C"/>
+      <stop offset="100%" stop-color="#090B12"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B0D12" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="cdsGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="promGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="oriGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- macOS Rounded Squircle Base -->
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#bgGrad)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="6"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#glow)"/>
+
+  <!-- Outer subtle coordinate halo -->
+  <circle cx="512" cy="512" r="356" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="3" stroke-dasharray="10 14"/>
+
+  <!-- Primary Circular Plasmid Backbone -->
+  <circle cx="512" cy="512" r="286" fill="none" stroke="#334155" stroke-opacity="0.7" stroke-width="20"/>
+  <circle cx="512" cy="512" r="286" fill="none" stroke="url(#ringGrad)" stroke-opacity="0.35" stroke-width="8"/>
+
+  <!-- Feature Arc 1: CDS / Reporter (Emerald -> Cyan, ~105 deg, top-right) -->
+  <path d="M 556 229 A 286 286 0 0 1 785 596" fill="none" stroke="url(#cdsGrad)" stroke-width="52" stroke-linecap="round"/>
+
+  <!-- Feature Arc 2: Promoter / Enhancer (Indigo, ~68 deg, top-left) -->
+  <path d="M 244 414 A 286 286 0 0 1 462 230" fill="none" stroke="url(#promGrad)" stroke-width="52" stroke-linecap="round"/>
+
+  <!-- Feature Arc 3: Origin of Replication (Amber, ~78 deg, bottom) -->
+  <path d="M 656 759 A 286 286 0 0 1 322 725" fill="none" stroke="url(#oriGrad)" stroke-width="46" stroke-linecap="round"/>
+
+  <!-- Restriction Enzyme Cut Notches -->
+  <g stroke="#E2E8F0" stroke-width="10" stroke-linecap="round" stroke-opacity="0.88">
+    <line x1="512" y1="168" x2="512" y2="212"/>
+    <line x1="810" y1="340" x2="772" y2="362"/>
+    <line x1="762" y1="744" x2="730" y2="714"/>
+    <line x1="214" y1="546" x2="256" y2="540"/>
+  </g>
+  <circle cx="512" cy="154" r="9" fill="#22D3EE"/>
+  <circle cx="822" cy="333" r="9" fill="#34D399"/>
+  <circle cx="772" cy="754" r="9" fill="#FBBF24"/>
+  <circle cx="200" cy="548" r="9" fill="#818CF8"/>
+
+  <!-- Center Geometric DNA Double-Helix Emblem -->
+  <g transform="translate(512, 512)">
+    <circle cx="0" cy="0" r="154" fill="#0F1422" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="4"/>
+    <!-- Base-pair rungs -->
+    <g stroke="#94A3B8" stroke-opacity="0.55" stroke-width="10" stroke-linecap="round">
+      <line x1="-58" y1="-64" x2="58" y2="-64"/>
+      <line x1="-42" y1="-22" x2="42" y2="-22"/>
+      <line x1="-42" y1="22" x2="42" y2="22"/>
+      <line x1="-58" y1="64" x2="58" y2="64"/>
+    </g>
+    <!-- Helix Strand A -->
+    <path d="M -64 -92 C -64 -26, 64 -26, 64 0 C 64 26, -64 26, -64 92" fill="none" stroke="#22D3EE" stroke-width="22" stroke-linecap="round"/>
+    <!-- Helix Strand B -->
+    <path d="M 64 -92 C 64 -26, -64 -26, -64 0 C -64 26, 64 26, 64 92" fill="none" stroke="#818CF8" stroke-width="22" stroke-linecap="round"/>
+    <!-- Central sparkle node -->
+    <circle cx="0" cy="0" r="14" fill="#34D399"/>
+  </g>
+</svg>

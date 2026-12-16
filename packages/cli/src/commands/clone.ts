@@ -1,0 +1,519 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { Command } from "commander";
+import {
+  type BatchSlot,
+  type CloningResult,
+  type GoldenGateEnzyme,
+  type PolymeraseId,
+  type TargetOrganism,
+  cloneGibsonAssembly,
+  cloneGoldenGate,
+  cloneRestrictionLigation,
+  designMutagenesis,
+  exportPrimerOrder,
+  runCombinatorialBatch,
+  simulatePcr,
+} from "@crackgene/bio-core";
+import { ansi, printError, printJson, renderTable } from "../formatters";
+import {
+  loadConstructFromArg,
+  parseEnzymeList,
+  parsePartSpec,
+  writeConstructToFile,
+} from "../io-helpers";
+import { syncConstructCreated } from "../sync-client";
+
+async function finalizeCloningResult(
+  result: CloningResult,
+  opts: {
+    output?: string;
+    primersCsv?: string;
+    protocol?: string;
+    sync?: boolean;
+    json?: boolean;
+  },
+  extraJson?: Record<string, unknown>,
+): Promise<void> {
+  let outputPath: string | undefined;
+  let primersCsvPath: string | undefined;
+  let protocolPath: string | undefined;
+
+  if (opts.output) {
+    outputPath = writeConstructToFile(result.construct, opts.output).absolutePath;
+  }
+  if (opts.primersCsv && result.primerOrders.length > 0) {
+    primersCsvPath = path.resolve(opts.primersCsv);
+    fs.mkdirSync(path.dirname(primersCsvPath), { recursive: true });
+    fs.writeFileSync(primersCsvPath, exportPrimerOrder(result.primerOrders, "idt_bulk_csv"), "utf8");
+  }
+  if (opts.protocol) {
+    protocolPath = path.resolve(opts.protocol);
+    fs.mkdirSync(path.dirname(protocolPath), { recursive: true });
+    fs.writeFileSync(protocolPath, result.protocolMarkdown, "utf8");
+  }
+  if (opts.sync) {
+    await syncConstructCreated(result.construct, outputPath);
+  }
+
+  const payload = {
+    ok: true,
+    productName: result.construct.name,
+    productId: result.construct.id,
+    length: result.construct.sequence.length,
+    topology: result.construct.topology,
+    featureCount: result.construct.features.length,
+    primers: result.primers,
+    primerOrders: result.primerOrders,
+    junctions: result.junctions,
+    warnings: result.warnings,
+    goldenGateReport: result.goldenGateReport,
+    outputPath,
+    primersCsvPath,
+    protocolPath,
+    ...extraJson,
+  };
+
+  if (opts.json) {
+    printJson(payload);
+    return;
+  }
+
+  console.log(
+    `${ansi.boldGreen("Assembled")} ${ansi.bold(result.construct.name)} (${result.construct.sequence.length.toLocaleString()} bp, ${result.construct.topology})`,
+  );
+  if (result.goldenGateReport) {
+    console.log(
+      `Golden Gate (${result.goldenGateReport.enzyme}) Potapov Fidelity: ${ansi.boldCyan(`${(result.goldenGateReport.overallFidelity * 100).toFixed(1)}%`)}  |  Overhangs: ${result.goldenGateReport.overhangs.join(", ")}`,
+    );
+  }
+  if (result.primers.length > 0) {
+    console.log("");
+    console.log(
+      renderTable(
+        [
+          { header: "Primer" },
+          { header: "Len", align: "right" },
+          { header: "Tm °C", align: "right" },
+          { header: "Sequence (5'→3')" },
+        ],
+        result.primers.map((p) => [
+          p.name,
+          String(p.sequence.length),
+          p.tm !== undefined ? p.tm.toFixed(1) : "—",
+          p.sequence,
+        ]),
+      ),
+    );
+  }
+  if (result.warnings.length > 0) {
+    console.log("");
+    for (const w of result.warnings) {
+      console.log(`  ${ansi.yellow("⚠")} ${w}`);
+    }
+  }
+  if (outputPath) console.log(ansi.dim(`Construct → ${outputPath}`));
+  if (primersCsvPath) console.log(ansi.dim(`Primers CSV → ${primersCsvPath}`));
+  if (protocolPath) console.log(ansi.dim(`Protocol MD → ${protocolPath}`));
+}
+
+export function registerCloneCommand(program: Command): void {
+  const clone = program
+    .command("clone")
+    .description("In-silico cloning: gibson, goldengate, restriction, pcr, sdm, batch");
+
+  // 1. clone gibson
+  clone
+    .command("gibson <parts...>")
+    .description("Seamless Gibson / NEBuilder HiFi assembly across 2+ parts (spec: file[:start-end][:rc])")
+    .option("--overlap <bp>", "Overlap length in bp", "25")
+    .option("--target-tm <c>", "Target overlap Tm (°C)", "52")
+    .option("--linear", "Produce a linear assembly instead of circular")
+    .option("--polymerase <pol>", "Polymerase: q5|phusion|taq|basic", "q5")
+    .option("--name <name>", "Product construct name")
+    .option("-o, --output <out>", "Save assembled construct")
+    .option("--primers-csv <file>", "Write IDT primer order CSV")
+    .option("--protocol <file>", "Write Markdown bench protocol")
+    .option("--sync", "Push product to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        partSpecs: string[],
+        opts: {
+          overlap: string;
+          targetTm: string;
+          linear?: boolean;
+          polymerase: PolymeraseId;
+          name?: string;
+          output?: string;
+          primersCsv?: string;
+          protocol?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          if (partSpecs.length < 2) {
+            throw new Error("Gibson assembly requires at least 2 parts.");
+          }
+          const parts = partSpecs.map(parsePartSpec);
+          const result = cloneGibsonAssembly({
+            parts,
+            overlapLength: Number.parseInt(opts.overlap, 10) || 25,
+            targetOverlapTm: Number.parseFloat(opts.targetTm) || 52,
+            outputTopology: opts.linear ? "linear" : "circular",
+            thermo: { polymerase: opts.polymerase },
+            productName: opts.name,
+          });
+          await finalizeCloningResult(result, opts);
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  // 2. clone goldengate
+  clone
+    .command("goldengate <backbone> <inserts...>")
+    .description("Type IIS Golden Gate assembly with Potapov fidelity scoring & optional domestication")
+    .option("-e, --enzyme <enz>", "Type IIS enzyme: BsaI|BsmBI|BbsI|SapI|PaqCI", "BsaI")
+    .option("--overhangs <list>", "Comma-separated explicit 4-bp (or 3-bp) overhangs")
+    .option("--no-domesticate", "Disable automatic silent domestication of internal sites")
+    .option("--organism <host>", "Host organism for domestication", "ecoli")
+    .option("--polymerase <pol>", "Polymerase: q5|phusion|taq|basic", "q5")
+    .option("--name <name>", "Product construct name")
+    .option("-o, --output <out>", "Save assembled construct")
+    .option("--primers-csv <file>", "Write IDT primer order CSV")
+    .option("--protocol <file>", "Write Markdown bench protocol")
+    .option("--sync", "Push product to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        backboneSpec: string,
+        insertSpecs: string[],
+        opts: {
+          enzyme: GoldenGateEnzyme;
+          overhangs?: string;
+          domesticate: boolean;
+          organism: TargetOrganism;
+          polymerase: PolymeraseId;
+          name?: string;
+          output?: string;
+          primersCsv?: string;
+          protocol?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          const backbone = parsePartSpec(backboneSpec);
+          const inserts = insertSpecs.map(parsePartSpec);
+          const overhangs = opts.overhangs
+            ? opts.overhangs.split(/[,\s]+/).filter(Boolean)
+            : undefined;
+          const result = cloneGoldenGate({
+            backbone,
+            inserts,
+            enzyme: opts.enzyme,
+            overhangs,
+            autoDomesticate: opts.domesticate,
+            organism: opts.organism,
+            thermo: { polymerase: opts.polymerase },
+            productName: opts.name,
+          });
+          await finalizeCloningResult(result, opts);
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  // 3. clone restriction
+  clone
+    .command("restriction <vector> <inserts...>")
+    .description("Restriction digest and directional/non-directional ligation")
+    .requiredOption("-e, --enzymes <list>", "Comma-separated vector restriction enzymes (e.g. EcoRI,HindIII)")
+    .option("--insert-enzymes <list>", "Comma-separated insert enzymes (defaults to --enzymes)")
+    .option("--cip", "Vector is dephosphorylated (CIP/rSAP)")
+    .option("--name <name>", "Product construct name")
+    .option("-o, --output <out>", "Save assembled construct")
+    .option("--protocol <file>", "Write Markdown bench protocol")
+    .option("--sync", "Push product to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        vectorSpec: string,
+        insertSpecs: string[],
+        opts: {
+          enzymes: string;
+          insertEnzymes?: string;
+          cip?: boolean;
+          name?: string;
+          output?: string;
+          protocol?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          const vector = loadConstructFromArg(vectorSpec).construct;
+          const inserts = insertSpecs.map(parsePartSpec);
+          const vectorEnzymes = parseEnzymeList(opts.enzymes);
+          const insertEnzymes = opts.insertEnzymes
+            ? parseEnzymeList(opts.insertEnzymes)
+            : undefined;
+          const result = cloneRestrictionLigation({
+            vector,
+            inserts,
+            vectorEnzymes,
+            insertEnzymes,
+            dephosphorylateVector: Boolean(opts.cip),
+            productName: opts.name,
+          });
+          await finalizeCloningResult(result, opts);
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  // 4. clone pcr
+  clone
+    .command("pcr <template>")
+    .description("In-silico PCR amplification with explicit primers")
+    .requiredOption("--fwd <seq>", "Forward primer sequence (5'->3')")
+    .requiredOption("--rev <seq>", "Reverse primer sequence (5'->3')")
+    .option("--polymerase <pol>", "Polymerase: q5|phusion|taq|basic", "q5")
+    .option("--name <name>", "Amplicon product name")
+    .option("-o, --output <out>", "Save PCR amplicon construct")
+    .option("--primers-csv <file>", "Write IDT primer order CSV")
+    .option("--protocol <file>", "Write Markdown bench protocol")
+    .option("--sync", "Push product to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        templateFile: string,
+        opts: {
+          fwd: string;
+          rev: string;
+          polymerase: PolymeraseId;
+          name?: string;
+          output?: string;
+          primersCsv?: string;
+          protocol?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          const template = loadConstructFromArg(templateFile).construct;
+          const result = simulatePcr(template, opts.fwd, opts.rev, {
+            thermo: { polymerase: opts.polymerase },
+            productName: opts.name,
+          });
+          await finalizeCloningResult(result, opts, {
+            recommendedTa: result.recommendedTa,
+            forwardTm: result.forwardTm,
+            reverseTm: result.reverseTm,
+            ampliconLength: result.ampliconLength,
+          });
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  // 5. clone sdm
+  clone
+    .command("sdm <template>")
+    .description("Site-directed mutagenesis (Q5 back-to-back or QuikChange), including AA notation like Y66H")
+    .option("--mode <mode>", "substitution|insertion|deletion|codon_change")
+    .option("--feature <cds>", "CDS feature name for codon_change (e.g. eGFP)")
+    .option("--mutation <aa>", "Amino-acid mutation notation (e.g. Y66H)")
+    .option("--position <bp>", "0-indexed nucleotide position")
+    .option("--length <bp>", "Length to substitute or delete")
+    .option("--seq <dna>", "New or inserted DNA sequence")
+    .option("--strategy <strat>", "q5_back_to_back|quikchange_overlapping", "q5_back_to_back")
+    .option("--organism <host>", "Host organism for codon selection", "ecoli")
+    .option("--polymerase <pol>", "Polymerase: q5|phusion|taq|basic", "q5")
+    .option("--name <name>", "Mutated construct name")
+    .option("-o, --output <out>", "Save mutated construct")
+    .option("--primers-csv <file>", "Write IDT primer order CSV")
+    .option("--protocol <file>", "Write Markdown bench protocol")
+    .option("--sync", "Push product to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        templateFile: string,
+        opts: {
+          mode?: "substitution" | "insertion" | "deletion" | "codon_change";
+          feature?: string;
+          mutation?: string;
+          position?: string;
+          length?: string;
+          seq?: string;
+          strategy: "q5_back_to_back" | "quikchange_overlapping";
+          organism: TargetOrganism;
+          polymerase: PolymeraseId;
+          name?: string;
+          output?: string;
+          primersCsv?: string;
+          protocol?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          const template = loadConstructFromArg(templateFile).construct;
+          const mode = opts.mode ?? (opts.mutation ? "codon_change" : "substitution");
+          const result = designMutagenesis(template, {
+            mode,
+            cdsFeatureName: opts.feature,
+            aaMutation: opts.mutation,
+            position: opts.position !== undefined ? Number.parseInt(opts.position, 10) : undefined,
+            length: opts.length !== undefined ? Number.parseInt(opts.length, 10) : undefined,
+            newSequence: opts.seq,
+            strategy: opts.strategy,
+            organism: opts.organism,
+            thermo: { polymerase: opts.polymerase },
+            productName: opts.name,
+          });
+          await finalizeCloningResult(result, opts, {
+            strategy: result.strategy,
+            mutationSummary: result.mutationSummary,
+            codonChange: result.codonChange,
+            recommendedTa: result.recommendedTa,
+            forwardTm: result.forwardTm,
+            reverseTm: result.reverseTm,
+          });
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  // 6. clone batch
+  clone
+    .command("batch <backbone>")
+    .description("Combinatorial batch assembly across --slot name=part1,part2 entries")
+    .option("--method <m>", "Assembly method: golden_gate|gibson", "golden_gate")
+    .option(
+      "--slot <spec>",
+      "Slot definition `slotName=partA,partB` (repeatable)",
+      (val: string, acc: string[]) => {
+        acc.push(val);
+        return acc;
+      },
+      [] as string[],
+    )
+    .option("-e, --enzyme <enz>", "Golden Gate enzyme", "BsaI")
+    .option("--overlap <bp>", "Gibson overlap length", "25")
+    .option("--organism <host>", "Host organism", "ecoli")
+    .option("--prefix <name>", "Construct name prefix")
+    .option("-o, --output <dir>", "Output directory for generated constructs")
+    .option("--primers-csv <file>", "Write deduplicated 96-well plate primer CSV")
+    .option("--sync", "Push first construct to live CrackGene Desktop app")
+    .option("--json", "Output strict JSON")
+    .action(
+      async (
+        backboneSpec: string,
+        opts: {
+          method: "golden_gate" | "gibson";
+          slot: string[];
+          enzyme: GoldenGateEnzyme;
+          overlap: string;
+          organism: TargetOrganism;
+          prefix?: string;
+          output?: string;
+          primersCsv?: string;
+          sync?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        try {
+          if (opts.slot.length === 0) {
+            throw new Error("Provide at least one --slot `name=part1,part2` specification.");
+          }
+          const backbone = parsePartSpec(backboneSpec);
+          const slots: BatchSlot[] = opts.slot.map((raw, idx) => {
+            const eqIdx = raw.indexOf("=");
+            const slotName = eqIdx > 0 ? raw.slice(0, eqIdx).trim() : `slot${idx + 1}`;
+            const partListRaw = eqIdx > 0 ? raw.slice(eqIdx + 1) : raw;
+            const partSpecs = partListRaw.split(",").map((s) => s.trim()).filter(Boolean);
+            return { slotName, parts: partSpecs.map(parsePartSpec) };
+          });
+
+          const result = runCombinatorialBatch({
+            method: opts.method,
+            backbone,
+            slots,
+            goldenGateEnzyme: opts.enzyme,
+            overlapLength: Number.parseInt(opts.overlap, 10) || 25,
+            organism: opts.organism,
+            namePrefix: opts.prefix,
+          });
+
+          const writtenFiles: string[] = [];
+          if (opts.output) {
+            const outDir = path.resolve(opts.output);
+            fs.mkdirSync(outDir, { recursive: true });
+            for (const c of result.constructs) {
+              const safe = c.name.replace(/[^a-zA-Z0-9._-]+/g, "_");
+              const written = writeConstructToFile(c, path.join(outDir, `${safe}.cgene.json`));
+              writtenFiles.push(written.absolutePath);
+            }
+          }
+
+          let primersCsvPath: string | undefined;
+          if (opts.primersCsv) {
+            primersCsvPath = path.resolve(opts.primersCsv);
+            fs.mkdirSync(path.dirname(primersCsvPath), { recursive: true });
+            fs.writeFileSync(primersCsvPath, result.plateMapCsv, "utf8");
+          }
+
+          if (opts.sync && result.constructs[0]) {
+            await syncConstructCreated(result.constructs[0], writtenFiles[0]);
+          }
+
+          const payload = {
+            ok: true,
+            method: opts.method,
+            totalCombinations: result.totalCombinations,
+            meanFidelity: result.meanFidelity,
+            deduplicatedPrimerCount: result.deduplicatedPrimers.length,
+            constructs: result.constructs.map((c) => ({
+              id: c.id,
+              name: c.name,
+              length: c.sequence.length,
+            })),
+            writtenFiles,
+            primersCsvPath,
+            warnings: result.warnings,
+          };
+
+          if (opts.json) {
+            printJson(payload);
+            return;
+          }
+
+          console.log(
+            `${ansi.boldGreen("Combinatorial Batch:")} generated ${ansi.bold(String(result.totalCombinations))} construct(s), ${result.deduplicatedPrimers.length} deduplicated primers${
+              result.meanFidelity !== undefined
+                ? ` · mean fidelity ${(result.meanFidelity * 100).toFixed(1)}%`
+                : ""
+            }`,
+          );
+          if (writtenFiles.length > 0) console.log(ansi.dim(`Constructs → ${opts.output}`));
+          if (primersCsvPath) console.log(ansi.dim(`96-well Plate CSV → ${primersCsvPath}`));
+        } catch (err) {
+          printError(err instanceof Error ? err.message : String(err), opts.json);
+          process.exitCode = 1;
+        }
+      },
+    );
+}

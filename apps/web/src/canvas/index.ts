@@ -4,6 +4,7 @@
 
 export * from "./theme";
 export * from "./geometry";
+export * from "./motion";
 
 export {
   CircularMapCanvas,
@@ -31,6 +32,7 @@ export {
   ChromatogramCanvas,
   type ChromatogramCanvasHandle,
   type ChromatogramCanvasProps,
+  type ChromatogramMixedPeak,
 } from "./ChromatogramCanvas";
 
 export {
