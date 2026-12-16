@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use tauri::AppHandle;
+use tauri_plugin_dialog::DialogExt;
 
 const PVGENOME_MAGIC: &[u8; 8] = b"PVGENOM1";
 const PVGENOME_VERSION: u32 = 1;
@@ -1645,4 +1647,34 @@ pub async fn crispr_search_offtargets(
     })
     .await
     .map_err(|e| format!("Failed joining off-target search task: {}", e))?
+}
+
+/// Open a native file picker for selecting a reference FASTA or GTF/GFF3 file to compile into a `.pvgenome` index.
+#[tauri::command]
+pub async fn crispr_pick_genome_file(
+    app: AppHandle,
+    title: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    let dialog_title = title.unwrap_or_else(|| "Select Reference Genome FASTA".to_string());
+    let exts: Vec<String> = extensions
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| vec!["fa".into(), "fasta".into(), "fna".into()]);
+    let ext_refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(&dialog_title)
+        .add_filter("Genome Reference", &ext_refs)
+        .pick_file(move |file_path| {
+            let resolved = file_path.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(resolved);
+        });
+
+    let picked = rx
+        .await
+        .map_err(|_| "File picker dialog was cancelled unexpectedly".to_string())?;
+
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }

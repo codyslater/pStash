@@ -35,6 +35,7 @@ const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "data.rcsb.org",
     "files.rcsb.org",
     "alphafold.ebi.ac.uk",
+    "gggenome.dbcls.jp",
 ];
 
 const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
@@ -300,6 +301,7 @@ mod tests {
         assert!(is_allowed_proxy_url("https://www.googleapis.com/drive/v3/files").is_ok());
         assert!(is_allowed_proxy_url("https://sheets.googleapis.com/v4/spreadsheets").is_ok());
         assert!(is_allowed_proxy_url("https://api.anthropic.com/v1/messages").is_ok());
+        assert!(is_allowed_proxy_url("https://gggenome.dbcls.jp/hg38/3/nogap/ACGT.json").is_ok());
         assert!(is_allowed_proxy_url("http://127.0.0.1:11434/api/chat").is_ok());
         assert!(is_allowed_proxy_url("https://evil.example.com/steal").is_err());
         assert!(is_allowed_proxy_url("http://api.notion.com/v1/users/me").is_err());

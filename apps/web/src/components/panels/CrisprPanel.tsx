@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   designCrisprGuides,
+  getGGGenomeDatabaseId,
   isCas13Enzyme,
   listAvailableGenomes,
   predictGuideFrameshift,
@@ -34,6 +35,7 @@ import {
   type WholeGenomeOffTargetReport,
 } from "@pstash/bio-core";
 import { CAS_ENZYMES } from "@pstash/bio-data";
+import { createIntegrationTransport } from "../../lib/ai-client";
 import { getTauriInvoke } from "../common/platform";
 import type { InspectorPanelProps } from "./types";
 import {
@@ -193,6 +195,17 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
   const [genomeReports, setGenomeReports] = useState<
     Record<string, WholeGenomeOffTargetReport>
   >({});
+  const [genomeSource, setGenomeSource] = useState<
+    WholeGenomeOffTargetReport["source"] | null
+  >(null);
+  const [genomeProgress, setGenomeProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [onlineGuideCap, setOnlineGuideCap] = useState<number>(10);
+  const [genomeIndexReloadKey, setGenomeIndexReloadKey] = useState(0);
+  const [buildingIndex, setBuildingIndex] = useState(false);
+  const [indexBuildStatus, setIndexBuildStatus] = useState<string | null>(null);
   const [genomeLoading, setGenomeLoading] = useState(false);
   const [genomeError, setGenomeError] = useState<string | null>(null);
   const [expandedHitGuideIds, setExpandedHitGuideIds] = useState<Set<string>>(
@@ -232,7 +245,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [referenceGenome]);
+  }, [referenceGenome, genomeIndexReloadKey]);
 
   const casSpec = CAS_ENZYMES[casEnzyme];
   const gcBoundsInvalid = minGc > maxGc;
@@ -387,25 +400,37 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
   useEffect(() => {
     if (referenceGenome === "local" || crisprResult.guides.length === 0) {
       setGenomeReports({});
+      setGenomeSource(null);
+      setGenomeProgress(null);
       setGenomeError(null);
       setGenomeLoading(false);
       return;
     }
     if (referenceGenome === "custom_fasta" && !customFasta) {
       setGenomeReports({});
-      setGenomeError("Upload a multi-FASTA (.fa / .fasta) reference file to screen off-targets.");
+      setGenomeSource(null);
+      setGenomeProgress(null);
+      setGenomeError(
+        "Upload a multi-FASTA (.fa / .fasta) reference file to screen off-targets."
+      );
       setGenomeLoading(false);
       return;
     }
 
     let active = true;
+    const controller = new AbortController();
     setGenomeLoading(true);
     setGenomeError(null);
+    setGenomeProgress(null);
 
     const genomeId =
       referenceGenome === "custom_fasta"
         ? customFasta?.name ?? "custom_fasta"
         : referenceGenome;
+    const tauriInvoke = getTauriInvoke();
+    const hasLocalGenomeApi = installedGenomes.some(
+      (g) => g.id === referenceGenome && g.source === "genome_api"
+    );
 
     void queryWholeGenomeOffTargets({
       genomeId,
@@ -421,25 +446,44 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
       includeNag: true,
       allowBulge,
       maxHits: 80,
+      maxOnlineGuides: onlineGuideCap,
       fastaText:
         referenceGenome === "custom_fasta" ? customFasta?.text : undefined,
-      apiBaseUrl: DEFAULT_GENOME_API_URL,
-      tauriInvoke: getTauriInvoke(),
+      apiBaseUrl: hasLocalGenomeApi ? DEFAULT_GENOME_API_URL : undefined,
+      tauriInvoke,
+      httpTransport: createIntegrationTransport(),
+      onlineFallback: true,
+      signal: controller.signal,
+      onProgress: (done, total) => {
+        if (active) setGenomeProgress({ done, total });
+      },
     })
       .then((reports) => {
         if (!active) return;
         const map: Record<string, WholeGenomeOffTargetReport> = {};
-        for (let i = 0; i < crisprResult.guides.length; i++) {
-          const g = crisprResult.guides[i];
+        let detectedSource: WholeGenomeOffTargetReport["source"] | null = null;
+        for (let i = 0; i < reports.length; i++) {
           const rep = reports[i];
-          if (g && rep) map[g.id] = rep;
+          const g =
+            (rep?.guideId
+              ? crisprResult.guides.find((item) => item.id === rep.guideId)
+              : undefined) ?? crisprResult.guides[i];
+          if (g && rep) {
+            map[g.id] = rep;
+            if (!detectedSource) detectedSource = rep.source;
+          }
         }
         setGenomeReports(map);
+        setGenomeSource(detectedSource);
+        setGenomeProgress(null);
         setGenomeLoading(false);
       })
       .catch((err: unknown) => {
         if (!active) return;
+        if (err instanceof DOMException && err.name === "AbortError") return;
         setGenomeReports({});
+        setGenomeSource(null);
+        setGenomeProgress(null);
         setGenomeError(
           err instanceof Error
             ? err.message
@@ -450,6 +494,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [
     referenceGenome,
@@ -457,7 +502,64 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     crisprResult.guides,
     casEnzyme,
     allowBulge,
+    onlineGuideCap,
+    genomeIndexReloadKey,
+    installedGenomes,
   ]);
+
+  const handleBuildLocalGenomeIndex = async () => {
+    const tauriInvoke = getTauriInvoke();
+    if (!tauriInvoke) {
+      fastaInputRef.current?.click();
+      return;
+    }
+    const targetId =
+      referenceGenome === "local" || referenceGenome === "custom_fasta"
+        ? "custom_genome"
+        : referenceGenome;
+    setBuildingIndex(true);
+    setIndexBuildStatus("Choose a reference FASTA (.fa / .fasta)…");
+    setGenomeError(null);
+    try {
+      const fastaPath = await tauriInvoke<string | null>(
+        "crispr_pick_genome_file",
+        {
+          title: `Select Reference FASTA for ${targetId}`,
+          extensions: ["fa", "fasta", "fna"],
+        }
+      );
+      if (!fastaPath) {
+        setIndexBuildStatus(null);
+        setBuildingIndex(false);
+        return;
+      }
+      setIndexBuildStatus(`Indexing ${targetId}.pvgenome…`);
+      const info = await tauriInvoke<{
+        id: string;
+        numSites: number;
+        numChroms: number;
+      }>("crispr_build_genome_index", {
+        fastaPath,
+        gtfPath: null,
+        genomeId: targetId,
+        enzyme: isCas13Enzyme(casEnzyme) ? "SpCas9" : casEnzyme,
+        includeNag: true,
+      });
+      setIndexBuildStatus(
+        `Indexed ${info.id} (${info.numSites.toLocaleString()} PAM sites across ${info.numChroms} contigs).`
+      );
+      setGenomeIndexReloadKey((k) => k + 1);
+    } catch (err) {
+      setIndexBuildStatus(null);
+      setGenomeError(
+        err instanceof Error
+          ? err.message
+          : "Failed to build local .pvgenome index."
+      );
+    } finally {
+      setBuildingIndex(false);
+    }
+  };
 
   const handleFastaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -772,25 +874,37 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               {genomeLoading && (
                 <span className="inline-flex items-center gap-1 text-[10px] text-indigo-400">
                   <Loader2 className="h-3 w-3 animate-spin" />
-                  Screening
+                  {genomeProgress
+                    ? `Screening ${genomeProgress.done}/${genomeProgress.total}`
+                    : "Screening"}
                 </span>
               )}
               {!genomeLoading && referenceGenome !== "local" && (
                 <span
                   className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
                     installedGenomes.some((g) => g.id === referenceGenome) ||
+                    genomeSource === "tauri" ||
                     (referenceGenome === "custom_fasta" && customFasta)
                       ? p.isDark
                         ? "bg-emerald-500/15 text-emerald-300"
                         : "bg-emerald-50 text-emerald-700"
-                      : p.badgeNeutral
+                      : genomeSource === "gggenome"
+                        ? p.isDark
+                          ? "bg-sky-500/15 text-sky-300"
+                          : "bg-sky-50 text-sky-700"
+                        : p.badgeNeutral
                   }`}
                 >
                   {referenceGenome === "custom_fasta" && customFasta
                     ? `${customFasta.contigCount} contig${customFasta.contigCount === 1 ? "" : "s"}`
-                    : installedGenomes.some((g) => g.id === referenceGenome)
+                    : installedGenomes.some((g) => g.id === referenceGenome) ||
+                        genomeSource === "tauri"
                       ? "Indexed"
-                      : "API / Index"}
+                      : genomeSource === "gggenome"
+                        ? "Live (GGGenome)"
+                        : getGGGenomeDatabaseId(referenceGenome, casEnzyme)
+                          ? "Live / Index"
+                          : "Local Index"}
                 </span>
               )}
             </div>
@@ -803,6 +917,8 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               onChange={(e) => {
                 const next = e.target.value as ReferenceGenomeId;
                 setReferenceGenome(next);
+                setOnlineGuideCap(10);
+                setIndexBuildStatus(null);
                 if (next === "custom_fasta" && !customFasta) {
                   fastaInputRef.current?.click();
                 }
@@ -851,12 +967,44 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               />
               <span className={p.textMuted}>Include 1-bp DNA/RNA bulges</span>
             </label>
-            {customFasta && referenceGenome === "custom_fasta" && (
-              <span className={`truncate font-mono ${p.textMuted}`}>
-                {(customFasta.totalBp / 1000).toFixed(1)} kb
-              </span>
-            )}
+            <div className="flex items-center gap-1.5">
+              {customFasta && referenceGenome === "custom_fasta" && (
+                <span className={`truncate font-mono ${p.textMuted}`}>
+                  {(customFasta.totalBp / 1000).toFixed(1)} kb
+                </span>
+              )}
+              {genomeSource === "gggenome" &&
+                crisprResult.guides.length > onlineGuideCap && (
+                  <button
+                    type="button"
+                    onClick={() => setOnlineGuideCap(crisprResult.guides.length)}
+                    className="font-medium text-sky-400 hover:underline"
+                    title="Screen all ranked guides via live GGGenome API"
+                  >
+                    Screen all {crisprResult.guides.length}
+                  </button>
+                )}
+              {referenceGenome !== "local" &&
+                referenceGenome !== "custom_fasta" &&
+                !installedGenomes.some((g) => g.id === referenceGenome) &&
+                Boolean(getTauriInvoke()) && (
+                  <button
+                    type="button"
+                    disabled={buildingIndex}
+                    onClick={() => void handleBuildLocalGenomeIndex()}
+                    className="font-medium text-indigo-400 hover:underline disabled:opacity-50"
+                    title="Compile a local .pvgenome index from a FASTA file for offline sub-100ms screening"
+                  >
+                    {buildingIndex ? "Indexing…" : "Build Index"}
+                  </button>
+                )}
+            </div>
           </div>
+          {indexBuildStatus && (
+            <div className={`text-[10px] font-mono ${p.textMuted}`}>
+              {indexBuildStatus}
+            </div>
+          )}
         </div>
 
         {/* GC & Poly-T Filters */}
@@ -967,17 +1115,43 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
         {genomeError && (
           <div
-            className={`flex items-start gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] ${
+            className={`rounded-md border px-2.5 py-2 text-[11px] space-y-1.5 ${
               p.isDark
                 ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
                 : "border-amber-300 bg-amber-50 text-amber-800"
             }`}
           >
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              {genomeError} Showing construct-local MIT/CFD &amp; Lindel
-              frameshift predictions below.
-            </span>
+            <div className="flex items-start gap-1.5">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <div className="space-y-0.5">
+                <p>{genomeError}</p>
+                <p className="opacity-85">
+                  Showing construct-local MIT/CFD &amp; Lindel frameshift
+                  predictions below.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pl-5">
+              {Boolean(getTauriInvoke()) &&
+                referenceGenome !== "local" &&
+                referenceGenome !== "custom_fasta" && (
+                  <button
+                    type="button"
+                    disabled={buildingIndex}
+                    onClick={() => void handleBuildLocalGenomeIndex()}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium ${p.buttonSecondary}`}
+                  >
+                    {buildingIndex ? "Indexing…" : "Build Local .pvgenome Index…"}
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={() => fastaInputRef.current?.click()}
+                className={`rounded px-2 py-0.5 text-[10px] font-medium ${p.buttonSecondary}`}
+              >
+                Upload FASTA…
+              </button>
+            </div>
           </div>
         )}
 

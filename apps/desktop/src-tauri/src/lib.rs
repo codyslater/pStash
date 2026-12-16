@@ -261,6 +261,7 @@ pub fn run() {
             crispr_offtarget::crispr_list_genomes,
             crispr_offtarget::crispr_build_genome_index,
             crispr_offtarget::crispr_search_offtargets,
+            crispr_offtarget::crispr_pick_genome_file,
             integrations::api_proxy_request,
             integrations::detect_google_drive_folders,
             integrations::write_local_drive_files,

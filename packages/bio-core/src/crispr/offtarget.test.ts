@@ -4,10 +4,12 @@ import {
   computeCfdSpecificityScore,
   computeMitHitScore,
   computeMitSpecificityScore,
+  getGGGenomeDatabaseId,
   predictFrameshiftRate,
   predictGuideFrameshift,
   queryWholeGenomeOffTargets,
   screenOffTargetsInFasta,
+  screenOffTargetsWithGGGenome,
 } from "./offtarget";
 
 describe("MIT Specificity Score (Hsu et al. 2013)", () => {
@@ -200,5 +202,112 @@ describe("Multi-Contig FASTA + GTF Off-Target Screener", () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(apiRes[0].source).toBe("genome_api");
     expect(apiRes[0].mitSpecificity).toBe(88.5);
+  });
+
+  it("screens live GGGenome results with PAM verification on both strands and falls back cleanly on Load failed", async () => {
+    expect(getGGGenomeDatabaseId("T2T-CHM13", "SpCas9")).toBe("T2T-CHM13v2.0");
+    expect(getGGGenomeDatabaseId("hg38", "RfxCas13d")).toContain("RefSeqCurated_spliced");
+    expect(getGGGenomeDatabaseId("ecoli_k12", "SpCas9")).toBeNull();
+
+    const guideSpacer = "CAGCTGGCGTAATAGCGAAG";
+    // + strand hit with 1 mismatch (pos 7 G->A) and valid NGG PAM (TGG)
+    const plusSbjct = "CAGCTGGAGTAATAGCGAAG";
+    const plusSnippet = `${"A".repeat(10)}${plusSbjct}TGG${"C".repeat(10)}`;
+    // - strand hit: RC(guide) with 1 mismatch, upstream CCA -> RC = TGG (valid NGG PAM!)
+    // RC("CAGCTGGCGTAATAGCGAAG") = "CTTCGCTATTACGCCAGCTG"
+    const minusSbjct = "CTTCGCTATTACGCCAGCTA"; // pos 0 of guide G->T on + strand
+    const minusSnippet = `${"G".repeat(7)}CCA${minusSbjct}${"T".repeat(10)}`;
+    // + strand hit with invalid PAM (AAA) -> must be filtered out
+    const invalidPamSnippet = `${"A".repeat(10)}${plusSbjct}AAA${"C".repeat(10)}`;
+
+    const mockTransport = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      text: JSON.stringify({
+        database: "Human genome, T2T-CHM13v2.0",
+        error: "none",
+        results: [
+          {
+            name: "chr1 CP068277.2 Homo sapiens isolate CHM13 chromosome 1",
+            strand: "+",
+            position: 1001,
+            position_end: 1020,
+            query: guideSpacer,
+            sbjct: plusSbjct,
+            snippet: plusSnippet,
+            snippet_pos: 991,
+            snippet_end: 1033,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+          {
+            name: "chr2 CP068276.2 Homo sapiens",
+            strand: "-",
+            position: 5001,
+            position_end: 5020,
+            query: "CTTCGCTATTACGCCAGCTG",
+            sbjct: minusSbjct,
+            snippet: minusSnippet,
+            snippet_pos: 4991,
+            snippet_end: 5030,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+          {
+            name: "chr3 CP068275.2",
+            strand: "+",
+            position: 9001,
+            position_end: 9020,
+            query: guideSpacer,
+            sbjct: plusSbjct,
+            snippet: invalidPamSnippet,
+            snippet_pos: 8991,
+            snippet_end: 9033,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+        ],
+      }),
+    });
+
+    const reports = await screenOffTargetsWithGGGenome(
+      "T2T-CHM13",
+      [{ id: "g-t2t", spacer: guideSpacer }],
+      { casEnzyme: "SpCas9", httpTransport: mockTransport },
+    );
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0].source).toBe("gggenome");
+    expect(reports[0].totalOffTargets).toBe(2);
+    expect(reports[0].hits.map((h) => h.chromosome).sort()).toEqual(["chr1", "chr2"]);
+    expect(reports[0].hits.every((h) => h.pam === "TGG")).toBe(true);
+    expect(reports[0].mitSpecificity).toBeLessThan(100);
+
+    // Fallback when Tauri index is missing & local API throws WebKit's "Load failed"
+    const failingTauri = vi.fn().mockRejectedValue(new Error("Genome index not found"));
+    const failingFetch = vi.fn().mockRejectedValue(new TypeError("Load failed"));
+    const fallbackRes = await queryWholeGenomeOffTargets({
+      genomeId: "T2T-CHM13",
+      guides: [{ id: "g-t2t", spacer: guideSpacer }],
+      tauriInvoke: failingTauri,
+      apiBaseUrl: "http://127.0.0.1:47825",
+      fetchImpl: failingFetch as unknown as typeof fetch,
+      httpTransport: mockTransport,
+    });
+    expect(fallbackRes[0].source).toBe("gggenome");
+
+    // Unsupported genome when offline must produce a clear message, never raw "Load failed"
+    await expect(
+      queryWholeGenomeOffTargets({
+        genomeId: "ecoli_k12",
+        guides: [{ id: "g-ec", spacer: guideSpacer }],
+        tauriInvoke: failingTauri,
+        apiBaseUrl: "http://127.0.0.1:47825",
+        fetchImpl: failingFetch as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/No local "ecoli_k12\.pvgenome" index/);
   });
 });

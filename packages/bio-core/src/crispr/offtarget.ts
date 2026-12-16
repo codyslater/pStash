@@ -11,6 +11,7 @@ import { CAS_ENZYMES, type CasEnzymeSpec } from "@pstash/bio-data";
 import type { Construct } from "../types/construct";
 import type { CasEnzymeType } from "../types/crispr";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
+import { isCas13Enzyme } from "./cas13";
 
 export type OffTargetRegionClass =
   | "CDS"
@@ -104,7 +105,7 @@ export interface WholeGenomeOffTargetReport {
   spacer: string;
   casEnzyme: CasEnzymeType;
   genomeId: string;
-  source: "tauri" | "genome_api" | "local_fasta" | "binary";
+  source: "tauri" | "genome_api" | "local_fasta" | "binary" | "gggenome";
   /** Hsu et al. (2013) aggregate MIT Specificity Score in [0, 100]. */
   mitSpecificity: number;
   /** Doench et al. (2016) aggregate CFD Specificity Score in [0, 100]. */
@@ -177,6 +178,20 @@ export interface WholeGenomeQueryRequest {
   apiBaseUrl?: string;
   tauriInvoke?: TauriInvokeBridge | null;
   fetchImpl?: typeof fetch;
+  /** Optional CORS-free transport (e.g. Tauri `api_proxy_request`) for live public GGGenome screening. */
+  httpTransport?: (req: {
+    url: string;
+    method: "GET" | "POST";
+    headers: Record<string, string>;
+  }) => Promise<{ status: number; ok: boolean; text: string }>;
+  /** Enable live public DBCLS GGGenome fallback when no local `.pvgenome` index is installed. Default: true. */
+  onlineFallback?: boolean;
+  /** Cap how many top guides are queried via the live public GGGenome API per batch. Default: 10. */
+  maxOnlineGuides?: number;
+  /** Optional abort signal to cancel in-flight live requests when switching genomes/constructs. */
+  signal?: AbortSignal;
+  /** Optional progress callback for live multi-guide screening. */
+  onProgress?: (completed: number, total: number) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,11 +1241,510 @@ function normalizeReports(
   }));
 }
 
+// ---------------------------------------------------------------------------
+// Live Public Whole-Genome Screening via DBCLS GGGenome (gggenome.dbcls.jp)
+// ---------------------------------------------------------------------------
+
+const GGGENOME_DNA_DB_MAP: Record<string, string> = {
+  hg38: "hg38",
+  "T2T-CHM13": "T2T-CHM13v2.0",
+  mm10: "mm10",
+  sacCer3: "sacCer3",
+};
+
+const GGGENOME_RNA_DB_MAP: Record<string, string> = {
+  hg38: "hg38_RefSeqCurated_spliced_d3g2603",
+  "T2T-CHM13": "hg38_RefSeqCurated_spliced_d3g2603",
+  mm10: "mm39_RefSeqCurated_spliced_d3g2603",
+};
+
+/**
+ * Resolve the public DBCLS GGGenome database identifier for a preset genome & Cas enzyme.
+ * Cas13 RNA-targeting enzymes screen RefSeq spliced transcriptomes when available.
+ */
+export function getGGGenomeDatabaseId(
+  genomeId: string,
+  casEnzyme?: CasEnzymeType,
+): string | null {
+  if (casEnzyme && isCas13Enzyme(casEnzyme)) {
+    return GGGENOME_RNA_DB_MAP[genomeId] ?? GGGENOME_DNA_DB_MAP[genomeId] ?? null;
+  }
+  return GGGENOME_DNA_DB_MAP[genomeId] ?? null;
+}
+
+interface GGGenomeRawResult {
+  name?: string;
+  strand?: string;
+  position?: number;
+  position_end?: number;
+  query?: string;
+  sbjct?: string;
+  snippet?: string;
+  snippet_pos?: number;
+  snippet_end?: number;
+  mis?: number;
+  ins?: number;
+  del?: number;
+}
+
+interface GGGenomeApiResponse {
+  database?: string;
+  error?: string;
+  results?: GGGenomeRawResult[];
+}
+
+function complementChar(ch: string): string {
+  switch (ch) {
+    case "A":
+      return "T";
+    case "T":
+    case "U":
+      return "A";
+    case "C":
+      return "G";
+    case "G":
+      return "C";
+    case "-":
+      return "-";
+    default:
+      return "N";
+  }
+}
+
+function reverseComplementWithGaps(seq: string): string {
+  let out = "";
+  for (let i = seq.length - 1; i >= 0; i--) {
+    out += complementChar(seq[i]);
+  }
+  return out;
+}
+
+function extractGeneFromTranscriptName(rawName: string): {
+  chromosome: string;
+  gene?: string;
+} {
+  const tokens = rawName.trim().split(/\s+/);
+  const chromosome = tokens[0] || rawName.trim() || "unknown";
+  // RefSeq RNA headers often include `(GENE)` or `GENE_SYMBOL` in description
+  const parenMatch = rawName.match(/\(([A-Za-z0-9_-]{2,20})\)/);
+  if (parenMatch?.[1]) {
+    return { chromosome, gene: parenMatch[1] };
+  }
+  return { chromosome };
+}
+
+function parseGGGenomeGuideReport(
+  payload: GGGenomeApiResponse,
+  guide: { id?: string; spacer: string },
+  genomeId: string,
+  dbId: string,
+  casEnzyme: CasEnzymeType,
+  options: {
+    maxMismatches: number;
+    includeNag: boolean;
+    allowBulge: boolean;
+    maxHits: number;
+  },
+  elapsedMs: number,
+): WholeGenomeOffTargetReport {
+  const spec = CAS_ENZYMES[casEnzyme] ?? CAS_ENZYMES.SpCas9;
+  const cleanSpacer = guide.spacer.toUpperCase().replace(/U/g, "T");
+  const isCas13 = isCas13Enzyme(casEnzyme);
+  const isTranscriptomeDb = dbId.includes("RefSeq") || dbId.includes("spliced");
+  const pamLen = spec.pam.length;
+  const allowNag = options.includeNag && casEnzyme === "SpCas9";
+  const results = Array.isArray(payload.results) ? payload.results : [];
+
+  const seen = new Set<string>();
+  const hits: OffTargetHit[] = [];
+
+  for (const r of results) {
+    if (
+      typeof r.position !== "number" ||
+      typeof r.position_end !== "number" ||
+      typeof r.snippet !== "string" ||
+      typeof r.snippet_pos !== "number" ||
+      typeof r.sbjct !== "string"
+    ) {
+      continue;
+    }
+
+    const ins = r.ins ?? 0;
+    const del = r.del ?? 0;
+    if (!options.allowBulge && (ins > 0 || del > 0)) continue;
+    if (ins + del > 1) continue;
+
+    const strand: 1 | -1 = r.strand === "-" ? -1 : 1;
+    const snippet = r.snippet.toUpperCase().replace(/U/g, "T");
+    const matchStart = r.position - r.snippet_pos;
+    const matchEnd = r.position_end - r.snippet_pos + 1;
+    if (matchStart < 0 || matchEnd > snippet.length) continue;
+
+    let pam = "";
+    let pamClass: "canonical" | "nag" | "other" = "canonical";
+
+    if (isCas13) {
+      // Cas13 targets single-stranded RNA; extract 3' PFS base for display if present
+      if (strand === 1) {
+        pam = snippet.slice(matchEnd, matchEnd + 1) || "N";
+      } else {
+        const up = snippet.slice(Math.max(0, matchStart - 1), matchStart);
+        pam = up ? reverseComplement(up, false) : "N";
+      }
+      if (casEnzyme === "LwaCas13a" && pam === "G") continue;
+      pamClass = "canonical";
+    } else {
+      if (spec.pamSide === "3_prime") {
+        if (strand === 1) {
+          if (matchEnd + pamLen > snippet.length) continue;
+          pam = snippet.slice(matchEnd, matchEnd + pamLen);
+        } else {
+          if (matchStart - pamLen < 0) continue;
+          pam = reverseComplement(
+            snippet.slice(matchStart - pamLen, matchStart),
+            false,
+          );
+        }
+      } else {
+        if (strand === 1) {
+          if (matchStart - pamLen < 0) continue;
+          pam = snippet.slice(matchStart - pamLen, matchStart);
+        } else {
+          if (matchEnd + pamLen > snippet.length) continue;
+          pam = reverseComplement(
+            snippet.slice(matchEnd, matchEnd + pamLen),
+            false,
+          );
+        }
+      }
+
+      if (iupacMatches(spec.pam, pam)) {
+        pamClass = "canonical";
+      } else if (
+        allowNag &&
+        pam.length === 3 &&
+        pam[1] === "A" &&
+        pam[2] === "G" &&
+        /^[ACGT]$/.test(pam[0])
+      ) {
+        pamClass = "nag";
+      } else {
+        continue;
+      }
+    }
+
+    const rawSbjct = r.sbjct.toUpperCase().replace(/U/g, "T");
+    const rawQuery = (r.query ?? cleanSpacer).toUpperCase().replace(/U/g, "T");
+    const orientedSbjct =
+      strand === 1 ? rawSbjct : reverseComplementWithGaps(rawSbjct);
+    const orientedQuery =
+      strand === 1 ? rawQuery : reverseComplementWithGaps(rawQuery);
+
+    let bulgeType: "none" | "dna" | "rna" = "none";
+    let bulgePosition: number | null = null;
+    const mismatchPositions: number[] = [];
+    let targetSpacer = "";
+
+    if (ins === 0 && del === 0) {
+      targetSpacer = orientedSbjct.replace(/-/g, "");
+      if (targetSpacer.length !== cleanSpacer.length) continue;
+      for (let i = 0; i < cleanSpacer.length; i++) {
+        if (cleanSpacer[i] !== targetSpacer[i]) {
+          mismatchPositions.push(i);
+        }
+      }
+    } else {
+      // Single-base bulge: `del === 1` in query (extra base in target DNA -> DNA bulge);
+      // `ins === 1` in query (extra base in guide RNA -> RNA bulge).
+      bulgeType = del === 1 ? "dna" : "rna";
+      const alnLen = Math.min(orientedQuery.length, orientedSbjct.length);
+      let guideIdx = 0;
+      for (let i = 0; i < alnLen; i++) {
+        const qc = orientedQuery[i];
+        const sc = orientedSbjct[i];
+        if (qc === "-") {
+          bulgePosition = guideIdx;
+          continue;
+        }
+        if (sc === "-") {
+          bulgePosition = guideIdx;
+          guideIdx++;
+          continue;
+        }
+        targetSpacer += sc;
+        if (qc !== sc) mismatchPositions.push(guideIdx);
+        guideIdx++;
+      }
+      if (targetSpacer.length === 0) continue;
+    }
+
+    if (mismatchPositions.length > options.maxMismatches) continue;
+
+    const { chromosome, gene } = extractGeneFromTranscriptName(
+      r.name ?? "unknown",
+    );
+    const pos0 = Math.max(0, r.position - 1);
+    const dedupeKey = `${chromosome}:${pos0}:${strand}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const mitScore = computeMitHitScore(
+      mismatchPositions,
+      cleanSpacer.length,
+      pamClass,
+      bulgeType,
+    );
+    const cfdScore = isCas13
+      ? mitScore
+      : computeCfdHitScore(
+          cleanSpacer,
+          targetSpacer.length === cleanSpacer.length
+            ? targetSpacer
+            : cleanSpacer,
+          pam,
+          casEnzyme,
+          bulgeType,
+        );
+
+    hits.push({
+      chromosome,
+      position: pos0,
+      strand,
+      spacer: targetSpacer,
+      pam,
+      mismatches: mismatchPositions.length,
+      mismatchPositions,
+      bulgeType,
+      bulgePosition,
+      mitScore,
+      cfdScore,
+      regionClass: isTranscriptomeDb ? "EXONIC" : "INTERGENIC",
+      ...(gene ? { gene } : {}),
+    });
+  }
+
+  hits.sort((a, b) => {
+    if (a.mismatches !== b.mismatches) return a.mismatches - b.mismatches;
+    if (b.cfdScore !== a.cfdScore) return b.cfdScore - a.cfdScore;
+    return a.chromosome.localeCompare(b.chromosome) || a.position - b.position;
+  });
+
+  // Note: If the target gene itself is in the genome, there may be 1 exact (0-MM) on-target match.
+  // Subtract at most one exact canonical hit from off-target aggregate specificity so a unique
+  // genomic guide scores 100.0 rather than 50.0.
+  let skippedOnTarget = false;
+  const offTargetHits: OffTargetHit[] = [];
+  for (const h of hits) {
+    if (!skippedOnTarget && h.mismatches === 0 && h.bulgeType === "none") {
+      skippedOnTarget = true;
+      continue;
+    }
+    offTargetHits.push(h);
+  }
+
+  const mitSpecificity = computeMitSpecificityScore(
+    offTargetHits.map((h) => h.mitScore),
+  );
+  const cfdSpecificity = computeCfdSpecificityScore(
+    offTargetHits.map((h) => h.cfdScore),
+  );
+
+  let exonicOffTargets = 0;
+  let intronicOffTargets = 0;
+  let intergenicOffTargets = 0;
+  for (const h of offTargetHits) {
+    if (
+      h.regionClass === "CDS" ||
+      h.regionClass === "EXONIC" ||
+      h.regionClass === "UTR"
+    ) {
+      exonicOffTargets++;
+    } else if (h.regionClass === "INTRONIC") {
+      intronicOffTargets++;
+    } else {
+      intergenicOffTargets++;
+    }
+  }
+
+  return {
+    guideId: guide.id,
+    spacer: cleanSpacer,
+    casEnzyme,
+    genomeId,
+    source: "gggenome",
+    mitSpecificity,
+    cfdSpecificity,
+    totalOffTargets: offTargetHits.length,
+    exonicOffTargets,
+    intronicOffTargets,
+    intergenicOffTargets,
+    hits: offTargetHits.slice(0, options.maxHits),
+    elapsedMs: Math.round(elapsedMs * 10) / 10,
+  };
+}
+
+const ggGenomeCache = new Map<string, WholeGenomeOffTargetReport>();
+
+/**
+ * Screen candidate guides live against DBCLS GGGenome (`https://gggenome.dbcls.jp`).
+ * Zero local genome download required; returns PAM-verified MIT/CFD off-target reports.
+ */
+export async function screenOffTargetsWithGGGenome(
+  genomeId: string,
+  guides: WholeGenomeQueryRequest["guides"],
+  options: {
+    casEnzyme?: CasEnzymeType;
+    maxMismatches?: number;
+    includeNag?: boolean;
+    allowBulge?: boolean;
+    maxHits?: number;
+    maxOnlineGuides?: number;
+    httpTransport?: WholeGenomeQueryRequest["httpTransport"];
+    fetchImpl?: typeof fetch;
+    signal?: AbortSignal;
+    onProgress?: (completed: number, total: number) => void;
+  } = {},
+): Promise<WholeGenomeOffTargetReport[]> {
+  const casEnzyme =
+    options.casEnzyme ?? guides[0]?.casEnzyme ?? "SpCas9";
+  const dbId = getGGGenomeDatabaseId(genomeId, casEnzyme);
+  if (!dbId) {
+    throw new Error(
+      `Live GGGenome screening is not available for "${genomeId}". Build a local .pvgenome index or upload a FASTA reference.`,
+    );
+  }
+
+  const maxMismatches = options.maxMismatches ?? 3;
+  const includeNag = options.includeNag ?? true;
+  const allowBulge = options.allowBulge ?? false;
+  const maxHits = options.maxHits ?? 80;
+  const limit = Math.min(guides.length, options.maxOnlineGuides ?? 10);
+  const k = allowBulge ? Math.min(2, maxMismatches) : Math.min(3, maxMismatches);
+
+  const runRequest = async (
+    url: string,
+  ): Promise<{ status: number; ok: boolean; text: string }> => {
+    if (options.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (options.httpTransport) {
+      return options.httpTransport({ url, method: "GET", headers: {} });
+    }
+    const fetchFn =
+      options.fetchImpl ??
+      (typeof fetch !== "undefined" ? fetch : undefined);
+    if (!fetchFn) {
+      throw new Error("No HTTP client available for live whole-genome search.");
+    }
+    const r = await fetchFn(url, {
+      method: "GET",
+      signal: options.signal,
+    });
+    return { status: r.status, ok: r.ok, text: await r.text() };
+  };
+
+  const reports: WholeGenomeOffTargetReport[] = new Array(limit);
+  let completed = 0;
+  const concurrency = 2;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < limit) {
+      if (options.signal?.aborted) return;
+      const idx = cursor++;
+      const guide = guides[idx];
+      const cleanSpacer = guide.spacer.toUpperCase().replace(/U/g, "T");
+      const cacheKey = `${dbId}|${casEnzyme}|${k}|${includeNag ? 1 : 0}|${allowBulge ? 1 : 0}|${cleanSpacer}`;
+      const cached = ggGenomeCache.get(cacheKey);
+      if (cached) {
+        reports[idx] = { ...cached, guideId: guide.id };
+        completed++;
+        options.onProgress?.(completed, limit);
+        continue;
+      }
+
+      const modeSeg = allowBulge ? "" : "nogap/";
+      const url = `https://gggenome.dbcls.jp/${encodeURIComponent(dbId)}/${k}/${modeSeg}${encodeURIComponent(cleanSpacer)}.json`;
+      const t0 =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
+      const resp = await runRequest(url);
+      const elapsed =
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) -
+        t0;
+      if (!resp.ok) {
+        throw new Error(
+          `GGGenome server returned HTTP ${resp.status} for ${dbId}.`,
+        );
+      }
+      let payload: GGGenomeApiResponse;
+      try {
+        payload = JSON.parse(resp.text) as GGGenomeApiResponse;
+      } catch {
+        throw new Error(`Invalid JSON response from GGGenome (${dbId}).`);
+      }
+      if (payload.error && payload.error !== "none") {
+        throw new Error(`GGGenome error: ${payload.error}`);
+      }
+
+      const report = parseGGGenomeGuideReport(
+        payload,
+        guide,
+        genomeId,
+        dbId,
+        casEnzyme,
+        {
+          maxMismatches,
+          includeNag,
+          allowBulge,
+          maxHits,
+        },
+        elapsed,
+      );
+      if (ggGenomeCache.size > 400) {
+        ggGenomeCache.clear();
+      }
+      ggGenomeCache.set(cacheKey, report);
+      reports[idx] = report;
+      completed++;
+      options.onProgress?.(completed, limit);
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, limit)) }, () =>
+      worker(),
+    ),
+  );
+
+  if (options.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+
+  return reports.filter((r): r is WholeGenomeOffTargetReport => Boolean(r));
+}
+
+function formatFriendlyBackendError(
+  genomeId: string,
+  reason: string,
+  supportsLiveCloud: boolean,
+): string {
+  const cleaned =
+    reason === "Load failed" ||
+    reason === "Failed to fetch" ||
+    /networkerror|load failed|failed to fetch|econnrefused/i.test(reason)
+      ? supportsLiveCloud
+        ? `Could not reach live GGGenome search or a local ${genomeId}.pvgenome index (offline or blocked).`
+        : `No local "${genomeId}.pvgenome" index is installed in ~/.pstash/genomes/.`
+      : reason;
+  return cleaned;
+}
+
 /**
  * Query whole-genome CRISPR off-targets across available backends:
  * 1. Native Tauri `.pvgenome` index (`crispr_search_offtargets`)
  * 2. Local/Self-hosted Stateless Genome HTTP API (`POST /v1/offtargets`)
- * 3. Pure-TypeScript multi-contig FASTA / construct fallback
+ * 3. Live public DBCLS GGGenome whole-genome API (`gggenome.dbcls.jp`)
+ * 4. Pure-TypeScript multi-contig FASTA / construct fallback
  */
 export async function queryWholeGenomeOffTargets(
   request: WholeGenomeQueryRequest,
@@ -1241,6 +1755,9 @@ export async function queryWholeGenomeOffTargets(
   const includeNag = request.includeNag ?? true;
   const allowBulge = request.allowBulge ?? false;
   const maxHits = request.maxHits ?? 200;
+  const onlineFallback = request.onlineFallback ?? true;
+  const supportsLiveCloud =
+    getGGGenomeDatabaseId(request.genomeId, casEnzyme) !== null;
 
   if (request.genomeId === "local" && request.construct) {
     return screenConstructOffTargets(request.construct, request.guides, {
@@ -1290,45 +1807,81 @@ export async function queryWholeGenomeOffTargets(
         return normalizeReports(tauriReports, request.guides, "tauri");
       }
     } catch {
-      // Fall through to HTTP Genome API if Tauri index isn't installed for this genomeId
+      // Fall through if local `.pvgenome` index isn't installed for this genomeId
     }
   }
 
-  // 3. Stateless Genome HTTP API (`@pstash/genome-api`)
+  // 3. Stateless Genome HTTP API (`@pstash/genome-api`), if configured
   const fetchFn =
     request.fetchImpl ??
     (typeof fetch !== "undefined" ? fetch : undefined);
+  let lastErrorMessage: string | null = null;
   if (request.apiBaseUrl && fetchFn && request.genomeId !== "local") {
-    const base = request.apiBaseUrl.replace(/\/+$/, "");
-    const res = await fetchFn(`${base}/v1/offtargets`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        genomeId: request.genomeId,
-        guides: request.guides,
-        casEnzyme,
-        maxMismatches,
-        includeNag,
-        allowBulge,
-        maxHits,
-      }),
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => res.statusText);
-      throw new Error(
-        `Genome API request failed (${res.status}): ${errText || res.statusText}`,
-      );
+    try {
+      const base = request.apiBaseUrl.replace(/\/+$/, "");
+      const res = await fetchFn(`${base}/v1/offtargets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: request.signal,
+        body: JSON.stringify({
+          genomeId: request.genomeId,
+          guides: request.guides,
+          casEnzyme,
+          maxMismatches,
+          includeNag,
+          allowBulge,
+          maxHits,
+        }),
+      });
+      if (res.ok) {
+        const payload = (await res.json()) as {
+          reports?: WholeGenomeOffTargetReport[];
+        };
+        if (Array.isArray(payload.reports)) {
+          return normalizeReports(payload.reports, request.guides, "genome_api");
+        }
+        lastErrorMessage = "Invalid Genome API response: missing reports array";
+      } else {
+        const errText = await res.text().catch(() => res.statusText);
+        lastErrorMessage = `Genome API request failed (${res.status}): ${errText || res.statusText}`;
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      lastErrorMessage = err instanceof Error ? err.message : String(err);
     }
-    const payload = (await res.json()) as {
-      reports?: WholeGenomeOffTargetReport[];
-    };
-    if (!Array.isArray(payload.reports)) {
-      throw new Error("Invalid Genome API response: missing reports array");
-    }
-    return normalizeReports(payload.reports, request.guides, "genome_api");
   }
 
-  // 4. Construct-local fallback if provided
+  // 4. Live Public DBCLS GGGenome Whole-Genome Screening (zero-install cloud fallback)
+  if (
+    onlineFallback &&
+    supportsLiveCloud &&
+    request.genomeId !== "local" &&
+    (request.httpTransport || fetchFn)
+  ) {
+    try {
+      return await screenOffTargetsWithGGGenome(
+        request.genomeId,
+        request.guides,
+        {
+          casEnzyme,
+          maxMismatches: Math.min(3, maxMismatches),
+          includeNag,
+          allowBulge,
+          maxHits,
+          maxOnlineGuides: request.maxOnlineGuides ?? 10,
+          httpTransport: request.httpTransport,
+          fetchImpl: fetchFn,
+          signal: request.signal,
+          onProgress: request.onProgress,
+        },
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      lastErrorMessage = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 5. Construct-local fallback if explicitly passed
   if (request.construct) {
     return screenConstructOffTargets(request.construct, request.guides, {
       casEnzyme,
@@ -1340,7 +1893,12 @@ export async function queryWholeGenomeOffTargets(
   }
 
   throw new Error(
-    `No off-target backend available for genome "${request.genomeId}". Install a .pvgenome index, configure a Genome API endpoint, or upload a FASTA file.`,
+    formatFriendlyBackendError(
+      request.genomeId,
+      lastErrorMessage ??
+        `No local "${request.genomeId}.pvgenome" index installed in ~/.pstash/genomes/.`,
+      supportsLiveCloud,
+    ),
   );
 }
 
