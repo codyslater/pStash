@@ -92,7 +92,7 @@ async function finalizeCloningResult(
   );
   if (result.goldenGateReport) {
     console.log(
-      `Golden Gate (${result.goldenGateReport.enzyme}) Potapov Fidelity: ${ansi.boldCyan(`${(result.goldenGateReport.overallFidelity * 100).toFixed(1)}%`)}  |  Overhangs: ${result.goldenGateReport.overhangs.join(", ")}`,
+      `Golden Gate (${result.goldenGateReport.enzyme}) Ligation Fidelity: ${ansi.boldCyan(`${(result.goldenGateReport.overallFidelity * 100).toFixed(1)}%`)}  |  Overhangs: ${result.goldenGateReport.overhangs.join(", ")}`,
     );
   }
   if (result.primers.length > 0) {
@@ -202,7 +202,7 @@ export function registerCloneCommand(program: Command): void {
   // 2. clone goldengate
   clone
     .command("goldengate <backbone> <inserts...>")
-    .description("Type IIS Golden Gate assembly with Potapov fidelity scoring & optional domestication")
+    .description("Type IIS Golden Gate assembly with overhang ligation fidelity scoring & optional domestication")
     .option("-e, --enzyme <enz>", "Type IIS enzyme: BsaI|BsmBI|BbsI|Esp3I|SapI|PaqCI", "BsaI")
     .option("--overhangs <list>", "Comma-separated explicit 4-bp (or 3-bp) overhangs")
     .option("--no-domesticate", "Disable automatic silent domestication of internal sites")

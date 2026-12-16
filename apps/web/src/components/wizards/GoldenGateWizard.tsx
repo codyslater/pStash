@@ -861,7 +861,7 @@ export const GoldenGateWizard: React.FC<WizardPanelProps> = ({
                 Type IIS Enzyme Selection
               </h3>
               <p className={`text-[11px] ${t.textMuted}`}>
-                Empirically scored with Potapov / Pryor T4 DNA ligase fidelity matrices.
+                Empirically scored with T4 DNA ligase overhang fidelity matrices.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1393,7 +1393,7 @@ export const GoldenGateWizard: React.FC<WizardPanelProps> = ({
                   />
                   <span>
                     Incomplete overhang: enter exactly {enzymeMeta.overhangLen} bases (A/C/G/T) for
-                    every junction to score Potapov fidelity and simulate primers.
+                    every junction to score ligation fidelity and simulate primers.
                   </span>
                 </div>
               )}
@@ -1696,10 +1696,10 @@ export const GoldenGateWizard: React.FC<WizardPanelProps> = ({
                   <div>
                     <div className="flex items-center gap-1.5">
                       <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
-                        Potapov Fidelity Matrix
+                        Overhang Fidelity Matrix
                       </h3>
                       <MetricHelpPopover
-                        title="Potapov T4 Ligase Fidelity"
+                        title="T4 DNA Ligase Fidelity"
                         body={SCIENTIFIC_HELP.potapov(enzyme)}
                         theme={theme}
                       />
@@ -1930,7 +1930,7 @@ export const GoldenGateWizard: React.FC<WizardPanelProps> = ({
                 </div>
               ) : (
                 <div className={`py-8 text-center text-xs ${t.textMuted}`}>
-                  Enter complete {enzymeMeta.overhangLen}-bp overhangs to compute the Potapov matrix.
+                  Enter complete {enzymeMeta.overhangLen}-bp overhangs to compute the ligation fidelity matrix.
                 </div>
               )}
 

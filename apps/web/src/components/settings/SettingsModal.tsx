@@ -770,7 +770,7 @@ export const SettingsModal: React.FC = () => {
                             Color-Blind Safe Palette (Okabe-Ito)
                           </div>
                           <p className={`text-[11px] mt-0.5 ${mutedText}`}>
-                            High-separation deuteranopia &amp; protanopia safe colors for DNA nucleotides, 4-dye Sanger chromatograms, circular maps, and Potapov heatmaps.
+                            High-separation deuteranopia &amp; protanopia safe colors for DNA nucleotides, 4-dye Sanger chromatograms, circular maps, and Golden Gate fidelity heatmaps.
                           </p>
                         </div>
                       </div>

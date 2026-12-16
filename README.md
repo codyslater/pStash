@@ -54,14 +54,14 @@
 
 - **Plasmid Maps & Sequence Editor** — Retina circular/linear maps, 6-frame translation, Dark & Light print SVG export.
 - **Lossless 25+ Format Codecs** — Full Read/Write for SnapGene `.dna`/`.rna`/`.prot`, GenBank, ApE, FASTA, plus `.ab1` & Nanopore FASTQ.
-- **In-Silico Cloning & QC** — Potapov Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger/Nanopore verification & virtual gels.
+- **In-Silico Cloning & QC** — Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger/Nanopore verification & virtual gels.
 - **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 50-tool MCP server with live canvas sync.
 
 ---
 
-| **In-Silico Cloning & Potapov Golden Gate** | **Sanger & Nanopore Alignment + Chromatograms** |
+| **In-Silico Cloning & Golden Gate** | **Sanger & Nanopore Alignment + Chromatograms** |
 | :---: | :---: |
-| ![In-Silico Cloning & Potapov Golden Gate](docs/screenshots/golden-gate-wizard.png) | ![Sanger & Nanopore Alignment + Chromatograms](docs/screenshots/verification-gel.png) |
+| ![In-Silico Cloning & Golden Gate](docs/screenshots/golden-gate-wizard.png) | ![Sanger & Nanopore Alignment + Chromatograms](docs/screenshots/verification-gel.png) |
 | **Virtual Agarose Gel & Restriction Digest** | **CRISPR gRNA Design & Off-Target Scoring** |
 | ![Virtual Agarose Gel & Restriction Digest](docs/screenshots/agarose-gel.png) | ![CRISPR gRNA Design & Off-Target Scoring](docs/screenshots/crispr-designer.png) |
 
@@ -99,7 +99,7 @@ npm run build:win --workspace=@pstash/desktop   # Windows .msi + .exe
 npm run typecheck && npm test
 ```
 
-- `packages/bio-data` — REBASE enzymes, Potapov matrices, codon tables, DNA ladders
+- `packages/bio-data` — REBASE enzymes, ligation fidelity matrices, codon tables, DNA ladders
 - `packages/bio-core` — Codecs, digests, gels, thermodynamics, cloning, verification, CRISPR/Cas13, Bio-Compiler & assays
 - `packages/crispr-index` — Rust FM-index builder & whole-genome CRISPR off-target screener
 - `packages/genome-api` — Local whole-genome off-target & reference sequence HTTP service

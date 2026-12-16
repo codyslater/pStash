@@ -818,7 +818,7 @@ export const BatchCombinatorialWizard: React.FC<WizardPanelProps> = ({
                 <span>{method === "golden_gate" ? "Mean Fidelity" : "96-Well Plates"}</span>
                 {method === "golden_gate" && (
                   <MetricHelpPopover
-                    title="Potapov Fidelity"
+                    title="Ligation Fidelity"
                     body={SCIENTIFIC_HELP.potapov(ggEnzyme)}
                     theme={theme}
                   />
@@ -830,7 +830,7 @@ export const BatchCombinatorialWizard: React.FC<WizardPanelProps> = ({
                   : `${totalPlates}`}
               </div>
               <div className={`text-[11px] font-mono ${t.textMuted}`}>
-                {method === "golden_gate" ? `Potapov (${ggEnzyme})` : `${dedupedCount} wells`}
+                {method === "golden_gate" ? `Golden Gate (${ggEnzyme})` : `${dedupedCount} wells`}
               </div>
             </div>
           </div>

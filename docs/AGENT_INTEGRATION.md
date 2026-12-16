@@ -249,7 +249,7 @@ pstash digest pUC19.dna -e EcoRI,HindIII --gel --agarose 1.2 --json
 # 1-click silent domestication (100% protein identity guaranteed)
 pstash domesticate insert.gb -e BsaI --organism ecoli -o insert_dom.pstash.json --json
 
-# Golden Gate assembly w/ Potapov fidelity, auto-domestication, IDT CSV & NEB protocol
+# Golden Gate assembly w/ overhang fidelity, auto-domestication, IDT CSV & NEB protocol
 pstash clone goldengate pUC19.dna prom.gb insert.gb -e BsaI \
   -o assembled.dna --primers-csv idt_primers.csv --protocol bench.md --sync --json
 
@@ -328,7 +328,7 @@ All 50 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | :--- | :--- |
 | `clone_restriction_ligation` | Directional or single-enzyme restriction cloning with compatible overhang validation & history DAG. |
 | `clone_gibson_assembly` | Multi-part seamless Gibson / NEBuilder HiFi assembly with overlap $T_m$ optimization and tailed primers. |
-| `clone_golden_gate` | Multi-part Type IIS Golden Gate (`BsaI`/`BsmBI`/`BbsI`/`Esp3I`/`SapI`/`PaqCI`) with Potapov fidelity scoring & auto-domestication. |
+| `clone_golden_gate` | Multi-part Type IIS Golden Gate (`BsaI`/`BsmBI`/`BbsI`/`Esp3I`/`SapI`/`PaqCI`) with overhang ligation fidelity scoring & auto-domestication. |
 | `clone_gateway` | Gateway BP Clonase (`attB`×`attP`→`attL`) and LR / MultiSite LR Clonase (`attL`×`attR`→`attB`) simulation with `ccdB` check & `attB` primers. |
 | `clone_topo_ta` | TOPO TA, Zero Blunt TOPO, Directional TOPO (`5'-CACC`), and TA ligation with diagnostic digest ranking. |
 | `sequence_domesticate` | Codon-aware silent elimination of internal restriction sites with 100% protein identity assertion. |

@@ -40,7 +40,7 @@ const WIZARD_TABS: Array<{
   {
     id: "golden_gate",
     label: "Golden Gate",
-    subtitle: "Potapov fidelity + domestication",
+    subtitle: "Overhang fidelity + domestication",
     shortcut: "2",
     code: "Digit2",
     badge: "Flagship",
@@ -288,7 +288,7 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
                 In-Silico Cloning &amp; Assembly Studio
               </h2>
               <p className={`text-[11px] truncate ${t.textMuted}`}>
-                Live thermodynamic primer design, Potapov Golden Gate fidelity, silent domestication, and 96-well plate batch export.
+                Live thermodynamic primer design, Golden Gate ligation fidelity, silent domestication, and 96-well plate batch export.
               </p>
             </div>
           </div>

@@ -431,7 +431,7 @@ Verify our starter bacterial expression vector [[@pET28a-eGFP]] and prepare a si
 
 - [x] Always check internal **BsaI** (\`GGTCTC\`) and **BbsI** (\`GAAGAC\`) sites before ordering primers.
 - [ ] Use pStash's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
-- [ ] Target Potapov fidelity **≥ 98%** across all 4-bp overhang sets.
+- [ ] Target Golden Gate ligation fidelity **≥ 98%** across all 4-bp overhang sets.
 - Reference vectors in vault: [[@pUC19]] and [[@pX330-Cas9]].
 `,
     },

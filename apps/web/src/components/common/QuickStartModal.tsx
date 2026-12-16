@@ -52,9 +52,9 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
     },
     {
       title: "2. 1-Click Cloning Studio",
-      subtitle: "Golden Gate (Potapov Fidelity), Gibson, Restriction, PCR & SDM",
+      subtitle: "Golden Gate, Gibson, Restriction, PCR & SDM",
       icon: <GitMerge className="w-5 h-5" />,
-      body: "Click Clone in the top bar to design multi-part Gibson/HiFi assemblies, Potapov-scored Golden Gate reactions with silent Type IIS domestication, codon-aware SDM (e.g. eGFP Y66H), or 96-well combinatorial libraries—complete with IDT primer sheets and CLI commands.",
+      body: "Click Clone in the top bar to design multi-part Gibson/HiFi assemblies, Golden Gate reactions with overhang fidelity scoring and silent Type IIS domestication, codon-aware SDM (e.g. eGFP Y66H), or 96-well combinatorial libraries—complete with IDT primer sheets and CLI commands.",
       tip: "Select any region and click SDM or Feature in the Selection HUD to jump directly into mutagenesis or annotation.",
       cta: {
         label: "Open Cloning Studio",

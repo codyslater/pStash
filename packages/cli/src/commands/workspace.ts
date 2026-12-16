@@ -34,7 +34,7 @@ Use \`pstash ... --json\` for fast, zero-bloat deterministic bioinformatics in s
 - \`pstash annotate <file> [--save] [-o <out>] --json\` — Auto-annotate against common features DB.
 - \`pstash digest <file> -e EcoRI,HindIII [--gel] [--agarose 1.0] --json\` — Digest fragment coordinates + Ferguson-plot ASCII/SVG gel.
 - \`pstash domesticate <file> -e BsaI --organism ecoli [-o <out>] --json\` — Silent synonymous removal of internal Type IIS sites (100% protein identity).
-- \`pstash clone goldengate <backbone> <inserts...> -e BsaI [-o <out>] [--primers-csv <file>] [--protocol <file>] [--sync] --json\` — Potapov fidelity Golden Gate + auto-domestication + primers.
+- \`pstash clone goldengate <backbone> <inserts...> -e BsaI [-o <out>] [--primers-csv <file>] [--protocol <file>] [--sync] --json\` — Golden Gate assembly + overhang fidelity + auto-domestication + primers.
 - \`pstash clone gibson <part1> <part2...> [-o <out>] [--primers-csv <file>] --json\` — Seamless Gibson/HiFi assembly.
 - \`pstash clone restriction <vector> <insert...> -e EcoRI,HindIII [-o <out>] --json\` — Restriction/ligation cloning.
 - \`pstash clone pcr <template> --fwd <seq> --rev <seq> [-o <out>] --json\` — In-silico PCR amplification.

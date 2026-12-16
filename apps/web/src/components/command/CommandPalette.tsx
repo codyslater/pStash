@@ -477,10 +477,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: "action-goldengate",
         group: "Actions",
-        title: "Golden Gate Wizard (Potapov Fidelity)",
+        title: "Golden Gate Wizard",
         subtitle: "Type IIS BsaI/BsmBI/BbsI assembly + 1-click domestication",
         icon: <Layers className={`w-4 h-4 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
-        keywords: "golden gate bsai bsmbi bbsi potapov domesticate clone wizard",
+        keywords: "golden gate bsai bsmbi bbsi ligation fidelity domesticate clone wizard",
         onSelect: () => {
           openWizard("golden_gate");
           setOpen(false);

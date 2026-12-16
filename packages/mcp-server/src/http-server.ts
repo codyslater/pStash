@@ -318,7 +318,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
                     },
                   },
                   cloneGoldenGate: {
-                    summary: "Design multi-part BsaI Golden Gate assembly with Potapov fidelity",
+                    summary: "Design multi-part BsaI Golden Gate assembly with overhang fidelity",
                     value: {
                       jsonrpc: "2.0",
                       id: 4,

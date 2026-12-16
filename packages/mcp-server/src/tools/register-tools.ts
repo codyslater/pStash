@@ -1099,9 +1099,9 @@ export function registerAllTools(
   server.registerTool(
     "clone_golden_gate",
     {
-      title: "Clone via Golden Gate Assembly (Potapov Fidelity)",
+      title: "Clone via Golden Gate Assembly",
       description:
-        "Design a Type IIS Golden Gate assembly (BsaI/BsmBI/BbsI/Esp3I/SapI/PaqCI) with Potapov overhang fidelity scoring, optional 1-click silent domestication, tailed PCR primers, and assembled construct.",
+        "Design a Type IIS Golden Gate assembly (BsaI/BsmBI/BbsI/Esp3I/SapI/PaqCI) with overhang ligation fidelity scoring, optional 1-click silent domestication, tailed PCR primers, and assembled construct.",
       inputSchema: {
         backbone: CloningPartInputSchema,
         inserts: z.array(CloningPartInputSchema).min(1),

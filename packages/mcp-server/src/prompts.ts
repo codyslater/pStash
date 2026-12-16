@@ -11,7 +11,7 @@ export function registerVaultPrompts(server: McpServer): void {
     {
       title: "Design Golden Gate Cloning Workflow",
       description:
-        "Guided multi-step Golden Gate assembly with Potapov overhang fidelity scoring and silent internal-site domestication.",
+        "Guided multi-step Golden Gate assembly with overhang ligation fidelity scoring and silent internal-site domestication.",
       argsSchema: {
         backbone: z.string().describe("Backbone construct name or path in vault"),
         inserts: z.string().describe("Comma-separated insert construct names or paths"),
@@ -45,8 +45,8 @@ export function registerVaultPrompts(server: McpServer): void {
                 `1. Call \`construct_get\` on "${backbone}" and each insert (${inserts}) to inspect sequences, topology, and CDS features.`,
                 `2. Call \`construct_find_restriction_sites\` with enzyme "${enz}" on each part to detect internal Type IIS sites.`,
                 `3. For any insert containing internal ${enz} sites, run \`sequence_domesticate\` (organism: "${org}") and confirm \`proteinIdentityPreserved: true\`.`,
-                `4. Call \`clone_golden_gate\` with autoDomesticate enabled to select optimal Potapov overhangs, design Q5-calibrated primers, and generate the assembled construct.`,
-                "5. Verify the assembled product with `construct_simulate_digest` and report the Potapov fidelity %, primer order table, and saved construct path.",
+                `4. Call \`clone_golden_gate\` with autoDomesticate enabled to select optimal Golden Gate overhangs, design Q5-calibrated primers, and generate the assembled construct.`,
+                "5. Verify the assembled product with `construct_simulate_digest` and report the ligation fidelity %, primer order table, and saved construct path.",
               ].join("\n"),
             },
           },
