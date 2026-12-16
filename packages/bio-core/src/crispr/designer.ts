@@ -9,10 +9,10 @@ import {
   CAS_ENZYMES,
   CRISPR_CLONING_VECTORS,
   scoreDoenchRS2,
+  type CasEnzymeSpec,
 } from "@crackgene/bio-data";
 import type { Construct, CrisprGuide, Feature } from "../types/construct";
 import type {
-  CasEnzymeSpec,
   CasEnzymeType,
   CrisprOptions,
   CrisprResult,
@@ -238,8 +238,8 @@ function scoreGuideOnTarget(
     return scoreDoenchRS2(context30);
   }
 
-  // 5'-PAM Cas12a (23-nt spacer): score core 20-nt PAM-proximal spacer with Doench RS2
-  return scoreDoenchRS2(site.spacer.slice(0, 20));
+  // 5'-PAM Cas12a (23-nt spacer): score core 20-nt PAM-proximal spacer in 30-nt Doench frame
+  return scoreDoenchRS2(`NNNN${site.spacer.slice(0, 20)}NNNNNN`);
 }
 
 /**
@@ -273,7 +273,12 @@ export function computeSelfComplementarityScore(
   }
 
   // Check complementarity against proximal sgRNA/crRNA scaffold repeat handle
-  const scaffoldHandle = casEnzyme === "Cas12a" ? "TAATTTCTACTAAGTGTAGAT" : "GTTTTAGAGCTAGAAATAGC";
+  const scaffoldHandle =
+    casEnzyme === "Cas12a"
+      ? "TAATTTCTACTAAGTGTAGAT"
+      : casEnzyme === "SaCas9"
+        ? "GTTTTAGTACTCTGGAAACAG"
+        : "GTTTTAGAGCTAGAAATAGC";
   let maxScaffoldStem = 0;
   for (let stemLen = 4; stemLen <= 9; stemLen++) {
     let found = false;
@@ -406,8 +411,8 @@ function buildCloningOligos(
     fwdPrefix = preset.forwardPrefix;
     revPrefix = preset.reversePrefix;
     prependGForU6 = preset.prependGForU6;
-  } else if (cloningVector === undefined && casEnzyme === "Cas12a" && CAS_ENZYMES.Cas12a.defaultCloningAdapters) {
-    const def = CAS_ENZYMES.Cas12a.defaultCloningAdapters;
+  } else if (cloningVector === undefined && CAS_ENZYMES[casEnzyme]?.defaultCloningAdapters) {
+    const def = CAS_ENZYMES[casEnzyme].defaultCloningAdapters!;
     vectorName = def.vector;
     fwdPrefix = def.forwardPrefix;
     revPrefix = def.reversePrefix;
@@ -465,6 +470,10 @@ function resolveTargetMask(
 
     let minStart = n;
     let maxEnd = 0;
+    let explicitWrapStart: number | null = null;
+    let explicitWrapEnd: number | null = null;
+    let segEndingAtN: number | null = null;
+    let segStartingAtZeroEnd: number | null = null;
     for (const seg of match.segments) {
       if (seg.start <= seg.end) {
         const s = Math.max(0, Math.min(n, seg.start));
@@ -472,20 +481,42 @@ function resolveTargetMask(
         for (let p = s; p < e; p++) mask[p] = 1;
         if (s < minStart) minStart = s;
         if (e > maxEnd) maxEnd = e;
+        if (circular && e === n && s > 0) {
+          segEndingAtN = segEndingAtN === null ? s : Math.min(segEndingAtN, s);
+        }
+        if (circular && s === 0 && e < n) {
+          segStartingAtZeroEnd = segStartingAtZeroEnd === null ? e : Math.max(segStartingAtZeroEnd, e);
+        }
       } else if (circular) {
         const s = mod(seg.start, n);
         const e = mod(seg.end, n);
         for (let p = s; p < n; p++) mask[p] = 1;
         for (let p = 0; p < e; p++) mask[p] = 1;
-        minStart = s;
-        maxEnd = e;
+        explicitWrapStart = explicitWrapStart === null ? s : Math.min(explicitWrapStart, s);
+        explicitWrapEnd = explicitWrapEnd === null ? e : Math.max(explicitWrapEnd, e);
       }
+    }
+
+    let targetStart = minStart === n ? 0 : minStart;
+    let targetEnd = maxEnd;
+    if (explicitWrapStart !== null && explicitWrapEnd !== null) {
+      targetStart = explicitWrapStart;
+      targetEnd = explicitWrapEnd;
+    } else if (
+      circular &&
+      segEndingAtN !== null &&
+      segStartingAtZeroEnd !== null &&
+      segStartingAtZeroEnd < segEndingAtN
+    ) {
+      // Multi-segment origin-wrapping feature (e.g. [900, 1000) + [0, 100)) -> report true wrap span
+      targetStart = segEndingAtN;
+      targetEnd = segStartingAtZeroEnd;
     }
 
     return {
       mask,
-      targetStart: minStart === n ? 0 : minStart,
-      targetEnd: maxEnd,
+      targetStart,
+      targetEnd,
       found: true,
     };
   }
@@ -608,8 +639,10 @@ export function designCrisprGuides(
     let baseEditingHits: CrisprGuide["baseEditingHits"];
     if (includeBaseEditing) {
       const hits: NonNullable<CrisprGuide["baseEditingHits"]> = [];
-      // Canonical CBE (C->T) and ABE (A->G) editing window: protospacer positions 4..8 (1-based)
-      for (let spPos = 4; spPos <= 8 && spPos <= site.spacer.length; spPos++) {
+      // Enzyme-specific CBE (C->T) and ABE (A->G) editing window in 1-based protospacer coordinates
+      // (SpCas9/SaCas9/SpRY/xCas9: 4..8; 5'-PAM Cas12a: 8..13)
+      const [winStart, winEnd] = spec.baseEditingWindow;
+      for (let spPos = winStart; spPos <= winEnd && spPos <= site.spacer.length; spPos++) {
         const nt = site.spacer[spPos - 1];
         if (nt !== "C" && nt !== "A") continue;
 

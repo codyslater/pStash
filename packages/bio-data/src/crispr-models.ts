@@ -17,6 +17,8 @@ export interface CasEnzymeSpec {
   pamSide: "3_prime" | "5_prime";
   spacerLength: number;
   cutOffsetFromPam: number;
+  /** Empirically active CBE/ABE base-editing window in 1-based protospacer coordinates [start, end]. */
+  baseEditingWindow: [number, number];
   defaultCloningAdapters?: {
     vector: string;
     forwardPrefix: string;
@@ -33,6 +35,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pamSide: "3_prime",
     spacerLength: 20,
     cutOffsetFromPam: -3,
+    baseEditingWindow: [4, 8],
     defaultCloningAdapters: {
       vector: "pX330_BbsI",
       forwardPrefix: "CACC",
@@ -47,6 +50,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pamSide: "3_prime",
     spacerLength: 21,
     cutOffsetFromPam: -3,
+    baseEditingWindow: [4, 8],
     defaultCloningAdapters: {
       vector: "pX601_BsaI",
       forwardPrefix: "CACC",
@@ -61,6 +65,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pamSide: "5_prime",
     spacerLength: 23,
     cutOffsetFromPam: 18,
+    baseEditingWindow: [8, 13],
     defaultCloningAdapters: {
       vector: "pY010_BsmBI",
       forwardPrefix: "AGAT",
@@ -75,6 +80,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pamSide: "3_prime",
     spacerLength: 20,
     cutOffsetFromPam: -3,
+    baseEditingWindow: [4, 8],
     defaultCloningAdapters: {
       vector: "pX330_BbsI",
       forwardPrefix: "CACC",
@@ -89,6 +95,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pamSide: "3_prime",
     spacerLength: 20,
     cutOffsetFromPam: -3,
+    baseEditingWindow: [4, 8],
     defaultCloningAdapters: {
       vector: "pX330_BbsI",
       forwardPrefix: "CACC",
@@ -231,24 +238,21 @@ export const DOENCH_RS2_WEIGHTS: DoenchRs2Weights = {
 };
 
 /**
- * Convenience scorer applying DOENCH_RS2_WEIGHTS to a 30-nt context (or 20-nt spacer).
- * Returns an on-target efficacy score in [0, 100].
+ * Convenience scorer applying DOENCH_RS2_WEIGHTS to a 30-nt context (4bp upstream + 20bp spacer + 3bp PAM + 3bp downstream).
+ * Returns an on-target efficacy score in [0, 100], or 0 when the context is invalid (length !== 30,
+ * non-DNA characters, or missing/ambiguous bases inside the 20-nt protospacer).
  */
 export function scoreDoenchRS2(seq: string): number {
-  const upper = seq.toUpperCase().replace(/U/g, "T");
+  const upper = seq.trim().toUpperCase().replace(/U/g, "T");
   const w = DOENCH_RS2_WEIGHTS;
-  let score = w.intercept;
+  if (upper.length !== w.contextLength) return 0;
+  if (!/^[ACGTN]{30}$/.test(upper)) return 0;
 
-  let context30: string;
-  let spacer20: string;
-  if (upper.length >= 30) {
-    context30 = upper.slice(0, 30);
-    spacer20 = context30.slice(w.spacerOffset, w.spacerOffset + w.spacerLength);
-  } else {
-    // Pad spacer-only input into 30-nt frame
-    spacer20 = upper.slice(0, 20);
-    context30 = "NNNN" + spacer20.padEnd(20, "N") + "NGGNNN";
-  }
+  const context30 = upper;
+  const spacer20 = context30.slice(w.spacerOffset, w.spacerOffset + w.spacerLength);
+  if (!/^[ACGT]{20}$/.test(spacer20)) return 0;
+
+  let score = w.intercept;
 
   for (let i = 0; i < 30; i++) {
     const posWeights = w.singleNt[i];

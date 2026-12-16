@@ -161,7 +161,12 @@ export function buildMethylationMasks(
 
 /**
  * Evaluate whether a restriction enzyme recognition site `[recStart, recStart + recLength)`
- * is blocked or impaired by the construct's active methylation masks.
+ * is blocked or impaired by the construct's active methylation masks (or blocked due to
+ * missing required methylation for modification-dependent enzymes like DpnI).
+ *
+ * When `recognitionSeq` is provided, non-contacted `N` spacer positions inside interrupted
+ * palindromes (e.g. BstXI `CCANNNNNNTGG`, SfiI `GGCCNNNNNGGCC`) are ignored so methylation
+ * solely within the `N` spacer does not trigger false-positive blocking.
  */
 export function evaluateSiteMethylation(
   recStart: number,
@@ -169,21 +174,53 @@ export function evaluateSiteMethylation(
   sensitivity: MethylationSensitivity,
   state: MethylationState,
   masks: MethylationMasks,
+  recognitionSeq?: string,
+  strand: 1 | -1 = 1,
 ): { blocked: boolean; warnings: MethylationSiteType[] } {
   const len = masks.length;
   if (len === 0) return { blocked: false, warnings: [] };
 
   let blocked = false;
   const warnings: MethylationSiteType[] = [];
+  const normRec = recognitionSeq ? recognitionSeq.toUpperCase() : undefined;
+
+  const isNonContactedSpacer = (offset: number): boolean => {
+    if (!normRec || normRec.length !== recLength) return false;
+    const motifIdx = strand === -1 ? recLength - 1 - offset : offset;
+    return normRec[motifIdx] === "N";
+  };
 
   const checkType = (
     type: MethylationSiteType,
     active: boolean,
-    level: "blocked" | "impaired" | "insensitive" | undefined,
+    level: "blocked" | "impaired" | "insensitive" | "required" | undefined,
     mask: Uint8Array,
   ) => {
-    if (!active || !level || level === "insensitive") return;
+    if (!level || level === "insensitive") return;
+
+    if (level === "required") {
+      // Modification-dependent endonucleases (e.g. DpnI, GlaI, FspEI, LpnPI, MspJI, PvuRts1I)
+      // require methylation at the recognition site to cleave; unmethylated DNA is blocked.
+      if (!active) {
+        blocked = true;
+        warnings.push(type);
+        return;
+      }
+      for (let offset = 0; offset < recLength; offset++) {
+        if (isNonContactedSpacer(offset)) continue;
+        const idx = (recStart + offset) % len;
+        if (mask[idx] === 1) {
+          return;
+        }
+      }
+      blocked = true;
+      warnings.push(type);
+      return;
+    }
+
+    if (!active) return;
     for (let offset = 0; offset < recLength; offset++) {
+      if (isNonContactedSpacer(offset)) continue;
       const idx = (recStart + offset) % len;
       if (mask[idx] === 1) {
         warnings.push(type);

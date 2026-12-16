@@ -6,13 +6,15 @@ export type OverhangType = "5_prime" | "3_prime" | "blunt";
 
 export type EnzymeClass = "TypeII" | "TypeIIS" | "Nicking" | "Homing";
 
+export type MethylationEffect = "blocked" | "impaired" | "insensitive" | "required";
+
 export interface MethylationSensitivity {
-  /** Blocked or impaired by Dam methylation (GATC). */
-  dam?: "blocked" | "impaired" | "insensitive";
-  /** Blocked or impaired by Dcm methylation (CCWGG). */
-  dcm?: "blocked" | "impaired" | "insensitive";
-  /** Blocked or impaired by CpG methylation (CG). */
-  cpg?: "blocked" | "impaired" | "insensitive";
+  /** Blocked, impaired, insensitive, or required by Dam methylation (GATC). */
+  dam?: MethylationEffect;
+  /** Blocked, impaired, insensitive, or required by Dcm methylation (CCWGG). */
+  dcm?: MethylationEffect;
+  /** Blocked, impaired, insensitive, or required by CpG methylation (CG). */
+  cpg?: MethylationEffect;
 }
 
 export interface RestrictionEnzyme {

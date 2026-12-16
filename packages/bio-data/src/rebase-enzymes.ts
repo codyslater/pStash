@@ -9,7 +9,7 @@
 
 export type OverhangType = "5_prime" | "3_prime" | "blunt";
 export type EnzymeClass = "TypeII" | "TypeIIS" | "Nicking" | "Homing";
-export type MethylationEffect = "blocked" | "impaired" | "insensitive";
+export type MethylationEffect = "blocked" | "impaired" | "insensitive" | "required";
 
 export interface MethylationSensitivity {
   dam?: MethylationEffect;
@@ -69,6 +69,7 @@ function iupacReverseComplement(seq: string): string {
  *   '-' = insensitive (omitted/insensitive)
  *   'B' = blocked
  *   'I' = impaired
+ *   'R' = required (methylation-dependent endonuclease; blocked on unmethylated DNA)
  *
  * suppliersCode: string of single-letter codes:
  *   N = NEB, T = Thermo, P = Promega, K = Takara, S = SibEnzyme
@@ -100,6 +101,7 @@ function parseMethylation(code: string): MethylationSensitivity {
   const decode = (ch: string | undefined): MethylationEffect | undefined => {
     if (ch === "B") return "blocked";
     if (ch === "I") return "impaired";
+    if (ch === "R") return "required";
     return undefined;
   };
   const m: MethylationSensitivity = {};
@@ -335,12 +337,12 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["PI-SceI", "ATCTATGTCGGGTGCGGAGAAAGAGGTAAT", 15, 11, "Homing", "---", "r3.1", 37, 65, "N", true],
   ["I-CeuI", "TAACTATAACGGTCCTAAGGTAGCGAA", 18, 14, "Homing", "---", "rCutSmart", 37, 65, "N", false],
   ["PI-PspI", "TGGCAAACAGCTATTATGGGTATTATGGGT", 17, 13, "Homing", "---", "r3.1", 65, undefined, "N", false],
-  ["I-PpoI", "CTCTCTTAAGGTAGC", 10, 6, "Homing", "---", "rCutSmart", 37, 65, "P", false],
+  ["I-PpoI", "CTCTCTTAAGGTAGC", 9, 5, "Homing", "---", "rCutSmart", 37, 65, "P", false],
 
   // =========================================================================
   // 6. 4-CUTTERS & FREQUENT CUTTERS (including Dam/Dcm methylation classics)
   // =========================================================================
-  ["DpnI", "GATC", 2, 2, "TypeII", "---", "rCutSmart", 37, 80, "NTP", true],
+  ["DpnI", "GATC", 2, 2, "TypeII", "R--", "rCutSmart", 37, 80, "NTP", true],
   ["DpnII", "GATC", 0, 4, "TypeII", "B--", "r3.1", 37, 65, "N", true],
   ["MboI", "GATC", 0, 4, "TypeII", "B--", "rCutSmart", 37, 65, "NTPK", true],
   ["Sau3AI", "GATC", 0, 4, "TypeII", "--I", "rCutSmart", 37, 65, "NTPK", true],
@@ -655,14 +657,14 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["PspCI", "CACGTG", 3, 3, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["PspLI", "CGTACG", 1, 5, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["PspPI", "GGNCC", 1, 4, "TypeII", "-BB", "rCutSmart", 37, 65, "S", false],
-  ["PvuRts1I", "CNNNNNNNNNNNG", 12, 10, "TypeIIS", "---", "rCutSmart", 25, 65, "N", false],
+  ["PvuRts1I", "CNNNNNNNNNNNG", 12, 10, "TypeIIS", "--R", "rCutSmart", 25, 65, "N", false],
   ["SlaI", "CTCGAG", 1, 5, "TypeII", "--I", "rCutSmart", 37, 80, "S", false],
   ["BstZI", "CGGCCG", 1, 5, "TypeII", "--B", "rCutSmart", 50, 65, "P", false],
   ["AluBI", "AGCT", 2, 2, "TypeII", "---", "rCutSmart", 37, 80, "S", false],
   ["AjnI", "CCWGG", 0, 5, "TypeII", "-B-", "rCutSmart", 55, 80, "S", false],
   ["AgsI", "TTSAA", 3, 2, "TypeII", "---", "rCutSmart", 55, 80, "S", false],
   ["AjiI", "CACGTC", 3, 3, "TypeII", "--B", "rCutSmart", 37, 65, "T", false],
-  ["AjuI", "GAANNNNNNNTTGG", 26, 21, "TypeIIS", "---", "rCutSmart", 37, 65, "T", false],
+  ["AjuI", "GAANNNNNNNTTGG", 25, 20, "TypeIIS", "---", "rCutSmart", 37, 65, "T", false],
   ["AloI", "GAACNNNNNNTCC", 25, 20, "TypeIIS", "---", "rCutSmart", 37, 65, "T", false],
   ["AoxI", "GGCC", 0, 4, "TypeII", "---", "rCutSmart", 60, 80, "S", false],
   ["AsiGI", "ACCGGT", 1, 5, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
@@ -717,10 +719,10 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["EcoO65I", "GGTNACC", 1, 6, "TypeII", "---", "rCutSmart", 37, 65, "K", false],
   ["EcoT14I", "CCWWGG", 1, 5, "TypeII", "---", "rCutSmart", 37, 65, "K", false],
   ["FaiI", "YATR", 2, 2, "TypeII", "---", "rCutSmart", 50, 80, "S", false],
-  ["FspEI", "CCNNNNNNNNNNNN", 14, 18, "TypeIIS", "---", "rCutSmart", 37, 80, "N", false],
-  ["GlaI", "GCGC", 2, 2, "TypeII", "---", "rCutSmart", 30, 65, "S", false],
+  ["FspEI", "CCNNNNNNNNNNNN", 14, 18, "TypeIIS", "--R", "rCutSmart", 37, 80, "N", false],
+  ["GlaI", "GCGC", 2, 2, "TypeII", "--R", "rCutSmart", 30, 65, "S", false],
   ["HpySE526I", "ACGT", 1, 3, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
-  ["LpnPI", "CCDG", 14, 18, "TypeIIS", "---", "rCutSmart", 37, 65, "N", false],
+  ["LpnPI", "CCDG", 14, 18, "TypeIIS", "--R", "rCutSmart", 37, 65, "N", false],
   ["Lsp1109I", "GCAGC", 13, 17, "TypeIIS", "---", "rCutSmart", 37, 65, "T", false],
   ["MabI", "ACCWGGT", 1, 6, "TypeII", "-B-", "rCutSmart", 55, 80, "S", false],
   ["MbiI", "CCGCTC", 3, 3, "TypeII", "--B", "rCutSmart", 37, 80, "T", false],
@@ -729,7 +731,7 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["MroNI", "GCCGGC", 1, 5, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["MroXI", "GAANNNNTTC", 5, 5, "TypeII", "---", "rCutSmart", 37, 65, "S", false],
   ["Msp20I", "TGGCCA", 3, 3, "TypeII", "-B-", "rCutSmart", 37, 80, "S", false],
-  ["MspJI", "CNNR", 13, 17, "TypeIIS", "---", "rCutSmart", 37, 65, "N", false],
+  ["MspJI", "CNNR", 13, 17, "TypeIIS", "--R", "rCutSmart", 37, 65, "N", false],
   ["NmuCI", "GTSAC", 0, 5, "TypeII", "---", "rCutSmart", 37, 65, "T", false],
   ["PalAI", "GGCGCGCC", 2, 6, "TypeII", "--B", "rCutSmart", 37, 80, "S", false],
   ["PasI", "CCCWGGG", 2, 5, "TypeII", "-B-", "rCutSmart", 55, 80, "T", false],
@@ -866,7 +868,7 @@ export function getEnzyme(name: string): RestrictionEnzyme | undefined {
   // Strip commercial formulation suffixes (-HF, -HFv2, -v2, FastDigest, FD, Time-Saver)
   const stripped = lower
     .replace(/\s*\(hf\)\s*$/i, "")
-    .replace(/[-_\s]+(hfv\d+|hf-v\d+|hf|v\d+|fastdigest|fd)$/i, "")
+    .replace(/(?:[-_\s]+(?:hfv\d+|hf-v\d+|hf|v\d+|fastdigest|fd))+$/i, "")
     .replace(/^fastdigest\s+/i, "")
     .replace(/^fd\s+/i, "")
     .trim();

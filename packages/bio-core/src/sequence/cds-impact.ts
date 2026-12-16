@@ -85,6 +85,27 @@ function extractFeatureCodingSequence(construct: Construct, feature: Feature): s
   return dna;
 }
 
+function featureWrapsOrigin(feature: Feature, seqLen: number): boolean {
+  if (seqLen === 0) return false;
+  const segs = feature.segments;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.start > seg.end && seg.start < seqLen && seg.end > 0) {
+      return true;
+    }
+    if (
+      i + 1 < segs.length &&
+      seg.start <= seg.end &&
+      segs[i + 1].start <= segs[i + 1].end &&
+      seg.end === seqLen &&
+      segs[i + 1].start === 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function segmentOverlapsEdit(
   seg: FeatureSegment,
   editStart: number,
@@ -141,7 +162,15 @@ export function checkEditCdsImpact(
   for (const f of construct.features) {
     if (!isEvaluatedCodingFeature(f)) continue;
     const segs = expandSegments(f.segments, seqLen);
-    if (segs.some((seg) => segmentOverlapsEdit(seg, editStart, editEnd, seqLen, isCircular))) {
+    const originInsertionInterior =
+      isCircular &&
+      editStart === editEnd &&
+      (editStart === 0 || editStart === seqLen) &&
+      featureWrapsOrigin(f, seqLen);
+    if (
+      originInsertionInterior ||
+      segs.some((seg) => segmentOverlapsEdit(seg, editStart, editEnd, seqLen, isCircular))
+    ) {
       overlapping.push(f);
     }
   }

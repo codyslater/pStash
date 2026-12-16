@@ -235,11 +235,11 @@ function buildSyntheticZtr(params: {
   // BASE chunk (raw filter 0 + padding 0 + ASCII bases)
   const baseData = concatBytes([new Uint8Array([0, 0]), encodeUtf8(sequence)]);
 
-  // BPOS chunk (raw filter 0 + 4B pad + u32be peaks)
-  const bposBody = new Uint8Array(4 + peakLocations.length * 4);
+  // BPOS chunk (ZTR v1.2 spec: raw filter 0 + 3B pad + u32be peaks)
+  const bposBody = new Uint8Array(3 + peakLocations.length * 4);
   const bpv = new DataView(bposBody.buffer);
   for (let i = 0; i < peakLocations.length; i++) {
-    bpv.setUint32(4 + i * 4, peakLocations[i], false);
+    bpv.setUint32(3 + i * 4, peakLocations[i], false);
   }
   const bposData = concatBytes([new Uint8Array([0]), bposBody]);
 
@@ -251,14 +251,14 @@ function buildSyntheticZtr(params: {
   new DataView(cnfHdr.buffer).setUint32(1, cnfRaw.length, true);
   const cnfData = concatBytes([cnfHdr, cnfZlib]);
 
-  // SMP4 chunk (raw filter 0 + 2B pad + 4 channels u16be)
+  // SMP4 chunk (ZTR v1.2 spec: raw filter 0 + 1B pad + 4 channels u16be)
   const n = traces.A.length;
-  const smpRaw = new Uint8Array(2 + n * 8);
+  const smpRaw = new Uint8Array(1 + n * 8);
   const sv = new DataView(smpRaw.buffer);
   const channels = [traces.A, traces.C, traces.G, traces.T];
   for (let c = 0; c < 4; c++) {
     for (let i = 0; i < n; i++) {
-      sv.setUint16(2 + (c * n + i) * 2, channels[c][i], false);
+      sv.setUint16(1 + (c * n + i) * 2, channels[c][i], false);
     }
   }
   const smpData = concatBytes([new Uint8Array([0]), smpRaw]);

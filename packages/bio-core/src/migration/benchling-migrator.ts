@@ -150,14 +150,27 @@ function rewriteConstructLinks(
   const linked = new Set<string>();
 
   for (const name of sortedNames) {
-    // Match construct name as a whole token, not already inside [[@...]]
+    // Match construct name as a whole token ONLY outside existing `[[@...]]` wiki-links
+    // so shorter names never nest inside longer linked names containing spaces/punctuation.
     const re = new RegExp(
-      `(?<!\\[\\[@)(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`,
+      `(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`,
       "g"
     );
-    if (re.test(updated)) {
+    const segments = updated.split(/(\[\[@[^\]]+\]\])/g);
+    let matched = false;
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i].startsWith("[[@") && segments[i].endsWith("]]")) {
+        continue;
+      }
+      if (re.test(segments[i])) {
+        matched = true;
+        re.lastIndex = 0;
+        segments[i] = segments[i].replace(re, `[[@${name}]]`);
+      }
+    }
+    if (matched) {
       linked.add(name);
-      updated = updated.replace(re, `[[@${name}]]`);
+      updated = segments.join("");
     }
   }
 

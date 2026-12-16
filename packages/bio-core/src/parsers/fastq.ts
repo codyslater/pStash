@@ -30,8 +30,9 @@ function detectPhredOffset(rawQuals: string[]): 33 | 64 {
       if (code > maxCode) maxCode = code;
     }
   }
-  // Phred+33 uses ASCII 33..75 (up to 93); Phred+64 uses ASCII 64..105
-  if (minCode >= 64 && maxCode > 79) {
+  // Phred+33 uses ASCII 33..93 (Q0..Q60, covering modern ONT/HiFi Q31..Q50 = ASCII 64..83);
+  // Legacy Illumina Phred+64 uses ASCII 64..105+ (maxCode > 93).
+  if (minCode >= 64 && maxCode > 93) {
     return 64;
   }
   return 33;
@@ -102,7 +103,7 @@ export function parseFastq(
     }
 
     const sequence = seq.toUpperCase();
-    const qualityString = qual.slice(0, sequence.length);
+    const qualityString = qual;
     if (qualityString.length !== sequence.length) {
       throw new Error(
         `FASTQ record "${id}" sequence length (${sequence.length}) != quality length (${qualityString.length})`

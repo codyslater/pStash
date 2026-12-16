@@ -111,10 +111,16 @@ export interface GoldenGateCloningResult extends CloningResult {
   domesticationResults?: ExtendedDomesticationResult[];
 }
 
+/**
+ * Complete canonical collision-free set of all 32 reverse-complement-disjoint 3-bp overhangs
+ * (4^3 / 2 = 32; zero duplicates, zero reverse-complement pairs), ordered with balanced 1–2 GC
+ * overhangs first and extreme 0%/100% GC homopolymers last.
+ */
 const CURATED_3BP_OVERHANGS = [
-  "ATG", "GCT", "CCA", "GAA", "TGG", "ACC", "TGT", "CGA",
-  "AAC", "TTC", "GAG", "CTG", "TAC", "AGG", "CTC", "GCA",
-  "AGA", "TCT", "CCG", "GGT",
+  "ATG", "GCT", "CCA", "GAA", "ACC", "TGT", "CGA", "AAC",
+  "GAG", "CTG", "TAC", "AGG", "GCA", "AGA", "GAC", "ACT",
+  "TCA", "TAG", "ATC", "CGT", "AAG", "CAC", "CAA", "GGA",
+  "CCG", "GGC", "CGC", "ATA", "AAT", "TAA", "CCC", "AAA",
 ] as const;
 
 const CODING_FEATURE_TYPES = new Set<Feature["type"]>([
@@ -130,7 +136,10 @@ function normalizeTypeIISEnzyme(name: string): {
   overhangLength: number;
   spacerLength: number;
 } {
-  const cleaned = name.trim().replace(/[-_ ]?(hf|v\d+|fd)$/i, "");
+  const cleaned = name
+    .trim()
+    .replace(/\s*\(hf\)\s*$/i, "")
+    .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "");
   const enz = getEnzyme(cleaned) as RestrictionEnzyme | undefined;
   if (!enz) {
     throw new Error(`Unknown Type IIS enzyme "${name}".`);
@@ -317,13 +326,24 @@ export function domesticateSequence(
     );
 
   const initialSites = scanSites(currentSeq);
-  const maxIterations = Math.max(10, initialSites.length * 4);
+  const maxIterations = Math.max(10, initialSites.length * 4 + 8);
+  const unresolvableKeys = new Set<string>();
+
+  // Precompute all coding base positions across all coding features for partially-coding boundary sites
+  const allCodingPositions = new Set<number>();
+  for (const coords of featureCoordMaps.values()) {
+    for (const pos of coords) allCodingPositions.add(pos);
+  }
 
   for (let iter = 0; iter < maxIterations; iter++) {
     const sites = scanSites(currentSeq);
-    if (sites.length === 0) break;
+    const unresolvedSites = sites.filter(
+      (s) => !unresolvableKeys.has(`${s.enzymeName}:${s.recognitionStart}:${s.strand}`),
+    );
+    if (unresolvedSites.length === 0) break;
 
-    const site = sites[0];
+    const site = unresolvedSites[0];
+    const siteKey = `${site.enzymeName}:${site.recognitionStart}:${site.strand}`;
     const siteLen = site.recognitionSeq.length;
     const sitePositions: number[] = [];
     for (let k = 0; k < siteLen; k++) {
@@ -378,6 +398,8 @@ export function domesticateSequence(
           localEnd,
           forbiddenMotifs,
           organism,
+          undefined,
+          feat.translationTable ?? 1,
         );
 
         for (const cand of candidates) {
@@ -431,18 +453,23 @@ export function domesticateSequence(
         }
         if (applied) break;
       }
-    } else {
-      // Non-coding region: choose minimal clean single-base substitution (prefer transitions)
+    }
+
+    // Try mutating non-coding base(s) within the site (covers both purely non-coding sites
+    // and partially coding sites straddling a CDS/non-coding boundary where the coding codon is immutable).
+    if (!applied) {
       const transitions: Record<string, string[]> = {
         A: ["G", "C", "T"],
         G: ["A", "T", "C"],
         C: ["T", "A", "G"],
         T: ["C", "G", "A"],
       };
-      // Prefer mutating inner bases of the motif first
-      const orderedOffsets = Array.from({ length: siteLen }, (_, k) => k).sort(
-        (a, b) => Math.abs(a - (siteLen - 1) / 2) - Math.abs(b - (siteLen - 1) / 2),
-      );
+      // Prefer mutating inner bases of the motif first, restricted to non-coding positions
+      const orderedOffsets = Array.from({ length: siteLen }, (_, k) => k)
+        .filter((offset) => !allCodingPositions.has(sitePositions[offset]))
+        .sort(
+          (a, b) => Math.abs(a - (siteLen - 1) / 2) - Math.abs(b - (siteLen - 1) / 2),
+        );
 
       for (const offset of orderedOffsets) {
         const pos = sitePositions[offset];
@@ -461,7 +488,16 @@ export function domesticateSequence(
               originalConstruct.topology,
             ),
           );
-          if (!touchesEdited && nextSites.length < sites.length) {
+          if (
+            !touchesEdited &&
+            nextSites.length < sites.length &&
+            verifyAllProteinsIdentical(
+              originalConstruct,
+              nextSeq,
+              codingFeatures,
+              expectedTranslations,
+            )
+          ) {
             currentSeq = nextSeq;
             mutations.push({
               position: pos,
@@ -478,10 +514,11 @@ export function domesticateSequence(
     }
 
     if (!applied) {
+      unresolvableKeys.add(siteKey);
       warnings.push(
         `Could not silently eliminate ${site.enzymeName} site at ${site.recognitionStart + 1} bp without altering overlapping coding sequence.`,
       );
-      break;
+      continue;
     }
   }
 
@@ -755,6 +792,11 @@ export function selectOptimalOverhangs(
   const info = normalizeTypeIISEnzyme(enzyme);
 
   if (info.overhangLength === 3) {
+    if (count > CURATED_3BP_OVERHANGS.length) {
+      throw new RangeError(
+        `Cannot select ${count} non-colliding 3-bp overhangs for ${info.enzyme.name}: at most ${CURATED_3BP_OVERHANGS.length} canonical reverse-complement-free 3-bp overhangs exist.`,
+      );
+    }
     return CURATED_3BP_OVERHANGS.slice(0, count);
   }
 
@@ -952,6 +994,17 @@ export function cloneGoldenGate(
 
   // 2. Select or validate junction overhangs & compute Potapov fidelity report
   let overhangs: string[];
+  const recUpper = enzInfo.enzyme.recognitionSeq.toUpperCase();
+  const rcRecUpper = reverseComplement(recUpper, false);
+  const createsJunctionSite = (oh: string, leftPartSeq: string, rightPartSeq: string): boolean => {
+    const leftTail = leftPartSeq.slice(-Math.max(0, recUpper.length - 1));
+    const rightHead = rightPartSeq.startsWith(oh)
+      ? rightPartSeq.slice(oh.length, oh.length + Math.max(0, recUpper.length - 1))
+      : rightPartSeq.slice(0, Math.max(0, recUpper.length - 1));
+    const joined = leftTail + oh + rightHead;
+    return joined.includes(recUpper) || joined.includes(rcRecUpper);
+  };
+
   if (options.overhangs && options.overhangs.length > 0) {
     if (options.overhangs.length !== numParts) {
       throw new Error(
@@ -961,6 +1014,40 @@ export function cloneGoldenGate(
     overhangs = options.overhangs.map((o) => o.trim().toUpperCase());
   } else {
     overhangs = selectOptimalOverhangs(numParts, enzyme);
+    // Avoid auto-selected overhangs that accidentally form a Type IIS site across a part junction
+    const candidatePool =
+      enzInfo.overhangLength === 3
+        ? [...CURATED_3BP_OVERHANGS]
+        : Array.from(
+            new Set([
+              ...RECOMMENDED_GG_SETS[12],
+              ...RECOMMENDED_GG_SETS[15],
+              ...RECOMMENDED_GG_SETS[20],
+              ...ALL_4BP_OVERHANGS.filter((o) => !isPalindromicOverhang(o)),
+            ]),
+          );
+    for (let j = 0; j < numParts; j++) {
+      const leftSeq = workingParts[(j - 1 + numParts) % numParts].construct.sequence;
+      const rightSeq = workingParts[j].construct.sequence;
+      if (createsJunctionSite(overhangs[j], leftSeq, rightSeq)) {
+        const used = new Set<string>();
+        for (let m = 0; m < numParts; m++) {
+          if (m === j) continue;
+          used.add(overhangs[m]);
+          used.add(reverseComplementOverhang(overhangs[m]));
+        }
+        const replacement = candidatePool.find(
+          (cand) =>
+            !used.has(cand) &&
+            !used.has(reverseComplementOverhang(cand)) &&
+            !isPalindromicOverhang(cand) &&
+            !createsJunctionSite(cand, leftSeq, rightSeq),
+        );
+        if (replacement) {
+          overhangs[j] = replacement;
+        }
+      }
+    }
   }
 
   const report = scoreGoldenGateOverhangs(enzyme, overhangs);
@@ -1121,11 +1208,58 @@ export function cloneGoldenGate(
       );
 
       if (!exactMatch) {
-        throw new Error(
-          `Simulated ${enzInfo.enzyme.name} digest of part "${wp.label}" failed to yield expected sticky ends (${ohLeft} / ${expectedRightEnd}).`,
+        // Check if concatenating primer overhang with part boundary created an extra Type IIS site
+        const ampliconSites = findRestrictionSites(
+          { sequence: ampliconSeq, topology: "linear" },
+          {
+            enzymeNames: [enzInfo.enzyme.name],
+            includeBlocked: true,
+            includeNicking: false,
+            methylationOverride: { dam: false, dcm: false, cpg: false },
+          },
         );
+        if (ampliconSites.length > 2) {
+          warnings.push(
+            `Junction overhang (${ohLeft}/${ohRight}) on part "${wp.label}" creates an extra ${enzInfo.enzyme.name} recognition site across the primer-part boundary; using intended full-length fragment for preview.`,
+          );
+          for (const extraSite of ampliconSites.slice(1, -1)) {
+            internalSites.push({
+              partName: wp.label,
+              position: Math.max(0, extraSite.recognitionStart - fwdTail.length),
+              strand: extraSite.strand,
+              recognitionSeq: extraSite.recognitionSeq,
+            });
+          }
+          chosenFrag = {
+            index: 1,
+            length: expectedCoreSeq.length,
+            start: fwdTail.length - addedLeftOverhangLen,
+            end: fwdTail.length - addedLeftOverhangLen + expectedCoreSeq.length,
+            wrapsOrigin: false,
+            sequence: expectedCoreSeq,
+            leftEnd: {
+              type: "5_prime",
+              sequence: ohLeft,
+              length: ohLeft.length,
+              enzymeName: enzInfo.enzyme.name,
+            },
+            rightEnd: {
+              type: "5_prime",
+              sequence: expectedRightEnd,
+              length: ohRight.length,
+              enzymeName: enzInfo.enzyme.name,
+            },
+            leftEnzyme: enzInfo.enzyme.name,
+            rightEnzyme: enzInfo.enzyme.name,
+          };
+        } else {
+          throw new Error(
+            `Simulated ${enzInfo.enzyme.name} digest of part "${wp.label}" failed to yield expected sticky ends (${ohLeft} / ${expectedRightEnd}).`,
+          );
+        }
+      } else {
+        chosenFrag = exactMatch;
       }
-      chosenFrag = exactMatch;
     } else {
       // Un-domesticated part with internal sites: synthesize intended uncut full-length fragment
       // for preview while warning remains clearly surfaced in report.internalSites

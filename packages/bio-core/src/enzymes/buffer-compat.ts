@@ -103,11 +103,15 @@ export function checkDoubleDigestCompatibility(
     };
   }
 
-  // Track which raw names explicitly requested `-HF` high-fidelity variants
+  // Track which raw names explicitly requested `-HF` / `-HFv2` high-fidelity variants
   const hfRequested = new Set<string>();
   for (const raw of enzymeNames) {
-    if (/[-_ ]?hf$/i.test(raw.trim())) {
-      const base = raw.trim().replace(/[-_ ]?hf$/i, "").toLowerCase();
+    const trimmed = raw.trim();
+    if (/[-_ ]hf(?:[-_ ]?v\d+)?$/i.test(trimmed) || /\(hf\)\s*$/i.test(trimmed)) {
+      const base = trimmed
+        .replace(/\s*\(hf\)\s*$/i, "")
+        .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "")
+        .toLowerCase();
       hfRequested.add(base);
     }
   }
@@ -155,7 +159,11 @@ export function checkDoubleDigestCompatibility(
   // Flag any unrecognized enzyme names cleanly
   const resolvedLower = new Set(resolved.map((e) => e.name.toLowerCase()));
   for (const raw of enzymeNames) {
-    const clean = raw.trim().toLowerCase().replace(/[-_ ]?(hf|v\d+|fd|fastdigest)$/i, "");
+    const clean = raw
+      .trim()
+      .toLowerCase()
+      .replace(/\s*\(hf\)\s*$/i, "")
+      .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "");
     if (clean && !resolvedLower.has(clean)) {
       const matchedViaIso = resolved.some((e) =>
         e.isoschizomers?.some((iso) => iso.toLowerCase() === clean),

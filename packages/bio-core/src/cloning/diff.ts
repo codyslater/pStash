@@ -385,6 +385,68 @@ function diffSmallWindow(
   return { hunks, matches };
 }
 
+function featureStartCoord(f: Feature): number {
+  return f.segments[0]?.start ?? 0;
+}
+
+/**
+ * Pair items sharing the same group key without collapsing duplicates (e.g., paired `loxP`, `ITR`,
+ * `T7 terminator`, or duplicate-named primers). Matches by exact ID first, then closest start coordinate,
+ * then remaining items in order.
+ */
+function pairGroupedItems<T extends { id: string }>(
+  itemsA: T[],
+  itemsB: T[],
+  getStart: (item: T) => number,
+): Array<{ a?: T; b?: T; copyIndex: number; totalCopies: number }> {
+  const totalCopies = Math.max(itemsA.length, itemsB.length);
+  const usedB = new Set<number>();
+  const pairs: Array<{ a?: T; b?: T; copyIndex: number; totalCopies: number }> = [];
+
+  // Pass 1: exact ID matches
+  const matchedA = new Set<number>();
+  for (let i = 0; i < itemsA.length; i++) {
+    const idxB = itemsB.findIndex((b, j) => !usedB.has(j) && b.id === itemsA[i].id);
+    if (idxB !== -1) {
+      matchedA.add(i);
+      usedB.add(idxB);
+      pairs.push({ a: itemsA[i], b: itemsB[idxB], copyIndex: i + 1, totalCopies });
+    }
+  }
+
+  // Pass 2: match remaining A items to closest unused B item by start coordinate
+  for (let i = 0; i < itemsA.length; i++) {
+    if (matchedA.has(i)) continue;
+    let bestJ = -1;
+    let bestDist = Infinity;
+    const sA = getStart(itemsA[i]);
+    for (let j = 0; j < itemsB.length; j++) {
+      if (usedB.has(j)) continue;
+      const dist = Math.abs(getStart(itemsB[j]) - sA);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestJ = j;
+      }
+    }
+    if (bestJ !== -1) {
+      usedB.add(bestJ);
+      pairs.push({ a: itemsA[i], b: itemsB[bestJ], copyIndex: i + 1, totalCopies });
+    } else {
+      pairs.push({ a: itemsA[i], copyIndex: i + 1, totalCopies });
+    }
+  }
+
+  // Pass 3: remaining unmatched B items
+  let extraIdx = itemsA.length;
+  for (let j = 0; j < itemsB.length; j++) {
+    if (usedB.has(j)) continue;
+    extraIdx += 1;
+    pairs.push({ b: itemsB[j], copyIndex: extraIdx, totalCopies });
+  }
+
+  return pairs;
+}
+
 function compareCodingFeatures(
   constructA: Construct,
   constructB: Construct,
@@ -393,12 +455,41 @@ function compareCodingFeatures(
   const codingA = constructA.features.filter(isCodingFeature);
   const codingB = constructB.features.filter(isCodingFeature);
 
-  for (const featA of codingA) {
-    const featB =
-      codingB.find((f) => f.name.toLowerCase() === featA.name.toLowerCase()) ??
-      codingB.find((f) => f.id === featA.id);
-    if (!featB) continue;
+  // Group coding features by (name, type) so duplicate-named CDSs are paired cleanly rather than collapsed
+  const groupsA = new Map<string, Feature[]>();
+  const groupsB = new Map<string, Feature[]>();
+  for (const f of codingA) {
+    const k = `${f.name.toLowerCase()}::${f.type}`;
+    const arr = groupsA.get(k) ?? [];
+    arr.push(f);
+    groupsA.set(k, arr);
+  }
+  for (const f of codingB) {
+    const k = `${f.name.toLowerCase()}::${f.type}`;
+    const arr = groupsB.get(k) ?? [];
+    arr.push(f);
+    groupsB.set(k, arr);
+  }
 
+  const pairedCoding: Array<{ featA: Feature; featB: Feature }> = [];
+  const usedBIds = new Set<string>();
+  for (const [k, listA] of groupsA.entries()) {
+    const listB = groupsB.get(k) ?? [];
+    for (const pair of pairGroupedItems(listA, listB, featureStartCoord)) {
+      if (pair.a && pair.b) {
+        pairedCoding.push({ featA: pair.a, featB: pair.b });
+        usedBIds.add(pair.b.id);
+      } else if (pair.a) {
+        const byId = codingB.find((f) => f.id === pair.a!.id && !usedBIds.has(f.id));
+        if (byId) {
+          pairedCoding.push({ featA: pair.a, featB: byId });
+          usedBIds.add(byId.id);
+        }
+      }
+    }
+  }
+
+  for (const { featA, featB } of pairedCoding) {
     const dnaA = extractFeatureSequence(constructA, featA);
     const dnaB = extractFeatureSequence(constructB, featB);
     if (dnaA === dnaB) continue;
@@ -478,6 +569,42 @@ function compareCodingFeatures(
           notation: `${refAa}${resNum}${lenDelta > 0 ? `ins${aaDelta}` : `del${aaDelta}`}`,
           kind: "indel",
         });
+
+        // Check for premature stop codons introduced inside an inserted segment
+        if (lenDelta > 0) {
+          for (let k = 0; k < aaDelta; k++) {
+            const insPos = firstDiff + k;
+            if (protB[insPos] === "*" && insPos < protB.length - 1) {
+              diffs.push({
+                featureName: featA.name,
+                residueNumber: insPos + 1,
+                refAa: "-",
+                altAa: "*",
+                notation: `-${insPos + 1}*`,
+                kind: "nonsense",
+              });
+            }
+          }
+        }
+
+        // Compare downstream aligned residues after the in-frame indel to catch secondary substitutions & premature stops
+        const tailAStart = firstDiff + (lenDelta < 0 ? aaDelta : 0);
+        const tailBStart = firstDiff + (lenDelta > 0 ? aaDelta : 0);
+        const tailLen = Math.min(protA.length - tailAStart, protB.length - tailBStart);
+        for (let k = 0; k < tailLen; k++) {
+          const aaA = protA[tailAStart + k];
+          const aaB = protB[tailBStart + k];
+          if (aaA === aaB) continue;
+          const tailResNum = tailAStart + k + 1;
+          diffs.push({
+            featureName: featA.name,
+            residueNumber: tailResNum,
+            refAa: aaA,
+            altAa: aaB,
+            notation: `${aaA}${tailResNum}${aaB}`,
+            kind: aaB === "*" || aaA === "*" ? "nonsense" : "missense",
+          });
+        }
       }
     }
   }
@@ -487,54 +614,63 @@ function compareCodingFeatures(
 
 function compareFeatures(constructA: Construct, constructB: Construct): FeatureDiffEntry[] {
   const diffs: FeatureDiffEntry[] = [];
-  const mapA = new Map<string, Feature>();
-  const mapB = new Map<string, Feature>();
+  const groupsA = new Map<string, Feature[]>();
+  const groupsB = new Map<string, Feature[]>();
 
   for (const f of constructA.features) {
-    mapA.set(`${f.name.toLowerCase()}::${f.type}`, f);
+    const k = `${f.name.toLowerCase()}::${f.type}`;
+    const arr = groupsA.get(k) ?? [];
+    arr.push(f);
+    groupsA.set(k, arr);
   }
   for (const f of constructB.features) {
-    mapB.set(`${f.name.toLowerCase()}::${f.type}`, f);
+    const k = `${f.name.toLowerCase()}::${f.type}`;
+    const arr = groupsB.get(k) ?? [];
+    arr.push(f);
+    groupsB.set(k, arr);
   }
 
-  for (const [key, fA] of mapA.entries()) {
-    const fB = mapB.get(key);
-    if (!fB) {
-      diffs.push({
-        status: "removed",
-        featureName: fA.name,
-        featureA: fA,
-        details: `Removed ${fA.type} feature "${fA.name}".`,
-      });
-    } else {
-      const segsA = JSON.stringify(fA.segments);
-      const segsB = JSON.stringify(fB.segments);
-      const seqA = extractFeatureSequence(constructA, fA);
-      const seqB = extractFeatureSequence(constructB, fB);
-      if (segsA !== segsB || fA.strand !== fB.strand || seqA !== seqB) {
-        const reasons: string[] = [];
-        if (segsA !== segsB) reasons.push("coordinates changed");
-        if (fA.strand !== fB.strand) reasons.push(`strand ${fA.strand} → ${fB.strand}`);
-        if (seqA !== seqB) reasons.push(`sequence changed (${seqA.length} bp → ${seqB.length} bp)`);
+  const allKeys = new Set<string>([...groupsA.keys(), ...groupsB.keys()]);
+  for (const key of allKeys) {
+    const listA = groupsA.get(key) ?? [];
+    const listB = groupsB.get(key) ?? [];
+    const pairs = pairGroupedItems(listA, listB, featureStartCoord);
+
+    for (const { a: fA, b: fB, copyIndex, totalCopies } of pairs) {
+      const copyTag = totalCopies > 1 ? ` (copy #${copyIndex})` : "";
+      if (fA && !fB) {
         diffs.push({
-          status: "modified",
+          status: "removed",
           featureName: fA.name,
           featureA: fA,
-          featureB: fB,
-          details: reasons.join("; "),
+          details: `Removed ${fA.type} feature "${fA.name}"${copyTag}.`,
         });
+      } else if (!fA && fB) {
+        diffs.push({
+          status: "added",
+          featureName: fB.name,
+          featureB: fB,
+          details: `Added ${fB.type} feature "${fB.name}"${copyTag}.`,
+        });
+      } else if (fA && fB) {
+        const segsA = JSON.stringify(fA.segments);
+        const segsB = JSON.stringify(fB.segments);
+        const seqA = extractFeatureSequence(constructA, fA);
+        const seqB = extractFeatureSequence(constructB, fB);
+        if (segsA !== segsB || fA.strand !== fB.strand || seqA !== seqB) {
+          const reasons: string[] = [];
+          if (segsA !== segsB) reasons.push("coordinates changed");
+          if (fA.strand !== fB.strand) reasons.push(`strand ${fA.strand} → ${fB.strand}`);
+          if (seqA !== seqB) reasons.push(`sequence changed (${seqA.length} bp → ${seqB.length} bp)`);
+          diffs.push({
+            status: "modified",
+            featureName: fA.name,
+            featureA: fA,
+            featureB: fB,
+            details: `${reasons.join("; ")}${copyTag}`,
+          });
+        }
       }
-    }
-  }
-
-  for (const [key, fB] of mapB.entries()) {
-    if (!mapA.has(key)) {
-      diffs.push({
-        status: "added",
-        featureName: fB.name,
-        featureB: fB,
-        details: `Added ${fB.type} feature "${fB.name}".`,
-      });
     }
   }
 
@@ -543,52 +679,63 @@ function compareFeatures(constructA: Construct, constructB: Construct): FeatureD
 
 function comparePrimers(constructA: Construct, constructB: Construct): PrimerDiffEntry[] {
   const diffs: PrimerDiffEntry[] = [];
-  const mapA = new Map<string, Primer>();
-  const mapB = new Map<string, Primer>();
+  const groupsA = new Map<string, Primer[]>();
+  const groupsB = new Map<string, Primer[]>();
 
   for (const p of constructA.primers) {
-    mapA.set(p.name.toLowerCase(), p);
+    const k = p.name.toLowerCase();
+    const arr = groupsA.get(k) ?? [];
+    arr.push(p);
+    groupsA.set(k, arr);
   }
   for (const p of constructB.primers) {
-    mapB.set(p.name.toLowerCase(), p);
+    const k = p.name.toLowerCase();
+    const arr = groupsB.get(k) ?? [];
+    arr.push(p);
+    groupsB.set(k, arr);
   }
 
-  for (const [key, pA] of mapA.entries()) {
-    const pB = mapB.get(key);
-    if (!pB) {
-      diffs.push({
-        status: "removed",
-        primerName: pA.name,
-        primerA: pA,
-        details: `Removed primer "${pA.name}".`,
-      });
-    } else if (
-      pA.sequence.toUpperCase() !== pB.sequence.toUpperCase() ||
-      pA.start !== pB.start ||
-      pA.end !== pB.end ||
-      pA.strand !== pB.strand
-    ) {
-      diffs.push({
-        status: "modified",
-        primerName: pA.name,
-        primerA: pA,
-        primerB: pB,
-        details:
-          pA.sequence.toUpperCase() !== pB.sequence.toUpperCase()
-            ? "primer sequence changed"
-            : "primer binding coordinates changed",
-      });
-    }
-  }
+  const allKeys = new Set<string>([...groupsA.keys(), ...groupsB.keys()]);
+  for (const key of allKeys) {
+    const listA = groupsA.get(key) ?? [];
+    const listB = groupsB.get(key) ?? [];
+    const pairs = pairGroupedItems(listA, listB, (p) => p.start);
 
-  for (const [key, pB] of mapB.entries()) {
-    if (!mapA.has(key)) {
-      diffs.push({
-        status: "added",
-        primerName: pB.name,
-        primerB: pB,
-        details: `Added primer "${pB.name}" (${pB.sequence.length} nt).`,
-      });
+    for (const { a: pA, b: pB, copyIndex, totalCopies } of pairs) {
+      const copyTag = totalCopies > 1 ? ` (copy #${copyIndex})` : "";
+      if (pA && !pB) {
+        diffs.push({
+          status: "removed",
+          primerName: pA.name,
+          primerA: pA,
+          details: `Removed primer "${pA.name}"${copyTag}.`,
+        });
+      } else if (!pA && pB) {
+        diffs.push({
+          status: "added",
+          primerName: pB.name,
+          primerB: pB,
+          details: `Added primer "${pB.name}" (${pB.sequence.length} nt)${copyTag}.`,
+        });
+      } else if (
+        pA &&
+        pB &&
+        (pA.sequence.toUpperCase() !== pB.sequence.toUpperCase() ||
+          pA.start !== pB.start ||
+          pA.end !== pB.end ||
+          pA.strand !== pB.strand)
+      ) {
+        diffs.push({
+          status: "modified",
+          primerName: pA.name,
+          primerA: pA,
+          primerB: pB,
+          details:
+            (pA.sequence.toUpperCase() !== pB.sequence.toUpperCase()
+              ? "primer sequence changed"
+              : "primer binding coordinates changed") + copyTag,
+        });
+      }
     }
   }
 

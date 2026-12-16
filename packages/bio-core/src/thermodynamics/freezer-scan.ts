@@ -145,48 +145,31 @@ function extendBinding5Prime(
       matchFlags.push(iupacMatchesBase(oligoBase, templateStrandBase));
     }
 
-    // Check whether the entire oligo fits within `maxMismatches` (full-length primer with
-    // internal SNP(s), no 5' cloning tail).
-    let totalPrefixMismatches = 0;
+    // Extend 5'-ward across matches, only bridging an internal mismatch if followed by
+    // >= 4 consecutive matching bases so short 5' RE/Gibson/Golden Gate tails are never
+    // falsely absorbed into `annealingSequence` due to 1-3 random base matches.
+    let runningMm = seedMismatches;
+    let consecutiveMismatches = 0;
+
     for (let k = 0; k < matchFlags.length; k++) {
-      if (!matchFlags[k]) totalPrefixMismatches++;
-    }
-
-    if (
-      matchFlags.length === prefixLen &&
-      seedMismatches + totalPrefixMismatches <= maxMismatches
-    ) {
-      // Trim any mismatch sitting at the literal 5' end only if trimming isn't needed?
-      // Keep full oligo alignment as an exact full-length primer hit with internal mismatch(es).
-      bestAnnealLen = oligoLen;
-      bestMismatches = seedMismatches + totalPrefixMismatches;
-    } else {
-      // Primer carries a non-annealing 5' tail (Gibson / Golden Gate / RE overhang):
-      // extend 5'-ward across matches, only bridging an internal mismatch if followed by
-      // >= 4 consecutive matching bases so random 1-2 bp matches in a 5' tail never bleed in.
-      let runningMm = seedMismatches;
-      let consecutiveMismatches = 0;
-
-      for (let k = 0; k < matchFlags.length; k++) {
-        if (matchFlags[k]) {
-          consecutiveMismatches = 0;
-          bestAnnealLen = seedLen + k + 1;
-          bestMismatches = runningMm;
-        } else {
-          runningMm++;
-          consecutiveMismatches++;
-          if (runningMm > maxMismatches || consecutiveMismatches >= 2) {
-            break;
-          }
-          const remaining = matchFlags.length - (k + 1);
-          if (remaining < 4) break;
-          let aheadMatches = 0;
-          for (let m = 1; m <= 4; m++) {
-            if (matchFlags[k + m]) aheadMatches++;
-          }
-          if (aheadMatches < 4) {
-            break;
-          }
+      if (matchFlags[k]) {
+        consecutiveMismatches = 0;
+        bestAnnealLen = seedLen + k + 1;
+        bestMismatches = runningMm;
+      } else {
+        runningMm++;
+        consecutiveMismatches++;
+        if (runningMm > maxMismatches || consecutiveMismatches >= 2) {
+          break;
+        }
+        const remaining = matchFlags.length - (k + 1);
+        if (remaining < 4) break;
+        let aheadMatches = 0;
+        for (let m = 1; m <= 4; m++) {
+          if (matchFlags[k + m]) aheadMatches++;
+        }
+        if (aheadMatches < 4) {
+          break;
         }
       }
     }
@@ -385,9 +368,13 @@ export function scanPrimerBindings(
         wrapsOrigin = fwd.start >= rev.end || fwd.wrapsOrigin || rev.wrapsOrigin;
       }
 
-      // Ensure primers actually face inward and span at least both annealing regions
-      const minPhysSpan = Math.max(fwd.annealingSequence.length, rev.annealingSequence.length);
-      if (templateSpan < minPhysSpan) continue;
+      // Ensure forward 3' points toward reverse 3' along the amplicon arc:
+      // along [fwd.start .. rev.end], fwd occupies [0, fwdLen) (3' at fwdLen)
+      // and rev occupies [templateSpan - revLen, templateSpan) (3' at templateSpan - revLen).
+      // Forward 3' points toward reverse 3' without crossing past it iff fwdLen <= templateSpan - revLen.
+      const fwdAnnealLen = fwd.annealingSequence.length;
+      const revAnnealLen = rev.annealingSequence.length;
+      if (templateSpan < fwdAnnealLen + revAnnealLen) continue;
 
       const ampliconLength = templateSpan + fwd.tailLength + rev.tailLength;
       if (ampliconLength < minAmpliconBp || ampliconLength > maxAmpliconBp) {

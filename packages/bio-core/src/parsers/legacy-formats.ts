@@ -19,6 +19,7 @@ import type {
   Strand,
   Topology,
 } from "../types/construct";
+import { extractFeatureSequence } from "../sequence/translation";
 import { parseGenBank } from "./genbank";
 import {
   createBaseConstruct,
@@ -364,30 +365,7 @@ function parseGeneiousXmlDocument(
     const color = rawColor ? resolveColor(rawColor, type) : defaultFeatureColor(type);
     const notes = qualifiers.note?.[0] ?? qualifiers.description?.[0];
 
-    // If primer annotation, also add to construct.primers
-    if (type === "primer_bind" || rawType.toLowerCase().includes("primer")) {
-      const ext5 = (qualifiers["5' extension"]?.[0] ?? "").replace(/\s+/g, "").toUpperCase();
-      const seg = segments[0] ?? { start: 0, end: 0 };
-      const boundSeq =
-        qualifiers["binding region"]?.[0]?.replace(/\s+/g, "").toUpperCase() ||
-        sequence.slice(seg.start, seg.end);
-      const primerSeq = (ext5 + boundSeq).toUpperCase();
-      if (primerSeq) {
-        primers.push({
-          id: makeSlugId("gen-primer", annName, primers.length),
-          name: annName,
-          sequence: primerSeq,
-          start: seg.start,
-          end: seg.end,
-          strand: strand === -1 ? -1 : 1,
-          ...(ext5.length > 0 ? { tailLength: ext5.length } : {}),
-          color,
-          ...(notes ? { notes } : {}),
-        });
-      }
-    }
-
-    features.push({
+    const feature: Feature = {
       id: makeSlugId("gen-feat", annName, i),
       name: annName,
       type,
@@ -396,7 +374,34 @@ function parseGeneiousXmlDocument(
       color,
       ...(notes ? { notes } : {}),
       ...(Object.keys(qualifiers).length > 0 ? { qualifiers } : {}),
-    });
+    };
+
+    // If primer annotation, also add to construct.primers using extractFeatureSequence
+    // so reverse-strand (-1) and origin-wrapping primers get their exact 5'->3' sequence.
+    if (type === "primer_bind" || rawType.toLowerCase().includes("primer")) {
+      const ext5 = (qualifiers["5' extension"]?.[0] ?? "").replace(/\s+/g, "").toUpperCase();
+      const firstSeg = feature.segments[0] ?? { start: 0, end: 0 };
+      const lastSeg = feature.segments[feature.segments.length - 1] ?? firstSeg;
+      const boundSeq =
+        qualifiers["binding region"]?.[0]?.replace(/\s+/g, "").toUpperCase() ||
+        extractFeatureSequence(construct, feature);
+      const primerSeq = (ext5 + boundSeq).toUpperCase();
+      if (primerSeq) {
+        primers.push({
+          id: makeSlugId("gen-primer", annName, primers.length),
+          name: annName,
+          sequence: primerSeq,
+          start: firstSeg.start,
+          end: lastSeg.end,
+          strand: strand === -1 ? -1 : 1,
+          ...(ext5.length > 0 ? { tailLength: ext5.length } : {}),
+          color,
+          ...(notes ? { notes } : {}),
+        });
+      }
+    }
+
+    features.push(feature);
   }
 
   construct.features = features;

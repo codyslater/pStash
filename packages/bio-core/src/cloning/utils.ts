@@ -52,22 +52,33 @@ export function extractPart(part: CloningPart, fallbackLabel?: string): Extracte
   let parentStart = part.start ?? 0;
   let parentEnd = part.end ?? len;
 
+  const isEmptyExplicitSpan =
+    part.start !== undefined && part.end !== undefined && part.start === part.end;
+
   if (part.construct.topology === "circular" && len > 0) {
     if (part.start !== undefined) parentStart = mod(part.start, len);
-    if (part.end !== undefined) parentEnd = part.end === len ? len : mod(part.end, len);
+    if (part.end !== undefined) {
+      parentEnd = isEmptyExplicitSpan
+        ? parentStart
+        : part.end === len
+          ? len
+          : mod(part.end, len);
+    }
   } else {
     parentStart = Math.max(0, Math.min(len, parentStart));
     parentEnd = Math.max(0, Math.min(len, parentEnd));
   }
 
   const wrapsOrigin =
+    !isEmptyExplicitSpan &&
     part.construct.topology === "circular" &&
     part.start !== undefined &&
     part.end !== undefined &&
     parentStart > parentEnd;
 
-  const rawSeq =
-    part.start === undefined && part.end === undefined
+  const rawSeq = isEmptyExplicitSpan
+    ? ""
+    : part.start === undefined && part.end === undefined
       ? seq
       : sliceCircular(seq, parentStart, parentEnd, part.construct.topology);
 
@@ -98,6 +109,13 @@ function expandLinearSegments(seg: FeatureSegment, seqLen: number): FeatureSegme
   return out;
 }
 
+export interface RemapFlipOptions {
+  /** Original pre-flip fragment length (defaults to `spanLen`). */
+  origSpanLen?: number;
+  /** Coordinate shift added after reversal (`-leftTrimForFlip` for inverted sticky-end fragments). */
+  flipCoordOffset?: number;
+}
+
 /**
  * Intersect a parent linear segment `[s, e)` against a parent span (which may wrap origin)
  * and project the surviving sub-interval(s) into the child construct starting at `childOffset`.
@@ -111,6 +129,7 @@ function projectSegment(
   wrapsOrigin: boolean,
   reversed: boolean,
   childOffset: number,
+  flipOptions?: RemapFlipOptions,
 ): FeatureSegment[] {
   // Represent the parent span as 1 or 2 linear intervals with their local offset within the span
   const spanIntervals: Array<{ start: number; end: number; localOffset: number }> = wrapsOrigin
@@ -121,6 +140,8 @@ function projectSegment(
     : [{ start: spanStart, end: spanEnd, localOffset: 0 }];
 
   const projected: FeatureSegment[] = [];
+  const origSpanLen = flipOptions?.origSpanLen ?? spanLen;
+  const flipCoordOffset = flipOptions?.flipCoordOffset ?? 0;
 
   for (const piece of expandLinearSegments(seg, parentLen)) {
     for (const iv of spanIntervals) {
@@ -132,12 +153,16 @@ function projectSegment(
       const localEnd = iv.localOffset + (ovEnd - iv.start);
 
       if (reversed) {
-        const revStart = spanLen - localEnd;
-        const revEnd = spanLen - localStart;
-        projected.push({
-          start: childOffset + revStart,
-          end: childOffset + revEnd,
-        });
+        const rawRevStart = origSpanLen - localEnd + flipCoordOffset;
+        const rawRevEnd = origSpanLen - localStart + flipCoordOffset;
+        const revStart = Math.max(0, Math.min(spanLen, rawRevStart));
+        const revEnd = Math.max(0, Math.min(spanLen, rawRevEnd));
+        if (revEnd > revStart) {
+          projected.push({
+            start: childOffset + revStart,
+            end: childOffset + revEnd,
+          });
+        }
       } else {
         projected.push({
           start: childOffset + localStart,
@@ -173,6 +198,7 @@ export function remapFeaturesFromSpan(
   reversed: boolean,
   childOffset: number,
   idSuffix = "",
+  flipOptions?: RemapFlipOptions,
 ): Feature[] {
   const parentLen = parent.sequence.length;
   const remapped: Feature[] = [];
@@ -190,6 +216,7 @@ export function remapFeaturesFromSpan(
           wrapsOrigin,
           reversed,
           childOffset,
+          flipOptions,
         ),
       );
     }
@@ -240,6 +267,7 @@ export function remapPrimersFromSpan(
   reversed: boolean,
   childOffset: number,
   idSuffix = "",
+  flipOptions?: RemapFlipOptions,
 ): Primer[] {
   const parentLen = parent.sequence.length;
   const remapped: Primer[] = [];
@@ -255,6 +283,7 @@ export function remapPrimersFromSpan(
       wrapsOrigin,
       reversed,
       childOffset,
+      flipOptions,
     );
 
     const mappedLen = projected.reduce((acc, s) => acc + (s.end - s.start), 0);

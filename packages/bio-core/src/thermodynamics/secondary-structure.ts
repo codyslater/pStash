@@ -73,13 +73,12 @@ function hairpinLoopEnergy(
 }
 
 /**
- * Compute thermodynamic stability of a contiguous Watson-Crick duplex stem
- * given its 5'->3' top strand sequence (`stemSeq`).
+ * Compute internal nearest-neighbor ΔH° and salt-adjusted ΔS° for a contiguous helical run
+ * WITHOUT terminal initiation or terminal A·T penalties (used when bridging across internal mismatches).
  */
-function evaluateStemThermo(
+function evaluateHelixStackThermo(
   stemSeq: string,
   naMolar: number,
-  bimolecular: boolean,
 ): { dH: number; dS: number } {
   const n = stemSeq.length;
   if (n < 2) return { dH: 0, dS: 0 };
@@ -96,16 +95,46 @@ function evaluateStemThermo(
     }
   }
 
+  // SantaLucia (1998) Eq. 7 salt entropy correction: ΔS(Na+) = ΔS(1M) + 0.368 * (N - 1) * ln([Na+])
+  dS += 0.368 * (n - 1) * Math.log(naMolar);
+  return { dH, dS };
+}
+
+function addBimolecularEndInitiation(
+  endBase: string,
+): { dH: number; dS: number } {
+  if (endBase === "G" || endBase === "C") {
+    return {
+      dH: INITIATION_SANTALUCIA_1998.terminalGC.dH,
+      dS: INITIATION_SANTALUCIA_1998.terminalGC.dS,
+    };
+  }
+  return {
+    dH: INITIATION_SANTALUCIA_1998.terminalAT.dH,
+    dS: INITIATION_SANTALUCIA_1998.terminalAT.dS,
+  };
+}
+
+/**
+ * Compute thermodynamic stability of a contiguous Watson-Crick duplex stem
+ * given its 5'->3' top strand sequence (`stemSeq`).
+ */
+function evaluateStemThermo(
+  stemSeq: string,
+  naMolar: number,
+  bimolecular: boolean,
+): { dH: number; dS: number } {
+  const n = stemSeq.length;
+  if (n < 2) return { dH: 0, dS: 0 };
+
+  let { dH, dS } = evaluateHelixStackThermo(stemSeq, naMolar);
+
   if (bimolecular) {
     // Full SantaLucia (1998) per-end bimolecular initiation
     for (const endBase of [stemSeq[0], stemSeq[n - 1]]) {
-      if (endBase === "G" || endBase === "C") {
-        dH += INITIATION_SANTALUCIA_1998.terminalGC.dH;
-        dS += INITIATION_SANTALUCIA_1998.terminalGC.dS;
-      } else {
-        dH += INITIATION_SANTALUCIA_1998.terminalAT.dH;
-        dS += INITIATION_SANTALUCIA_1998.terminalAT.dS;
-      }
+      const init = addBimolecularEndInitiation(endBase);
+      dH += init.dH;
+      dS += init.dS;
     }
   } else {
     // Intramolecular hairpin: initiation replaced by loop closure; keep terminal A·T penalties
@@ -116,9 +145,6 @@ function evaluateStemThermo(
       }
     }
   }
-
-  // SantaLucia (1998) Eq. 7 salt entropy correction: ΔS(Na+) = ΔS(1M) + 0.368 * (N - 1) * ln([Na+])
-  dS += 0.368 * (n - 1) * Math.log(naMolar);
 
   return { dH, dS };
 }
@@ -410,29 +436,46 @@ function scanDimer(
           mismatchPenaltyDG: 0,
         });
       }
-      // Bridge across a 1-bp internal mismatch if both flanking stems are >= 2 bp
-      if (r + 1 < runs.length) {
-        const next = runs[r + 1];
-        const gap = next.aStart - run.aEnd;
-        if (gap === 1 && run.len >= 2 && next.len >= 2) {
-          const left = evaluateStemThermo(
-            seqA.slice(run.aStart, run.aEnd),
-            naMolar,
-            true,
-          );
-          const right = evaluateStemThermo(
+      // Bridge across one or more consecutive 1-bp internal mismatches when flanking stems are >= 2 bp,
+      // applying bimolecular initiation ONLY at the outer duplex termini (never at internal mismatch boundaries).
+      if (run.len >= 2 && r + 1 < runs.length) {
+        let stackDH = evaluateHelixStackThermo(
+          seqA.slice(run.aStart, run.aEnd),
+          naMolar,
+        ).dH;
+        let stackDS = evaluateHelixStackThermo(
+          seqA.slice(run.aStart, run.aEnd),
+          naMolar,
+        ).dS;
+        let maxContigLen = run.len;
+        let mismatchCount = 0;
+        let cur = run;
+        const leftOuterInit = addBimolecularEndInitiation(seqA[run.aStart]);
+
+        for (let nxtIdx = r + 1; nxtIdx < runs.length; nxtIdx++) {
+          const next = runs[nxtIdx];
+          const gap = next.aStart - cur.aEnd;
+          if (gap !== 1 || next.len < 2) break;
+
+          const nextStack = evaluateHelixStackThermo(
             seqA.slice(next.aStart, next.aEnd),
             naMolar,
-            false,
           );
-          // Internal 1x1 mismatch destabilization penalty (~+1.6 kcal/mol at 37°C)
+          stackDH += nextStack.dH;
+          stackDS += nextStack.dS;
+          maxContigLen = Math.max(maxContigLen, next.len);
+          mismatchCount++;
+          cur = next;
+
+          const rightOuterInit = addBimolecularEndInitiation(seqA[next.aEnd - 1]);
+          // Internal 1x1 mismatch destabilization penalty (~+1.6 kcal/mol at 37°C per mismatch)
           blocks.push({
             aStart: run.aStart,
             aEnd: next.aEnd,
-            maxContigLen: Math.max(run.len, next.len),
-            dH: left.dH + right.dH,
-            dS: left.dS + right.dS,
-            mismatchPenaltyDG: 1.6,
+            maxContigLen,
+            dH: stackDH + leftOuterInit.dH + rightOuterInit.dH,
+            dS: stackDS + leftOuterInit.dS + rightOuterInit.dS,
+            mismatchPenaltyDG: 1.6 * mismatchCount,
           });
         }
       }

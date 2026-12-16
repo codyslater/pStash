@@ -737,7 +737,11 @@ export function extractAlignmentVariants(
       mismatches++;
       const normStart = circular && refLength > 0 ? mod(rPos, refLength) : rPos;
       const normEnd = normStart + 1;
-      const isAmbig = qCh === "N" || !/^[ACGT]$/.test(qCh);
+      const isAmbig =
+        qCh === "N" ||
+        rCh === "N" ||
+        !/^[ACGT]$/.test(qCh) ||
+        !/^[ACGT]$/.test(rCh);
       variants.push({
         id: `${idPrefix}-${++varIdx}`,
         refPos: normStart,
@@ -889,18 +893,30 @@ function alignSingleStrand(
 
   for (const cluster of clusters) {
     let diag = cluster.diagonal;
-    // For circular references, if diag is near refLen and query starts before origin,
-    // keep diag in [0, refLen) so refSearch = ref + ref covers [diag, diag + qLen) seamlessly.
+    const margin = Math.max(baseBand * 2, 64);
+
+    // For circular references, normalize diag into [0, refLen) and if diag < margin
+    // shift into copy 2 (`diag += refLen`) so reads starting just before origin 0
+    // are never clamped at index 0.
     if (circularReference) {
       diag = mod(diag, refLen);
+      if (diag < margin) {
+        diag += refLen;
+      }
     }
 
-    const margin = Math.max(baseBand * 2, 64);
+    let activeRefSearch = refSearch;
+    if (circularReference && diag + qLen + margin > activeRefSearch.length) {
+      while (activeRefSearch.length < diag + qLen + margin) {
+        activeRefSearch += refIndex.ref;
+      }
+    }
+
     const winStart = Math.max(0, diag - margin);
-    const winEnd = Math.min(refSearch.length, diag + qLen + margin);
+    const winEnd = Math.min(activeRefSearch.length, diag + qLen + margin);
     if (winEnd <= winStart) continue;
 
-    const refWin = refSearch.slice(winStart, winEnd);
+    const refWin = activeRefSearch.slice(winStart, winEnd);
     const localDiag = diag - winStart;
 
     let raw = tryUngappedFastPath(
@@ -928,13 +944,23 @@ function alignSingleStrand(
       if (raw.hitBandBoundary) {
         const widerBand = Math.min(Math.max(refWin.length, qLen), baseBand * 4);
         const widerMargin = Math.max(widerBand * 2, 128);
-        const wStart = Math.max(0, diag - widerMargin);
-        const wEnd = Math.min(refSearch.length, diag + qLen + widerMargin);
-        const wRef = refSearch.slice(wStart, wEnd);
+        let wDiag = diag;
+        if (circularReference && wDiag < widerMargin) {
+          wDiag += refLen;
+        }
+        let wideRefSearch = activeRefSearch;
+        if (circularReference && wDiag + qLen + widerMargin > wideRefSearch.length) {
+          while (wideRefSearch.length < wDiag + qLen + widerMargin) {
+            wideRefSearch += refIndex.ref;
+          }
+        }
+        const wStart = Math.max(0, wDiag - widerMargin);
+        const wEnd = Math.min(wideRefSearch.length, wDiag + qLen + widerMargin);
+        const wRef = wideRefSearch.slice(wStart, wEnd);
         raw = runBandedGotoh(
           wRef,
           query,
-          diag - wStart,
+          wDiag - wStart,
           widerBand,
           matchScore,
           mismatchScore,
@@ -984,18 +1010,20 @@ function buildAlignmentResult(
   let wrapsOrigin = false;
 
   if (circular && refLen > 0) {
-    if (absRefStart >= refLen && absRefEnd <= 2 * refLen) {
-      refStart = absRefStart - refLen;
-      refEnd = absRefEnd - refLen;
+    const startCopy = Math.floor(absRefStart / refLen);
+    const normStart = mod(absRefStart, refLen);
+    if (absRefEnd <= (startCopy + 1) * refLen) {
+      refStart = normStart;
+      refEnd = absRefEnd - startCopy * refLen;
       wrapsOrigin = false;
-    } else if (absRefStart < refLen && absRefEnd > refLen) {
-      refStart = absRefStart;
-      refEnd = mod(absRefEnd, refLen);
-      wrapsOrigin = true;
     } else if (refSpan >= refLen) {
-      refStart = mod(absRefStart, refLen);
+      refStart = normStart;
       refEnd = mod(absRefEnd, refLen);
       wrapsOrigin = refStart !== 0;
+    } else {
+      refStart = normStart;
+      refEnd = mod(absRefEnd, refLen);
+      wrapsOrigin = true;
     }
   }
 

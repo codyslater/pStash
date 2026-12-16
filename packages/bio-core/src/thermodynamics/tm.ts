@@ -57,9 +57,12 @@ const COMPLEMENT_BASE: Record<string, string> = {
   H: "D",
 };
 
-/** Normalize an oligo sequence: strip whitespace, uppercase, convert RNA U -> T. */
+/** Normalize an oligo sequence: uppercase, convert RNA U -> T, strip non-IUPAC/non-DNA characters. */
 export function normalizeOligoSequence(seq: string): string {
-  return seq.replace(/\s+/g, "").toUpperCase().replace(/U/g, "T");
+  return seq
+    .toUpperCase()
+    .replace(/U/g, "T")
+    .replace(/[^ACGTRYSWKMBDHVN]/g, "");
 }
 
 /** Reverse-complement a DNA sequence (IUPAC-safe). */
@@ -393,8 +396,11 @@ export function applyOwczarzySaltCorrection(
       (1 / (2 * (nBp - 1))) * (e + f * lnMg + g * lnMg * lnMg);
   }
 
+  const tmKelvin =
+    Number.isFinite(invTm) && invTm > 0 ? 1 / invTm : KELVIN_OFFSET;
+
   return {
-    tmKelvin: 1 / invTm,
+    tmKelvin,
     regime,
     freeMgMm,
     ratioR,
@@ -456,10 +462,11 @@ export function calculateTm(sequence: string, params?: ThermoParams): TmResult {
     dS1M = br.dS;
     selfComp = br.selfComplementary;
     const symDivisor = selfComp ? 1 : 4;
-    const tm1MK = (dH * 1000) / (dS1M + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor));
-    const freeMgMm = Math.max(0, mg2Mm - dntpMm);
-    const eqMonM = Math.max(1e-6, (monovalentMm + 3.79 * Math.sqrt(freeMgMm)) * 1e-3);
-    tmKelvin = tm1MK + 16.6 * Math.log10(eqMonM);
+    const denom = dS1M + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor);
+    const tm1MK = denom < 0 && dH < 0 ? (dH * 1000) / denom : KELVIN_OFFSET;
+    const freeMgM = Math.max(0, mg2Mm - dntpMm) * 1e-3;
+    const eqMonM = Math.max(1e-6, monovalentMm * 1e-3 + 3.79 * Math.sqrt(freeMgM));
+    tmKelvin = Math.max(1, tm1MK + 16.6 * Math.log10(eqMonM));
   } else {
     // SantaLucia (1998) NN + Owczarzy (2004/2008) salt correction
     const sl = computeSantaLucia1M(clean);
@@ -467,7 +474,8 @@ export function calculateTm(sequence: string, params?: ThermoParams): TmResult {
     dS1M = sl.dS;
     selfComp = sl.selfComplementary;
     const symDivisor = selfComp ? 1 : 4;
-    const tm1MK = (dH * 1000) / (dS1M + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor));
+    const denom = dS1M + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor);
+    const tm1MK = denom < 0 && dH < 0 ? (dH * 1000) / denom : KELVIN_OFFSET;
 
     // NEB Q5 Reaction Buffer includes proprietary high-ionic-strength stabilizer
     // empirically matching ~+100 mM effective monovalent equivalence on top of base buffer.
@@ -482,7 +490,7 @@ export function calculateTm(sequence: string, params?: ThermoParams): TmResult {
       mg2Mm,
       dntpMm,
     );
-    tmKelvin = corrected.tmKelvin;
+    tmKelvin = Math.max(1, corrected.tmKelvin);
   }
 
   const tmC = tmKelvin - KELVIN_OFFSET;

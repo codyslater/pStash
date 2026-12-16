@@ -699,16 +699,18 @@ export function normalizeOneBasedRange(
   seqLen: number,
   circular: boolean
 ): FeatureSegment[] {
-  const s = Math.max(0, start1 - 1);
-  const e = Math.max(0, end1);
-  if (circular && seqLen > 0 && s >= e && e > 0) {
+  if (circular && seqLen > 0 && start1 > end1 && end1 > 0) {
+    const s = Math.max(0, start1 - 1);
+    const e = Math.max(0, end1);
     return [
       { start: Math.min(s, seqLen), end: seqLen },
       { start: 0, end: Math.min(e, seqLen) },
     ];
   }
-  const lo = Math.min(s, e);
-  const hi = Math.max(s, e);
+  const s1 = Math.min(start1, end1);
+  const e1 = Math.max(start1, end1);
+  const lo = Math.max(0, s1 - 1);
+  const hi = Math.max(0, e1);
   return [
     {
       start: seqLen > 0 ? Math.min(lo, seqLen) : lo,
@@ -767,8 +769,8 @@ export function computeMottTrim(
     }
   }
 
-  if (bestScore === 0) {
-    return { trimStart: 0, trimEnd: n, meanQuality };
+  if (bestScore <= 0) {
+    return { trimStart: 0, trimEnd: 0, meanQuality };
   }
   return { trimStart: bestStart, trimEnd: bestEnd, meanQuality };
 }

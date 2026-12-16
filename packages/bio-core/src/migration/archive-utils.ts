@@ -366,7 +366,7 @@ const ENZYME_ALIASES: Record<string, string> = {
   "bpi1": "BbsI",
   "bpii": "BbsI",
   "eco31i": "BsaI",
-  "aar1": "AarI",
+  "aar1": "PaqCI",
   "aari": "PaqCI",
 };
 

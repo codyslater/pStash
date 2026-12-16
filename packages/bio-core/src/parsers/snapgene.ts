@@ -46,6 +46,8 @@ import {
   unescapeXml,
 } from "./utils";
 
+import { inflateRaw, inflateZlib } from "./zip";
+
 const SNAPGENE_MAGIC = "SnapGene";
 const ECOKI_TAG = "methylation:ecoKI";
 
@@ -317,6 +319,15 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
           end = Math.min(seqLen || parseInt(m[2], 10), parseInt(m[2], 10));
         }
       }
+      // If an origin-wrapping primer was encoded as two contiguous BindingSite elements
+      // (`s1-seqLen` followed by `1-e2`), merge them back into a wrapping [start, end) pair.
+      if (sites.length >= 2 && seqLen > 0) {
+        const loc2 = sites[1].attrs.location;
+        const m2 = loc2 ? /^(\d+)-(\d+)$/.exec(loc2.trim()) : null;
+        if (m2 && end === seqLen && parseInt(m2[1], 10) === 1) {
+          end = Math.min(seqLen, parseInt(m2[2], 10));
+        }
+      }
       const bs = site.attrs.boundStrand;
       if (bs === "1" || bs === "-1" || bs === "bottom") {
         strand = -1;
@@ -424,20 +435,64 @@ function decodeHistoryTreeXml(xml: string): CloningHistoryNode[] {
       const inputSeqEls = extractTopLevelElements(el.body, "InputSeq");
       const parentIds: string[] = [];
       const parentNames: string[] = [];
-      for (const inp of inputSeqEls) {
-        const childNodes = extractTopLevelElements(inp.body, "Node");
-        for (const c of childNodes) {
-          if (c.attrs.name) parentNames.push(c.attrs.name);
+      if (inputSeqEls.length > 0) {
+        for (const inp of inputSeqEls) {
+          const childNodes = extractTopLevelElements(inp.body, "Node");
+          if (childNodes.length > 0) {
+            for (const c of childNodes) {
+              if (c.attrs.name) parentNames.push(c.attrs.name);
+            }
+            parentIds.push(...walk(inp.body));
+          } else {
+            // Self-closing <InputSeq refID="..." name="..."/> DAG parent link
+            const refId = inp.attrs.refID ?? inp.attrs.ID;
+            if (refId) {
+              parentIds.push(refId.startsWith("sg-node-") ? refId : `sg-node-${refId}`);
+            }
+            if (inp.attrs.name) {
+              parentNames.push(inp.attrs.name);
+            }
+          }
         }
-        parentIds.push(...walk(inp.body));
+      } else {
+        // Direct nested <Node> children (only when no <InputSeq> wrapper exists, avoiding duplication)
+        const directChildren = extractTopLevelElements(el.body, "Node");
+        for (const dc of directChildren) {
+          if (dc.attrs.name) parentNames.push(dc.attrs.name);
+        }
+        if (directChildren.length > 0) {
+          parentIds.push(...walk(el.body));
+        }
       }
-      // Also check direct nested <Node> children
-      const directChildren = extractTopLevelElements(el.body, "Node");
-      for (const dc of directChildren) {
-        if (dc.attrs.name) parentNames.push(dc.attrs.name);
-      }
-      if (directChildren.length > 0 && inputSeqEls.length === 0) {
-        parentIds.push(...walk(el.body));
+
+      // Extract optional <SourceSpan> provenance ranges
+      const sourceSpanEls = extractTopLevelElements(el.body, "SourceSpan");
+      const sourceSpans: NonNullable<CloningHistoryNode["sourceSpans"]> = [];
+      for (const sp of sourceSpanEls) {
+        const parentId = sp.attrs.parentId;
+        const parentName = sp.attrs.parentName ?? parentId ?? "";
+        const pStart = parseInt(sp.attrs.parentStart ?? "", 10);
+        const pEnd = parseInt(sp.attrs.parentEnd ?? "", 10);
+        const cStart = parseInt(sp.attrs.childStart ?? "", 10);
+        const cEnd = parseInt(sp.attrs.childEnd ?? "", 10);
+        if (
+          parentId &&
+          !Number.isNaN(pStart) &&
+          !Number.isNaN(pEnd) &&
+          !Number.isNaN(cStart) &&
+          !Number.isNaN(cEnd)
+        ) {
+          sourceSpans.push({
+            parentId,
+            parentName,
+            parentStart: pStart,
+            parentEnd: pEnd,
+            childStart: cStart,
+            childEnd: cEnd,
+            ...(sp.attrs.inverted === "1" ? { inverted: true } : {}),
+            ...(sp.attrs.color ? { color: sp.attrs.color } : {}),
+          });
+        }
       }
 
       // Extract enzymes and oligos mentioned in this node
@@ -468,6 +523,7 @@ function decodeHistoryTreeXml(xml: string): CloningHistoryNode[] {
         ...(parentNames.length > 0 ? { parentNames } : {}),
         ...(enzymesUsed.length > 0 ? { enzymesUsed } : {}),
         ...(primersUsed.length > 0 ? { primersUsed } : {}),
+        ...(sourceSpans.length > 0 ? { sourceSpans } : {}),
       });
     }
     return ids;
@@ -595,12 +651,63 @@ export function parseSnapGeneDetailed(
         break;
       }
       case 0x01: {
-        // Compressed DNA packet: preserve verbatim if undecoded so no bytes are silently dropped
+        // Compressed DNA packet (zlib RFC 1950 or [flags: u8][zlib] or raw deflate)
         hasSequencePacket = true;
-        preservedPackets.push({
-          packetType,
-          payloadBase64: bytesToBase64(payload),
-        });
+        if (payload.length >= 2) {
+          const isZlibAt = (off: number): boolean =>
+            off + 6 <= payload.length &&
+            (payload[off] & 0x0f) === 8 &&
+            ((payload[off] << 8) + payload[off + 1]) % 31 === 0;
+
+          let prop: number | undefined;
+          let seqRawBytes: Uint8Array | undefined;
+
+          try {
+            if (isZlibAt(0)) {
+              const decompressed = inflateZlib(payload);
+              if (decompressed.length >= 1 && decompressed[0] < 0x20) {
+                prop = decompressed[0];
+                seqRawBytes = decompressed.subarray(1);
+              } else {
+                seqRawBytes = decompressed;
+              }
+            } else if (isZlibAt(1)) {
+              prop = payload[0];
+              seqRawBytes = inflateZlib(payload.subarray(1));
+            } else {
+              const decompressed = inflateRaw(payload);
+              if (decompressed.length >= 1 && decompressed[0] < 0x20) {
+                prop = decompressed[0];
+                seqRawBytes = decompressed.subarray(1);
+              } else {
+                seqRawBytes = decompressed;
+              }
+            }
+          } catch {
+            // Preserve raw packet verbatim if payload uses an unknown proprietary compression
+            preservedPackets.push({
+              packetType,
+              payloadBase64: bytesToBase64(payload),
+            });
+          }
+
+          if (seqRawBytes) {
+            if (prop !== undefined) {
+              flags.circular = (prop & 0x01) !== 0;
+              flags.doubleStranded = (prop & 0x02) !== 0;
+              flags.dam = (prop & 0x04) !== 0;
+              flags.dcm = (prop & 0x08) !== 0;
+              flags.ecoKI = (prop & 0x10) !== 0;
+              topology = flags.circular ? "circular" : "linear";
+            }
+            sequence = decodeLatin1(seqRawBytes, 0).replace(/\s+/g, "").toUpperCase();
+            if (cookie.seqType === 3 || fileExtension(filename) === ".rna" || sequence.includes("U")) {
+              moleculeType = "RNA";
+            } else {
+              moleculeType = flags.doubleStranded ? "dsDNA" : "ssDNA";
+            }
+          }
+        }
         break;
       }
       case 0x20: {
@@ -777,12 +884,23 @@ function encodeFeaturesXml(construct: Construct): string {
     lines.push(
       `  <Feature id="${i}" name="${escapeXml(f.name)}" type="${escapeXml(f.type)}" directionality="${dir}" allowSegmentOverlaps="0">`
     );
+    const seqLen = construct.sequence.length;
+    const isCircular = construct.topology === "circular";
     for (const seg of f.segments) {
-      const start1 = seg.start + 1;
-      const end1 = Math.max(start1, seg.end);
-      lines.push(
-        `    <Segment range="${start1}-${end1}" color="${escapeXml(color)}" type="standard"/>`
-      );
+      if (isCircular && seqLen > 0 && seg.start > seg.end && seg.end > 0) {
+        lines.push(
+          `    <Segment range="${seg.start + 1}-${seqLen}" color="${escapeXml(color)}" type="standard"/>`
+        );
+        lines.push(
+          `    <Segment range="1-${seg.end}" color="${escapeXml(color)}" type="standard"/>`
+        );
+      } else {
+        const start1 = seg.start + 1;
+        const end1 = Math.max(start1, seg.end);
+        lines.push(
+          `    <Segment range="${start1}-${end1}" color="${escapeXml(color)}" type="standard"/>`
+        );
+      }
     }
 
     // Emit qualifiers
@@ -815,12 +933,17 @@ function encodeFeaturesXml(construct: Construct): string {
   return lines.join("\n");
 }
 
-function encodePrimersXml(primers: Primer[]): string {
+function encodePrimersXml(
+  primers: Primer[],
+  seqLen = 0,
+  circular = false
+): string {
   const lines: string[] = ['<Primers>'];
   for (const p of primers) {
     const boundStrand = p.strand === -1 ? "1" : "0";
     const start1 = p.start + 1;
-    const end1 = Math.max(start1, p.end);
+    const isWrapping = circular && seqLen > 0 && p.start > p.end && p.end > 0;
+    const end1 = isWrapping ? p.end : Math.max(start1, p.end);
     const annealed =
       p.tailLength && p.tailLength > 0 && p.tailLength < p.sequence.length
         ? p.sequence.slice(p.tailLength)
@@ -837,9 +960,18 @@ function encodePrimersXml(primers: Primer[]): string {
       .join(" ");
 
     lines.push(`  <Primer ${attrs}>`);
-    lines.push(
-      `    <BindingSite location="${start1}-${end1}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"/>`
-    );
+    if (isWrapping) {
+      lines.push(
+        `    <BindingSite location="${start1}-${seqLen}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"/>`
+      );
+      lines.push(
+        `    <BindingSite location="1-${p.end}" boundStrand="${boundStrand}"/>`
+      );
+    } else {
+      lines.push(
+        `    <BindingSite location="${start1}-${end1}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"/>`
+      );
+    }
     lines.push("  </Primer>");
   }
   lines.push("</Primers>");
@@ -878,6 +1010,37 @@ function encodeHistoryTreeXml(construct: Construct): string {
       `summary="${escapeXml(h.summary)}"`,
     ].join(" ");
     lines.push(`  <Node ${attrs}>`);
+    const parentCount = Math.max(h.parentIds.length, h.parentNames?.length ?? 0);
+    for (let pi = 0; pi < parentCount; pi++) {
+      const pid = h.parentIds[pi];
+      const pname = h.parentNames?.[pi];
+      const inpAttrs = [
+        pid ? `refID="${escapeXml(pid.replace(/^sg-node-/, ""))}"` : "",
+        pname ? `name="${escapeXml(pname)}"` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (inpAttrs) {
+        lines.push(`    <InputSeq ${inpAttrs}/>`);
+      }
+    }
+    if (h.sourceSpans && h.sourceSpans.length > 0) {
+      for (const sp of h.sourceSpans) {
+        const spanAttrs = [
+          `parentId="${escapeXml(sp.parentId)}"`,
+          `parentName="${escapeXml(sp.parentName)}"`,
+          `parentStart="${sp.parentStart}"`,
+          `parentEnd="${sp.parentEnd}"`,
+          `childStart="${sp.childStart}"`,
+          `childEnd="${sp.childEnd}"`,
+          sp.inverted ? 'inverted="1"' : "",
+          sp.color ? `color="${escapeXml(sp.color)}"` : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        lines.push(`    <SourceSpan ${spanAttrs}/>`);
+      }
+    }
     if (h.enzymesUsed && h.enzymesUsed.length > 0) {
       lines.push("    <Enzymes>");
       for (const e of h.enzymesUsed) {
@@ -969,7 +1132,18 @@ export function writeSnapGene(
 
   // 4. Primers XML (0x05)
   if (construct.primers.length > 0) {
-    packets.push(makeTlvPacket(0x05, encodeUtf8(encodePrimersXml(construct.primers))));
+    packets.push(
+      makeTlvPacket(
+        0x05,
+        encodeUtf8(
+          encodePrimersXml(
+            construct.primers,
+            construct.sequence.length,
+            construct.topology === "circular"
+          )
+        )
+      )
+    );
   }
 
   // 5. Notes XML (0x06)

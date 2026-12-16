@@ -151,7 +151,12 @@ export function writeEmbl(construct: Construct): string {
 
   for (const f of construct.features) {
     const key = f.type.slice(0, 15).padEnd(16);
-    const loc = formatGenBankLocation(f.segments, f.strand);
+    const loc = formatGenBankLocation(
+      f.segments,
+      f.strand,
+      construct.sequence.length,
+      construct.topology
+    );
     lines.push(`FT   ${key}${loc}`);
     const label = (f.label || f.name).replace(/"/g, '""');
     lines.push(`FT                   /label="${label}"`);

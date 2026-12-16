@@ -50,7 +50,7 @@ function lookupEnzymeInList(
   list: readonly RestrictionEnzyme[],
 ): RestrictionEnzyme | undefined {
   const lower = name.trim().toLowerCase();
-  const stripped = lower.replace(/[-_ ]?(hf|v\d+|fd|fastdigest)$/i, "");
+  const stripped = lower.replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "");
   for (const enz of list) {
     const eLower = enz.name.toLowerCase();
     if (eLower === lower || eLower === stripped) return enz;
@@ -231,7 +231,15 @@ export function findRestrictionSites(
         };
       }
 
-      const meth = evaluateSiteMethylation(recStart, recLen, enzyme.methylation, methState, masks);
+      const meth = evaluateSiteMethylation(
+        recStart,
+        recLen,
+        enzyme.methylation,
+        methState,
+        masks,
+        rec,
+        strand,
+      );
 
       enzymeHits.push({
         enzymeName: enzyme.name,
@@ -404,7 +412,7 @@ export function simulateDigest(
         index: 0,
         length: fragSeq.length,
         start: cut.topCut,
-        end: cut.topCut,
+        end: cut.topCut === 0 ? len : cut.topCut,
         wrapsOrigin: cut.topCut > 0,
         sequence: fragSeq,
         leftEnd: makeFragmentEnd(cut, "left"),

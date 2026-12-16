@@ -26,6 +26,7 @@ import type {
 import { sliceCircular } from "../sequence/operations";
 import {
   extractFeatureSequence,
+  getGeneticCode,
   translateDna,
   translateFeature,
 } from "../sequence/translation";
@@ -295,9 +296,19 @@ export function findSilentDomesticationCandidates(
   forbiddenMotifs: string[],
   organism: TargetOrganism,
   codonTable?: CodonTable,
+  translationTable = 1,
 ): SilentDomesticationCandidate[] {
   const clean = normalizeDna(cdsSeq);
   const table = getCodonTable(organism, codonTable);
+  const geneticCode = getGeneticCode(translationTable);
+  const aaToCodonsMap: Record<string, string[]> = {};
+  for (const [codon, aa] of Object.entries(geneticCode.codons)) {
+    if (!aaToCodonsMap[aa]) aaToCodonsMap[aa] = [];
+    aaToCodonsMap[aa].push(codon);
+  }
+  const translateWithTable = (dna: string): string =>
+    translateDna(dna, { table: translationTable, includeStopSymbol: true });
+
   const numCodons = Math.floor(clean.length / 3);
   if (
     numCodons === 0 ||
@@ -321,7 +332,7 @@ export function findSilentDomesticationCandidates(
 
   const firstCodon = Math.max(0, Math.floor(siteStart / 3));
   const lastCodon = Math.min(numCodons - 1, Math.floor((siteEnd - 1) / 3));
-  const expectedProtein = translateCds(clean);
+  const expectedProtein = translateWithTable(clean);
 
   // Local verification window around the site to check no forbidden motif survives or appears
   const winStart = Math.max(0, firstCodon * 3 - maxPatternLen);
@@ -333,12 +344,12 @@ export function findSilentDomesticationCandidates(
   for (let cIdx = firstCodon; cIdx <= lastCodon; cIdx++) {
     const nucStart = cIdx * 3;
     const refCodon = clean.slice(nucStart, nucStart + 3);
-    const aa = GENETIC_CODE_1[refCodon];
+    const aa = geneticCode.codons[refCodon];
     if (!aa) continue;
 
     // Preserve start codon at index 0 unless it's a stop (never) and never mutate stop to sense
-    if (cIdx === 0 && refCodon === "ATG") continue;
-    const synonyms = AA_TO_CODONS[aa] ?? [];
+    if (cIdx === 0 && geneticCode.startCodons.has(refCodon)) continue;
+    const synonyms = aaToCodonsMap[aa] ?? [];
     if (synonyms.length < 2) continue;
 
     const origEntry = table.entries[refCodon];
@@ -359,7 +370,7 @@ export function findSilentDomesticationCandidates(
       if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
 
       // Defensive silent check
-      if (translateCds(mutatedSeq) !== expectedProtein) continue;
+      if (translateWithTable(mutatedSeq) !== expectedProtein) continue;
 
       const altEntry = table.entries[altCodon];
       const nucleotideChanges: SilentDomesticationCandidate["nucleotideChanges"] = [];
@@ -399,17 +410,17 @@ export function findSilentDomesticationCandidates(
     for (let c1 = firstCodon; c1 < lastCodon; c1++) {
       const s1 = c1 * 3;
       const ref1 = clean.slice(s1, s1 + 3);
-      const aa1 = GENETIC_CODE_1[ref1];
-      if (!aa1 || (c1 === 0 && ref1 === "ATG")) continue;
-      const syns1 = (AA_TO_CODONS[aa1] ?? []).filter((c) => c !== ref1);
+      const aa1 = geneticCode.codons[ref1];
+      if (!aa1 || (c1 === 0 && geneticCode.startCodons.has(ref1))) continue;
+      const syns1 = (aaToCodonsMap[aa1] ?? []).filter((c) => c !== ref1);
       if (syns1.length === 0) continue;
 
       for (let c2 = c1 + 1; c2 <= lastCodon; c2++) {
         const s2 = c2 * 3;
         const ref2 = clean.slice(s2, s2 + 3);
-        const aa2 = GENETIC_CODE_1[ref2];
+        const aa2 = geneticCode.codons[ref2];
         if (!aa2) continue;
-        const syns2 = (AA_TO_CODONS[aa2] ?? []).filter((c) => c !== ref2);
+        const syns2 = (aaToCodonsMap[aa2] ?? []).filter((c) => c !== ref2);
         if (syns2.length === 0) continue;
 
         for (const alt1 of syns1) {
@@ -424,7 +435,7 @@ export function findSilentDomesticationCandidates(
             const hits = findPatternHits(localSlice, patterns);
             if (hits.length > 0) continue;
             if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
-            if (translateCds(mutatedSeq) !== expectedProtein) continue;
+            if (translateWithTable(mutatedSeq) !== expectedProtein) continue;
 
             const e1 = table.entries[alt1];
             const e2 = table.entries[alt2];
@@ -493,10 +504,20 @@ function isDnaCodingInput(raw: string, forcedType?: "dna" | "protein"): boolean 
   if (forcedType === "protein") return false;
   const clean = raw.replace(/\s+/g, "").toUpperCase();
   if (clean.length === 0) return true;
-  // Contains non-DNA amino acid letters or stop '*' -> definitely protein
-  if (/[^ACGTU]/.test(clean)) return false;
-  // Pure ACGTU and divisible by 3 -> DNA CDS
-  return clean.length % 3 === 0;
+  // Strictly protein-only symbols (never valid IUPAC nucleic acid codes) -> protein
+  if (/[EFILPQZ*JOX]/.test(clean)) return false;
+  // Pure ACGTU -> always DNA (even if not divisible by 3, handled cleanly with a warning)
+  if (/^[ACGTU]+$/.test(clean)) return true;
+  // Valid IUPAC DNA string with predominantly canonical bases (>= 70% ACGTU) -> DNA
+  if (/^[ACGTRYSWKMBDHVN]+$/.test(clean)) {
+    let acgtu = 0;
+    for (let i = 0; i < clean.length; i++) {
+      const ch = clean[i];
+      if (ch === "A" || ch === "C" || ch === "G" || ch === "T" || ch === "U") acgtu++;
+    }
+    return acgtu / clean.length >= 0.7;
+  }
+  return false;
 }
 
 function mod(n: number, m: number): number {
@@ -791,6 +812,11 @@ export function optimizeCodons(
     const trimmed = input.replace(/\s+/g, "").toUpperCase();
     if (isDnaCodingInput(trimmed, overrides?.inputType)) {
       originalSequence = normalizeDna(trimmed);
+      if (originalSequence.length % 3 !== 0) {
+        warnings.push(
+          `CDS length (${originalSequence.length} bp) is not divisible by 3; trailing ${originalSequence.length % 3} base(s) preserved unchanged.`,
+        );
+      }
       const codonCount = Math.floor(originalSequence.length / 3);
       for (let i = 0; i < codonCount; i++) {
         originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
@@ -1075,6 +1101,7 @@ export function optimizeCodons(
         codons.length - 1,
         Math.floor((worstPos + windowSize - 1) / 3),
       );
+      const currentViolations = countViolations(buildFullContext(codons));
 
       let bestMove: { cIdx: number; alt: string; score: number } | null = null;
 
@@ -1096,7 +1123,10 @@ export function optimizeCodons(
           codons[cIdx] = alt;
           const fullSeq = buildFullContext(codons);
           const v = countViolations(fullSeq);
-          let valid = v.forbidden.length === 0 && v.homopolymers.length === 0;
+          // Allow non-worsening moves so a single unfixable site/homopolymer does not disable GC smoothing across the whole gene
+          let valid =
+            v.forbidden.length <= currentViolations.forbidden.length &&
+            v.homopolymers.length <= currentViolations.homopolymers.length;
 
           // Prevent oscillation: do not push any overlapping 40-bp window past the opposite bound
           if (valid) {

@@ -1,6 +1,13 @@
 /**
- * Empirically calibrated 256x256 4-bp overhang ligation fidelity model for T4 DNA Ligase
- * with Type IIS Golden Gate enzymes (BsaI, BsmBI, BbsI, Esp3I).
+ * Parametric overhang ligation fidelity model for T4 DNA Ligase with Type IIS
+ * Golden Gate enzymes (BsaI, BsmBI, BbsI, Esp3I, plus direct 3-bp SapI support).
+ *
+ * NOTE: This module uses an empirically calibrated parametric mismatch-penalty
+ * approximation (modeling GC stability, terminal vs internal G:T wobbles, and
+ * non-wobble mismatch penalties) rather than verbatim NEB Potapov/Pryor 256×256
+ * sequencing count tables. Predicted fidelities reproduce published high- vs
+ * low-fidelity rankings and NEB/Pryor reference set ranges, but may differ slightly
+ * from exact NEB Ligase Fidelity Viewer percentages for individual pairs.
  *
  * Grounded in:
  * - Potapov V et al. (2018) "Comprehensive Profiling of Four Base Overhang Ligation Fidelity
@@ -283,7 +290,10 @@ function getEnzymeMatrix(enzyme: PotapovEnzyme): Float32Array {
 }
 
 function normalizeEnzymeName(enzyme: string): PotapovEnzyme {
-  const cleaned = enzyme.trim().replace(/-HF(v\d+)?$/i, "").replace(/-v\d+$/i, "").toLowerCase();
+  const cleaned = enzyme
+    .trim()
+    .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "")
+    .toLowerCase();
   if (cleaned === "bsai") return "BsaI";
   if (cleaned === "bsmbi") return "BsmBI";
   if (cleaned === "bbsi" || cleaned === "bpii") return "BbsI";
@@ -291,9 +301,52 @@ function normalizeEnzymeName(enzyme: string): PotapovEnzyme {
   return "BsaI";
 }
 
+function computeRaw3bpPairScore(
+  enzyme: PotapovEnzyme,
+  ohA: string,
+  ohB: string,
+): number {
+  const profile = ENZYME_PROFILES[enzyme];
+  let wcCount = 0;
+  let gcMatches = 0;
+  const mismatchPositions: number[] = [];
+  const mismatchPairs: Array<[string, string]> = [];
+
+  for (let i = 0; i < 3; i++) {
+    const a = ohA[i];
+    const b = ohB[2 - i];
+    if (isWatsonCrick(a, b)) {
+      wcCount++;
+      if (a === "G" || a === "C") gcMatches++;
+    } else {
+      mismatchPositions.push(i);
+      mismatchPairs.push([a, b]);
+    }
+  }
+
+  if (wcCount === 3) {
+    const gcFactor = gcMatches === 0 ? 0.78 : gcMatches === 1 ? 0.98 : gcMatches === 2 ? 1.04 : 0.94;
+    return (
+      Math.round(
+        profile.cognateBase * (1 + (gcFactor - 1) * profile.gcBonusScale) * 100,
+      ) / 100
+    );
+  }
+  if (wcCount === 2) {
+    const pos = mismatchPositions[0];
+    const [a, b] = mismatchPairs[0];
+    const isTerminal = pos === 0 || pos === 2;
+    const baseWeight = singleMismatchWeight(a, b, isTerminal ? 0 : 1);
+    const stabilityBoost = 0.65 + 0.25 * gcMatches;
+    const scale = isGTWobble(a, b) ? profile.wobbleScale : profile.mismatchScale;
+    return Math.round(baseWeight * stabilityBoost * scale * 100) / 100;
+  }
+  return 0;
+}
+
 /**
- * Return the empirical T4 DNA ligase ligation score between two 5'->3' 4-bp overhangs
- * (`ohA` and `ohB`) under the specified Type IIS enzyme profile.
+ * Return the parametric T4 DNA ligase ligation score between two 5'->3' overhangs
+ * (`ohA` and `ohB`, both 4-bp or both 3-bp) under the specified Type IIS enzyme profile.
  * Symmetric: `getOverhangPairScore(e, A, B) === getOverhangPairScore(e, B, A)`.
  */
 export function getOverhangPairScore(
@@ -304,6 +357,9 @@ export function getOverhangPairScore(
   const normEnzyme = normalizeEnzymeName(enzyme);
   const a = ohA.trim().toUpperCase();
   const b = ohB.trim().toUpperCase();
+  if (a.length === 3 && b.length === 3 && /^[ACGT]{3}$/.test(a) && /^[ACGT]{3}$/.test(b)) {
+    return computeRaw3bpPairScore(normEnzyme, a, b);
+  }
   const idxA = OVERHANG_INDEX[a];
   const idxB = OVERHANG_INDEX[b];
   if (idxA === undefined || idxB === undefined) {
@@ -349,12 +405,20 @@ export function computePotapovMatrix(
 
   const rcs = normOverhangs.map((oh) => reverseComplementOverhang(oh));
 
+  const isAll3bp =
+    normOverhangs.length > 0 && normOverhangs.every((oh) => oh.length === 3);
+
   // Detect duplicate overhangs or reverse-complement collisions
   const seen = new Set<string>();
   for (let i = 0; i < n; i++) {
     const oh = normOverhangs[i];
-    if (oh.length !== 4 || OVERHANG_INDEX[oh] === undefined) {
-      warnings.push(`Overhang "${oh}" is not a valid 4-bp A/C/G/T sequence.`);
+    const isValid = isAll3bp
+      ? /^[ACGT]{3}$/.test(oh)
+      : oh.length === 4 && OVERHANG_INDEX[oh] !== undefined;
+    if (!isValid) {
+      warnings.push(
+        `Overhang "${oh}" is not a valid ${isAll3bp ? "3-bp" : "4-bp"} A/C/G/T sequence.`,
+      );
       continue;
     }
     if (isPalindromicOverhang(oh)) {

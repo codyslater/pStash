@@ -25,7 +25,7 @@ import { canLigate } from "../enzymes/overhangs";
 import { findRestrictionSites, simulateDigest } from "../enzymes/digest";
 import { reverseComplement } from "../sequence/iupac";
 import { sliceCircular } from "../sequence/operations";
-import { translateCodon } from "../sequence/translation";
+import { extractFeatureSequence, translateCodon } from "../sequence/translation";
 import { generateBenchProtocol } from "../export/protocol";
 import { createHistoryNode, mergeHistories, pickProvenanceColor } from "./history";
 import {
@@ -218,7 +218,8 @@ function flipDigestFragment(
     seq = seq.slice(0, Math.max(0, seq.length - frag.leftEnd.length));
     rightTrim = frag.leftEnd.length;
   } else if (frag.leftEnd.type === "3_prime") {
-    seq = seq + reverseComplement(frag.leftEnd.sequence, false);
+    // frag.leftEnd.sequence is already the 5'->3' protruding bottom strand overhang
+    seq = seq + frag.leftEnd.sequence;
     rightTrim = -frag.leftEnd.length;
   }
 
@@ -258,15 +259,69 @@ function checkJunctionReadingFrame(
   junctionPos: number,
 ): { inFrame?: boolean; warning?: string } {
   const seqLen = product.sequence.length;
+  if (seqLen === 0) return {};
   const codingTypes = new Set(["CDS", "reporter", "tag", "gene"]);
   const codingFeatures = product.features.filter(
     (f) => codingTypes.has(f.type) && f.segments.length > 0 && f.strand !== 0,
   );
 
-  // Check if a coding feature spans directly across the junction (e.g. insert inside CDS)
-  // OR if an upstream coding feature ends within 30 bp of junction and a downstream coding feature starts within 30 bp
-  let upstream: { feature: Feature; end: number } | undefined;
-  let downstream: { feature: Feature; start: number } | undefined;
+  const checkFusionPair = (
+    strand: 1 | -1,
+    upstream: { feature: Feature; boundary: number },
+    downstream: { feature: Feature; boundary: number },
+  ): { inFrame?: boolean; warning?: string } => {
+    const tableId = upstream.feature.translationTable ?? 1;
+
+    // Warn if the upstream coding feature retains its own terminal stop codon before the junction
+    const upDna = extractFeatureSequence(product, upstream.feature);
+    if (upDna.length >= 3 && upDna.length % 3 === 0) {
+      const terminalCodon = upDna.slice(-3);
+      if (translateCodon(terminalCodon, tableId) === "*") {
+        return {
+          inFrame: false,
+          warning: `Upstream coding feature "${upstream.feature.name}" retains terminal stop codon (${terminalCodon}) before junction with "${downstream.feature.name}".`,
+        };
+      }
+    }
+
+    const gap =
+      strand === 1
+        ? (downstream.boundary - upstream.boundary + seqLen) % seqLen
+        : (upstream.boundary - downstream.boundary + seqLen) % seqLen;
+
+    if (gap % 3 !== 0) {
+      return {
+        inFrame: false,
+        warning: `Out-of-frame junction between "${upstream.feature.name}" and "${downstream.feature.name}" (linker gap = ${gap} bp, not divisible by 3).`,
+      };
+    }
+
+    // Check for in-frame stop codons in the linker gap (in coding 5'->3' orientation)
+    const rawLinker =
+      strand === 1
+        ? sliceCircular(product.sequence, upstream.boundary, downstream.boundary, "circular")
+        : sliceCircular(product.sequence, downstream.boundary, upstream.boundary, "circular");
+    const linkerSeq = strand === 1 ? rawLinker : reverseComplement(rawLinker, false);
+
+    for (let i = 0; i + 3 <= linkerSeq.length; i += 3) {
+      const codon = linkerSeq.slice(i, i + 3);
+      if (translateCodon(codon, tableId) === "*") {
+        return {
+          inFrame: false,
+          warning: `In-frame stop codon (${codon}) detected in linker between "${upstream.feature.name}" and "${downstream.feature.name}".`,
+        };
+      }
+    }
+
+    return { inFrame: true };
+  };
+
+  // Check +1 strand fusion (upstream ends before junction, downstream starts after junction)
+  let fwdUpstream: { feature: Feature; boundary: number } | undefined;
+  let fwdDownstream: { feature: Feature; boundary: number } | undefined;
+  // Check -1 strand fusion (5'->3' runs right-to-left: upstream 3' end is after junction, downstream 5' start is before junction)
+  let revUpstream: { feature: Feature; boundary: number } | undefined;
+  let revDownstream: { feature: Feature; boundary: number } | undefined;
 
   for (const f of codingFeatures) {
     const start = f.segments[0].start;
@@ -274,44 +329,40 @@ function checkJunctionReadingFrame(
     if (f.strand === 1) {
       const distBefore = (junctionPos - end + seqLen) % seqLen;
       if (distBefore >= 0 && distBefore <= 30) {
-        if (!upstream || distBefore < (junctionPos - upstream.end + seqLen) % seqLen) {
-          upstream = { feature: f, end };
+        if (!fwdUpstream || distBefore < (junctionPos - fwdUpstream.boundary + seqLen) % seqLen) {
+          fwdUpstream = { feature: f, boundary: end };
         }
       }
       const distAfter = (start - junctionPos + seqLen) % seqLen;
       if (distAfter >= 0 && distAfter <= 30) {
-        if (!downstream || distAfter < (downstream.start - junctionPos + seqLen) % seqLen) {
-          downstream = { feature: f, start };
+        if (!fwdDownstream || distAfter < (fwdDownstream.boundary - junctionPos + seqLen) % seqLen) {
+          fwdDownstream = { feature: f, boundary: start };
+        }
+      }
+    } else if (f.strand === -1) {
+      const distAfter = (start - junctionPos + seqLen) % seqLen;
+      if (distAfter >= 0 && distAfter <= 30) {
+        if (!revUpstream || distAfter < (revUpstream.boundary - junctionPos + seqLen) % seqLen) {
+          revUpstream = { feature: f, boundary: start };
+        }
+      }
+      const distBefore = (junctionPos - end + seqLen) % seqLen;
+      if (distBefore >= 0 && distBefore <= 30) {
+        if (!revDownstream || distBefore < (junctionPos - revDownstream.boundary + seqLen) % seqLen) {
+          revDownstream = { feature: f, boundary: end };
         }
       }
     }
   }
 
-  if (!upstream || !downstream || upstream.feature.id === downstream.feature.id) {
-    return {};
+  if (fwdUpstream && fwdDownstream && fwdUpstream.feature.id !== fwdDownstream.feature.id) {
+    return checkFusionPair(1, fwdUpstream, fwdDownstream);
+  }
+  if (revUpstream && revDownstream && revUpstream.feature.id !== revDownstream.feature.id) {
+    return checkFusionPair(-1, revUpstream, revDownstream);
   }
 
-  const gap = (downstream.start - upstream.end + seqLen) % seqLen;
-  if (gap % 3 !== 0) {
-    return {
-      inFrame: false,
-      warning: `Out-of-frame junction between "${upstream.feature.name}" and "${downstream.feature.name}" (linker gap = ${gap} bp, not divisible by 3).`,
-    };
-  }
-
-  // Check for in-frame stop codons in the linker gap
-  const linkerSeq = sliceCircular(product.sequence, upstream.end, downstream.start, "circular");
-  for (let i = 0; i + 3 <= linkerSeq.length; i += 3) {
-    const aa = translateCodon(linkerSeq.slice(i, i + 3), 1);
-    if (aa === "*") {
-      return {
-        inFrame: false,
-        warning: `In-frame stop codon (${linkerSeq.slice(i, i + 3)}) detected in linker between "${upstream.feature.name}" and "${downstream.feature.name}".`,
-      };
-    }
-  }
-
-  return { inFrame: true };
+  return {};
 }
 
 /**
@@ -553,12 +604,8 @@ export function cloneRestrictionLigation(
     // 1. Vector prefix [0, backboneFrag.end)
     const vecPrefixSeq = vector.sequence.slice(0, prefixLen);
     assembledSeq += vecPrefixSeq;
-    features.push(
-      ...remapFeaturesFromSpan(vector, 0, prefixLen, prefixLen, false, false, 0, "vec1"),
-    );
-    primers.push(
-      ...remapPrimersFromSpan(vector, 0, prefixLen, prefixLen, false, false, 0, "vec1"),
-    );
+    const vec1Features = remapFeaturesFromSpan(vector, 0, prefixLen, prefixLen, false, false, 0, "");
+    const vec1Primers = remapPrimersFromSpan(vector, 0, prefixLen, prefixLen, false, false, 0, "vec1");
     sourceSpans.push({
       parentId: vector.id,
       parentName: vector.name,
@@ -570,6 +617,8 @@ export function cloneRestrictionLigation(
     });
 
     // 2. Inserts
+    const insertFeatures: Feature[] = [];
+    const insertPrimers: Primer[] = [];
     for (let i = 0; i < resolvedInserts.length; i++) {
       const ins = resolvedInserts[i];
       const junctionPos = assembledSeq.length;
@@ -593,7 +642,10 @@ export function cloneRestrictionLigation(
 
       const startOffset = assembledSeq.length;
       assembledSeq += ins.sequence;
-      features.push(
+      const flipOpts = ins.inverted
+        ? { origSpanLen: ins.fragment.length, flipCoordOffset: -ins.leftTrimForFlip }
+        : undefined;
+      insertFeatures.push(
         ...remapFeaturesFromSpan(
           ins.parent,
           ins.fragment.start,
@@ -603,9 +655,10 @@ export function cloneRestrictionLigation(
           ins.inverted,
           startOffset,
           `ins${i + 1}`,
+          flipOpts,
         ),
       );
-      primers.push(
+      insertPrimers.push(
         ...remapPrimersFromSpan(
           ins.parent,
           ins.fragment.start,
@@ -615,6 +668,7 @@ export function cloneRestrictionLigation(
           ins.inverted,
           startOffset,
           `ins${i + 1}`,
+          flipOpts,
         ),
       );
       sourceSpans.push({
@@ -650,30 +704,89 @@ export function cloneRestrictionLigation(
 
     const suffixOffset = assembledSeq.length;
     assembledSeq += vector.sequence.slice(suffixStart);
-    features.push(
-      ...remapFeaturesFromSpan(
-        vector,
-        suffixStart,
-        vector.sequence.length,
-        suffixLen,
-        false,
-        false,
-        suffixOffset,
-        "vec2",
-      ),
+    const totalLen = assembledSeq.length;
+    const vec2Features = remapFeaturesFromSpan(
+      vector,
+      suffixStart,
+      vector.sequence.length,
+      suffixLen,
+      false,
+      false,
+      suffixOffset,
+      "",
     );
-    primers.push(
-      ...remapPrimersFromSpan(
-        vector,
-        suffixStart,
-        vector.sequence.length,
-        suffixLen,
-        false,
-        false,
-        suffixOffset,
-        "vec2",
-      ),
+    const vec2Primers = remapPrimersFromSpan(
+      vector,
+      suffixStart,
+      vector.sequence.length,
+      suffixLen,
+      false,
+      false,
+      suffixOffset,
+      "vec2",
     );
+
+    // Merge origin-wrapping vector features split across vec2 (ending at totalLen) and vec1 (starting at 0)
+    // back into a single wrapping segment with a single feature ID.
+    const vec2ById = new Map<string, Feature>();
+    for (const f2 of vec2Features) {
+      vec2ById.set(f2.id, f2);
+    }
+    const mergedOriginIds = new Set<string>();
+
+    for (const f1 of vec1Features) {
+      const f2 = vec2ById.get(f1.id);
+      if (
+        f2 &&
+        f2.segments.length > 0 &&
+        f1.segments.length > 0 &&
+        f2.segments[f2.segments.length - 1].end === totalLen &&
+        f1.segments[0].start === 0
+      ) {
+        const vec2Last = f2.segments[f2.segments.length - 1];
+        const vec1First = f1.segments[0];
+        features.push({
+          ...f1,
+          id: `${f1.id}-vec`,
+          segments: [
+            ...f2.segments.slice(0, -1),
+            { start: vec2Last.start, end: vec1First.end },
+            ...f1.segments.slice(1),
+          ],
+        });
+        mergedOriginIds.add(f1.id);
+      } else {
+        features.push({
+          ...f1,
+          id: `${f1.id}-vec1`,
+        });
+      }
+    }
+
+    features.push(...insertFeatures);
+
+    for (const f2 of vec2Features) {
+      if (mergedOriginIds.has(f2.id)) continue;
+      features.push({
+        ...f2,
+        id: `${f2.id}-vec2`,
+      });
+    }
+
+    // Preserve origin-wrapping vector primers intact across vec2 + vec1 with a single ID
+    const wrappingVecPrimers: Primer[] = [];
+    for (const p of vector.primers) {
+      if (p.start > p.end && p.start >= suffixStart && p.end <= prefixLen) {
+        wrappingVecPrimers.push({
+          ...p,
+          id: `${p.id}-vec`,
+          start: suffixOffset + (p.start - suffixStart),
+          end: p.end,
+        });
+      }
+    }
+
+    primers.push(...vec1Primers, ...insertPrimers, ...vec2Primers, ...wrappingVecPrimers);
     sourceSpans.push({
       parentId: vector.id,
       parentName: vector.name,
@@ -708,6 +821,9 @@ export function cloneRestrictionLigation(
       }
 
       assembledSeq += piece.sequence;
+      const flipOpts = piece.inverted
+        ? { origSpanLen: piece.fragment.length, flipCoordOffset: -piece.leftTrimForFlip }
+        : undefined;
       features.push(
         ...remapFeaturesFromSpan(
           piece.parent,
@@ -718,6 +834,7 @@ export function cloneRestrictionLigation(
           piece.inverted,
           offset,
           i === 0 ? "vec" : `ins${i}`,
+          flipOpts,
         ),
       );
       primers.push(
@@ -730,6 +847,7 @@ export function cloneRestrictionLigation(
           piece.inverted,
           offset,
           i === 0 ? "vec" : `ins${i}`,
+          flipOpts,
         ),
       );
       sourceSpans.push({

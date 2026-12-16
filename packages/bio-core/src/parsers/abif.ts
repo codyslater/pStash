@@ -76,6 +76,16 @@ function readInt16ArrayBE(slice: Uint8Array): number[] {
   return out;
 }
 
+function readUint16ArrayBE(slice: Uint8Array): number[] {
+  const count = Math.floor(slice.length / 2);
+  const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+  const out = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint16(i * 2, false);
+  }
+  return out;
+}
+
 function readUint8Array(slice: Uint8Array): number[] {
   const out = new Array<number>(slice.length);
   for (let i = 0; i < slice.length; i++) {
@@ -183,25 +193,36 @@ export function parseAb1(
     }
   }
 
-  // Called base sequence: PBAS2 (edited) fallback PBAS1 (raw)
+  // Called base sequence (PBAS2/PBAS1), Phred qualities (PCON2/PCON1), and peak locations (PLOC2/PLOC1).
+  // Read PLOC as Uint16 (supporting traces > 32,767 samples) and filter all three in lockstep
+  // so stripping non-alpha bytes from PBAS never desynchronizes base-to-peak or base-to-quality indices.
   const pbasEntry = entries.get("PBAS2") ?? entries.get("PBAS1");
-  const sequence = pbasEntry
-    ? decodeLatin1(getAbifEntryBytes(bytes, pbasEntry))
-        .replace(/[^A-Za-z]/g, "")
-        .toUpperCase()
-    : "";
+  const rawSeq = pbasEntry ? decodeLatin1(getAbifEntryBytes(bytes, pbasEntry)) : "";
 
-  // Phred quality scores: PCON2 fallback PCON1
   const pconEntry = entries.get("PCON2") ?? entries.get("PCON1");
-  const qualities = pconEntry
+  const rawQualities = pconEntry
     ? readUint8Array(getAbifEntryBytes(bytes, pconEntry))
-    : new Array<number>(sequence.length).fill(0);
+    : new Array<number>(rawSeq.length).fill(0);
 
-  // Peak locations: PLOC2 fallback PLOC1
   const plocEntry = entries.get("PLOC2") ?? entries.get("PLOC1");
-  const peakLocations = plocEntry
-    ? readInt16ArrayBE(getAbifEntryBytes(bytes, plocEntry))
+  const rawPeakLocations = plocEntry
+    ? readUint16ArrayBE(getAbifEntryBytes(bytes, plocEntry))
     : [];
+
+  let sequence = "";
+  const qualities: number[] = [];
+  const peakLocations: number[] = [];
+  const hasPeaks = rawPeakLocations.length > 0;
+  for (let i = 0; i < rawSeq.length; i++) {
+    const ch = rawSeq[i];
+    if (/[A-Za-z]/.test(ch)) {
+      sequence += ch.toUpperCase();
+      qualities.push(i < rawQualities.length ? rawQualities[i] : 0);
+      if (hasPeaks && i < rawPeakLocations.length) {
+        peakLocations.push(rawPeakLocations[i]);
+      }
+    }
+  }
 
   // Sample name: SMPL1
   const smplEntry = entries.get("SMPL1");
@@ -601,8 +622,8 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       }
       buf = out;
     } else {
-      // Unrecognized filter code; treat remaining as raw
-      return buf.subarray(1);
+      // Unrecognized filter code or already-raw payload; return without stripping byte 0
+      return buf;
     }
   }
   return buf;
@@ -667,8 +688,19 @@ export function parseZtr(
       const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
       sequence = decodeLatin1(decoded, start).replace(/[^A-Za-z]/g, "").toUpperCase();
     } else if (chunkType === "BPOS") {
-      // 4-byte padding followed by u32be[] peak positions (or direct u32be[] if length matches)
-      const start = decoded.length >= 4 && viewUint32BE(decoded, 0) === 0 && (decoded.length - 4) % 4 === 0 ? 4 : 0;
+      // ZTR v1.2 spec: [0x00 raw opcode][3B pad][u32be[] peak positions] -> 3 leading pad bytes after opcode removal
+      const start =
+        decoded.length >= 3 &&
+        (decoded.length - 3) % 4 === 0 &&
+        decoded[0] === 0 &&
+        decoded[1] === 0 &&
+        decoded[2] === 0
+          ? 3
+          : decoded.length >= 4 &&
+              viewUint32BE(decoded, 0) === 0 &&
+              (decoded.length - 4) % 4 === 0
+            ? 4
+            : 0;
       const count = Math.floor((decoded.length - start) / 4);
       peakLocations = new Array<number>(count);
       const dv = new DataView(decoded.buffer, decoded.byteOffset + start, count * 4);
@@ -684,8 +716,13 @@ export function parseZtr(
         qualities[i] = decoded[start + i] ?? 0;
       }
     } else if (chunkType === "SMP4") {
-      // Leading 2-byte padding (if length % 8 === 2), then 4 sequential u16be channels: A, C, G, T
-      const start = decoded.length % 8 === 2 ? 2 : 0;
+      // ZTR v1.2 spec: [0x00 raw opcode][1B pad][4 sequential u16be channels A, C, G, T] -> 1 leading pad byte after opcode removal
+      const start =
+        decoded.length >= 1 && decoded.length % 8 === 1 && decoded[0] === 0
+          ? 1
+          : decoded.length >= 2 && decoded.length % 8 === 2 && decoded[0] === 0 && decoded[1] === 0
+            ? 2
+            : 0;
       const numSamples = Math.floor((decoded.length - start) / 8);
       const dv = new DataView(decoded.buffer, decoded.byteOffset + start, numSamples * 8);
       const channels: BaseChannel[] = ["A", "C", "G", "T"];

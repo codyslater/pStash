@@ -68,8 +68,23 @@ export function parseGenBankLocation(
       const openIdx = expr.indexOf("(");
       const inner = expr.slice(openIdx + 1, -1);
       const parts = splitTopLevelCommas(inner);
+      const beforeLen = segments.length;
+      const allPartsIndividuallyComplemented =
+        currentStrand === 1 &&
+        parts.length > 1 &&
+        parts.every(
+          (p) => p.startsWith("complement(") && p.endsWith(")")
+        );
       for (const part of parts) {
         parseExpr(part, currentStrand);
+      }
+      // INSDC/NCBI `join(complement(high),complement(low))` lists exons in 5'->3'
+      // transcriptional order (descending forward coordinates). Reverse collected
+      // segments so internal `segments` always follow forward-strand ascending order,
+      // matching `extractFeatureSequence`'s `RC(concat)` invariant.
+      if (allPartsIndividuallyComplemented && segments.length - beforeLen > 1) {
+        const reversed = segments.slice(beforeLen).reverse();
+        segments.splice(beforeLen, reversed.length, ...reversed);
       }
       return;
     }
@@ -132,16 +147,55 @@ function splitTopLevelCommas(str: string): string[] {
 /** Format 0-indexed half-open segments + strand into a GenBank/EMBL location string. */
 export function formatGenBankLocation(
   segments: FeatureSegment[],
-  strand: Strand
+  strand: Strand,
+  seqLen = 0,
+  topology: Topology = "linear"
 ): string {
   const validSegs = segments.length > 0 ? segments : [{ start: 0, end: 0 }];
-  const formattedSegs = validSegs.map((seg) => {
+  const formattedSegs: string[] = [];
+
+  for (const seg of validSegs) {
+    if (seg.start > seg.end) {
+      // Explicit circular origin-wrapping segment (e.g. { start: 25, end: 5 } on circular seqLen=30)
+      if (topology === "circular" && seqLen > 0) {
+        const start1 = seg.start + 1;
+        if (start1 <= seqLen) {
+          formattedSegs.push(start1 === seqLen ? `${seqLen}` : `${start1}..${seqLen}`);
+        }
+        if (seg.end > 0) {
+          formattedSegs.push(seg.end === 1 ? "1" : `1..${seg.end}`);
+        }
+      } else {
+        formattedSegs.push(`${seg.start + 1}..${seg.end}`);
+      }
+      continue;
+    }
+
+    if (seg.start === seg.end) {
+      // Caret inter-base site: { start: p, end: p } represents `p^p+1` (between 1-based p and p+1)
+      const p = seg.start;
+      if (p > 0) {
+        if (topology === "circular" && seqLen > 0 && p >= seqLen) {
+          formattedSegs.push(`${seqLen}^1`);
+        } else {
+          formattedSegs.push(`${p}^${p + 1}`);
+        }
+      } else if (topology === "circular" && seqLen > 0) {
+        formattedSegs.push(`${seqLen}^1`);
+      } else {
+        formattedSegs.push("1^2");
+      }
+      continue;
+    }
+
     const start1 = seg.start + 1;
     const end1 = seg.end;
-    if (end1 <= seg.start) return `${start1}^${start1 + 1}`;
-    if (start1 === end1) return `${start1}`;
-    return `${start1}..${end1}`;
-  });
+    if (start1 === end1) {
+      formattedSegs.push(`${start1}`);
+    } else {
+      formattedSegs.push(`${start1}..${end1}`);
+    }
+  }
 
   const base =
     formattedSegs.length === 1
@@ -171,6 +225,7 @@ export function parseFeatureTableLines(
     // Reassemble qualifiers (each starts with `/`)
     let qKey = "";
     let qVal = "";
+    let qHasExplicitValue = false;
     let inQuotes = false;
 
     const flushQual = () => {
@@ -180,9 +235,10 @@ export function parseFeatureTableLines(
         val = val.slice(1, -1).replace(/""/g, '"');
       }
       if (!qualifiers[qKey]) qualifiers[qKey] = [];
-      qualifiers[qKey].push(val || "true");
+      qualifiers[qKey].push(qHasExplicitValue ? val : "true");
       qKey = "";
       qVal = "";
+      qHasExplicitValue = false;
       inQuotes = false;
     };
 
@@ -194,9 +250,11 @@ export function parseFeatureTableLines(
         if (eqIdx === -1) {
           qKey = trimmed.slice(1).trim();
           qVal = "true";
+          qHasExplicitValue = false;
         } else {
           qKey = trimmed.slice(1, eqIdx).trim();
           qVal = trimmed.slice(eqIdx + 1);
+          qHasExplicitValue = true;
           if (qVal.startsWith('"')) {
             // Count unescaped quotes
             const withoutEscaped = qVal.slice(1).replace(/""/g, "");
@@ -221,16 +279,17 @@ export function parseFeatureTableLines(
     const type = normalizeFeatureType(currentKey);
 
     const name =
-      qualifiers.label?.[0] ??
-      qualifiers.ApEinfo_label?.[0] ??
-      qualifiers.gene?.[0] ??
-      qualifiers.product?.[0] ??
-      qualifiers.standard_name?.[0] ??
-      qualifiers.note?.[0]?.slice(0, 48) ??
+      qualifiers.label?.[0] ||
+      qualifiers.ApEinfo_label?.[0] ||
+      qualifiers.gene?.[0] ||
+      qualifiers.product?.[0] ||
+      qualifiers.standard_name?.[0] ||
+      qualifiers.note?.[0]?.slice(0, 48) ||
       currentKey;
 
-    const label = qualifiers.label?.[0] ?? qualifiers.ApEinfo_label?.[0];
-    const notes = qualifiers.note?.join("\n");
+    const label = qualifiers.label?.[0] || qualifiers.ApEinfo_label?.[0];
+    const nonEmptyNotes = qualifiers.note?.filter((n) => n.length > 0);
+    const notes = nonEmptyNotes && nonEmptyNotes.length > 0 ? nonEmptyNotes.join("\n") : undefined;
     const translTable = qualifiers.transl_table?.[0]
       ? parseInt(qualifiers.transl_table[0], 10)
       : undefined;
@@ -323,19 +382,22 @@ function parseSingleGenBankRecord(
       if (tokens[1] && tokens[1] !== "Exported") {
         name = tokens[1];
       }
-      const lowerLine = line.toLowerCase();
-      if (lowerLine.includes("circular")) {
+      // Strip `LOCUS <name>` before inspecting length units, molecule type, and topology
+      // so locus names like `AA`, `RNA`, or `circular_test` never trigger false classification.
+      const locusRest = line.replace(/^LOCUS\s+\S+/i, "");
+      const lowerRest = locusRest.toLowerCase();
+      if (lowerRest.includes("circular")) {
         topology = "circular";
-      } else if (lowerLine.includes("linear")) {
+      } else if (lowerRest.includes("linear")) {
         topology = "linear";
       }
-      if (/\baa\b/i.test(line) || /\bprotein\b/i.test(lowerLine)) {
+      if (/\b\d+\s+aa\b/i.test(locusRest) || /\bprotein\b|\bprt\b/i.test(lowerRest)) {
         moleculeType = "protein";
-      } else if (/\bss-dna\b/i.test(lowerLine)) {
+      } else if (/\bss-dna\b/i.test(lowerRest)) {
         moleculeType = "ssDNA";
-      } else if (/\brna\b|\bmrna\b/i.test(lowerLine)) {
+      } else if (/\brna\b|\bmrna\b/i.test(lowerRest)) {
         moleculeType = "RNA";
-      } else if (/\bds-dna\b|\bdna\b/i.test(lowerLine)) {
+      } else if (/\bds-dna\b|\bdna\b/i.test(lowerRest)) {
         moleculeType = "dsDNA";
       }
       continue;
@@ -484,10 +546,39 @@ function wrapGenBankQualifier(key: string, value: string): string[] {
   const maxWidth = 58; // 80 - 21 spaces indent
   const out: string[] = [];
   const indent = " ".repeat(21);
+
+  if (key === "translation") {
+    // Translation qualifiers are rejoined without spaces on parse, so fixed-width wrapping is lossless
+    let remaining = full;
+    while (remaining.length > maxWidth) {
+      out.push(indent + remaining.slice(0, maxWidth));
+      remaining = remaining.slice(maxWidth);
+    }
+    if (remaining.length > 0) {
+      out.push(indent + remaining);
+    }
+    return out;
+  }
+
+  // Wrap text qualifiers cleanly on word (space) boundaries so re-parsing (which rejoins
+  // continuation lines with a single space) never injects spaces inside words or tokens.
   let remaining = full;
+  let isFirstLine = true;
+  const minPrefixSplit = key.length + 3; // after `/key="`
   while (remaining.length > maxWidth) {
-    out.push(indent + remaining.slice(0, maxWidth));
-    remaining = remaining.slice(maxWidth);
+    const searchStart = isFirstLine ? minPrefixSplit : 1;
+    let splitIdx = remaining.lastIndexOf(" ", maxWidth);
+    if (splitIdx < searchStart) {
+      // No space within maxWidth: look for the next space after maxWidth so unbreakable tokens stay intact
+      const nextSpace = remaining.indexOf(" ", Math.max(maxWidth, searchStart));
+      if (nextSpace === -1) {
+        break;
+      }
+      splitIdx = nextSpace;
+    }
+    out.push(indent + remaining.slice(0, splitIdx));
+    remaining = remaining.slice(splitIdx + 1);
+    isFirstLine = false;
   }
   if (remaining.length > 0) {
     out.push(indent + remaining);
@@ -541,7 +632,12 @@ export function writeGenBank(
 
   for (const f of construct.features) {
     const key = f.type.slice(0, 15).padEnd(16);
-    const loc = formatGenBankLocation(f.segments, f.strand);
+    const loc = formatGenBankLocation(
+      f.segments,
+      f.strand,
+      construct.sequence.length,
+      construct.topology
+    );
     lines.push(`     ${key}${loc}`);
 
     const emitted = new Set<string>();

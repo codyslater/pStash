@@ -206,8 +206,27 @@ function verifyAssembledConsensus(
     refEnd = refLen;
     wrapsOrigin = false;
 
-    // Rotate consensus sequence back to reference origin 0
-    const shiftToOrigin = mod(anchorQuery - anchorRef, orientedQuery.length);
+    // Rotate consensus sequence back to reference origin 0 directly via the alignment
+    // coordinate mapping at refPos === 0 (accurate even when indels sit upstream of anchorRef).
+    const targetRotRefIdx = mod(refLen - anchorRef, refLen);
+    let originInRotQuery = mod(orientedQuery.length - anchorRef, orientedQuery.length);
+    if (targetRotRefIdx === 0) {
+      originInRotQuery = 0;
+    } else if (aln.alignedRef.length > 0) {
+      let rPos = 0;
+      let qPos = 0;
+      for (let k = 0; k < aln.alignedRef.length; k++) {
+        const rCh = aln.alignedRef[k];
+        const qCh = aln.alignedRead[k];
+        if (rCh !== "-" && rPos === targetRotRefIdx) {
+          originInRotQuery = qPos;
+          break;
+        }
+        if (rCh !== "-") rPos++;
+        if (qCh !== "-") qPos++;
+      }
+    }
+    const shiftToOrigin = mod(anchorQuery + originInRotQuery, orientedQuery.length);
     alignedConsensus =
       orientedQuery.slice(shiftToOrigin) + orientedQuery.slice(0, shiftToOrigin);
 
@@ -498,27 +517,116 @@ function verifyNanoporeReadPile(
     });
   }
 
-  // Call true consensus variants from pileup, filtering low-AF Nanopore sequencing & homopolymer noise
+  // Call true consensus variants from pileup using a 2-pass loop so origin-wrapping deletions
+  // populate `deletedMask[0..k]` BEFORE bases `0..k` are emitted into `consensusParts`.
   const rawVariants: VariantCall[] = [];
   const deletedMask = new Uint8Array(refLen);
   const consensusParts: string[] = [];
   let varCounter = 0;
 
+  // Helper for consensus insertion selection (clusters same-length multi-bp noisy ONT insertions)
+  const resolveInsertionCall = (
+    iMap: Map<string, number>,
+  ): { seq: string; count: number } => {
+    let bestExactSeq = "";
+    let bestExactCount = 0;
+    const byLength = new Map<number, Array<{ seq: string; count: number }>>();
+    for (const [seq, count] of iMap.entries()) {
+      if (count > bestExactCount) {
+        bestExactCount = count;
+        bestExactSeq = seq;
+      }
+      if (seq.length >= 2) {
+        let bucket = byLength.get(seq.length);
+        if (!bucket) {
+          bucket = [];
+          byLength.set(seq.length, bucket);
+        }
+        bucket.push({ seq, count });
+      }
+    }
+    let bestSeq = bestExactSeq;
+    let bestCount = bestExactCount;
+
+    for (const [len, items] of byLength.entries()) {
+      if (items.length <= 1) continue;
+      // Compute per-position majority consensus across reads sharing this insertion length
+      let consensus = "";
+      for (let p = 0; p < len; p++) {
+        const colCounts = [0, 0, 0, 0];
+        for (const it of items) {
+          const bIdx = baseToIndex(it.seq[p]);
+          if (bIdx >= 0) colCounts[bIdx] += it.count;
+        }
+        let maxB = 0;
+        for (let b = 1; b < 4; b++) {
+          if (colCounts[b] > colCounts[maxB]) maxB = b;
+        }
+        consensus += BASES[maxB];
+      }
+      // Count only reads sufficiently similar (>=60% identity) to this length-cluster consensus
+      let clusterSupport = 0;
+      for (const it of items) {
+        let matches = 0;
+        for (let p = 0; p < len; p++) {
+          if (it.seq[p] === consensus[p]) matches++;
+        }
+        if (matches / len >= 0.6) {
+          clusterSupport += it.count;
+        }
+      }
+      if (clusterSupport > bestCount) {
+        bestCount = clusterSupport;
+        bestSeq = consensus;
+      }
+    }
+    return { seq: bestSeq, count: bestCount };
+  };
+
+  // Pass 1: Call all deletions across 0..refLen-1 and populate `deletedMask` (including origin-wrapping spans)
+  for (let pos = 0; pos < refLen; pos++) {
+    if (deletedMask[pos] === 1) continue;
+    const depth = coverageByBase[pos];
+    const dMap = delCounts[pos];
+    if (!dMap || depth < minDepth) continue;
+
+    let bestDel = "";
+    let bestCount = 0;
+    for (const [seq, count] of dMap.entries()) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestDel = seq;
+      }
+    }
+    if (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
+      const rawEnd = pos + bestDel.length;
+      const normEnd = circular && rawEnd > refLen ? mod(rawEnd, refLen) : rawEnd;
+      rawVariants.push({
+        id: `pileup-v-${++varCounter}`,
+        refPos: pos,
+        refEnd: normEnd,
+        readPos: pos,
+        refBase: bestDel,
+        readBase: "",
+        type: "deletion",
+        impact: "non_coding",
+      });
+      for (let d = 0; d < bestDel.length; d++) {
+        const dp = circular ? mod(pos + d, refLen) : pos + d;
+        if (dp < refLen) deletedMask[dp] = 1;
+      }
+    }
+  }
+
+  // Pass 2: Emit insertions, skip deleted positions, and call substitutions / reference consensus
   for (let pos = 0; pos < refLen; pos++) {
     const depth = coverageByBase[pos];
 
     // 1. Check insertions immediately before pos
     const iMap = insCounts[pos];
     if (iMap && depth >= minDepth) {
-      let bestIns = "";
-      let bestCount = 0;
-      for (const [seq, count] of iMap.entries()) {
-        if (count > bestCount) {
-          bestCount = count;
-          bestIns = seq;
-        }
-      }
-      if (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
+      const { seq: bestIns, count: bestCount } = resolveInsertionCall(iMap);
+      if (bestIns.length > 0 && bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: pos,
@@ -533,61 +641,21 @@ function verifyNanoporeReadPile(
       }
     }
 
-    // 2. Check deletions starting at pos
+    // 2. Skip bases masked by any deletion (including origin-wrapping deletions from Pass 1)
     if (deletedMask[pos] === 1) {
       continue;
     }
 
-    const dMap = delCounts[pos];
-    let calledDel = false;
-    if (dMap && depth >= minDepth) {
-      let bestDel = "";
-      let bestCount = 0;
-      for (const [seq, count] of dMap.entries()) {
-        if (count > bestCount) {
-          bestCount = count;
-          bestDel = seq;
-        }
-      }
-      if (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
-        const rawEnd = pos + bestDel.length;
-        const normEnd = circular && rawEnd > refLen ? mod(rawEnd, refLen) : rawEnd;
-        rawVariants.push({
-          id: `pileup-v-${++varCounter}`,
-          refPos: pos,
-          refEnd: normEnd,
-          readPos: pos,
-          refBase: bestDel,
-          readBase: "",
-          type: "deletion",
-          impact: "non_coding",
-        });
-        for (let d = 0; d < bestDel.length; d++) {
-          const dp = circular ? mod(pos + d, refLen) : pos + d;
-          if (dp < refLen) deletedMask[dp] = 1;
-        }
-        calledDel = true;
-      }
-    }
-
-    if (calledDel) continue;
-
-    // 3. Check substitutions and emit majority consensus base
+    // 3. Check substitutions and emit consensus base (always emit refCh when no variant is called)
     const refCh = refSeq[pos];
     const refBaseIdx = baseToIndex(refCh);
     const offset = pos * 4;
 
-    let topIdx = refBaseIdx >= 0 ? refBaseIdx : 0;
-    let topCount = -1;
     let bestAltIdx = -1;
     let bestAltCount = 0;
 
     for (let b = 0; b < 4; b++) {
       const cnt = baseCounts[offset + b];
-      if (cnt > topCount) {
-        topCount = cnt;
-        topIdx = b;
-      }
       if (b !== refBaseIdx && cnt > bestAltCount) {
         bestAltCount = cnt;
         bestAltIdx = b;
@@ -618,9 +686,13 @@ function verifyNanoporeReadPile(
       });
       consensusParts.push(altBase);
     } else {
-      consensusParts.push(depth > 0 && topCount > 0 ? BASES[topIdx] : refCh);
+      // No variant met calling thresholds: keep reference base so `status: "verified"` never
+      // contradicts `consensusSequence`.
+      consensusParts.push(refCh);
     }
   }
+
+  rawVariants.sort((a, b) => a.refPos - b.refPos || a.id.localeCompare(b.id));
 
   const classifiedVariants = classifyVariants(reference, rawVariants, codingFeatures);
   const impactSummary = summarizeVariantImpacts(classifiedVariants);

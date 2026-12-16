@@ -160,6 +160,11 @@ class BitReader {
     this.bitCnt = 0;
   }
 
+  /** Exact input bytes consumed up to the current byte boundary (excluding unread buffered whole bytes). */
+  getBytesConsumed(): number {
+    return this.pos - Math.floor(this.bitCnt / 8);
+  }
+
   readU16LE(): number {
     this.alignToByte();
     if (this.pos + 2 > this.data.length) {
@@ -199,11 +204,10 @@ class BitReader {
   }
 }
 
-/** Decompress a raw RFC 1951 deflate stream with decompression-bomb cap. */
-export function inflateRaw(
+function inflateRawWithConsumed(
   compressed: Uint8Array,
   maxOutputBytes = MAX_ZIP_ENTRY_BYTES
-): Uint8Array {
+): { output: Uint8Array; bytesConsumed: number } {
   const cap = Math.max(0, maxOutputBytes);
   const reader = new BitReader(compressed);
   let out = new Uint8Array(Math.min(Math.max(256, cap), Math.max(256, compressed.length * 2)));
@@ -324,7 +328,18 @@ export function inflateRaw(
     }
   }
 
-  return out.subarray(0, outPos);
+  return {
+    output: out.subarray(0, outPos),
+    bytesConsumed: reader.getBytesConsumed(),
+  };
+}
+
+/** Decompress a raw RFC 1951 deflate stream with decompression-bomb cap. */
+export function inflateRaw(
+  compressed: Uint8Array,
+  maxOutputBytes = MAX_ZIP_ENTRY_BYTES
+): Uint8Array {
+  return inflateRawWithConsumed(compressed, maxOutputBytes).output;
 }
 
 /** Decompress a Zlib (RFC 1950) stream. */
@@ -348,7 +363,7 @@ export function inflateZlib(
   return inflateRaw(zlibBytes.subarray(start, zlibBytes.length - 4), maxOutputBytes);
 }
 
-/** Decompress a Gzip (RFC 1952) stream. */
+/** Decompress a single- or multi-member Gzip (RFC 1952) / BGZF stream. */
 export function gunzip(
   gzBytes: Uint8Array,
   maxOutputBytes = MAX_ZIP_ENTRY_BYTES
@@ -356,35 +371,84 @@ export function gunzip(
   if (gzBytes.length < 18 || gzBytes[0] !== 0x1f || gzBytes[1] !== 0x8b) {
     throw new Error("Invalid Gzip header");
   }
-  if (gzBytes[2] !== 8) {
-    throw new Error(`Unsupported Gzip compression method: ${gzBytes[2]}`);
+
+  const chunks: Uint8Array[] = [];
+  let totalOutput = 0;
+  let memberStart = 0;
+
+  while (memberStart < gzBytes.length) {
+    // Allow trailing zero padding after valid member(s)
+    if (
+      chunks.length > 0 &&
+      (memberStart + 1 >= gzBytes.length ||
+        gzBytes[memberStart] !== 0x1f ||
+        gzBytes[memberStart + 1] !== 0x8b)
+    ) {
+      break;
+    }
+    if (memberStart + 18 > gzBytes.length) {
+      throw new Error("Truncated Gzip member");
+    }
+    if (gzBytes[memberStart] !== 0x1f || gzBytes[memberStart + 1] !== 0x8b) {
+      throw new Error("Invalid Gzip header");
+    }
+    if (gzBytes[memberStart + 2] !== 8) {
+      throw new Error(`Unsupported Gzip compression method: ${gzBytes[memberStart + 2]}`);
+    }
+    const flg = gzBytes[memberStart + 3];
+    let offset = memberStart + 10;
+    if ((flg & 0x04) !== 0) {
+      // FEXTRA (used by BGZF)
+      if (offset + 2 > gzBytes.length) throw new Error("Truncated Gzip FEXTRA header");
+      const xlen = gzBytes[offset] | (gzBytes[offset + 1] << 8);
+      offset += 2 + xlen;
+    }
+    if ((flg & 0x08) !== 0) {
+      // FNAME
+      while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
+      offset++;
+    }
+    if ((flg & 0x10) !== 0) {
+      // FCOMMENT
+      while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
+      offset++;
+    }
+    if ((flg & 0x02) !== 0) {
+      // FHCRC
+      offset += 2;
+    }
+    if (offset > gzBytes.length - 8) {
+      throw new Error("Truncated Gzip header");
+    }
+
+    const remainingBudget = Math.max(0, maxOutputBytes - totalOutput);
+    const { output, bytesConsumed } = inflateRawWithConsumed(
+      gzBytes.subarray(offset),
+      remainingBudget
+    );
+    const trailerEnd = offset + bytesConsumed + 8;
+    if (trailerEnd > gzBytes.length) {
+      throw new Error("Truncated Gzip trailer");
+    }
+
+    totalOutput += output.length;
+    if (totalOutput > maxOutputBytes) {
+      throw new Error(
+        `Gzip decompression exceeded maximum allowed size (${maxOutputBytes} bytes)`
+      );
+    }
+    chunks.push(output);
+    memberStart = trailerEnd;
   }
-  const flg = gzBytes[3];
-  let offset = 10;
-  if ((flg & 0x04) !== 0) {
-    // FEXTRA
-    if (offset + 2 > gzBytes.length) throw new Error("Truncated Gzip FEXTRA header");
-    const xlen = gzBytes[offset] | (gzBytes[offset + 1] << 8);
-    offset += 2 + xlen;
+
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(totalOutput);
+  let p = 0;
+  for (const ch of chunks) {
+    merged.set(ch, p);
+    p += ch.length;
   }
-  if ((flg & 0x08) !== 0) {
-    // FNAME
-    while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
-    offset++;
-  }
-  if ((flg & 0x10) !== 0) {
-    // FCOMMENT
-    while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
-    offset++;
-  }
-  if ((flg & 0x02) !== 0) {
-    // FHCRC
-    offset += 2;
-  }
-  if (offset > gzBytes.length - 8) {
-    throw new Error("Truncated Gzip header");
-  }
-  return inflateRaw(gzBytes.subarray(offset, gzBytes.length - 8), maxOutputBytes);
+  return merged;
 }
 
 /** Minimal pure-TS stored-block Zlib wrapper (useful for tests & ZTR generation). */

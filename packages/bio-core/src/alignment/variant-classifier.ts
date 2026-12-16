@@ -140,6 +140,40 @@ function findOverlappingFeatureName(construct: Construct, refPos: number): strin
   return best?.name;
 }
 
+function findCodingFeatureForDeletion(
+  codingFeatures: IndexedCodingFeature[],
+  refPos: number,
+  delLen: number,
+  seqLen: number,
+  circular: boolean,
+): {
+  cf: IndexedCodingFeature;
+  minCdsIdx: number;
+  maxCdsIdx: number;
+  overlapLen: number;
+} | null {
+  if (delLen <= 0 || seqLen <= 0) return null;
+  for (const cf of codingFeatures) {
+    let minCdsIdx = Number.POSITIVE_INFINITY;
+    let maxCdsIdx = -1;
+    let overlapLen = 0;
+    for (let d = 0; d < delLen; d++) {
+      const pos = circular ? mod(refPos + d, seqLen) : refPos + d;
+      if (pos < 0 || pos >= seqLen) continue;
+      const idx = cf.constructToCds.get(pos);
+      if (idx !== undefined) {
+        overlapLen++;
+        if (idx < minCdsIdx) minCdsIdx = idx;
+        if (idx > maxCdsIdx) maxCdsIdx = idx;
+      }
+    }
+    if (overlapLen > 0) {
+      return { cf, minCdsIdx, maxCdsIdx, overlapLen };
+    }
+  }
+  return null;
+}
+
 function findCodingFeatureForVariant(
   codingFeatures: IndexedCodingFeature[],
   refPos: number,
@@ -268,7 +302,87 @@ export function classifyVariants(
     map.set(codonOff, codingBase);
   }
 
+  const seqLen = construct.sequence.length;
+  const circular = construct.topology === "circular";
+
   return variants.map((v) => {
+    if (v.type === "deletion") {
+      const delLen =
+        v.refBase.length > 0
+          ? v.refBase.length
+          : v.refEnd >= v.refPos
+            ? v.refEnd - v.refPos
+            : circular && seqLen > 0
+              ? seqLen - v.refPos + v.refEnd
+              : 0;
+      const delHit = findCodingFeatureForDeletion(
+        codingFeatures,
+        v.refPos,
+        Math.max(1, delLen),
+        seqLen,
+        circular,
+      );
+
+      if (!delHit) {
+        let nonCodingName = findOverlappingFeatureName(construct, v.refPos);
+        if (!nonCodingName && delLen > 1 && seqLen > 0) {
+          for (let d = 1; d < delLen && !nonCodingName; d++) {
+            const p = circular ? mod(v.refPos + d, seqLen) : v.refPos + d;
+            if (p >= 0 && p < seqLen) {
+              nonCodingName = findOverlappingFeatureName(construct, p);
+            }
+          }
+        }
+        return {
+          ...v,
+          impact: "non_coding",
+          featureName: nonCodingName,
+          aaChange: undefined,
+        };
+      }
+
+      const { cf, minCdsIdx, maxCdsIdx, overlapLen } = delHit;
+      const startCodonIdx = Math.floor(minCdsIdx / 3);
+      const endCodonIdx = Math.floor(maxCdsIdx / 3);
+      const startAaPos = startCodonIdx + 1;
+      const endAaPos = endCodonIdx + 1;
+      const startCodon =
+        startCodonIdx * 3 + 3 <= cf.cdsSequence.length
+          ? cf.cdsSequence.slice(startCodonIdx * 3, startCodonIdx * 3 + 3)
+          : "";
+      const endCodon =
+        endCodonIdx * 3 + 3 <= cf.cdsSequence.length
+          ? cf.cdsSequence.slice(endCodonIdx * 3, endCodonIdx * 3 + 3)
+          : "";
+      const startRefAa =
+        startCodon.length === 3 ? translateCodon(startCodon, cf.translationTable) : "X";
+      const endRefAa =
+        endCodon.length === 3 ? translateCodon(endCodon, cf.translationTable) : "X";
+
+      // Boundary-spanning start-codon deletion or non-multiple-of-3 coding deletion -> frameshift
+      const spansStartCodonBoundary = overlapLen < delLen && minCdsIdx < 3;
+      if (overlapLen % 3 !== 0 || spansStartCodonBoundary) {
+        return {
+          ...v,
+          impact: "frameshift",
+          featureName: cf.feature.name,
+          aaChange: `${startRefAa}${startAaPos}fs`,
+        };
+      }
+
+      const aaChange =
+        startAaPos === endAaPos
+          ? `${startRefAa}${startAaPos}del`
+          : `${startRefAa}${startAaPos}_${endRefAa}${endAaPos}del`;
+
+      return {
+        ...v,
+        impact: "in_frame_indel",
+        featureName: cf.feature.name,
+        aaChange,
+      };
+    }
+
     const isInsertion = v.type === "insertion";
     const hit = findCodingFeatureForVariant(codingFeatures, v.refPos, isInsertion);
 
@@ -292,8 +406,8 @@ export function classifyVariants(
         : "";
     const refAa = refCodon.length === 3 ? translateCodon(refCodon, cf.translationTable) : "X";
 
-    if (v.type === "insertion" || v.type === "deletion") {
-      const indelLen = v.type === "insertion" ? v.readBase.length : v.refBase.length;
+    if (v.type === "insertion") {
+      const indelLen = v.readBase.length;
       if (indelLen % 3 !== 0) {
         return {
           ...v,
@@ -303,25 +417,12 @@ export function classifyVariants(
         };
       }
 
-      const nAa = indelLen / 3;
-      let aaChange: string;
-      if (v.type === "deletion") {
-        if (nAa === 1) {
-          aaChange = `${refAa}${aaPos}del`;
-        } else {
-          const endPos = aaPos + nAa - 1;
-          const endCodon = cf.cdsSequence.slice((endPos - 1) * 3, endPos * 3);
-          const endAa = endCodon.length === 3 ? translateCodon(endCodon, cf.translationTable) : "X";
-          aaChange = `${refAa}${aaPos}_${endAa}${endPos}del`;
-        }
-      } else {
-        const insCoding =
-          cf.feature.strand === -1
-            ? reverseComplement(v.readBase.toUpperCase(), false)
-            : v.readBase.toUpperCase();
-        const insAa = translateDna(insCoding, { table: cf.translationTable });
-        aaChange = `${refAa}${aaPos}ins${insAa}`;
-      }
+      const insCoding =
+        cf.feature.strand === -1
+          ? reverseComplement(v.readBase.toUpperCase(), false)
+          : v.readBase.toUpperCase();
+      const insAa = translateDna(insCoding, { table: cf.translationTable });
+      const aaChange = `${refAa}${aaPos}ins${insAa}`;
 
       return {
         ...v,

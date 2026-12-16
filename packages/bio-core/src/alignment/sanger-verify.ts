@@ -107,6 +107,10 @@ export interface DetectMixedPeaksOptions {
   indelWindowSize?: number;
   /** Minimum mixed peaks within `indelWindowSize` bp to flag sustained indel onset (default: 5). */
   indelMinPeaksInWindow?: number;
+  /** Optional explicit 0-indexed trim start overriding `trace.trimStart`. */
+  trimStart?: number;
+  /** Optional explicit 0-indexed trim end overriding `trace.trimEnd`. */
+  trimEnd?: number;
 }
 
 const BASE_CHANNELS: readonly BaseChannel[] = ["A", "C", "G", "T"];
@@ -151,11 +155,27 @@ export function detectMixedPeaks(
     };
   }
 
-  const evalStart = Math.max(0, Math.min(baseCount, trace.trimStart));
-  const evalEnd =
-    trace.trimEnd > evalStart
-      ? Math.max(evalStart, Math.min(baseCount, trace.trimEnd))
-      : baseCount;
+  const rawTrimStart = options.trimStart ?? trace.trimStart;
+  const rawTrimEnd = options.trimEnd ?? trace.trimEnd;
+  const evalStart = Math.max(0, Math.min(baseCount, rawTrimStart));
+  let evalEnd: number;
+  if (options.trimEnd !== undefined) {
+    evalEnd = Math.max(evalStart, Math.min(baseCount, rawTrimEnd));
+  } else {
+    evalEnd =
+      rawTrimEnd > evalStart
+        ? Math.max(evalStart, Math.min(baseCount, rawTrimEnd))
+        : baseCount;
+  }
+  if (evalEnd <= evalStart) {
+    return {
+      peaks: [],
+      indelOnsetPosition: null,
+      indelOnsetReadPos: null,
+      mixedPeakRate: 0,
+      evaluatedBases: 0,
+    };
+  }
 
   // Estimate signal scale if minPrimaryHeight not explicitly set so both standard ABIF (500-4000)
   // and normalized synthetic traces work accurately without calling baseline noise.
@@ -275,6 +295,11 @@ export interface SangerVerifyOptions extends AlignmentOptions {
   minCoveragePercent?: number;
 }
 
+export interface TraceMixedPeakCall extends MixedPeakCall {
+  /** Identifier of the originating Sanger trace (sampleName or fileName). */
+  traceId?: string;
+}
+
 export interface SangerVerificationReport extends VerificationReport {
   /** Per-base read coverage depth array of length `constructLength`. */
   coverageByBase: number[];
@@ -283,12 +308,12 @@ export interface SangerVerificationReport extends VerificationReport {
   /** Construct-level verification status ready for `Construct.metadata.inventory.sequenceVerified`. */
   verificationStatus: VerificationStatus;
   /** Heterozygous / mixed-peak summary across evaluated Sanger trace(s). */
-  mixedPeaks?: MixedPeakSummary;
+  mixedPeaks?: Omit<MixedPeakSummary, "peaks"> & { peaks: TraceMixedPeakCall[] };
   /** Per-trace mixed-peak summaries keyed by trace index order. */
   mixedPeaksByTrace?: Array<{
     fileName: string;
     sampleName?: string;
-    summary: MixedPeakSummary;
+    summary: Omit<MixedPeakSummary, "peaks"> & { peaks: TraceMixedPeakCall[] };
   }>;
 }
 
@@ -414,6 +439,8 @@ export function verifySangerTraces(
   const variantPositions = new Set<number>();
   const alignments: AlignmentRecord[] = [];
   const consolidatedMap = new Map<string, VariantCall>();
+  const computedTrims: MottTrimResult[] = new Array(traces.length);
+  const traceIds: string[] = new Array(traces.length);
 
   let acceptedReads = 0;
 
@@ -421,6 +448,8 @@ export function verifySangerTraces(
     const trace = traces[tIdx];
     const readName = trace.sampleName || trace.fileName || `sanger-${tIdx + 1}`;
     const trim = resolveTraceTrim(trace, errorProbCutoff, retrimWithMott);
+    computedTrims[tIdx] = trim;
+    traceIds[tIdx] = readName;
 
     if (trim.trimmedLength < minTrimmedLength) {
       alignments.push({
@@ -501,7 +530,25 @@ export function verifySangerTraces(
     const classified = classifyVariants(reference, enrichedVariants, codingFeatures);
 
     for (const v of classified) {
-      variantPositions.add(v.refPos);
+      if (v.type === "deletion") {
+        const delLen =
+          v.refBase.length > 0
+            ? v.refBase.length
+            : v.refEnd >= v.refPos
+              ? v.refEnd - v.refPos
+              : circular && refLen > 0
+                ? refLen - v.refPos + v.refEnd
+                : 1;
+        for (let d = 0; d < Math.max(1, delLen); d++) {
+          const p =
+            circular && refLen > 0
+              ? (((v.refPos + d) % refLen) + refLen) % refLen
+              : v.refPos + d;
+          if (p >= 0 && p < refLen) variantPositions.add(p);
+        }
+      } else {
+        variantPositions.add(v.refPos);
+      }
       const key = `${v.refPos}:${v.refEnd}:${v.type}:${v.refBase}:${v.readBase}`;
       const existing = consolidatedMap.get(key);
       if (!existing || (v.quality ?? 0) > (existing.quality ?? 0)) {
@@ -574,13 +621,28 @@ export function verifySangerTraces(
         ? `${variants.length} variant${variants.length === 1 ? "" : "s"} detected across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`
         : `Insufficient coverage (${coveragePercent}%, ${acceptedReads}/${traces.length} traces aligned)`;
 
-  const mixedPeaksByTrace = traces.map((trace) => ({
-    fileName: trace.fileName,
-    ...(trace.sampleName ? { sampleName: trace.sampleName } : {}),
-    summary: detectMixedPeaks(trace),
-  }));
+  const mixedPeaksByTrace = traces.map((trace, tIdx) => {
+    const trim = computedTrims[tIdx];
+    const traceId = traceIds[tIdx] || trace.sampleName || trace.fileName || `sanger-${tIdx + 1}`;
+    const rawSummary = detectMixedPeaks(trace, {
+      trimStart: trim?.trimStart ?? trace.trimStart,
+      trimEnd: trim?.trimEnd ?? trace.trimEnd,
+    });
+    const taggedPeaks: TraceMixedPeakCall[] = rawSummary.peaks.map((p) => ({
+      ...p,
+      traceId,
+    }));
+    return {
+      fileName: trace.fileName,
+      ...(trace.sampleName ? { sampleName: trace.sampleName } : {}),
+      summary: {
+        ...rawSummary,
+        peaks: taggedPeaks,
+      },
+    };
+  });
 
-  const combinedPeaks: MixedPeakCall[] = [];
+  const combinedPeaks: TraceMixedPeakCall[] = [];
   let earliestIndelOnset: number | null = null;
   let totalEvaluatedBases = 0;
 
@@ -597,7 +659,7 @@ export function verifySangerTraces(
     }
   }
 
-  const mixedPeaks: MixedPeakSummary =
+  const mixedPeaks: Omit<MixedPeakSummary, "peaks"> & { peaks: TraceMixedPeakCall[] } =
     mixedPeaksByTrace.length === 1
       ? mixedPeaksByTrace[0].summary
       : {

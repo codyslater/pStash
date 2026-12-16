@@ -13,6 +13,8 @@ export interface MsaSequenceInput {
 }
 
 export interface MsaOptions {
+  /** Sequence alphabet: "dna", "rna", "protein", or "auto" (default: "auto"). */
+  alphabet?: "dna" | "rna" | "protein" | "auto";
   matchScore?: number;
   mismatchPenalty?: number;
   gapOpenPenalty?: number;
@@ -36,6 +38,82 @@ const SRC_M = 1;
 const SRC_D = 2; // gap in profile B (consumes col of A)
 const SRC_I = 3; // gap in profile A (consumes col of B)
 
+// Standard Henikoff & Henikoff (1992) BLOSUM62 amino acid substitution matrix
+const BLOSUM62_ORDER = "ARNDCQEGHILKMFPSTWYVBZX*";
+const BLOSUM62_ROWS: readonly (readonly number[])[] = [
+  [ 4,-1,-2,-2, 0,-1,-1, 0,-2,-1,-1,-1,-1,-2,-1, 1, 0,-3,-2, 0,-2,-1, 0,-4], // A
+  [-1, 5, 0,-2,-3, 1, 0,-2, 0,-3,-2, 2,-1,-3,-2,-1,-1,-3,-2,-3,-1, 0,-1,-4], // R
+  [-2, 0, 6, 1,-3, 0, 0, 0, 1,-3,-3, 0,-2,-3,-2, 1, 0,-4,-2,-3, 3, 0,-1,-4], // N
+  [-2,-2, 1, 6,-3, 0, 2,-1,-1,-3,-4,-1,-3,-3,-1, 0,-1,-4,-3,-3, 4, 1,-1,-4], // D
+  [ 0,-3,-3,-3, 9,-3,-4,-3,-3,-1,-1,-3,-1,-2,-3,-1,-1,-2,-2,-1,-3,-3,-2,-4], // C
+  [-1, 1, 0, 0,-3, 5, 2,-2, 0,-3,-2, 1, 0,-3,-1, 0,-1,-2,-1,-2, 0, 3,-1,-4], // Q
+  [-1, 0, 0, 2,-4, 2, 5,-2, 0,-3,-3, 1,-2,-3,-1, 0,-1,-3,-2,-2, 1, 4,-1,-4], // E
+  [ 0,-2, 0,-1,-3,-2,-2, 6,-2,-4,-4,-2,-3,-3,-2, 0,-2,-2,-3,-3,-1,-2,-1,-4], // G
+  [-2, 0, 1,-1,-3, 0, 0,-2, 8,-3,-3,-1,-2,-1,-2,-1,-2,-2, 2,-3, 0, 0,-1,-4], // H
+  [-1,-3,-3,-3,-1,-3,-3,-4,-3, 4, 2,-3, 1, 0,-3,-2,-1,-3,-1, 3,-3,-3,-1,-4], // I
+  [-1,-2,-3,-4,-1,-2,-3,-4,-3, 2, 4,-2, 2, 0,-3,-2,-1,-2,-1, 1,-4,-3,-1,-4], // L
+  [-1, 2, 0,-1,-3, 1, 1,-2,-1,-3,-2, 5,-1,-3,-1, 0,-1,-3,-2,-2, 0, 1,-1,-4], // K
+  [-1,-1,-2,-3,-1, 0,-2,-3,-2, 1, 2,-1, 5, 0,-2,-1,-1,-1,-1, 1,-3,-1,-1,-4], // M
+  [-2,-3,-3,-3,-2,-3,-3,-3,-1, 0, 0,-3, 0, 6,-4,-2,-2, 1, 3,-1,-3,-3,-1,-4], // F
+  [-1,-2,-2,-1,-3,-1,-1,-2,-2,-3,-3,-1,-2,-4, 7,-1,-1,-4,-3,-2,-2,-1,-2,-4], // P
+  [ 1,-1, 1, 0,-1, 0, 0, 0,-1,-2,-2, 0,-1,-2,-1, 4, 1,-3,-2,-2, 0, 0, 0,-4], // S
+  [ 0,-1, 0,-1,-1,-1,-1,-2,-2,-1,-1,-1,-1,-2,-1, 1, 5,-2,-2, 0,-1,-1, 0,-4], // T
+  [-3,-3,-4,-4,-2,-2,-3,-2,-2,-3,-2,-3,-1, 1,-4,-3,-2,11, 2,-3,-4,-3,-2,-4], // W
+  [-2,-2,-2,-3,-2,-1,-2,-3, 2,-1,-1,-2,-1, 3,-3,-2,-2, 2, 7,-1,-3,-2,-1,-4], // Y
+  [ 0,-3,-3,-3,-1,-2,-2,-3,-3, 3, 1,-2, 1,-1,-2,-2, 0,-3,-1, 4,-3,-2,-1,-4], // V
+  [-2,-1, 3, 4,-3, 0, 1,-1, 0,-3,-4, 0,-3,-3,-2, 0,-1,-4,-3,-3, 4, 1,-1,-4], // B
+  [-1, 0, 0, 1,-3, 3, 4,-2, 0,-3,-3, 1,-1,-3,-1, 0,-1,-3,-2,-2, 1, 4,-1,-4], // Z
+  [ 0,-1,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-2, 0, 0,-2,-1,-1,-1,-1,-1,-4], // X
+  [-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1], // *
+];
+const BLOSUM62_INDEX = new Map<string, number>();
+for (let i = 0; i < BLOSUM62_ORDER.length; i++) {
+  BLOSUM62_INDEX.set(BLOSUM62_ORDER[i], i);
+}
+// Selenocysteine (U) maps to Cys (C), Pyrrolysine (O) maps to Lys (K) for scoring
+BLOSUM62_INDEX.set("U", BLOSUM62_INDEX.get("C")!);
+BLOSUM62_INDEX.set("O", BLOSUM62_INDEX.get("K")!);
+
+function blosum62Score(a: string, b: string): number {
+  const ia = BLOSUM62_INDEX.get(a);
+  const ib = BLOSUM62_INDEX.get(b);
+  if (ia !== undefined && ib !== undefined) {
+    return BLOSUM62_ROWS[ia][ib];
+  }
+  return a === b ? 4 : -1;
+}
+
+function detectProteinAlphabet(seqs: Array<{ sequence: string }>): boolean {
+  let total = 0;
+  let nonNuc = 0;
+  for (const s of seqs) {
+    for (let i = 0; i < s.sequence.length; i++) {
+      const ch = s.sequence[i];
+      if (
+        ch === "E" ||
+        ch === "F" ||
+        ch === "I" ||
+        ch === "L" ||
+        ch === "P" ||
+        ch === "Q" ||
+        ch === "Z" ||
+        ch === "*" ||
+        ch === "J" ||
+        ch === "O"
+      ) {
+        return true;
+      }
+      total++;
+      if (ch !== "A" && ch !== "C" && ch !== "G" && ch !== "T" && ch !== "U" && ch !== "N") {
+        nonNuc++;
+      }
+    }
+  }
+  return total > 0 && nonNuc / total > 0.2;
+}
+
+type PairScoreFn = (a: string, b: string) => number;
+
 function normalizeSeq(seq: string): string {
   return seq.toUpperCase().replace(/\s+/g, "").replace(/-/g, "");
 }
@@ -45,8 +123,7 @@ function columnPairScore(
   colA: number,
   rowsB: string[],
   colB: number,
-  matchScore: number,
-  mismatchScore: number,
+  scorePair: PairScoreFn,
   gapExtendPenalty: number,
 ): number {
   let sum = 0;
@@ -63,10 +140,8 @@ function columnPairScore(
         sum += 0;
       } else if (chA === "-" || chB === "-") {
         sum -= gapExtendPenalty;
-      } else if (chA === chB) {
-        sum += matchScore;
       } else {
-        sum += mismatchScore;
+        sum += scorePair(chA, chB);
       }
     }
   }
@@ -79,8 +154,7 @@ function columnPairScore(
 function alignProfiles(
   profA: AlignmentProfile,
   profB: AlignmentProfile,
-  matchScore: number,
-  mismatchScore: number,
+  scorePair: PairScoreFn,
   gapOpen: number,
   gapExtend: number,
 ): AlignmentProfile {
@@ -160,8 +234,7 @@ function alignProfiles(
         i - 1,
         profB.rows,
         j - 1,
-        matchScore,
-        mismatchScore,
+        scorePair,
         gapExtend,
       );
       currM[j] = bestPrev + sub;
@@ -301,25 +374,56 @@ export function alignMultipleSequences(
     };
   }
 
+  const isProtein =
+    options.alphabet === "protein" ||
+    ((options.alphabet === undefined || options.alphabet === "auto") &&
+      detectProteinAlphabet(cleaned));
+
   const matchScore = options.matchScore ?? 2;
   const mismatchScore = -Math.abs(options.mismatchPenalty ?? 2);
-  const gapOpen = Math.abs(options.gapOpenPenalty ?? 5);
+  const gapOpen = Math.abs(options.gapOpenPenalty ?? (isProtein ? 10 : 5));
   const gapExtend = Math.abs(options.gapExtendPenalty ?? 1);
+  const scorePair: PairScoreFn = isProtein
+    ? blosum62Score
+    : (a, b) => (a === b ? matchScore : mismatchScore);
 
   // Step 1: Compute pairwise distance matrix via global pairwise alignments
+  // (using BLOSUM62 amino acid DP for proteins — never DNA IUPAC rules!)
   const dist: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const aln = alignPairwise(cleaned[i].sequence, cleaned[j].sequence, {
-        mode: "global",
-        autoOrient: false,
-        circularReference: false,
-        matchScore,
-        mismatchPenalty: Math.abs(mismatchScore),
-        gapOpenPenalty: gapOpen,
-        gapExtendPenalty: gapExtend,
-      });
-      const d = 1 - aln.identityPercent / 100;
+      let identityPct: number;
+      if (isProtein) {
+        const pairProf = alignProfiles(
+          { indices: [i], rows: [cleaned[i].sequence], length: cleaned[i].sequence.length },
+          { indices: [j], rows: [cleaned[j].sequence], length: cleaned[j].sequence.length },
+          scorePair,
+          gapOpen,
+          gapExtend,
+        );
+        const rowA = pairProf.rows[0];
+        const rowB = pairProf.rows[1];
+        let matches = 0;
+        let active = 0;
+        for (let c = 0; c < pairProf.length; c++) {
+          if (rowA[c] === "-" && rowB[c] === "-") continue;
+          active++;
+          if (rowA[c] === rowB[c]) matches++;
+        }
+        identityPct = active > 0 ? (matches / active) * 100 : 100;
+      } else {
+        const aln = alignPairwise(cleaned[i].sequence, cleaned[j].sequence, {
+          mode: "global",
+          autoOrient: false,
+          circularReference: false,
+          matchScore,
+          mismatchPenalty: Math.abs(mismatchScore),
+          gapOpenPenalty: gapOpen,
+          gapExtendPenalty: gapExtend,
+        });
+        identityPct = aln.identityPercent;
+      }
+      const d = 1 - identityPct / 100;
       dist[i][j] = d;
       dist[j][i] = d;
     }
@@ -361,8 +465,7 @@ export function alignMultipleSequences(
     const merged = alignProfiles(
       clusters[bestI],
       clusters[bestJ],
-      matchScore,
-      mismatchScore,
+      scorePair,
       gapOpen,
       gapExtend,
     );

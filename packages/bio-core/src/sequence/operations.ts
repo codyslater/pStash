@@ -149,10 +149,48 @@ export function insertSequence(
     return { start: seg.start, end: seg.end + insLen };
   };
 
-  const features: Feature[] = construct.features.map((f) => ({
-    ...f,
-    segments: f.segments.flatMap((s) => expandSegment(s, len)).map(shiftSeg),
-  }));
+  const features: Feature[] = construct.features.map((f) => {
+    const updatedSegments: FeatureSegment[] = [];
+    const segs = f.segments;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (construct.topology === "circular" && len > 0 && s.start > s.end) {
+        // Preserve single origin-wrapping segment so insertions at pos === 0 or pos === len
+        // stay inside the wrapping feature rather than splitting it into disjoint exons.
+        const newStart = s.start >= pos ? s.start + insLen : s.start;
+        const newEnd = s.end > pos ? s.end + insLen : s.end;
+        updatedSegments.push({ start: newStart, end: newEnd });
+        continue;
+      }
+      if (
+        construct.topology === "circular" &&
+        len > 0 &&
+        (pos === 0 || pos === len) &&
+        i + 1 < segs.length &&
+        s.start <= s.end &&
+        segs[i + 1].start <= segs[i + 1].end &&
+        s.end === len &&
+        segs[i + 1].start === 0
+      ) {
+        // Two adjacent origin-wrapping segments [x, len) + [0, y): keep inserted bases at origin inside feature
+        const nextSeg = segs[i + 1];
+        if (pos === 0) {
+          updatedSegments.push({ start: s.start + insLen, end: len + insLen });
+          updatedSegments.push({ start: 0, end: nextSeg.end + insLen });
+        } else {
+          updatedSegments.push({ start: s.start, end: len + insLen });
+          updatedSegments.push({ start: 0, end: nextSeg.end });
+        }
+        i += 1;
+        continue;
+      }
+      updatedSegments.push(...expandSegment(s, len).map(shiftSeg));
+    }
+    return {
+      ...f,
+      segments: updatedSegments,
+    };
+  });
 
   const primers: Primer[] = construct.primers.map((p) => {
     if (p.start <= p.end) {
@@ -218,16 +256,29 @@ export function deleteRange(construct: Construct, start: number, end: number): C
   const len = construct.sequence.length;
   if (len === 0 || start === end) return { ...construct };
 
-  // Wrap-around deletion on circular construct: delete [start, len) AND [0, end)
-  if (construct.topology === "circular" && start > end) {
-    const s = mod(start, len);
-    const e = mod(end, len);
-    const afterTailDelete = deleteRange(construct, s, len);
-    return deleteRange(afterTailDelete, 0, e);
-  }
+  let delStart: number;
+  let delEnd: number;
 
-  const delStart = Math.max(0, Math.min(len, start));
-  const delEnd = Math.max(0, Math.min(len, end));
+  if (construct.topology === "circular") {
+    if (start < end && end - start >= len) {
+      delStart = 0;
+      delEnd = len;
+    } else {
+      const s = mod(start, len);
+      const e = end === len ? len : mod(end, len);
+      if (s === e) return { ...construct };
+      if (s > e) {
+        // Wrap-around deletion on circular construct: delete [s, len) AND [0, e)
+        const afterTailDelete = s < len ? deleteRange(construct, s, len) : construct;
+        return e > 0 ? deleteRange(afterTailDelete, 0, e) : afterTailDelete;
+      }
+      delStart = s;
+      delEnd = e;
+    }
+  } else {
+    delStart = Math.max(0, Math.min(len, start));
+    delEnd = Math.max(0, Math.min(len, end));
+  }
   if (delStart >= delEnd) return { ...construct };
 
   const newSeq = construct.sequence.slice(0, delStart) + construct.sequence.slice(delEnd);
@@ -296,13 +347,118 @@ export function replaceRange(
   const len = construct.sequence.length;
   const cleanRep = normalizeSequence(replacementSeq, construct.moleculeType);
 
-  if (construct.topology === "circular" && start > end) {
-    const deleted = deleteRange(construct, start, end);
-    return insertSequence(deleted, deleted.sequence.length, cleanRep);
+  if (start === end) {
+    return insertSequence(construct, start, cleanRep);
   }
 
-  const repStart = Math.max(0, Math.min(len, start));
-  const repEnd = Math.max(0, Math.min(len, end));
+  let repStart: number;
+  let repEnd: number;
+
+  if (construct.topology === "circular" && len > 0) {
+    if (start < end && end - start >= len) {
+      repStart = 0;
+      repEnd = len;
+    } else {
+      const s = mod(start, len);
+      const e = end === len ? len : mod(end, len);
+      if (s === e) {
+        return insertSequence(construct, s, cleanRep);
+      }
+      if (s > e) {
+        // Direct circular wrap-around replacement covering [s, len) U [0, e)
+        const midLen = s - e;
+        const insLen = cleanRep.length;
+        const newSeq = construct.sequence.slice(e, s) + cleanRep;
+
+        const coalesceWrapping = (segs: readonly FeatureSegment[]): FeatureSegment[] => {
+          const out: FeatureSegment[] = [];
+          for (let i = 0; i < segs.length; i++) {
+            const cur = segs[i];
+            if (
+              i + 1 < segs.length &&
+              cur.start <= cur.end &&
+              segs[i + 1].start <= segs[i + 1].end &&
+              cur.end === len &&
+              segs[i + 1].start === 0
+            ) {
+              out.push({ start: cur.start, end: segs[i + 1].end });
+              i += 1;
+            } else {
+              out.push({ ...cur });
+            }
+          }
+          return out;
+        };
+
+        const adjustWrapSeg = (seg: FeatureSegment): FeatureSegment | null => {
+          if (seg.start > seg.end) {
+            // Origin-wrapping segment [seg.start, len) U [0, seg.end)
+            if (seg.start <= s && seg.end >= e) {
+              // Encompasses the entire replaced range across origin -> retain replacement DNA
+              if (seg.start === s && seg.end === e && insLen === 0) return null;
+              if (seg.end > e) {
+                return { start: seg.start - e, end: seg.end - e };
+              }
+              return { start: seg.start - e, end: midLen + insLen };
+            }
+            if (seg.start >= s && seg.end <= e) {
+              return null;
+            }
+            if (seg.start < s && seg.end < e) {
+              return seg.start < s ? { start: seg.start - e, end: midLen } : null;
+            }
+            // seg.start > s && seg.end > e
+            return seg.end > e ? { start: 0, end: seg.end - e } : null;
+          }
+          // Full-plasmid linear segment [0, len) encompasses any wrap replacement
+          if (seg.start === 0 && seg.end === len) {
+            return midLen + insLen > 0 ? { start: 0, end: midLen + insLen } : null;
+          }
+          // Non-wrapping linear segment: intersect with surviving [e, s)
+          const ns = Math.max(seg.start, e) - e;
+          const ne = Math.min(seg.end, s) - e;
+          return ne > ns ? { start: ns, end: ne } : null;
+        };
+
+        const features: Feature[] = [];
+        for (const f of construct.features) {
+          const updated = coalesceWrapping(f.segments)
+            .map(adjustWrapSeg)
+            .filter((seg): seg is FeatureSegment => seg !== null);
+          if (updated.length > 0) {
+            features.push({
+              ...f,
+              segments: mergeAdjacentSegments(updated),
+            });
+          }
+        }
+
+        const primers: Primer[] = [];
+        for (const p of construct.primers) {
+          const updated = adjustWrapSeg({ start: p.start, end: p.end });
+          if (updated) {
+            primers.push({ ...p, start: updated.start, end: updated.end });
+          }
+        }
+
+        return {
+          ...construct,
+          sequence: newSeq,
+          features,
+          primers,
+          metadata: {
+            ...construct.metadata,
+            updatedAt: nowIso(),
+          },
+        };
+      }
+      repStart = s;
+      repEnd = e;
+    }
+  } else {
+    repStart = Math.max(0, Math.min(len, start));
+    repEnd = Math.max(0, Math.min(len, end));
+  }
   const delLen = Math.max(0, repEnd - repStart);
   const insLen = cleanRep.length;
   const delta = insLen - delLen;
@@ -427,9 +583,24 @@ export function rotateOrigin(construct: Construct, newOrigin: number): Construct
     };
   });
 
-  const rotateSpan = (start: number, end: number): { start: number; end: number; wraps: boolean } => {
-    const spanLen = start <= end ? end - start : len - start + end;
+  const rotateSpan = (
+    start: number,
+    end: number,
+    wasWrapping = false,
+  ): { start: number; end: number; wraps: boolean } => {
+    const spanLen =
+      wasWrapping && start === end
+        ? len
+        : start <= end
+          ? end - start
+          : len - start + end;
     const ns = mod(start - shift, len);
+    if (spanLen === 0) {
+      return { start: ns, end: ns, wraps: false };
+    }
+    if (spanLen === len) {
+      return { start: ns, end: ns === 0 ? len : ns, wraps: ns !== 0 };
+    }
     if (ns + spanLen <= len) {
       return { start: ns, end: ns + spanLen, wraps: false };
     }
@@ -442,17 +613,29 @@ export function rotateOrigin(construct: Construct, newOrigin: number): Construct
   });
 
   const alignments: AlignmentRecord[] = construct.alignments.map((a) => {
-    const { start, end, wraps } = rotateSpan(a.refStart, a.refEnd);
+    const { start, end, wraps } = rotateSpan(a.refStart, a.refEnd, Boolean(a.wrapsOrigin));
     return {
       ...a,
       refStart: start,
       refEnd: end,
       wrapsOrigin: wraps,
-      variants: a.variants.map((v) => ({
-        ...v,
-        refPos: mod(v.refPos - shift, len),
-        refEnd: mod(v.refEnd - shift, len),
-      })),
+      variants: a.variants.map((v) => {
+        const vLen =
+          v.refPos === v.refEnd
+            ? 0
+            : v.refPos < v.refEnd
+              ? v.refEnd - v.refPos
+              : len - v.refPos + v.refEnd;
+        const newRefPos = mod(v.refPos - shift, len);
+        const rawEnd = newRefPos + vLen;
+        const newRefEnd =
+          vLen === 0 ? newRefPos : rawEnd <= len ? rawEnd : mod(rawEnd, len);
+        return {
+          ...v,
+          refPos: newRefPos,
+          refEnd: newRefEnd,
+        };
+      }),
     };
   });
 
@@ -463,6 +646,14 @@ export function rotateOrigin(construct: Construct, newOrigin: number): Construct
       start,
       end,
       cutPosition: mod(g.cutPosition - shift, len),
+      ...(g.baseEditingHits
+        ? {
+            baseEditingHits: g.baseEditingHits.map((hit) => ({
+              ...hit,
+              constructPosition: mod(hit.constructPosition - shift, len),
+            })),
+          }
+        : {}),
     };
   });
 
@@ -524,6 +715,8 @@ export function reverseComplementConstruct(construct: Construct): Construct {
       ...v,
       refPos: len - v.refEnd,
       refEnd: len - v.refPos,
+      refBase: v.refBase ? reverseComplement(v.refBase, isRna) : v.refBase,
+      readBase: v.readBase ? reverseComplement(v.readBase, isRna) : v.readBase,
     })),
   }));
 
@@ -536,6 +729,15 @@ export function reverseComplementConstruct(construct: Construct): Construct {
       construct.topology === "circular" && len > 0
         ? mod(len - g.cutPosition, len)
         : Math.max(0, Math.min(len, len - g.cutPosition)),
+    ...(g.baseEditingHits
+      ? {
+          baseEditingHits: g.baseEditingHits.map((hit) => ({
+            ...hit,
+            constructPosition:
+              len > 0 ? Math.max(0, Math.min(len - 1, len - 1 - hit.constructPosition)) : 0,
+          })),
+        }
+      : {}),
   }));
 
   const historyNode: CloningHistoryNode = {

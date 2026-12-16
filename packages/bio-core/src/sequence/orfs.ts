@@ -134,8 +134,31 @@ export function findOrfs(
     scanStrand(reverseComplement(seq, false), -1);
   }
 
-  results.sort((a, b) => b.lengthAa - a.lengthAa || a.start - b.start || b.strand - a.strand);
-  return results;
+  // On circular sequences, an origin-wrapping ORF emitted on lap 2 can share the exact same
+  // stop codon as an internal shorter ORF emitted on lap 1. When `nested === "longest"`,
+  // deduplicate by (strand, stop coordinate) across both laps and retain only the longest span.
+  let finalResults = results;
+  if (topology === "circular" && nested === "longest" && results.length > 1) {
+    const longestByStop = new Map<string, OrfResult>();
+    const openEnded: OrfResult[] = [];
+    for (const orf of results) {
+      if (orf.stopCodon === null) {
+        openEnded.push(orf);
+        continue;
+      }
+      // On +1 strand, stop codon ends at mod(orf.end, len); on -1 strand, stop codon ends at mod(orf.start, len)
+      const stopCoord = orf.strand === 1 ? mod(orf.end, len) : mod(orf.start, len);
+      const stopKey = `${orf.strand}:${stopCoord}`;
+      const existing = longestByStop.get(stopKey);
+      if (!existing || orf.lengthBp > existing.lengthBp) {
+        longestByStop.set(stopKey, orf);
+      }
+    }
+    finalResults = [...longestByStop.values(), ...openEnded];
+  }
+
+  finalResults.sort((a, b) => b.lengthAa - a.lengthAa || a.start - b.start || b.strand - a.strand);
+  return finalResults;
 }
 
 function emitOrf(

@@ -116,11 +116,22 @@ export function parseGff3(
       : defaultFeatureColor(type);
     const notes = attrs.Note?.join("\n");
 
+    const start0 = Math.max(0, start1 - 1);
+    const end0 = Math.max(start1, end1);
+    const declaredLen = regionMeta[seqId]?.end ?? 0;
+    const segments =
+      declaredLen > 0 && end0 > declaredLen && regionMeta[seqId]?.circular
+        ? [
+            { start: Math.min(start0, declaredLen), end: declaredLen },
+            { start: 0, end: Math.min(end0 - declaredLen, declaredLen) },
+          ]
+        : [{ start: start0, end: end0 }];
+
     const feature: Feature = {
       id: attrs.ID?.[0] ?? makeSlugId("gff", name, featureCounter++),
       name,
       type,
-      segments: [{ start: Math.max(0, start1 - 1), end: Math.max(start1, end1) }],
+      segments,
       strand,
       color,
       ...(notes ? { notes } : {}),
@@ -141,14 +152,45 @@ export function parseGff3(
     }
   }
 
+  // Post-normalize circular wrapping segments (`end > seqLen`) in case `##sequence-region`
+  // appeared after features or sequence length was only known from the `##FASTA` section.
+  const normalizeCircularFeatures = (
+    feats: Feature[],
+    seqLen: number,
+    isCircular: boolean
+  ): Feature[] => {
+    if (!isCircular || seqLen <= 0) return feats;
+    return feats.map((f) => {
+      const normalizedSegs = f.segments.flatMap((seg) => {
+        if (seg.end > seqLen) {
+          const wrapEnd = Math.min(seg.end - seqLen, seqLen);
+          const parts = [{ start: Math.min(seg.start, seqLen), end: seqLen }];
+          if (wrapEnd > 0) {
+            parts.push({ start: 0, end: wrapEnd });
+          }
+          return parts;
+        }
+        return [seg];
+      });
+      return { ...f, segments: normalizedSegs };
+    });
+  };
+
   let constructs: Construct[] = [];
   if (fastaBody) {
     constructs = parseFasta(fastaBody, filename).map((c) => {
-      const feats = annotationsBySeqId[c.name] ?? [];
       const meta = regionMeta[c.name];
+      const isCircular = Boolean(meta?.circular) || c.topology === "circular";
+      const seqLen = c.sequence.length || meta?.end || 0;
+      const feats = normalizeCircularFeatures(
+        annotationsBySeqId[c.name] ?? [],
+        seqLen,
+        isCircular
+      );
+      annotationsBySeqId[c.name] = feats;
       return {
         ...c,
-        topology: meta?.circular ? "circular" : c.topology,
+        topology: isCircular ? "circular" : c.topology,
         features: feats,
         metadata: {
           ...c.metadata,
@@ -169,13 +211,21 @@ export function parseGff3(
     } else {
       constructs = seqIds.map((seqId) => {
         const meta = regionMeta[seqId];
+        const isCircular = Boolean(meta?.circular);
+        const seqLen = meta?.end ?? 0;
+        const feats = normalizeCircularFeatures(
+          annotationsBySeqId[seqId],
+          seqLen,
+          isCircular
+        );
+        annotationsBySeqId[seqId] = feats;
         const c = createBaseConstruct({
           name: seqId,
           sequence: "",
-          topology: meta?.circular ? "circular" : "linear",
+          topology: isCircular ? "circular" : "linear",
           sourceFormat: "gff3",
         });
-        c.features = annotationsBySeqId[seqId];
+        c.features = feats;
         return c;
       });
     }
@@ -212,9 +262,11 @@ export function writeGff3(
     );
   }
 
+  const seqLen = construct.sequence.length;
+  const isCircular = construct.topology === "circular";
+
   for (const f of construct.features) {
     const strand = f.strand === 1 ? "+" : f.strand === -1 ? "-" : ".";
-    const phase = f.type === "CDS" ? "0" : ".";
     const attrs: string[] = [
       `ID=${encodeGffAttr(f.id)}`,
       `Name=${encodeGffAttr(f.name)}`,
@@ -225,9 +277,38 @@ export function writeGff3(
     }
     const attrJoined = attrs.join(";");
 
-    for (const seg of f.segments) {
+    // Compute authentic GFF3 cumulative CDS phase in 5'->3' transcriptional order:
+    // phase = (3 - (cumulativeLen % 3)) % 3
+    const phases: string[] = new Array(f.segments.length).fill(".");
+    if (f.type === "CDS") {
+      const segLength = (seg: { start: number; end: number }): number => {
+        if (isCircular && seqLen > 0 && seg.start > seg.end && seg.end > 0) {
+          return Math.max(0, seqLen - seg.start) + seg.end;
+        }
+        return Math.max(0, seg.end - seg.start);
+      };
+      let cumulativeLen = 0;
+      if (f.strand === -1) {
+        for (let i = f.segments.length - 1; i >= 0; i--) {
+          phases[i] = String((3 - (cumulativeLen % 3)) % 3);
+          cumulativeLen += segLength(f.segments[i]);
+        }
+      } else {
+        for (let i = 0; i < f.segments.length; i++) {
+          phases[i] = String((3 - (cumulativeLen % 3)) % 3);
+          cumulativeLen += segLength(f.segments[i]);
+        }
+      }
+    }
+
+    for (let i = 0; i < f.segments.length; i++) {
+      const seg = f.segments[i];
       const start1 = seg.start + 1;
-      const end1 = Math.max(start1, seg.end);
+      // GFF3 circular convention (Is_circular=true): origin-wrapping segment uses end = seg.end + seqLen
+      const end1 =
+        isCircular && seqLen > 0 && seg.start > seg.end && seg.end > 0
+          ? seg.end + seqLen
+          : Math.max(start1, seg.end);
       lines.push(
         [
           seqId,
@@ -237,7 +318,7 @@ export function writeGff3(
           String(end1),
           ".",
           strand,
-          phase,
+          phases[i],
           attrJoined,
         ].join("\t")
       );

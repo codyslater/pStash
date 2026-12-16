@@ -5,7 +5,7 @@
  * with both NEB Q5 back-to-back and QuikChange overlapping primer strategies.
  */
 
-import { AA_TO_CODONS, CODON_TABLES } from "@crackgene/bio-data";
+import { CODON_TABLES } from "@crackgene/bio-data";
 import type {
   CloningResult,
   JunctionPreview,
@@ -23,7 +23,13 @@ import type { TargetOrganism } from "../types/crispr";
 import type { ThermoParams } from "../types/thermo";
 import { gcContent, reverseComplement } from "../sequence/iupac";
 import { replaceRange, sliceCircular } from "../sequence/operations";
-import { extractFeatureSequence, translateDna, translateFeature } from "../sequence/translation";
+import {
+  extractFeatureSequence,
+  getGeneticCode,
+  translateCodon,
+  translateDna,
+  translateFeature,
+} from "../sequence/translation";
 import { designPcrPrimers } from "../thermodynamics/primer-design";
 import { analyzeSecondaryStructure } from "../thermodynamics/secondary-structure";
 import { calculatePairTa, calculateTm, normalizeOligoSequence } from "../thermodynamics/tm";
@@ -312,15 +318,60 @@ export function simulatePcr(
       ? template.sequence.slice(spanStart) + template.sequence.slice(0, spanStart)
       : sliceCircular(template.sequence, spanStart, spanEnd, template.topology);
 
-  // Replace primer-covered ends with the exact primer sequences (propagating any 5' tails or point mutations!)
-  const innerStart = fwdBind.annealingSequence.length;
-  const innerEnd = Math.max(innerStart, templateCore.length - revBind.annealingSequence.length);
-  const middle = templateCore.slice(innerStart, innerEnd);
+  // Replace primer-covered ends with the exact primer sequences (propagating any 5' tails or point mutations,
+  // including overlapping forward/reverse primer pairs such as short amplicons or QuikChange mutagenesis!)
+  const fwdAnnealLen = fwdBind.annealingSequence.length;
+  const revAnnealLen = revBind.annealingSequence.length;
   const revEndTopStrand = reverseComplement(cleanRev, false);
-  const ampliconSeq =
-    templateCore.length >= fwdBind.annealingSequence.length + revBind.annealingSequence.length
-      ? cleanFwd + middle + revEndTopStrand
-      : fwdBind.tailSequence + templateCore + reverseComplement(revBind.tailSequence, false);
+  let ampliconSeq: string;
+
+  if (templateCore.length >= fwdAnnealLen + revAnnealLen) {
+    const innerStart = fwdAnnealLen;
+    const innerEnd = templateCore.length - revAnnealLen;
+    const middle = templateCore.slice(innerStart, innerEnd);
+    ampliconSeq = cleanFwd + middle + revEndTopStrand;
+  } else {
+    // Overlapping annealing regions: construct core base-by-base so mutations encoded in either or both primers are preserved
+    const coreLen = templateCore.length;
+    const fwdAnneal = fwdBind.annealingSequence;
+    const revAnnealTop = reverseComplement(revBind.annealingSequence, false);
+    const revStartInCore = coreLen - revAnnealLen;
+    const mergedChars = templateCore.split("");
+    let conflictingOverlap = false;
+
+    for (let i = 0; i < coreLen; i++) {
+      const fBase = i < fwdAnnealLen ? fwdAnneal[i] : undefined;
+      const rIdx = i - revStartInCore;
+      const rBase = rIdx >= 0 && rIdx < revAnnealLen ? revAnnealTop[rIdx] : undefined;
+
+      if (fBase !== undefined && rBase !== undefined) {
+        if (fBase === rBase) {
+          mergedChars[i] = fBase;
+        } else if (fBase !== templateCore[i] && rBase === templateCore[i]) {
+          mergedChars[i] = fBase;
+        } else if (rBase !== templateCore[i] && fBase === templateCore[i]) {
+          mergedChars[i] = rBase;
+        } else {
+          mergedChars[i] = fBase;
+          conflictingOverlap = true;
+        }
+      } else if (fBase !== undefined) {
+        mergedChars[i] = fBase;
+      } else if (rBase !== undefined) {
+        mergedChars[i] = rBase;
+      }
+    }
+
+    if (conflictingOverlap) {
+      warnings.push(
+        "Forward and reverse primers carry conflicting mismatches in their overlapping region; forward primer base retained.",
+      );
+    }
+    ampliconSeq =
+      fwdBind.tailSequence +
+      mergedChars.join("") +
+      reverseComplement(revBind.tailSequence, false);
+  }
 
   const pairTa = calculatePairTa(
     fwdBind.annealingSequence,
@@ -485,10 +536,16 @@ function chooseOptimalMutantCodon(
   refCodon: string,
   targetAa: string,
   organism: TargetOrganism,
+  tableId = 1,
 ): string {
-  const candidates = AA_TO_CODONS[targetAa.toUpperCase()];
-  if (!candidates || candidates.length === 0) {
-    throw new Error(`Invalid target amino acid "${targetAa}".`);
+  const code = getGeneticCode(tableId);
+  const upperAa = targetAa.toUpperCase();
+  const candidates: string[] = [];
+  for (const [codon, aa] of Object.entries(code.codons)) {
+    if (aa === upperAa) candidates.push(codon);
+  }
+  if (candidates.length === 0) {
+    throw new Error(`Invalid target amino acid "${targetAa}" for genetic code table ${tableId}.`);
   }
   const table = CODON_TABLES[organism] ?? CODON_TABLES.ecoli;
 
@@ -632,6 +689,7 @@ export function designMutagenesis(
   let replacementSeq: string;
   let mutationSummary: string;
   let codonChange: CodonChangeInfo | undefined;
+  let splitBaseEdits: Array<{ pos: number; altBase: string }> | undefined;
 
   if (mode === "codon_change") {
     if (!opts.aaMutation) {
@@ -650,7 +708,11 @@ export function designMutagenesis(
     const feature = findFeatureByName(template, opts.cdsFeatureName);
     const cdsDna = extractFeatureSequence(template, feature);
     const tableId = feature.translationTable ?? 1;
-    const protein = translateDna(cdsDna, { table: tableId, includeStopSymbol: true });
+    const protein = translateDna(cdsDna, {
+      table: tableId,
+      includeStopSymbol: true,
+      convertStartCodonToM: true,
+    });
 
     let codonIdx = requestedResidueNum - 1;
     let resolvedOffsetNote: string | undefined;
@@ -686,7 +748,7 @@ export function designMutagenesis(
         `No-op codon mutation: residue ${codonIdx + 1} of "${feature.name}" is already ${actualRefAa} (${refCodon}). Specify a different target amino acid.`,
       );
     }
-    const altCodon = chooseOptimalMutantCodon(refCodon, targetAa, organism);
+    const altCodon = chooseOptimalMutantCodon(refCodon, targetAa, organism, tableId);
 
     // Map coding codon back to construct forward-strand coordinates
     const fwdCoords: number[] = [];
@@ -720,6 +782,18 @@ export function designMutagenesis(
         ? [codonPositions[2], codonPositions[1], codonPositions[0]]
         : codonPositions;
 
+    const refFwdCodon =
+      tplSeq[orderedFwdPositions[0]] +
+      tplSeq[orderedFwdPositions[1]] +
+      tplSeq[orderedFwdPositions[2]];
+
+    const changedBases: Array<{ pos: number; altBase: string }> = [];
+    for (let k = 0; k < 3; k++) {
+      if (refFwdCodon[k] !== altFwdCodon[k]) {
+        changedBases.push({ pos: orderedFwdPositions[k], altBase: altFwdCodon[k] });
+      }
+    }
+
     const isContiguousLinear =
       orderedFwdPositions[1] === orderedFwdPositions[0] + 1 &&
       orderedFwdPositions[2] === orderedFwdPositions[1] + 1;
@@ -728,41 +802,63 @@ export function designMutagenesis(
       mod(orderedFwdPositions[0] + 1, tplLen) === orderedFwdPositions[1] &&
       mod(orderedFwdPositions[1] + 1, tplLen) === orderedFwdPositions[2];
 
-    if (!isContiguousLinear && !isContiguousCircular) {
-      throw new Error(
-        `Codon ${codonIdx + 1} of "${feature.name}" spans an intron/exon boundary (${orderedFwdPositions.join(", ")}) and cannot be mutated with a single contiguous oligo.`,
+    const changedSpanIsContiguousLinear =
+      changedBases.length <= 1 ||
+      changedBases.every((c, idx) => idx === 0 || c.pos === changedBases[idx - 1].pos + 1);
+    const changedSpanIsContiguousCircular =
+      template.topology === "circular" &&
+      changedBases.length > 1 &&
+      changedBases.every(
+        (c, idx) => idx === 0 || mod(changedBases[idx - 1].pos + 1, tplLen) === c.pos,
+      );
+
+    if (isContiguousLinear || isContiguousCircular) {
+      // Trim unchanged flanking bases inside the codon so Q5 primers minimize non-annealing mismatch length!
+      let trimLeft = 0;
+      while (trimLeft < 3 && refFwdCodon[trimLeft] === altFwdCodon[trimLeft]) {
+        trimLeft++;
+      }
+      let trimRight = 0;
+      while (
+        trimRight < 3 - trimLeft &&
+        refFwdCodon[2 - trimRight] === altFwdCodon[2 - trimRight]
+      ) {
+        trimRight++;
+      }
+
+      editStart = orderedFwdPositions[trimLeft];
+      const lastChangedPos = orderedFwdPositions[2 - trimRight];
+      editEnd =
+        lastChangedPos + 1 === tplLen && isContiguousLinear
+          ? tplLen
+          : mod(lastChangedPos + 1, tplLen) || tplLen;
+      if (!isContiguousLinear && editStart > lastChangedPos) {
+        // Codon change itself wraps the circular origin (e.g. [tplLen - 1, 0])
+        editEnd = mod(lastChangedPos + 1, tplLen);
+      }
+      replacementSeq = altFwdCodon.slice(trimLeft, 3 - trimRight);
+    } else if (changedSpanIsContiguousLinear || changedSpanIsContiguousCircular) {
+      // Codon spans an exon-exon splice junction, but all mutated base(s) reside contiguously on one exon!
+      editStart = changedBases[0].pos;
+      const lastChangedPos = changedBases[changedBases.length - 1].pos;
+      editEnd =
+        lastChangedPos + 1 === tplLen && changedSpanIsContiguousLinear
+          ? tplLen
+          : mod(lastChangedPos + 1, tplLen) || tplLen;
+      if (!changedSpanIsContiguousLinear && editStart > lastChangedPos) {
+        editEnd = mod(lastChangedPos + 1, tplLen);
+      }
+      replacementSeq = changedBases.map((c) => c.altBase).join("");
+    } else {
+      // Changed bases span both sides of an intron: apply per-position point edits without deleting the intron
+      splitBaseEdits = changedBases;
+      editStart = changedBases[0].pos;
+      editEnd = editStart + 1;
+      replacementSeq = changedBases[0].altBase;
+      warnings.push(
+        `Codon ${codonIdx + 1} of "${feature.name}" spans an exon-exon splice junction (${orderedFwdPositions.join(", ")}) with changes on both exons; mutated construct preserves the intron cleanly, but wet-lab mutagenesis requires separate oligo pairs or a cDNA template.`,
       );
     }
-
-    const refFwdCodon =
-      tplSeq[orderedFwdPositions[0]] +
-      tplSeq[orderedFwdPositions[1]] +
-      tplSeq[orderedFwdPositions[2]];
-
-    // Trim unchanged flanking bases inside the codon so Q5 primers minimize non-annealing mismatch length!
-    let trimLeft = 0;
-    while (trimLeft < 3 && refFwdCodon[trimLeft] === altFwdCodon[trimLeft]) {
-      trimLeft++;
-    }
-    let trimRight = 0;
-    while (
-      trimRight < 3 - trimLeft &&
-      refFwdCodon[2 - trimRight] === altFwdCodon[2 - trimRight]
-    ) {
-      trimRight++;
-    }
-
-    editStart = orderedFwdPositions[trimLeft];
-    const lastChangedPos = orderedFwdPositions[2 - trimRight];
-    editEnd =
-      lastChangedPos + 1 === tplLen && isContiguousLinear
-        ? tplLen
-        : mod(lastChangedPos + 1, tplLen) || tplLen;
-    if (!isContiguousLinear && editStart > lastChangedPos) {
-      // Codon change itself wraps the circular origin (e.g. [tplLen - 1, 0])
-      editEnd = mod(lastChangedPos + 1, tplLen);
-    }
-    replacementSeq = altFwdCodon.slice(trimLeft, 3 - trimRight);
 
     const notation = `${actualRefAa}${codonIdx + 1}${targetAa}`;
     codonChange = {
@@ -883,14 +979,34 @@ export function designMutagenesis(
     );
   }
 
-  // Apply mutation to template construct
-  const mutatedBase = replaceRange(template, editStart, editEnd, replacementSeq);
+  // Apply mutation to template construct (applying per-position edits for split splice-junction codons)
+  let mutatedBase: Construct;
+  if (splitBaseEdits && splitBaseEdits.length > 0) {
+    mutatedBase = template;
+    for (const edit of splitBaseEdits) {
+      mutatedBase = replaceRange(mutatedBase, edit.pos, edit.pos + 1, edit.altBase);
+    }
+  } else {
+    mutatedBase = replaceRange(template, editStart, editEnd, replacementSeq);
+  }
 
   // Verify amino acid mutation succeeded cleanly in codon_change mode
   if (codonChange) {
     const mutFeature = findFeatureByName(mutatedBase, codonChange.featureName);
-    const mutProtein = translateFeature(mutatedBase, mutFeature);
-    const actualMutAa = mutProtein[codonChange.residueNumber - 1];
+    const mutTableId = mutFeature.translationTable ?? 1;
+    const mutCds = extractFeatureSequence(mutatedBase, mutFeature);
+    const mutCodon = mutCds.slice(
+      (codonChange.residueNumber - 1) * 3,
+      codonChange.residueNumber * 3,
+    );
+    const actualMutAa =
+      codonChange.residueNumber === 1 && codonChange.altAa === "M"
+        ? translateFeature(mutatedBase, mutFeature, {
+            table: mutTableId,
+            includeStopSymbol: true,
+            convertStartCodonToM: true,
+          })[0]
+        : translateCodon(mutCodon, mutTableId);
     if (actualMutAa !== codonChange.altAa) {
       throw new Error(
         `Codon verification failed: expected ${codonChange.altAa} at residue ${codonChange.residueNumber}, got ${actualMutAa}.`,
@@ -916,7 +1032,10 @@ export function designMutagenesis(
   let revFullTmVal: number;
 
   const mutLen = mutatedBase.sequence.length;
-  const mutEditEnd = editStart + replacementSeq.length;
+  const isWrapEdit =
+    !splitBaseEdits && template.topology === "circular" && editStart > editEnd;
+  const mutEditStart = isWrapEdit ? editStart - editEnd : editStart;
+  const mutEditEnd = mutEditStart + replacementSeq.length;
 
   if (strategy === "q5_back_to_back") {
     // NEB Q5 Site-Directed Mutagenesis (non-overlapping exponential back-to-back primers)
@@ -961,13 +1080,16 @@ export function designMutagenesis(
     fwdPrimerSeq = fwdTail + fwdAnnealSeq;
     revPrimerSeq = revTail + revAnnealSeq;
 
-    fwdStartCoord = mutEditEnd;
-    fwdEndCoord = mod(mutEditEnd + fwdAnnealSeq.length, mutLen) || mutLen;
-    revEndCoord = editStart;
+    fwdStartCoord =
+      mutatedBase.topology === "circular" && mutLen > 0
+        ? mod(mutEditEnd, mutLen)
+        : mutEditEnd;
+    fwdEndCoord = mod(fwdStartCoord + fwdAnnealSeq.length, mutLen) || mutLen;
+    revEndCoord = mutEditStart;
     revStartCoord =
       mutatedBase.topology === "circular"
-        ? mod(editStart - revAnnealSeq.length, mutLen)
-        : Math.max(0, editStart - revAnnealSeq.length);
+        ? mod(mutEditStart - revAnnealSeq.length, mutLen)
+        : Math.max(0, mutEditStart - revAnnealSeq.length);
 
     const pairTa = calculatePairTa(fwdAnnealSeq, revAnnealSeq, thermo);
     recommendedTa = pairTa.recommendedTa;
@@ -1005,8 +1127,8 @@ export function designMutagenesis(
     revAnnealSeq = revPrimerSeq;
     fwdStartCoord =
       mutatedBase.topology === "circular"
-        ? mod(editStart - bestFlank, mutLen)
-        : Math.max(0, editStart - bestFlank);
+        ? mod(mutEditStart - bestFlank, mutLen)
+        : Math.max(0, mutEditStart - bestFlank);
     fwdEndCoord = mod(fwdStartCoord + fwdPrimerSeq.length, mutLen) || mutLen;
     revStartCoord = fwdStartCoord;
     revEndCoord = fwdEndCoord;

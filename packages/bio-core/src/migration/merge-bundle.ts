@@ -226,18 +226,53 @@ function hashSequenceKey(seq: string, salt: string): string {
   return `${salt}:${seq.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
+function cloneQualifiers(
+  qualifiers?: Record<string, string[]>
+): Record<string, string[]> | undefined {
+  if (!qualifiers) return undefined;
+  const copy: Record<string, string[]> = {};
+  for (const [k, vals] of Object.entries(qualifiers)) {
+    copy[k] = [...vals];
+  }
+  return copy;
+}
+
+function cloneCrisprGuide(g: NonNullable<Construct["crisprGuides"]>[number]): NonNullable<Construct["crisprGuides"]>[number] {
+  return {
+    ...g,
+    ...(g.cloningOligos ? { cloningOligos: { ...g.cloningOligos } } : {}),
+    ...(g.baseEditingHits
+      ? { baseEditingHits: g.baseEditingHits.map((b) => ({ ...b })) }
+      : {}),
+  };
+}
+
 function cloneConstruct(c: Construct): Construct {
   return {
     ...c,
     features: c.features.map((f) => ({
       ...f,
       segments: f.segments.map((s) => ({ ...s })),
-      ...(f.qualifiers ? { qualifiers: { ...f.qualifiers } } : {}),
+      ...(f.qualifiers ? { qualifiers: cloneQualifiers(f.qualifiers) } : {}),
     })),
     primers: c.primers.map((p) => ({ ...p })),
-    history: c.history.map((h) => ({ ...h })),
-    alignments: c.alignments.map((a) => ({ ...a })),
-    ...(c.crisprGuides ? { crisprGuides: c.crisprGuides.map((g) => ({ ...g })) } : {}),
+    history: c.history.map((h) => ({
+      ...h,
+      parentIds: [...h.parentIds],
+      ...(h.parentNames ? { parentNames: [...h.parentNames] } : {}),
+      ...(h.enzymesUsed ? { enzymesUsed: [...h.enzymesUsed] } : {}),
+      ...(h.primersUsed ? { primersUsed: [...h.primersUsed] } : {}),
+      ...(h.sourceSpans
+        ? { sourceSpans: h.sourceSpans.map((sp) => ({ ...sp })) }
+        : {}),
+    })),
+    alignments: c.alignments.map((a) => ({
+      ...a,
+      variants: a.variants.map((v) => ({ ...v })),
+    })),
+    ...(c.crisprGuides
+      ? { crisprGuides: c.crisprGuides.map(cloneCrisprGuide) }
+      : {}),
     metadata: {
       ...c.metadata,
       methylation: { ...c.metadata.methylation },
@@ -257,7 +292,10 @@ function cloneConstruct(c: Construct): Construct {
 function cloneVaultState(state: ExistingVaultState): ExistingVaultState {
   return {
     constructs: state.constructs.map(cloneConstruct),
-    customFeatures: state.customFeatures.map((f) => ({ ...f })),
+    customFeatures: state.customFeatures.map((f) => ({
+      ...f,
+      ...(f.qualifiers ? { qualifiers: cloneQualifiers(f.qualifiers) } : {}),
+    })),
     enzymeSets: state.enzymeSets.map((e) => ({
       ...e,
       enzymes: [...e.enzymes],
@@ -280,7 +318,7 @@ function cloneVaultState(state: ExistingVaultState): ExistingVaultState {
       : {}),
     crisprGuides: state.crisprGuides.map((g) => ({
       ...g,
-      guide: { ...g.guide },
+      guide: cloneCrisprGuide(g.guide),
     })),
     labNotes: state.labNotes.map((n) => ({
       ...n,

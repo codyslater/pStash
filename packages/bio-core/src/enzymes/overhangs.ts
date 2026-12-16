@@ -8,6 +8,7 @@
  *   are exact reverse complements of each other (so they base-pair antiparallel).
  */
 
+import { getEnzyme as getDefaultEnzyme } from "@crackgene/bio-data";
 import type { OverhangInfo, RestrictionEnzyme } from "../types/enzymes";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
 
@@ -53,14 +54,19 @@ export function areOverhangsCompatible(endA: OverhangInfo, endB: OverhangInfo): 
 
 /**
  * Compute the top-strand sequence reconstructed at the junction when joining
- * a left fragment cleaved by `leftEnzyme` (at its right end) to a right fragment
- * cleaved by `rightEnzyme` (at its left end).
+ * a left fragment cleaved by `leftEnzyme` (at its right end `fragAEnd`) to a right fragment
+ * cleaved by `rightEnzyme` (at its left end `fragBEnd`).
  */
 function reconstructJunctionSequence(
   leftEnzyme: RestrictionEnzyme,
   rightEnzyme: RestrictionEnzyme,
+  fragAEnd?: OverhangInfo,
+  fragBEnd?: OverhangInfo,
 ): string | undefined {
   // Only deterministic when cleavage cuts within the recognition sequence (Type II).
+  if (leftEnzyme.enzymeClass === "TypeIIS" || rightEnzyme.enzymeClass === "TypeIIS") {
+    return undefined;
+  }
   const lRec = leftEnzyme.recognitionSeq.toUpperCase();
   const rRec = rightEnzyme.recognitionSeq.toUpperCase();
   const lMin = Math.min(leftEnzyme.topCutOffset, leftEnzyme.bottomCutOffset);
@@ -73,21 +79,34 @@ function reconstructJunctionSequence(
   }
 
   // Left side contributes recognition bases up to lMin (5' overhang) or lMax (3' overhang) / lMin (blunt),
-  // overhang in the middle, and right side contributes recognition bases after rMax (5' overhang) or rMin (3' overhang).
+  // overhang in the middle (using actual concrete overhang bases when available for degenerate/non-palindromic sites),
+  // and right side contributes recognition bases after rMax.
   if (leftEnzyme.overhangType === "blunt" && rightEnzyme.overhangType === "blunt") {
     return lRec.slice(0, leftEnzyme.topCutOffset) + rRec.slice(rightEnzyme.topCutOffset);
   }
   if (leftEnzyme.overhangType === "5_prime" && rightEnzyme.overhangType === "5_prime") {
     const leftPrefix = lRec.slice(0, lMin);
-    const overhang = rRec.slice(rMin, rMax);
+    const expectedOhLen = rMax - rMin;
+    const concreteOh =
+      fragBEnd && fragBEnd.sequence.length === expectedOhLen
+        ? fragBEnd.sequence.toUpperCase()
+        : fragAEnd && fragAEnd.sequence.length === expectedOhLen
+          ? reverseComplement(fragAEnd.sequence.toUpperCase(), false)
+          : rRec.slice(rMin, rMax);
     const rightSuffix = rRec.slice(rMax);
-    return leftPrefix + overhang + rightSuffix;
+    return leftPrefix + concreteOh + rightSuffix;
   }
   if (leftEnzyme.overhangType === "3_prime" && rightEnzyme.overhangType === "3_prime") {
     const leftPrefix = lRec.slice(0, lMin);
-    const overhang = lRec.slice(lMin, lMax);
+    const expectedOhLen = lMax - lMin;
+    const concreteOh =
+      fragAEnd && fragAEnd.sequence.length === expectedOhLen
+        ? fragAEnd.sequence.toUpperCase()
+        : fragBEnd && fragBEnd.sequence.length === expectedOhLen
+          ? reverseComplement(fragBEnd.sequence.toUpperCase(), false)
+          : lRec.slice(lMin, lMax);
     const rightSuffix = rRec.slice(rMax);
-    return leftPrefix + overhang + rightSuffix;
+    return leftPrefix + concreteOh + rightSuffix;
   }
   return undefined;
 }
@@ -125,24 +144,52 @@ export function canLigate(
         ? "sticky_5_prime"
         : "sticky_3_prime";
 
+  const resolveFn =
+    options?.resolveEnzyme ??
+    ((name: string) => getDefaultEnzyme(name) as RestrictionEnzyme | undefined);
+
   const enzymeA =
     options?.enzymeA ??
-    (fragAEnd.enzymeName && options?.resolveEnzyme
-      ? options.resolveEnzyme(fragAEnd.enzymeName)
-      : undefined);
+    (fragAEnd.enzymeName ? resolveFn(fragAEnd.enzymeName) : undefined);
   const enzymeB =
     options?.enzymeB ??
-    (fragBEnd.enzymeName && options?.resolveEnzyme
-      ? options.resolveEnzyme(fragBEnd.enzymeName)
-      : undefined);
+    (fragBEnd.enzymeName ? resolveFn(fragBEnd.enzymeName) : undefined);
+
+  const matchesEnzyme = (enzyme: RestrictionEnzyme, seq: string): boolean => {
+    const rec = enzyme.recognitionSeq.toUpperCase();
+    const rcRec = reverseComplement(rec, false);
+    if (seq.length < rec.length) return false;
+    for (let i = 0; i <= seq.length - rec.length; i++) {
+      const sub = seq.slice(i, i + rec.length);
+      if (iupacMatches(rec, sub) || iupacMatches(rcRec, sub)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   if (!enzymeA || !enzymeB) {
-    // If both ends came from the exact same named enzyme (and not Type IIS), site is generally recreated
+    // If both ends came from the exact same named enzyme (and neither resolved as Type IIS), site is generally recreated
     if (
       fragAEnd.enzymeName &&
       fragBEnd.enzymeName &&
       fragAEnd.enzymeName.toLowerCase() === fragBEnd.enzymeName.toLowerCase()
     ) {
+      const known = enzymeA ?? enzymeB;
+      if (known && known.enzymeClass === "TypeIIS") {
+        const topOh =
+          fragAEnd.type === "5_prime"
+            ? fragBEnd.sequence.toUpperCase()
+            : fragAEnd.sequence.toUpperCase();
+        const recreates = matchesEnzyme(known, topOh);
+        return {
+          compatible: true,
+          junctionType,
+          recreatesSiteA: recreates,
+          recreatesSiteB: recreates,
+          destroysBothSites: !recreates,
+        };
+      }
       return {
         compatible: true,
         junctionType,
@@ -157,26 +204,35 @@ export function canLigate(
     };
   }
 
-  const scarSequence = reconstructJunctionSequence(enzymeA, enzymeB);
+  // Type IIS enzymes cut outside their recognition site, so scarless Golden Gate ligation
+  // excises and destroys the parent recognition sites (unless the junction overhang itself contains the motif).
+  if (enzymeA.enzymeClass === "TypeIIS" || enzymeB.enzymeClass === "TypeIIS") {
+    const topOh =
+      fragAEnd.type === "5_prime"
+        ? fragBEnd.sequence.toUpperCase()
+        : fragAEnd.sequence.toUpperCase();
+    const recreatesSiteA =
+      enzymeA.enzymeClass === "TypeIIS" ? matchesEnzyme(enzymeA, topOh) : undefined;
+    const recreatesSiteB =
+      enzymeB.enzymeClass === "TypeIIS" ? matchesEnzyme(enzymeB, topOh) : undefined;
+    const destroysBothSites =
+      recreatesSiteA === false && recreatesSiteB === false ? true : undefined;
+    return {
+      compatible: true,
+      junctionType,
+      ...(recreatesSiteA !== undefined ? { recreatesSiteA } : {}),
+      ...(recreatesSiteB !== undefined ? { recreatesSiteB } : {}),
+      ...(destroysBothSites !== undefined ? { destroysBothSites } : {}),
+    };
+  }
+
+  const scarSequence = reconstructJunctionSequence(enzymeA, enzymeB, fragAEnd, fragBEnd);
   if (!scarSequence) {
     return {
       compatible: true,
       junctionType,
     };
   }
-
-  const matchesEnzyme = (enzyme: RestrictionEnzyme, seq: string): boolean => {
-    const rec = enzyme.recognitionSeq.toUpperCase();
-    const rcRec = reverseComplement(rec, false);
-    if (seq.length < rec.length) return false;
-    for (let i = 0; i <= seq.length - rec.length; i++) {
-      const sub = seq.slice(i, i + rec.length);
-      if (iupacMatches(rec, sub) || iupacMatches(rcRec, sub)) {
-        return true;
-      }
-    }
-    return false;
-  };
 
   const recreatesSiteA = matchesEnzyme(enzymeA, scarSequence);
   const recreatesSiteB = matchesEnzyme(enzymeB, scarSequence);
