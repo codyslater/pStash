@@ -333,8 +333,8 @@ export class S3HttpBlobStore implements BlobStore {
       payloadHash: digest,
       extraHeaders: {
         "content-type": input.contentType,
-        "x-amz-meta-pvault-org": input.orgId,
-        "x-amz-meta-pvault-workspace": input.workspaceId,
+        "x-amz-meta-pstash-org": input.orgId,
+        "x-amz-meta-pstash-workspace": input.workspaceId,
       },
     });
 

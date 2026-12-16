@@ -1,10 +1,10 @@
 /**
- * Stateless Local & Self-Hostable CRISPR Whole-Genome Off-Target HTTP API (`@pvault/genome-api`).
+ * Stateless Local & Self-Hostable CRISPR Whole-Genome Off-Target HTTP API (`@pstash/genome-api`).
  *
  * Endpoints:
  * - `GET  /health`        Service status, binary availability, and loaded genome count
  * - `GET  /v1/genomes`    List available `.pvgenome` binary indices and FASTA references
- * - `POST /v1/offtargets` Screen candidate spacers via `pvault-offtarget` CLI binary or pure-TS FASTA fallback
+ * - `POST /v1/offtargets` Screen candidate spacers via `pstash-offtarget` CLI binary or pure-TS FASTA fallback
  */
 
 import { execFile } from "node:child_process";
@@ -19,7 +19,7 @@ import {
   screenOffTargetsInFasta,
   type CasEnzymeType,
   type WholeGenomeOffTargetReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 const execFileAsync = promisify(execFile);
 
@@ -116,11 +116,11 @@ export function resolveOfftargetBinary(explicitPath?: string | null): string | n
   if (explicitPath === null) return null;
   const candidates: string[] = [];
   if (explicitPath) candidates.push(explicitPath);
-  if (process.env.PVAULT_OFFTARGET_BIN) candidates.push(process.env.PVAULT_OFFTARGET_BIN);
+  if (process.env.PSTASH_OFFTARGET_BIN) candidates.push(process.env.PSTASH_OFFTARGET_BIN);
 
   const here = path.dirname(fileURLToPath(import.meta.url));
   const repoRoot = path.resolve(here, "../../..");
-  const exe = process.platform === "win32" ? "pvault-offtarget.exe" : "pvault-offtarget";
+  const exe = process.platform === "win32" ? "pstash-offtarget.exe" : "pstash-offtarget";
   candidates.push(
     path.join(repoRoot, "packages/crispr-index/target/release", exe),
     path.join(repoRoot, "packages/crispr-index/target/debug", exe),
@@ -334,7 +334,7 @@ async function runBinaryQuery(
     results?: WholeGenomeOffTargetReport[];
   };
   if (!parsed.ok || !Array.isArray(parsed.results)) {
-    throw new Error("pvault-offtarget binary returned malformed JSON output");
+    throw new Error("pstash-offtarget binary returned malformed JSON output");
   }
   return parsed.results.map((r, i) => ({
     ...r,
@@ -350,8 +350,8 @@ export async function createGenomeApiServer(
   const port = options.port ?? DEFAULT_GENOME_API_PORT;
   const genomesDir =
     options.genomesDir ??
-    process.env.PVAULT_GENOMES_DIR ??
-    path.join(os.homedir(), ".pvault", "genomes");
+    process.env.PSTASH_GENOMES_DIR ??
+    path.join(os.homedir(), ".pstash", "genomes");
   const binaryPath = resolveOfftargetBinary(options.binaryPath);
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const corsOrigin = options.corsOrigin ?? "*";
@@ -378,7 +378,7 @@ export async function createGenomeApiServer(
         200,
         {
           ok: true,
-          service: "pvault-genome-api",
+          service: "pstash-genome-api",
           version: "0.1.0",
           backend: binaryPath ? "binary" : "fasta_fallback",
           genomesDir,
@@ -585,11 +585,11 @@ if (isDirectMain) {
   createGenomeApiServer({ port, host })
     .then((inst) => {
       console.log(
-        `[pvault-genome-api] listening on ${inst.url} (genomesDir=${inst.genomesDir}, backend=${inst.binaryPath ?? "fasta_fallback"})`,
+        `[pstash-genome-api] listening on ${inst.url} (genomesDir=${inst.genomesDir}, backend=${inst.binaryPath ?? "fasta_fallback"})`,
       );
     })
     .catch((err) => {
-      console.error("[pvault-genome-api] failed to start:", err);
+      console.error("[pstash-genome-api] failed to start:", err);
       process.exit(1);
     });
 }

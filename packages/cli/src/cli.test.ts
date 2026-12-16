@@ -9,10 +9,10 @@ import {
   PUC19_CONSTRUCT,
   createZipArchive,
   encodeUtf8,
-  writePvault,
+  writePstash,
   writeGenBank,
   writeSnapGene,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 const CLI_BIN = path.resolve(__dirname, "../dist/index.js");
 
@@ -25,7 +25,7 @@ function runCliCmd(
     env: {
       ...process.env,
       NO_COLOR: "1",
-      PVAULT_DISABLE_SYNC: "1",
+      PSTASH_DISABLE_SYNC: "1",
       ...envOverrides,
     },
   });
@@ -45,7 +45,7 @@ function runCliAsync(
       env: {
         ...process.env,
         NO_COLOR: "1",
-        PVAULT_DISABLE_SYNC: "1",
+        PSTASH_DISABLE_SYNC: "1",
         ...envOverrides,
       },
     });
@@ -74,7 +74,7 @@ function runCliJson<T = Record<string, unknown>>(
   return JSON.parse(res.stdout) as T;
 }
 
-describe("@pvault/cli E2E", () => {
+describe("@pstash/cli E2E", () => {
   let tmpDir: string;
   let puc19Path: string;
   let egfpPath: string;
@@ -84,19 +84,19 @@ describe("@pvault/cli E2E", () => {
     if (!fs.existsSync(CLI_BIN)) {
       throw new Error(`Built CLI binary not found at ${CLI_BIN}. Run npm run build:cli first.`);
     }
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pvault-cli-test-"));
-    puc19Path = path.join(tmpDir, "pUC19.pvault.json");
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-cli-test-"));
+    puc19Path = path.join(tmpDir, "pUC19.pstash.json");
     egfpPath = path.join(tmpDir, "pET28a-eGFP.dna");
-    insertBsaIPath = path.join(tmpDir, "InsertWithBsaI.pvault.json");
+    insertBsaIPath = path.join(tmpDir, "InsertWithBsaI.pstash.json");
 
-    fs.writeFileSync(puc19Path, writePvault(PUC19_CONSTRUCT), "utf8");
+    fs.writeFileSync(puc19Path, writePstash(PUC19_CONSTRUCT), "utf8");
     fs.writeFileSync(egfpPath, writeSnapGene(PET28A_EGFP_CONSTRUCT, { format: "dna" }));
 
     const cds =
       "ATGGCTAGCAAAGGTCTCAAAGTTACCGGCGAAGAACTGTTCACCGGCGTTGTGCCGATCCTGGTGGAACTGGATGGCGACGTGAACGGCCACAAATTCAGCGTGTCCGGCGAGGGTGAAGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACCCTCGTGACCACCCTGACCTACGGCGTGCAGTGCTTCAGCCGCTAA";
     fs.writeFileSync(
       insertBsaIPath,
-      writePvault({
+      writePstash({
         ...PUC19_CONSTRUCT,
         id: "insert-bsai",
         name: "InsertWithBsaI",
@@ -144,7 +144,7 @@ describe("@pvault/cli E2E", () => {
     expect(human.stdout).toContain("2,686 bp");
   });
 
-  it("converts .pvault.json <-> .dna <-> .gb <-> .svg losslessly", () => {
+  it("converts .pstash.json <-> .dna <-> .gb <-> .svg losslessly", () => {
     const dnaOut = path.join(tmpDir, "pUC19_out.dna");
     const gbOut = path.join(tmpDir, "pUC19_out.gb");
     const svgOut = path.join(tmpDir, "pUC19_map.svg");
@@ -201,7 +201,7 @@ describe("@pvault/cli E2E", () => {
   });
 
   it("domesticates BsaI silently and clones via Golden Gate, SDM Y66H, and diffs binary .dna files", () => {
-    const domOut = path.join(tmpDir, "InsertDom.pvault.json");
+    const domOut = path.join(tmpDir, "InsertDom.pstash.json");
     const dom = runCliJson<{
       ok: boolean;
       sitesRemoved: number;
@@ -213,7 +213,7 @@ describe("@pvault/cli E2E", () => {
     expect(dom.sitesRemaining).toBe(0);
     expect(dom.proteinIdentityPreserved).toBe(true);
 
-    const ggOut = path.join(tmpDir, "GG_product.pvault.json");
+    const ggOut = path.join(tmpDir, "GG_product.pstash.json");
     const ggCsv = path.join(tmpDir, "GG_primers.csv");
     const ggProto = path.join(tmpDir, "GG_protocol.md");
     const gg = runCliJson<{
@@ -423,7 +423,7 @@ describe("@pvault/cli E2E", () => {
     expect(gitInit.ok).toBe(true);
     expect(fs.readFileSync(gitInit.gitattributesPath, "utf8")).toContain("*.dna diff=snapgene");
 
-    // Live WebSocket `pvault open` verification (use async spawn so test event loop services WS)
+    // Live WebSocket `pstash open` verification (use async spawn so test event loop services WS)
     const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
     await new Promise<void>((resolve) => wss.once("listening", resolve));
     const addr = wss.address();
@@ -437,7 +437,7 @@ describe("@pvault/cli E2E", () => {
 
     const openRaw = await runCliAsync(
       ["open", puc19Path, "--ws-url", `ws://127.0.0.1:${port}`, "--json"],
-      { PVAULT_DISABLE_SYNC: "0" },
+      { PSTASH_DISABLE_SYNC: "0" },
     );
     expect(openRaw.status).toBe(0);
     const openRes = JSON.parse(openRaw.stdout) as { ok: boolean; delivered: boolean };
@@ -488,12 +488,12 @@ describe("@pvault/cli E2E", () => {
   });
 
   it("executes properly when invoked through a symlink (npm link / npm i -g regression)", () => {
-    const symlinkBin = path.join(tmpDir, "pvault-symlink.mjs");
+    const symlinkBin = path.join(tmpDir, "pstash-symlink.mjs");
     fs.symlinkSync(CLI_BIN, symlinkBin);
 
     const res = spawnSync(process.execPath, [symlinkBin, "starters", "--json"], {
       encoding: "utf8",
-      env: { ...process.env, NO_COLOR: "1", PVAULT_DISABLE_SYNC: "1" },
+      env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" },
     });
     expect(res.status, `stderr: ${res.stderr}`).toBe(0);
     const parsed = JSON.parse(res.stdout) as { ok: boolean; starters: unknown[] };
@@ -605,12 +605,12 @@ describe("@pvault/cli E2E", () => {
     expect(bothFlags.ok).toBe(false);
   });
 
-  it("loads .pvault/custom-features.json in `pvault annotate` and prints --help examples", () => {
+  it("loads .pstash/custom-features.json in `pstash annotate` and prints --help examples", () => {
     const customVault = path.join(tmpDir, "custom_feat_vault");
-    fs.mkdirSync(path.join(customVault, ".pvault"), { recursive: true });
+    fs.mkdirSync(path.join(customVault, ".pstash"), { recursive: true });
     const motif = "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA";
     fs.writeFileSync(
-      path.join(customVault, ".pvault", "custom-features.json"),
+      path.join(customVault, ".pstash", "custom-features.json"),
       JSON.stringify([
         {
           id: "cf-1",

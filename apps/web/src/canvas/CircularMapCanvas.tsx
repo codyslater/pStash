@@ -28,7 +28,7 @@ import type {
   Feature,
   Primer,
   VerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   type CanvasTheme,
   type CanvasThemeMode,

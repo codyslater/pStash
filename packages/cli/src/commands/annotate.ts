@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Command } from "commander";
-import { autoAnnotateConstruct } from "@pvault/bio-core";
+import { autoAnnotateConstruct } from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   assertNucleicConstruct,
@@ -14,14 +14,14 @@ import { syncConstructUpdated } from "../sync-client";
 export function registerAnnotateCommand(program: Command): void {
   program
     .command("annotate <file>")
-    .description("Auto-annotate a sequence construct against the curated pVault common-features DB and vault custom features")
+    .description("Auto-annotate a sequence construct against the curated pStash common-features DB and vault custom features")
     .option("--save", "Save annotated construct back to input file")
     .option("-o, --output <out>", "Save annotated construct to a new output path")
-    .option("--vault <dir>", "Vault directory containing .pvault/custom-features.json")
+    .option("--vault <dir>", "Vault directory containing .pstash/custom-features.json")
     .option("--min-identity <n>", "Minimum match identity (0.5 - 1.0)", "0.95")
     .option("--min-coverage <n>", "Minimum template coverage (0.5 - 1.0)", "0.85")
     .option("--replace-existing", "Replace existing annotations instead of preserving them")
-    .option("--sync", "Push updated construct to live pVault Desktop app")
+    .option("--sync", "Push updated construct to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (

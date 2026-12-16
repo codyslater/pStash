@@ -1,7 +1,7 @@
 /**
- * Registration of all 27 typed, Zod-validated pVault MCP tools.
+ * Registration of all 27 typed, Zod-validated pStash MCP tools.
  *
- * Every tool wraps deterministic `@pvault/bio-core` algorithms, reads/writes
+ * Every tool wraps deterministic `@pstash/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
  */
 
@@ -68,7 +68,7 @@ import {
   translateFeature,
   verifySangerTraces,
   verifyWholePlasmid,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   LimsDatabase,
   createDefaultLimsDatabase,
@@ -78,7 +78,7 @@ import {
   generateZplLabels,
   type LiquidTransferTask,
   type SchemaFieldValue,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import type { SyncBridge } from "../sync-bridge";
 import type { VaultManager } from "../vault-io";
 
@@ -120,7 +120,7 @@ export const ALL_TOOL_NAMES = [
   "lims_export_worklist",
 ] as const;
 
-export type PVaultToolName = (typeof ALL_TOOL_NAMES)[number];
+export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
 
 const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
 const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
@@ -200,10 +200,10 @@ function normalizeExportFormat(fmt: string): ExportFormat | "svg" {
     case "fa":
     case "fasta":
       return "fasta";
-    case "pvault":
-    case "pvault.json":
+    case "pstash":
+    case "pstash.json":
     case "json":
-      return "pvault";
+      return "pstash";
     case "dna":
       return "dna";
     case "rna":
@@ -263,7 +263,7 @@ export function registerAllTools(
     {
       title: "List Vault Constructs",
       description:
-        "List all sequence constructs (.pvault.json, .dna, .gb, .ape, .fa, .embl, .gff3) in the pVault vault with optional folder, tag, or text filters.",
+        "List all sequence constructs (.pstash.json, .dna, .gb, .ape, .fa, .embl, .gff3) in the pStash vault with optional folder, tag, or text filters.",
       inputSchema: {
         folder: z.string().optional().describe("Optional subfolder relative to vault root"),
         tag: z.string().optional().describe("Filter constructs by metadata tag"),
@@ -336,7 +336,7 @@ export function registerAllTools(
     {
       title: "Create Construct",
       description:
-        "Create a new canonical pVault construct from a sequence, save it to the vault, and notify any live desktop window.",
+        "Create a new canonical pStash construct from a sequence, save it to the vault, and notify any live desktop window.",
       inputSchema: {
         name: z.string().min(1).describe("Construct name"),
         sequence: z.string().min(1).describe("DNA, RNA, or protein sequence"),
@@ -346,9 +346,9 @@ export function registerAllTools(
         tags: z.array(z.string()).optional(),
         folder: z.string().optional().describe("Optional vault subfolder"),
         format: z
-          .enum(["pvault", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
+          .enum(["pstash", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
           .optional()
-          .default("pvault"),
+          .default("pstash"),
         autoAnnotate: z
           .boolean()
           .optional()
@@ -535,11 +535,11 @@ export function registerAllTools(
     {
       title: "Export Construct",
       description:
-        "Export a construct to SnapGene (.dna/.rna/.prot), GenBank (.gb), ApE (.ape), FASTA (.fa), EMBL (.embl), GFF3 (.gff3), pVault (.pvault.json), or publication SVG (.svg).",
+        "Export a construct to SnapGene (.dna/.rna/.prot), GenBank (.gb), ApE (.ape), FASTA (.fa), EMBL (.embl), GFF3 (.gff3), pStash (.pstash.json), or publication SVG (.svg).",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         format: z
-          .enum(["dna", "rna", "prot", "gb", "genbank", "ape", "fa", "fasta", "embl", "gff3", "pvault", "svg"])
+          .enum(["dna", "rna", "prot", "gb", "genbank", "ape", "fa", "fasta", "embl", "gff3", "pstash", "svg"])
           .describe("Target export format"),
         outputPath: z.string().optional().describe("Optional output path (relative to vault or absolute)"),
         theme: z.enum(["dark", "light"]).optional().default("light").describe("SVG theme"),
@@ -556,7 +556,7 @@ export function registerAllTools(
         const normalized = normalizeExportFormat(args.format);
         if (construct.moleculeType === "protein" && (normalized === "dna" || normalized === "rna")) {
           throw new Error(
-            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "pvault", or "svg".`,
+            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "pstash", or "svg".`,
           );
         }
         if (construct.moleculeType !== "protein" && normalized === "prot") {
@@ -612,7 +612,7 @@ export function registerAllTools(
     {
       title: "Auto-Annotate Construct",
       description:
-        "Auto-annotate a construct against the curated pVault common-features database plus any custom vault features.",
+        "Auto-annotate a construct against the curated pStash common-features database plus any custom vault features.",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         minIdentity: z.number().min(0.5).max(1).optional().default(0.95),
@@ -1867,9 +1867,9 @@ export function registerAllTools(
     },
   );
 
-  // Helper for vault-scoped LIMS persistence (.pvault/lims.json)
+  // Helper for vault-scoped LIMS persistence (.pstash/lims.json)
   const loadVaultLims = (): { db: LimsDatabase; filePath: string } => {
-    const filePath = path.join(vault.rootDir, ".pvault", "lims.json");
+    const filePath = path.join(vault.rootDir, ".pstash", "lims.json");
     if (fs.existsSync(filePath)) {
       try {
         return { db: LimsDatabase.fromJSON(fs.readFileSync(filePath, "utf8")), filePath };
@@ -2118,7 +2118,7 @@ export function registerAllTools(
     {
       title: "Search Bio-Registry Entities",
       description:
-        "Search registered plasmids (PLM), oligos (OLG), strains (STR), cell lines (CLN), and samples (SMP) in the local-first pVault LIMS database.",
+        "Search registered plasmids (PLM), oligos (OLG), strains (STR), cell lines (CLN), and samples (SMP) in the local-first pStash LIMS database.",
       inputSchema: {
         query: z.string().optional().describe("Search substring across name, ID, and fields"),
         schemaPrefix: z.string().optional().describe("Optional prefix filter (PLM, OLG, STR, CLN, PRT, ABY, SMP)"),
@@ -2149,7 +2149,7 @@ export function registerAllTools(
     {
       title: "Register Construct in Bio-Registry",
       description:
-        "Register a vault construct into pVault LIMS with automatic canonical circular-rotation-invariant sequence deduplication.",
+        "Register a vault construct into pStash LIMS with automatic canonical circular-rotation-invariant sequence deduplication.",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         fields: z.record(z.unknown()).optional().default({}),

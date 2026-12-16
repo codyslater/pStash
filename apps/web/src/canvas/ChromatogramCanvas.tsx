@@ -28,7 +28,7 @@ import type {
   AlignmentResult,
   AlignmentVariant,
   BaseChannel,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

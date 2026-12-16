@@ -34,7 +34,7 @@ import {
   reverseComplement,
   sliceCircular,
   translateDna,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   CircularMapCanvas,
   type CircularCanvasHit,
@@ -444,8 +444,8 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   // Listen for TitleBar Export -> Retina PNG event
   useEffect(() => {
     const handler = () => handleExportPng();
-    window.addEventListener("pvault:export-png", handler);
-    return () => window.removeEventListener("pvault:export-png", handler);
+    window.addEventListener("pstash:export-png", handler);
+    return () => window.removeEventListener("pstash:export-png", handler);
   }, [handleExportPng]);
 
   // Split divider pointer dragging with pointer capture & full cancel/blur/unmount cleanup
@@ -731,7 +731,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
           type="file"
           multiple
           className="hidden"
-          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pvault.json,.ab1,.fastq,.zip"
+          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pstash.json,.ab1,.fastq,.zip"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               void importFiles(e.target.files);

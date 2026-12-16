@@ -1,5 +1,5 @@
 /**
- * @pvault/lims-core — Domain Types & Relational Data Contracts
+ * @pstash/lims-core — Domain Types & Relational Data Contracts
  *
  * Covers:
  * - Typed Bio-Registry Schemas & Entities (PLM, OLG, STR, CLN, PRT, ABY, SMP)
@@ -10,7 +10,7 @@
  * - Assay Results & Lab Automation / Printer Exporters
  */
 
-import type { MoleculeType, Topology } from "@pvault/bio-core";
+import type { MoleculeType, Topology } from "@pstash/bio-core";
 
 // ============================================================================
 // 1. Typed Bio-Registry Schemas & Entities
@@ -93,7 +93,7 @@ export interface RegistryEntity {
   moleculeType?: MoleculeType;
   /** Booth's lexicographically minimal rotation canonical hash (DNA/RNA). */
   canonicalHash?: string;
-  /** Optional linked Construct ID in the pVault workbench store. */
+  /** Optional linked Construct ID in the pStash workbench store. */
   constructId?: string;
   author: string;
   tags: string[];

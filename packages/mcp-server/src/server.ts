@@ -1,5 +1,5 @@
 /**
- * Factory and STDIO runner for the pVault MCP Server.
+ * Factory and STDIO runner for the pStash MCP Server.
  *
  * Designed so tests can connect in-memory via `InMemoryTransport` while
  * production agents (Claude Code/Desktop, Codex, Antigravity, Cursor) connect
@@ -16,7 +16,7 @@ import { VaultManager } from "./vault-io";
 
 export const MCP_SERVER_VERSION = "0.1.0" as const;
 
-export interface PVaultMcpServerOptions {
+export interface PStashMcpServerOptions {
   vaultDir?: string;
   allowExternalPaths?: boolean;
   wsUrl?: string;
@@ -25,7 +25,7 @@ export interface PVaultMcpServerOptions {
   version?: string;
 }
 
-export interface PVaultMcpServerInstance {
+export interface PStashMcpServerInstance {
   server: McpServer;
   vault: VaultManager;
   sync: SyncBridge;
@@ -34,12 +34,12 @@ export interface PVaultMcpServerInstance {
 }
 
 /**
- * Create a fully wired pVault `McpServer` instance with all 27 tools,
+ * Create a fully wired pStash `McpServer` instance with all 27 tools,
  * vault resources, and cloning/verification prompts registered.
  */
-export function createPVaultMcpServer(
-  options: PVaultMcpServerOptions = {},
-): PVaultMcpServerInstance {
+export function createPStashMcpServer(
+  options: PStashMcpServerOptions = {},
+): PStashMcpServerInstance {
   const vault = new VaultManager(options.vaultDir, {
     allowExternalPaths: options.allowExternalPaths,
   });
@@ -50,7 +50,7 @@ export function createPVaultMcpServer(
   });
 
   const server = new McpServer({
-    name: options.name ?? "pvault-mcp",
+    name: options.name ?? "pstash-mcp",
     version: options.version ?? MCP_SERVER_VERSION,
   });
 
@@ -70,12 +70,12 @@ export function createPVaultMcpServer(
 }
 
 /**
- * Launch the pVault MCP server attached to `StdioServerTransport`.
+ * Launch the pStash MCP server attached to `StdioServerTransport`.
  */
 export async function runMcpStdioServer(
-  options: PVaultMcpServerOptions = {},
-): Promise<PVaultMcpServerInstance> {
-  const instance = createPVaultMcpServer(options);
+  options: PStashMcpServerOptions = {},
+): Promise<PStashMcpServerInstance> {
+  const instance = createPStashMcpServer(options);
   const transport = new StdioServerTransport();
   await instance.server.connect(transport);
   return instance;

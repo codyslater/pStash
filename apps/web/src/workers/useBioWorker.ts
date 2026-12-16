@@ -15,7 +15,7 @@ import {
   type FindRestrictionSitesOptions,
   autoAnnotateConstruct,
   findRestrictionSites,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import type { BioWorkerRequest, BioWorkerResponse } from "./bio-worker";
 
 const WORKER_REQUEST_TIMEOUT_MS = 15_000;

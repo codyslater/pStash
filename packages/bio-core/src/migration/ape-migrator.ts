@@ -338,7 +338,7 @@ export function migrateApeFiles(
         detected.format === "genbank" ||
         detected.format === "fasta" ||
         detected.format === "snapgene-dna" ||
-        detected.format === "pvault"
+        detected.format === "pstash"
       ) {
         const parsed = parseMultipleConstructs(entry.bytes, entry.relativePath);
         for (const c of parsed) {

@@ -4,7 +4,7 @@ import {
   type VerificationStatus,
   cleanPastedDna,
   searchWorkspace,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ArrowRightLeft,
   Check,
@@ -46,7 +46,7 @@ export const SUPPORTED_IMPORT_EXTENSIONS = [
   ".ma4",
   ".sbol",
   ".gff3",
-  ".pvault.json",
+  ".pstash.json",
   ".ab1",
   ".fastq",
   ".zip",
@@ -68,7 +68,7 @@ const EXPORT_FORMAT_OPTIONS: ReadonlyArray<{
   { format: "gb", ext: ".gb", label: "GenBank" },
   { format: "ape", ext: ".ape", label: "ApE Plasmid" },
   { format: "fasta", ext: ".fa", label: "FASTA" },
-  { format: "pvault", ext: ".pvault.json", label: "pVault JSON" },
+  { format: "pstash", ext: ".pstash.json", label: "pStash JSON" },
   { format: "svg", ext: ".svg", label: "Publication SVG" },
 ];
 

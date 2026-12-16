@@ -26,7 +26,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { Construct } from "@pvault/bio-core";
+import type { Construct } from "@pstash/bio-core";
 import {
   type ExportFileFormat,
   type MapMode,
@@ -65,7 +65,7 @@ const EXPORT_ITEMS: ReadonlyArray<{
   { format: "gb", label: "GenBank Flatfile", ext: ".gb" },
   { format: "ape", label: "ApE Plasmid", ext: ".ape" },
   { format: "fasta", label: "FASTA Sequence", ext: ".fasta" },
-  { format: "pvault", label: "pVault JSON", ext: ".pvault.json" },
+  { format: "pstash", label: "pStash JSON", ext: ".pstash.json" },
   { format: "svg", label: "Publication Vector SVG", ext: ".svg" },
   { format: "pdf", label: "Vector PDF Report", ext: ".pdf" },
 ];
@@ -274,7 +274,7 @@ export const TitleBar: React.FC = () => {
             data-tauri-drag-region
             className="text-[13px] font-semibold tracking-[-0.015em] hidden 2xl:inline"
           >
-            pVault
+            pStash
           </span>
         </div>
 
@@ -721,7 +721,7 @@ export const TitleBar: React.FC = () => {
                     role="menuitem"
                     onClick={() => {
                       setExportMenuOpen(false);
-                      window.dispatchEvent(new CustomEvent("pvault:export-png"));
+                      window.dispatchEvent(new CustomEvent("pstash:export-png"));
                     }}
                     className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
                       isDark
@@ -773,7 +773,7 @@ export const TitleBar: React.FC = () => {
         {/* Live Bridge Status Pill */}
         {wsBridgeStatus === "connected" && (
           <span
-            title="Connected to local pVault CLI / MCP live bridge"
+            title="Connected to local pStash CLI / MCP live bridge"
             className={`hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
               isDark
                 ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"

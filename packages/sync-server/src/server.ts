@@ -205,7 +205,7 @@ function sendJson(
   res.end(body);
 }
 
-export class PvaultSyncServer {
+export class PstashSyncServer {
   readonly host: string;
   readonly port: number;
   readonly tokenVerifier: TokenVerifier;
@@ -228,14 +228,14 @@ export class PvaultSyncServer {
     this.tokenVerifier = new TokenVerifier(
       options.authConfig ?? {
         jwtHmacSecret:
-          process.env.PVAULT_JWT_SECRET ?? "pvault-dev-insecure-secret-change-me",
+          process.env.PSTASH_JWT_SECRET ?? "pstash-dev-insecure-secret-change-me",
         apiTokenStore: new ScopedApiTokenStore(),
       },
     );
 
     this.blobStore =
       options.blobStore ??
-      new LocalFsBlobStore(path.join(os.tmpdir(), "pvault-sync-blobs"));
+      new LocalFsBlobStore(path.join(os.tmpdir(), "pstash-sync-blobs"));
 
     const backing = options.auditBacking ?? new InMemoryAuditBackingStore();
     this.auditStore = options.auditStore ?? new AuditChainStore(backing);
@@ -450,7 +450,7 @@ export class PvaultSyncServer {
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, {
           status: "ok",
-          service: "@pvault/sync-server",
+          service: "@pstash/sync-server",
           version: "0.1.0",
           timestamp: new Date().toISOString(),
         });
@@ -968,34 +968,34 @@ export class PvaultSyncServer {
   }
 }
 
-export function createSyncServerFromEnv(): PvaultSyncServer {
-  const host = process.env.PVAULT_SYNC_HOST ?? "0.0.0.0";
-  const port = Number(process.env.PVAULT_SYNC_PORT ?? "8787");
-  const blobBackend = process.env.PVAULT_BLOB_BACKEND ?? "local";
+export function createSyncServerFromEnv(): PstashSyncServer {
+  const host = process.env.PSTASH_SYNC_HOST ?? "0.0.0.0";
+  const port = Number(process.env.PSTASH_SYNC_PORT ?? "8787");
+  const blobBackend = process.env.PSTASH_BLOB_BACKEND ?? "local";
 
   const blobStore: BlobStore =
     blobBackend === "s3"
       ? new S3HttpBlobStore({
-          endpoint: process.env.PVAULT_S3_ENDPOINT ?? "http://127.0.0.1:9000",
-          bucket: process.env.PVAULT_S3_BUCKET ?? "pvault-blobs",
-          region: process.env.PVAULT_S3_REGION ?? "us-east-1",
-          accessKeyId: process.env.PVAULT_S3_ACCESS_KEY ?? "",
-          secretAccessKey: process.env.PVAULT_S3_SECRET_KEY ?? "",
+          endpoint: process.env.PSTASH_S3_ENDPOINT ?? "http://127.0.0.1:9000",
+          bucket: process.env.PSTASH_S3_BUCKET ?? "pstash-blobs",
+          region: process.env.PSTASH_S3_REGION ?? "us-east-1",
+          accessKeyId: process.env.PSTASH_S3_ACCESS_KEY ?? "",
+          secretAccessKey: process.env.PSTASH_S3_SECRET_KEY ?? "",
         })
       : new LocalFsBlobStore(
-          process.env.PVAULT_BLOB_DIR ?? path.join(os.tmpdir(), "pvault-blobs"),
+          process.env.PSTASH_BLOB_DIR ?? path.join(os.tmpdir(), "pstash-blobs"),
         );
 
-  return new PvaultSyncServer({
+  return new PstashSyncServer({
     host,
     port: Number.isFinite(port) ? port : 8787,
     blobStore,
     authConfig: {
       jwtHmacSecret:
-        process.env.PVAULT_JWT_SECRET ?? "pvault-dev-insecure-secret-change-me",
-      jwksUri: process.env.PVAULT_JWKS_URI,
-      issuer: process.env.PVAULT_JWT_ISSUER,
-      audience: process.env.PVAULT_JWT_AUDIENCE,
+        process.env.PSTASH_JWT_SECRET ?? "pstash-dev-insecure-secret-change-me",
+      jwksUri: process.env.PSTASH_JWKS_URI,
+      issuer: process.env.PSTASH_JWT_ISSUER,
+      audience: process.env.PSTASH_JWT_AUDIENCE,
       apiTokenStore: new ScopedApiTokenStore(),
     },
   });
@@ -1010,7 +1010,7 @@ if (isEntrypoint) {
   const server = createSyncServerFromEnv();
   void server.start().then((info) => {
     console.log(
-      `[pvault-sync-server] listening on ${info.url} (ws: ${info.wsUrl})`,
+      `[pstash-sync-server] listening on ${info.url} (ws: ${info.wsUrl})`,
     );
   });
 }

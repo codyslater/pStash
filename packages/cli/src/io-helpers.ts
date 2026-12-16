@@ -22,8 +22,8 @@ import {
   parseTrace,
   resolveEnzymes,
   serializeConstruct,
-  writePvault,
-} from "@pvault/bio-core";
+  writePstash,
+} from "@pstash/bio-core";
 
 export type CliOutputFormat = ExportFormat | "svg";
 
@@ -126,7 +126,7 @@ export function assertKnownEnzymes(enzymes: string[]): void {
 }
 
 /**
- * Load `.pvault/custom-features.json` from an explicit `--vault` directory
+ * Load `.pstash/custom-features.json` from an explicit `--vault` directory
  * or by walking upward from `startDir` (input file directory or cwd).
  */
 export function loadVaultCustomFeatures(
@@ -134,7 +134,7 @@ export function loadVaultCustomFeatures(
   startDir?: string,
 ): { features: CustomFeatureEntry[]; sourcePath?: string } {
   const readFromDir = (dir: string): { features: CustomFeatureEntry[]; sourcePath?: string } | null => {
-    const candidate = path.join(dir, ".pvault", "custom-features.json");
+    const candidate = path.join(dir, ".pstash", "custom-features.json");
     if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) return null;
     try {
       const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as unknown;
@@ -161,8 +161,8 @@ export function loadVaultCustomFeatures(
     current = parent;
   }
 
-  if (process.env.PVAULT_VAULT) {
-    const found = readFromDir(path.resolve(process.env.PVAULT_VAULT));
+  if (process.env.PSTASH_VAULT) {
+    const found = readFromDir(path.resolve(process.env.PSTASH_VAULT));
     if (found) return found;
   }
 
@@ -198,10 +198,10 @@ export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutput
   const fmt = raw?.toLowerCase().trim();
   if (fmt) {
     switch (fmt) {
-      case "pvault":
-      case "pvault.json":
+      case "pstash":
+      case "pstash.json":
       case "json":
-        return "pvault";
+        return "pstash";
       case "dna":
         return "dna";
       case "rna":
@@ -225,13 +225,13 @@ export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutput
       case "svg":
         return "svg";
       default:
-        throw new Error(`Unsupported format "${raw}". Expected dna|gb|ape|fasta|embl|gff3|pvault|svg.`);
+        throw new Error(`Unsupported format "${raw}". Expected dna|gb|ape|fasta|embl|gff3|pstash|svg.`);
     }
   }
 
   if (outputPath) {
     const lower = outputPath.toLowerCase();
-    if (lower.endsWith(".pvault.json") || lower.endsWith(".json")) return "pvault";
+    if (lower.endsWith(".pstash.json") || lower.endsWith(".json")) return "pstash";
     const ext = path.extname(lower);
     switch (ext) {
       case ".dna":
@@ -262,7 +262,7 @@ export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutput
     }
   }
 
-  return "pvault";
+  return "pstash";
 }
 
 export function writeConstructToFile(
@@ -277,7 +277,7 @@ export function writeConstructToFile(
   const format = normalizeCliFormat(options.format, outputPath);
   if (construct.moleculeType === "protein" && (format === "dna" || format === "rna")) {
     throw new Error(
-      `Cannot write protein construct "${construct.name}" as SnapGene nucleotide format "${format}". Use .prot, .fa, .gb, .pvault.json, or .svg.`,
+      `Cannot write protein construct "${construct.name}" as SnapGene nucleotide format "${format}". Use .prot, .fa, .gb, .pstash.json, or .svg.`,
     );
   }
   if (construct.moleculeType !== "protein" && format === "prot") {
@@ -295,8 +295,8 @@ export function writeConstructToFile(
       layout === "circular"
         ? exportCircularMapSvg(construct, { theme: options.theme ?? "light" })
         : exportLinearMapSvg(construct, { theme: options.theme ?? "light" });
-  } else if (format === "pvault") {
-    payload = writePvault(construct, true);
+  } else if (format === "pstash") {
+    payload = writePstash(construct, true);
   } else {
     payload = serializeConstruct(construct, format);
   }

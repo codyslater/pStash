@@ -7,7 +7,7 @@
  * - Type IIS Golden Gate assembly (BsaI-HFv2, BsmBI-v2, BbsI-HF, Esp3I, SapI, PaqCI)
  */
 
-import { getEnzyme } from "@pvault/bio-data";
+import { getEnzyme } from "@pstash/bio-data";
 import type { PolymeraseId } from "../types/thermo";
 import { getPolymeraseProfile } from "../thermodynamics/nn-params";
 
@@ -474,7 +474,7 @@ export function generateBenchProtocol(
 
   const md = lines.join("\n").trim() + "\n";
   if (format === "html") {
-    return markdownToSimpleHtml(md, input.title ?? `pVault Protocol - ${productLabel}`);
+    return markdownToSimpleHtml(md, input.title ?? `pStash Protocol - ${productLabel}`);
   }
   return md;
 }

@@ -1,5 +1,5 @@
 /**
- * pVault Bio Web Worker
+ * pStash Bio Web Worker
  *
  * Offloads CPU-intensive restriction site scanning (`findRestrictionSites`)
  * and fuzzy k-mer plasmid auto-annotation (`autoAnnotateConstruct`) off the UI thread.
@@ -13,7 +13,7 @@ import {
   type FindRestrictionSitesOptions,
   autoAnnotateConstruct,
   findRestrictionSites,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 export type BioWorkerRequest =
   | {

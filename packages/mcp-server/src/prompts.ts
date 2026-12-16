@@ -36,12 +36,12 @@ export function registerVaultPrompts(server: McpServer): void {
             content: {
               type: "text",
               text: [
-                `Design a validated ${enz} Golden Gate assembly in pVault:`,
+                `Design a validated ${enz} Golden Gate assembly in pStash:`,
                 `- Backbone: ${backbone}`,
                 `- Inserts (in order): ${inserts}`,
                 `- Host organism for silent domestication: ${org}`,
                 "",
-                "Follow these deterministic steps using pVault MCP tools:",
+                "Follow these deterministic steps using pStash MCP tools:",
                 `1. Call \`construct_get\` on "${backbone}" and each insert (${inserts}) to inspect sequences, topology, and CDS features.`,
                 `2. Call \`construct_find_restriction_sites\` with enzyme "${enz}" on each part to detect internal Type IIS sites.`,
                 `3. For any insert containing internal ${enz} sites, run \`sequence_domesticate\` (organism: "${org}") and confirm \`proteinIdentityPreserved: true\`.`,
@@ -82,7 +82,7 @@ export function registerVaultPrompts(server: McpServer): void {
               text: [
                 `Verify plasmid construct "${reference}" against sequencing reads: ${reads} (mode: ${verifyMode}).`,
                 "",
-                "Follow these deterministic steps using pVault MCP tools:",
+                "Follow these deterministic steps using pStash MCP tools:",
                 `1. Call \`construct_get\` on "${reference}" to review annotated CDS features and construct length.`,
                 "2. For `.ab1`/`.scf`/`.ztr` chromatogram files, call `verify_sanger_ab1`. For Plasmidsaurus `.fastq`/`.fasta` files, call `verify_whole_plasmid`.",
                 "3. Inspect `passed`, `coveragePercent`, `impactSummary`, and every entry in `variants`.",

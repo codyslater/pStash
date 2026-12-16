@@ -8,7 +8,7 @@
  *   are exact reverse complements of each other (so they base-pair antiparallel).
  */
 
-import { getEnzyme as getDefaultEnzyme } from "@pvault/bio-data";
+import { getEnzyme as getDefaultEnzyme } from "@pstash/bio-data";
 import type { OverhangInfo, RestrictionEnzyme } from "../types/enzymes";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
 

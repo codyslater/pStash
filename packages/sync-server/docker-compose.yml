@@ -3,16 +3,16 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_DB: pvault_sync
-      POSTGRES_USER: pvault
-      POSTGRES_PASSWORD: ${PVAULT_PG_PASSWORD:-pvault_dev_password}
+      POSTGRES_DB: pstash_sync
+      POSTGRES_USER: pstash
+      POSTGRES_PASSWORD: ${PSTASH_PG_PASSWORD:-pstash_dev_password}
     ports:
       - "5432:5432"
     volumes:
-      - pvault_pgdata:/var/lib/postgresql/data
+      - pstash_pgdata:/var/lib/postgresql/data
       - ./migrations/001_sync_rls.sql:/docker-entrypoint-initdb.d/001_sync_rls.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U pvault -d pvault_sync"]
+      test: ["CMD-SHELL", "pg_isready -U pstash -d pstash_sync"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -22,13 +22,13 @@ services:
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${PVAULT_S3_ACCESS_KEY:-pvaultminio}
-      MINIO_ROOT_PASSWORD: ${PVAULT_S3_SECRET_KEY:-pvaultminiosecret}
+      MINIO_ROOT_USER: ${PSTASH_S3_ACCESS_KEY:-pstashminio}
+      MINIO_ROOT_PASSWORD: ${PSTASH_S3_SECRET_KEY:-pstashminiosecret}
     ports:
       - "9000:9000"
       - "9001:9001"
     volumes:
-      - pvault_minio:/data
+      - pstash_minio:/data
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 10s
@@ -42,8 +42,8 @@ services:
         condition: service_healthy
     entrypoint: >
       /bin/sh -c "
-      mc alias set local http://minio:9000 $${MINIO_ROOT_USER:-pvaultminio} $${MINIO_ROOT_PASSWORD:-pvaultminiosecret} &&
-      mc mb -p local/pvault-blobs &&
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER:-pstashminio} $${MINIO_ROOT_PASSWORD:-pstashminiosecret} &&
+      mc mb -p local/pstash-blobs &&
       exit 0
       "
 
@@ -58,24 +58,24 @@ services:
       minio:
         condition: service_healthy
     environment:
-      PVAULT_SYNC_HOST: 0.0.0.0
-      PVAULT_SYNC_PORT: 8787
-      DATABASE_URL: postgres://pvault:${PVAULT_PG_PASSWORD:-pvault_dev_password}@postgres:5432/pvault_sync
-      PVAULT_JWT_SECRET: ${PVAULT_JWT_SECRET:-replace-with-32-byte-secret-in-prod}
-      PVAULT_JWT_ISSUER: https://auth.pvault.org
-      PVAULT_JWT_AUDIENCE: pvault-sync
-      PVAULT_BLOB_BACKEND: s3
-      PVAULT_S3_ENDPOINT: http://minio:9000
-      PVAULT_S3_BUCKET: pvault-blobs
-      PVAULT_S3_REGION: us-east-1
-      PVAULT_S3_ACCESS_KEY: ${PVAULT_S3_ACCESS_KEY:-pvaultminio}
-      PVAULT_S3_SECRET_KEY: ${PVAULT_S3_SECRET_KEY:-pvaultminiosecret}
+      PSTASH_SYNC_HOST: 0.0.0.0
+      PSTASH_SYNC_PORT: 8787
+      DATABASE_URL: postgres://pstash:${PSTASH_PG_PASSWORD:-pstash_dev_password}@postgres:5432/pstash_sync
+      PSTASH_JWT_SECRET: ${PSTASH_JWT_SECRET:-replace-with-32-byte-secret-in-prod}
+      PSTASH_JWT_ISSUER: https://auth.pstash.org
+      PSTASH_JWT_AUDIENCE: pstash-sync
+      PSTASH_BLOB_BACKEND: s3
+      PSTASH_S3_ENDPOINT: http://minio:9000
+      PSTASH_S3_BUCKET: pstash-blobs
+      PSTASH_S3_REGION: us-east-1
+      PSTASH_S3_ACCESS_KEY: ${PSTASH_S3_ACCESS_KEY:-pstashminio}
+      PSTASH_S3_SECRET_KEY: ${PSTASH_S3_SECRET_KEY:-pstashminiosecret}
     ports:
       - "8787:8787"
     volumes:
-      - pvault_blobs:/data/blobs
+      - pstash_blobs:/data/blobs
 
 volumes:
-  pvault_pgdata:
-  pvault_minio:
-  pvault_blobs:
+  pstash_pgdata:
+  pstash_minio:
+  pstash_blobs:

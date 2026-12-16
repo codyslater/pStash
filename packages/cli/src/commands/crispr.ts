@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { type CasEnzymeType, designCrisprGuides } from "@pvault/bio-core";
+import { type CasEnzymeType, designCrisprGuides } from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   assertDnaConstruct,

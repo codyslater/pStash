@@ -1,5 +1,5 @@
 /**
- * Streamable HTTP MCP & OpenAPI 3.1.0 Server for pVault.
+ * Streamable HTTP MCP & OpenAPI 3.1.0 Server for pStash.
  *
  * Designed for ChatGPT Work / Web Connectors, Custom GPT Actions, and remote
  * browser/cloud MCP clients via the official `@modelcontextprotocol/sdk`
@@ -12,10 +12,10 @@ import type { AddressInfo } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import {
-  type PVaultMcpServerInstance,
-  type PVaultMcpServerOptions,
+  type PStashMcpServerInstance,
+  type PStashMcpServerOptions,
   MCP_SERVER_VERSION,
-  createPVaultMcpServer,
+  createPStashMcpServer,
 } from "./server";
 import { ALL_TOOL_NAMES } from "./tools/register-tools";
 
@@ -25,14 +25,14 @@ export const DEFAULT_HTTP_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_HTTP_MAX_SESSIONS = 64;
 const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
 
-export interface PVaultHttpMcpServerOptions extends PVaultMcpServerOptions {
+export interface PStashHttpMcpServerOptions extends PStashMcpServerOptions {
   /** TCP port to bind (default 47822; pass 0 for an ephemeral port). */
   port?: number;
   /** Host interface to bind (default "127.0.0.1"). */
   host?: string;
   /**
    * Bearer token required on `/mcp` requests.
-   * Falls back to `process.env.PVAULT_MCP_TOKEN` when omitted.
+   * Falls back to `process.env.PSTASH_MCP_TOKEN` when omitted.
    * Always required when binding to a non-loopback interface (auto-generated if omitted).
    */
   token?: string;
@@ -53,7 +53,7 @@ export interface PVaultHttpMcpServerOptions extends PVaultMcpServerOptions {
   maxSessions?: number;
 }
 
-export interface PVaultHttpMcpServerInstance {
+export interface PStashHttpMcpServerInstance {
   url: string;
   mcpEndpoint: string;
   openApiEndpoint: string;
@@ -70,7 +70,7 @@ export interface PVaultHttpMcpServerInstance {
 
 interface ActiveMcpSession {
   transport: StreamableHTTPServerTransport;
-  instance: PVaultMcpServerInstance;
+  instance: PStashMcpServerInstance;
   lastActivityAt: number;
 }
 
@@ -219,19 +219,19 @@ function isInitPayload(body: unknown): boolean {
 }
 
 /**
- * Build a clean OpenAPI 3.1.0 schema describing the pVault Streamable HTTP
+ * Build a clean OpenAPI 3.1.0 schema describing the pStash Streamable HTTP
  * MCP server and its core cloning, inspection, verification, and digest tools
  * for ChatGPT Custom GPT / Actions compatibility.
  */
-export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknown> {
+export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknown> {
   return {
     openapi: "3.1.0",
     info: {
-      title: "pVault Molecular Biology MCP & Actions API",
+      title: "pStash Molecular Biology MCP & Actions API",
       version: MCP_SERVER_VERSION,
       summary: "Deterministic DNA cloning, plasmid inspection, virtual digests, and sequencing verification.",
       description:
-        "pVault Streamable HTTP Model Context Protocol (MCP) server exposing 27 deterministic, Zod-validated molecular biology tools powered by @pvault/bio-core. Connect ChatGPT Work / Web Connectors directly to `/mcp` or inspect capabilities via `/health` and `/openapi.json`.",
+        "pStash Streamable HTTP Model Context Protocol (MCP) server exposing 27 deterministic, Zod-validated molecular biology tools powered by @pstash/bio-core. Connect ChatGPT Work / Web Connectors directly to `/mcp` or inspect capabilities via `/health` and `/openapi.json`.",
       license: {
         name: "MIT",
       },
@@ -239,7 +239,7 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
     servers: [
       {
         url: baseUrl,
-        description: "pVault Streamable HTTP MCP Server",
+        description: "pStash Streamable HTTP MCP Server",
       },
     ],
     tags: [
@@ -274,7 +274,7 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
           tags: ["MCP", "Inspect", "Digest", "Cloning", "Verify"],
           summary: "Execute Streamable HTTP MCP JSON-RPC requests (initialize, tools/list, tools/call)",
           description:
-            "Primary Model Context Protocol Streamable HTTP endpoint. Supports `initialize`, `tools/list`, `tools/call` across all 27 pVault tools (construct_get, construct_create, construct_auto_annotate, construct_simulate_digest, construct_simulate_gel, clone_golden_gate, clone_gibson_assembly, clone_restriction_ligation, sequence_domesticate, pcr_design_primers, mutagenesis_design, verify_sanger_ab1, verify_whole_plasmid, crispr_design_guides, codon_optimize, construct_diff, etc.), `resources/list`, and `prompts/list`.",
+            "Primary Model Context Protocol Streamable HTTP endpoint. Supports `initialize`, `tools/list`, `tools/call` across all 27 pStash tools (construct_get, construct_create, construct_auto_annotate, construct_simulate_digest, construct_simulate_gel, clone_golden_gate, clone_gibson_assembly, clone_restriction_ligation, sequence_domesticate, pcr_design_primers, mutagenesis_design, verify_sanger_ab1, verify_whole_plasmid, crispr_design_guides, codon_optimize, construct_diff, etc.), `resources/list`, and `prompts/list`.",
           security: [{ BearerAuth: [] }, {}],
           parameters: [
             {
@@ -292,7 +292,7 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
                 schema: { $ref: "#/components/schemas/McpJsonRpcRequest" },
                 examples: {
                   listTools: {
-                    summary: "List all 27 pVault MCP tools",
+                    summary: "List all 27 pStash MCP tools",
                     value: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
                   },
                   inspectConstruct: {
@@ -430,7 +430,7 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
         BearerAuth: {
           type: "http",
           scheme: "bearer",
-          description: "Optional Bearer token configured via `--token` or `PVAULT_MCP_TOKEN`.",
+          description: "Optional Bearer token configured via `--token` or `PSTASH_MCP_TOKEN`.",
         },
       },
       schemas: {
@@ -439,17 +439,17 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
           required: ["status", "name", "version", "transport", "tools", "mcpEndpoint"],
           properties: {
             status: { type: "string", enum: ["ok"] },
-            name: { type: "string", example: "pvault-mcp" },
+            name: { type: "string", example: "pstash-mcp" },
             version: { type: "string", example: MCP_SERVER_VERSION },
             transport: { type: "string", enum: ["streamable-http"] },
             tools: { type: "integer", example: ALL_TOOL_NAMES.length },
             mcpEndpoint: { type: "string", example: "/mcp" },
           },
         },
-        PVaultToolName: {
+        PStashToolName: {
           type: "string",
           enum: [...ALL_TOOL_NAMES],
-          description: "All 27 deterministic molecular biology tools exposed by pVault MCP.",
+          description: "All 27 deterministic molecular biology tools exposed by pStash MCP.",
         },
         McpJsonRpcRequest: {
           type: "object",
@@ -485,7 +485,7 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
         },
         CoreCapabilities: {
           type: "object",
-          description: "Summary of pVault's core deterministic bioinformatics capabilities.",
+          description: "Summary of pStash's core deterministic bioinformatics capabilities.",
           properties: {
             inspect: {
               type: "array",
@@ -532,16 +532,16 @@ export function buildPVaultOpenApiSchema(baseUrl: string): Record<string, unknow
         },
       },
     },
-    "x-pvault-tools": [...ALL_TOOL_NAMES],
+    "x-pstash-tools": [...ALL_TOOL_NAMES],
   };
 }
 
 /**
- * Start the pVault Streamable HTTP MCP + OpenAPI server.
+ * Start the pStash Streamable HTTP MCP + OpenAPI server.
  */
-export async function startPVaultHttpMcpServer(
-  options: PVaultHttpMcpServerOptions = {},
-): Promise<PVaultHttpMcpServerInstance> {
+export async function startPStashHttpMcpServer(
+  options: PStashHttpMcpServerOptions = {},
+): Promise<PStashHttpMcpServerInstance> {
   const host = options.host ?? DEFAULT_HTTP_MCP_HOST;
   const requestedPort = options.port ?? DEFAULT_HTTP_MCP_PORT;
   const loopback = isLoopbackHost(host);
@@ -566,7 +566,7 @@ export async function startPVaultHttpMcpServer(
   let effectiveToken =
     options.token !== undefined
       ? options.token.trim() || undefined
-      : process.env.PVAULT_MCP_TOKEN?.trim() || undefined;
+      : process.env.PSTASH_MCP_TOKEN?.trim() || undefined;
   let generatedToken: string | undefined;
 
   const mustRequireAuth =
@@ -634,7 +634,7 @@ export async function startPVaultHttpMcpServer(
     if (method === "GET" && pathname === "/health") {
       sendJson(res, 200, {
         status: "ok",
-        name: options.name ?? "pvault-mcp",
+        name: options.name ?? "pstash-mcp",
         version: options.version ?? MCP_SERVER_VERSION,
         transport: "streamable-http",
         tools: ALL_TOOL_NAMES.length,
@@ -645,14 +645,14 @@ export async function startPVaultHttpMcpServer(
 
     // GET /openapi.json
     if (method === "GET" && pathname === "/openapi.json") {
-      sendJson(res, 200, buildPVaultOpenApiSchema(resolvedUrl));
+      sendJson(res, 200, buildPStashOpenApiSchema(resolvedUrl));
       return;
     }
 
     // Streamable HTTP MCP endpoint: POST / GET / DELETE /mcp
     if (pathname === "/mcp") {
       if (!isAuthorized(req, effectiveToken)) {
-        res.setHeader("WWW-Authenticate", 'Bearer realm="pvault-mcp"');
+        res.setHeader("WWW-Authenticate", 'Bearer realm="pstash-mcp"');
         sendJson(res, 401, {
           error: "Unauthorized",
           message: "Missing or invalid Bearer token.",
@@ -719,7 +719,7 @@ export async function startPVaultHttpMcpServer(
               return;
             }
 
-            const mcpInstance = createPVaultMcpServer({
+            const mcpInstance = createPStashMcpServer({
               vaultDir: options.vaultDir,
               allowExternalPaths: options.allowExternalPaths,
               wsUrl: options.wsUrl,
@@ -754,7 +754,7 @@ export async function startPVaultHttpMcpServer(
           }
 
           // Fallback stateless single-request handling when no session ID is supplied
-          const statelessInstance = createPVaultMcpServer({
+          const statelessInstance = createPStashMcpServer({
             vaultDir: options.vaultDir,
             allowExternalPaths: options.allowExternalPaths,
             wsUrl: options.wsUrl,

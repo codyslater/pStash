@@ -1,12 +1,12 @@
 /**
- * pVault Canvas 2D Theme System ("Modern Native Pro" Dark & Publication Light).
+ * pStash Canvas 2D Theme System ("Modern Native Pro" Dark & Publication Light).
  *
  * Centralizes semantic color tokens, Retina DPI scaling helpers, and drawing
  * primitives shared across all 5 scientific visualization canvases.
  */
 
 import { useEffect, useState } from "react";
-import type { BaseChannel, Feature, FeatureType } from "@pvault/bio-core";
+import type { BaseChannel, Feature, FeatureType } from "@pstash/bio-core";
 
 export type CanvasThemeMode = "dark" | "light";
 
@@ -663,7 +663,7 @@ const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 /**
  * Resolves a feature's semantic display color, honoring explicit custom hex colors
- * while falling back to the pVault jewel-toned semantic palette (or Okabe-Ito
+ * while falling back to the pStash jewel-toned semantic palette (or Okabe-Ito
  * palette when colorBlindSafe mode is enabled).
  */
 export function getFeatureColor(

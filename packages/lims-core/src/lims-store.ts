@@ -1,12 +1,12 @@
 /**
- * @pvault/lims-core — Local-First Relational LIMS Engine (`LimsDatabase`)
+ * @pstash/lims-core — Local-First Relational LIMS Engine (`LimsDatabase`)
  *
- * Pure TypeScript, zero-dependency (beyond @pvault/bio-core) relational store
+ * Pure TypeScript, zero-dependency (beyond @pstash/bio-core) relational store
  * with JSON snapshot persistence compatible with IndexedDB, OPFS, Node fs,
  * and SQLite/PostgreSQL migrations (`migrations/001_init.sql`).
  */
 
-import type { Construct, MoleculeType, Topology } from "@pvault/bio-core";
+import type { Construct, MoleculeType, Topology } from "@pstash/bio-core";
 import {
   canonicalSequenceHash,
   canonicalizeSequence,
@@ -1939,7 +1939,7 @@ export function createDefaultLimsDatabase(
   const registeredPlasmids: RegistryEntity[] = [];
   for (const c of starterConstructs) {
     try {
-      const entity = db.registerConstruct(c, { author: "pVault Vault" });
+      const entity = db.registerConstruct(c, { author: "pStash Vault" });
       registeredPlasmids.push(entity);
     } catch {
       // Skip duplicate starter constructs gracefully
@@ -1956,7 +1956,7 @@ export function createDefaultLimsDatabase(
         sequence: "ATGACCATGATTACGCCAAGCTTGCATGCCTGCAGGTCGACTCTAGAGGATCCCCGGGTACCGAGCTCGAATTC",
         topology: "circular",
         moleculeType: "dsDNA",
-        author: "pVault Lab",
+        author: "pStash Lab",
         fields: {
           resistance: "Ampicillin",
           origin: "ColE1 / pUC",
@@ -1976,7 +1976,7 @@ export function createDefaultLimsDatabase(
     sequence: "GTAAAACGACGGCCAGT",
     topology: "linear",
     moleculeType: "ssDNA",
-    author: "pVault Lab",
+    author: "pStash Lab",
     fields: {
       tm_c: 56.2,
       gc_percent: 58.8,
@@ -1992,7 +1992,7 @@ export function createDefaultLimsDatabase(
     sequence: "CAGGAAACAGCTATGAC",
     topology: "linear",
     moleculeType: "ssDNA",
-    author: "pVault Lab",
+    author: "pStash Lab",
     fields: {
       tm_c: 52.4,
       gc_percent: 47.1,
@@ -2005,7 +2005,7 @@ export function createDefaultLimsDatabase(
   const neb5 = db.registerEntity({
     schemaIdOrPrefix: "STR",
     name: "NEB 5-alpha Competent E. coli",
-    author: "pVault Lab",
+    author: "pStash Lab",
     fields: {
       species: "Escherichia coli",
       genotype: "fhuA2 Δ(argF-lacZ)U169 phoA glnV44 Φ80 Δ(lacZ)M15 gyrA96 recA1 relA1 endA1 thi-1 hsdR17",
@@ -2065,7 +2065,7 @@ export function createDefaultLimsDatabase(
       concentrationNgUl: 240 + idx * 55,
       concentrationUnit: "ng/uL",
       lotNumber: `LOT-2026-0${idx + 1}`,
-      actor: "pVault Lab",
+      actor: "pStash Lab",
     });
   });
 
@@ -2076,7 +2076,7 @@ export function createDefaultLimsDatabase(
     volumeUl: 100,
     concentrationNgUl: 100,
     concentrationUnit: "uM",
-    actor: "pVault Lab",
+    actor: "pStash Lab",
   });
   db.placeContainer({
     boxId: cryoBox.id,
@@ -2085,7 +2085,7 @@ export function createDefaultLimsDatabase(
     volumeUl: 100,
     concentrationNgUl: 100,
     concentrationUnit: "uM",
-    actor: "pVault Lab",
+    actor: "pStash Lab",
   });
   db.placeContainer({
     boxId: cryoBox.id,
@@ -2094,7 +2094,7 @@ export function createDefaultLimsDatabase(
     volumeUl: 500,
     concentrationNgUl: 1.2,
     concentrationUnit: "OD600",
-    actor: "pVault Lab",
+    actor: "pStash Lab",
   });
   db.placeContainer({
     boxId: workingPlate.id,
@@ -2104,7 +2104,7 @@ export function createDefaultLimsDatabase(
     lowStockThresholdUl: 10,
     concentrationNgUl: 50,
     concentrationUnit: "ng/uL",
-    actor: "pVault Lab",
+    actor: "pStash Lab",
     notes: "Normalized working dilution (low stock demo)",
   });
 
@@ -2113,13 +2113,13 @@ export function createDefaultLimsDatabase(
     title: "Molecular Cloning & Vector QC",
     project: "Core Plasmid Library",
     description: "Validated constructs, sequencing runs, and liquid-handling batches.",
-    owner: "pVault Lab",
+    owner: "pStash Lab",
   });
 
   const entry = db.createElnEntry({
     notebookId: nb.id,
     title: `Initial Plasmid Verification — ${primaryPlm.name}`,
-    author: "pVault Lab",
+    author: "pStash Lab",
     tags: ["qc", "sanger", "plasmid"],
     blocks: [
       {
@@ -2181,7 +2181,7 @@ export function createDefaultLimsDatabase(
     ],
   });
 
-  db.syncAssayTableFromEln(entry.id, "blk_assay_demo", "pVault Lab");
+  db.syncAssayTableFromEln(entry.id, "blk_assay_demo", "pStash Lab");
 
   return db;
 }

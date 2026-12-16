@@ -7,7 +7,7 @@
  * - Tauri IPC & Stateless Genome HTTP API bridge client
  */
 
-import { CAS_ENZYMES, type CasEnzymeSpec } from "@pvault/bio-data";
+import { CAS_ENZYMES, type CasEnzymeSpec } from "@pstash/bio-data";
 import type { Construct } from "../types/construct";
 import type { CasEnzymeType } from "../types/crispr";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
@@ -1121,7 +1121,7 @@ export function screenOffTargetsInFasta(
 }
 
 /**
- * Screen candidate guides locally within an active pVault Construct using its annotated
+ * Screen candidate guides locally within an active pStash Construct using its annotated
  * CDS/exon/gene features for EXONIC/INTRONIC/INTERGENIC hit classification.
  */
 export function screenConstructOffTargets(
@@ -1294,7 +1294,7 @@ export async function queryWholeGenomeOffTargets(
     }
   }
 
-  // 3. Stateless Genome HTTP API (`@pvault/genome-api`)
+  // 3. Stateless Genome HTTP API (`@pstash/genome-api`)
   const fetchFn =
     request.fetchImpl ??
     (typeof fetch !== "undefined" ? fetch : undefined);

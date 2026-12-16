@@ -1,5 +1,5 @@
 {
-  "name": "@pvault/cli",
+  "name": "@pstash/cli",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -7,11 +7,11 @@
   "main": "./dist/index.js",
   "types": "./src/index.ts",
   "bin": {
-    "pvault": "./dist/index.js"
+    "pstash": "./dist/index.js"
   },
   "dependencies": {
-    "@pvault/bio-core": "0.1.0",
-    "@pvault/mcp-server": "0.1.0",
+    "@pstash/bio-core": "0.1.0",
+    "@pstash/mcp-server": "0.1.0",
     "commander": "^13.1.0",
     "ws": "^8.18.1"
   },
@@ -20,7 +20,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:commander --external:ws --external:@pvault/mcp-server",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:commander --external:ws --external:@pstash/mcp-server",
     "test": "vitest run"
   }
 }

@@ -19,7 +19,7 @@ import React, {
   useMemo,
   useRef,
 } from "react";
-import type { Construct, CutSite, Feature, Primer } from "@pvault/bio-core";
+import type { Construct, CutSite, Feature, Primer } from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

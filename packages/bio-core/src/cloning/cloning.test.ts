@@ -53,7 +53,7 @@ function makeLinearConstruct(
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "pvault",
+      sourceFormat: "pstash",
       methylation: { dam: false, dcm: false, cpg: false },
       tags: [],
     },

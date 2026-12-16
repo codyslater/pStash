@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import type { Construct, MoleculeType, Topology } from "@pvault/bio-core";
+import type { Construct, MoleculeType, Topology } from "@pstash/bio-core";
 import {
   AlertTriangle,
   Archive,
@@ -20,7 +20,7 @@ import {
   type RegistryEntity,
   type SchemaFieldDefinition,
   type SchemaFieldValue,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import type { LimsPalette } from "./limsTheme";
 
 export interface RegistryTabProps {

@@ -4,7 +4,7 @@
  * - Linear construct maps (`exportLinearMapSvg`)
  * - Virtual agarose electrophoresis gels (`exportGelSvg`)
  *
- * Supports Light (print/journal) and Dark (pVault studio) themes, directional
+ * Supports Light (print/journal) and Dark (pStash studio) themes, directional
  * feature arrows, overlap-free lane/track packing, radial de-colliding labels,
  * restriction enzyme cut ticks, and bp scale bars.
  */

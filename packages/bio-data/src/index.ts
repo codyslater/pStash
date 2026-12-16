@@ -1,9 +1,9 @@
 /**
- * @pvault/bio-data
+ * @pstash/bio-data
  * Curated open scientific datasets (REBASE enzymes, common plasmid features,
  * Potapov overhang fidelity matrices, codon tables, DNA ladders, CRISPR models).
  *
- * Zero runtime dependencies; structurally compatible with @pvault/bio-core types.
+ * Zero runtime dependencies; structurally compatible with @pstash/bio-core types.
  */
 
 export const BIO_DATA_VERSION = "0.1.0" as const;

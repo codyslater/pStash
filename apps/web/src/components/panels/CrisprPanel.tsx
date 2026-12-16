@@ -31,8 +31,8 @@ import {
   type Primer,
   type ReferenceGenomeId,
   type WholeGenomeOffTargetReport,
-} from "@pvault/bio-core";
-import { CAS_ENZYMES } from "@pvault/bio-data";
+} from "@pstash/bio-core";
+import { CAS_ENZYMES } from "@pstash/bio-data";
 import { getTauriInvoke } from "../common/platform";
 import type { InspectorPanelProps } from "./types";
 import {

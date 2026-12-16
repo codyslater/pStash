@@ -333,7 +333,7 @@ export function exportAuditJson(events: readonly AuditEvent[]): string {
   const verification = verifyAuditChain(events);
   return JSON.stringify(
     {
-      schema: "pvault.part11.audit_export.v1",
+      schema: "pstash.part11.audit_export.v1",
       exportedAt: new Date().toISOString(),
       verification,
       events,

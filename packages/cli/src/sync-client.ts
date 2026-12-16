@@ -1,6 +1,6 @@
 /**
- * Shared live WebSocket client for CLI `--sync` and `pvault open` commands.
- * Connects to the running pVault Desktop app (`ws://127.0.0.1:47821` or `PVAULT_WS_URL`).
+ * Shared live WebSocket client for CLI `--sync` and `pstash open` commands.
+ * Connects to the running pStash Desktop app (`ws://127.0.0.1:47821` or `PSTASH_WS_URL`).
  */
 
 import WebSocket from "ws";
@@ -9,7 +9,7 @@ import type {
   MigrationMergeSummary,
   SyncEvent,
   VerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 export const DEFAULT_CLI_WS_URL = "ws://127.0.0.1:47821";
 
@@ -30,8 +30,8 @@ export async function sendCliSyncEvent(
   event: CliSyncEvent,
   options: { wsUrl?: string; timeoutMs?: number } = {},
 ): Promise<boolean> {
-  if (process.env.PVAULT_DISABLE_SYNC === "1") return false;
-  const wsUrl = options.wsUrl ?? process.env.PVAULT_WS_URL ?? DEFAULT_CLI_WS_URL;
+  if (process.env.PSTASH_DISABLE_SYNC === "1") return false;
+  const wsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL ?? DEFAULT_CLI_WS_URL;
   const timeoutMs = options.timeoutMs ?? 300;
 
   return new Promise<boolean>((resolve) => {

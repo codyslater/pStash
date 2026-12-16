@@ -1,5 +1,5 @@
 /**
- * @pvault/bio-core
+ * @pstash/bio-core
  * Shared pure-TypeScript bioinformatics, file codec, thermodynamics, cloning,
  * sequencing verification, CRISPR, and export engine.
  */

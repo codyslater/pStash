@@ -80,7 +80,7 @@ export class BrowserLocalOutboxStorage implements OutboxStorage {
   private readonly storage: KeyValueStorageLike;
   private readonly storageKey: string;
 
-  constructor(storage: KeyValueStorageLike, storageKey = "pvault.sync.outbox.v1") {
+  constructor(storage: KeyValueStorageLike, storageKey = "pstash.sync.outbox.v1") {
     this.storage = storage;
     this.storageKey = storageKey;
   }

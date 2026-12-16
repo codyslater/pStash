@@ -121,15 +121,15 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           if [ -n "$APPLE_CERTIFICATE" ]; then
-            KEYCHAIN_PATH=$RUNNER_TEMP/pvault-signing.keychain-db
-            CERT_PATH=$RUNNER_TEMP/pvault-cert.p12
+            KEYCHAIN_PATH=$RUNNER_TEMP/pstash-signing.keychain-db
+            CERT_PATH=$RUNNER_TEMP/pstash-cert.p12
             echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-            security create-keychain -p "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            security create-keychain -p "pstash-temp-keychain" "$KEYCHAIN_PATH"
             security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            security unlock-keychain -p "pstash-temp-keychain" "$KEYCHAIN_PATH"
             security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
             security list-keychain -d user -s "$KEYCHAIN_PATH"
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "pstash-temp-keychain" "$KEYCHAIN_PATH"
             rm -f "$CERT_PATH"
           else
             echo "APPLE_CERTIFICATE not configured; proceeding with ad-hoc local bundle build"
@@ -143,7 +143,7 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           if ($env:WINDOWS_CERTIFICATE) {
-            $pfxPath = "$env:RUNNER_TEMP\pvault-authenticode.pfx"
+            $pfxPath = "$env:RUNNER_TEMP\pstash-authenticode.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
             "WINDOWS_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
           } else {
@@ -167,9 +167,9 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          releaseName: "pVault ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          releaseName: "pStash ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
           releaseBody: |
-            Signed & notarized desktop installers for **pVault** (macOS Universal `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`) and Tauri v2 auto-updater manifest (`latest.json`).
+            Signed & notarized desktop installers for **pStash** (macOS Universal `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`) and Tauri v2 auto-updater manifest (`latest.json`).
             Includes 21 CFR Part 11 IQ/OQ/PQ validation report.
           releaseDraft: true
           prerelease: ${{ inputs.prerelease || false }}

@@ -13,7 +13,7 @@ import {
   type HistoryOperation,
   type LineageGraphNode,
   type ProvenanceSpan,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import type { InspectorPanelProps } from "./types";
 import { getPanelPalette } from "./panelTheme";
 

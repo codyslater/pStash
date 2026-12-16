@@ -4,7 +4,7 @@ import {
   type SyncEvent,
   reverseComplement,
   sliceCircular,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   DEFAULT_LEFT_SIDEBAR_WIDTH,
   DEFAULT_RIGHT_INSPECTOR_WIDTH,
@@ -291,7 +291,7 @@ export function App() {
     }
   }, []);
 
-  // Wire Tauri native listeners (`pvault://open-files`, startup drain, `pvault://menu`)
+  // Wire Tauri native listeners (`pstash://open-files`, startup drain, `pstash://menu`)
   useEffect(() => {
     if (!isTauriEnvironment()) return;
     const invoke = getTauriInvoke();
@@ -327,13 +327,13 @@ export function App() {
         const listen = win.__TAURI__?.event?.listen;
         if (!listen || cancelled) return;
 
-        unlistenOpen = await listen<string[]>("pvault://open-files", (evt) => {
+        unlistenOpen = await listen<string[]>("pstash://open-files", (evt) => {
           if (Array.isArray(evt.payload)) {
             void importNativePaths(evt.payload);
           }
         });
 
-        unlistenMenu = await listen<string>("pvault://menu", (evt) => {
+        unlistenMenu = await listen<string>("pstash://menu", (evt) => {
           const id = evt.payload;
           const store = useWorkbenchStore.getState();
           switch (id) {
@@ -547,7 +547,7 @@ export function App() {
       liveParam === "1" ||
       liveParam === "true" ||
       Boolean(wsOverride) ||
-      window.localStorage.getItem("pvault.liveBridge") === "true";
+      window.localStorage.getItem("pstash.liveBridge") === "true";
 
     if (!liveOptIn) return;
 
@@ -648,7 +648,7 @@ export function App() {
         type="file"
         multiple
         className="hidden"
-        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pvault.json,.ab1,.fastq,.zip"
+        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pstash.json,.ab1,.fastq,.zip"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             void importFiles(e.target.files);

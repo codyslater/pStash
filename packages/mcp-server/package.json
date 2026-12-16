@@ -1,5 +1,5 @@
 {
-  "name": "@pvault/mcp-server",
+  "name": "@pstash/mcp-server",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -7,11 +7,11 @@
   "main": "./dist/index.js",
   "types": "./src/index.ts",
   "bin": {
-    "pvault-mcp": "./dist/index.js"
+    "pstash-mcp": "./dist/index.js"
   },
   "dependencies": {
-    "@pvault/bio-core": "0.1.0",
-    "@pvault/lims-core": "0.1.0",
+    "@pstash/bio-core": "0.1.0",
+    "@pstash/lims-core": "0.1.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "ws": "^8.18.1",
     "zod": "^3.24.3"

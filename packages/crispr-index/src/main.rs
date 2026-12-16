@@ -1,4 +1,4 @@
-use pvault_crispr_index::{
+use pstash_crispr_index::{
     build_index_from_fasta_gtf, CasEnzyme, GenomeIndex, OffTargetSearchResult, SearchOptions,
 };
 use std::env;
@@ -7,10 +7,10 @@ use std::process;
 
 fn print_usage() {
     eprintln!(
-        "pvault-offtarget — Whole-genome 2-bit CRISPR off-target index CLI\n\n\
+        "pstash-offtarget — Whole-genome 2-bit CRISPR off-target index CLI\n\n\
         USAGE:\n  \
-          pvault-offtarget build --fasta <PATH> --out <PATH.pvgenome> [--gtf <PATH>] [--genome-id <ID>] [--enzyme SpCas9|SaCas9|Cas12a] [--no-nag]\n  \
-          pvault-offtarget query --index <PATH.pvgenome> --guide <SPACER> [--guide <SPACER> ...] [--max-mm <0..4>] [--no-nag] [--bulge] [--max-hits <N>] [--json]\n"
+          pstash-offtarget build --fasta <PATH> --out <PATH.pvgenome> [--gtf <PATH>] [--genome-id <ID>] [--enzyme SpCas9|SaCas9|Cas12a] [--no-nag]\n  \
+          pstash-offtarget query --index <PATH.pvgenome> --guide <SPACER> [--guide <SPACER> ...] [--max-mm <0..4>] [--no-nag] [--bulge] [--max-hits <N>] [--json]\n"
     );
 }
 

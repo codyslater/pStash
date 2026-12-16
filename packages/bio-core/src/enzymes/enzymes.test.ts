@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getEnzyme } from "@pvault/bio-data";
+import { getEnzyme } from "@pstash/bio-data";
 import {
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,

@@ -1,14 +1,14 @@
 /**
- * pVault Workbench Zustand Store
+ * pStash Workbench Zustand Store
  *
  * Manages constructs, open tabs, bidirectional selection, view/map/theme settings,
  * undo/redo history stack, oligos, Mini-ELN lab notes, custom features & enzyme sets,
  * multi-format file import/export, migration bundles, toasts, and live WS sync events.
  *
  * Durability architecture:
- * - Durable workspace documents live under `pvault.workbench.v1`.
+ * - Durable workspace documents live under `pstash.workbench.v1`.
  * - Transient UI preferences (theme, colorBlindSafe, panel widths, polymerase, etc.)
- *   live under `pvault.prefs.v1` so toggling theme in one tab NEVER overwrites
+ *   live under `pstash.prefs.v1` so toggling theme in one tab NEVER overwrites
  *   another tab's document edits.
  * - Persistence failures (e.g. QuotaExceededError) surface explicit `persistenceStatus: "failed"`
  *   so the UI renders a persistent recovery banner instead of failing silently.
@@ -50,12 +50,12 @@ import {
   rotateOrigin,
   serializeConstruct,
   verifySangerTraces,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
   PX330_CAS9_CONSTRUCT,
-} from "@pvault/bio-core/fixtures";
+} from "@pstash/bio-core/fixtures";
 import {
   DEFAULT_SEQUENCE_TRACKS,
   type FontPreset,
@@ -89,7 +89,7 @@ export type WizardTab =
   | "gateway"
   | "topo_ta";
 export type WizardSubMode = "pcr" | "sdm";
-export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "pvault" | "svg" | "pdf";
+export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "pstash" | "svg" | "pdf";
 export type WsBridgeStatus = "disconnected" | "connected";
 export type PersistenceStatus = "saved" | "saving" | "failed";
 
@@ -142,10 +142,10 @@ interface UndoEntry {
   approxBytes: number;
 }
 
-export const STORAGE_KEY = "pvault.workbench.v1";
-export const PREFS_KEY = "pvault.prefs.v1";
-export const CORRUPTED_BACKUP_KEY = "pvault.corrupted_backup";
-export const PRERESET_BACKUP_KEY = "pvault.prereset_backup";
+export const STORAGE_KEY = "pstash.workbench.v1";
+export const PREFS_KEY = "pstash.prefs.v1";
+export const CORRUPTED_BACKUP_KEY = "pstash.corrupted_backup";
+export const PRERESET_BACKUP_KEY = "pstash.prereset_backup";
 
 const MAX_HISTORY = 50;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB memory budget for undo/redo snapshots
@@ -418,7 +418,7 @@ Verify our starter bacterial expression vector [[@pET28a-eGFP]] and prepare a si
       content: `# Type IIS Assembly Checklist
 
 - [x] Always check internal **BsaI** (\`GGTCTC\`) and **BbsI** (\`GAAGAC\`) sites before ordering primers.
-- [ ] Use pVault's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
+- [ ] Use pStash's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
 - [ ] Target Potapov fidelity **≥ 98%** across all 4-bp overhang sets.
 - Reference vectors in vault: [[@pUC19]] and [[@pX330-Cas9]].
 `,
@@ -456,7 +456,7 @@ interface PersistedDocumentsSnapshot {
   notes?: LabNote[];
   activeNoteId?: string | null;
   savedAt?: string;
-  // Legacy keys (migrated automatically if pvault.prefs.v1 is absent)
+  // Legacy keys (migrated automatically if pstash.prefs.v1 is absent)
   viewMode?: ViewMode;
   mapMode?: MapMode;
   theme?: ThemeMode;
@@ -534,7 +534,7 @@ function loadPersistedPrefs(
   } catch {
     // ignore malformed prefs
   }
-  // Fall back to legacy prefs stored inside pvault.workbench.v1
+  // Fall back to legacy prefs stored inside pstash.workbench.v1
   if (!legacyDocs) return {};
   return {
     theme: legacyDocs.theme,
@@ -1503,7 +1503,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       sequence: seq,
       topology: partial?.topology ?? "circular",
       moleculeType: "dsDNA",
-      description: "Created in pVault workbench",
+      description: "Created in pStash workbench",
       tags: ["custom"],
     });
     get().addConstruct(created, true);
@@ -2196,14 +2196,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           gb: ".gb",
           ape: ".ape",
           fasta: ".fasta",
-          pvault: ".pvault.json",
+          pstash: ".pstash.json",
         };
         const mimeMap: Record<Exclude<ExportFileFormat, "svg" | "pdf">, string> = {
           dna: "application/octet-stream",
           gb: "text/plain;charset=utf-8",
           ape: "text/plain;charset=utf-8",
           fasta: "text/plain;charset=utf-8",
-          pvault: "application/json;charset=utf-8",
+          pstash: "application/json;charset=utf-8",
         };
         triggerDownload(
           payload,
@@ -2213,7 +2213,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       get().addToast({
         kind: "success",
-        title: `Exported ${construct.name} (.${format === "pvault" ? "pvault.json" : format})`,
+        title: `Exported ${construct.name} (.${format === "pstash" ? "pstash.json" : format})`,
       });
     } catch (err) {
       get().addToast({
@@ -2227,7 +2227,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   exportWorkspaceJson: () => {
     const state = get();
     const payload = {
-      format: "pvault-workspace-backup",
+      format: "pstash-workspace-backup",
       version: 1,
       exportedAt: new Date().toISOString(),
       constructs: state.constructs,
@@ -2242,7 +2242,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     };
     triggerDownload(
       JSON.stringify(payload, null, 2),
-      `pvault-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      `pstash-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
       "application/json;charset=utf-8",
     );
     state.addToast({

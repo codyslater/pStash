@@ -3,11 +3,11 @@ import type {
   PolymeraseId,
   Primer,
   VerificationStatus,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 export type SidebarTab = "vault" | "oligos" | "notes";
 
-export type ConstructExportFormat = "dna" | "gb" | "ape" | "fasta" | "pvault" | "svg";
+export type ConstructExportFormat = "dna" | "gb" | "ape" | "fasta" | "pstash" | "svg";
 
 export interface LabNote {
   id: string;

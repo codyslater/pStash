@@ -21,7 +21,7 @@ import type {
   HydropathyProfile,
   ProteaseId,
   SecondaryStructurePrediction,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

@@ -7,7 +7,7 @@ import {
   type Construct,
   type PolymeraseId,
   type SeamlessHomologyMethod,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ArrowDown,
   ArrowRight,
@@ -326,7 +326,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
       : `--overlap ${overlapLength}`;
     const linFlag = topology === "linear" ? " --linear" : "";
     const safeName = safeFileSlug(productName || "Gibson_Assembly");
-    return `pvault clone gibson ${partSpecs || "part1.pvault.json part2.pvault.json"} ${ovFlag}${linFlag} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.pvault.json`;
+    return `pstash clone gibson ${partSpecs || "part1.pstash.json part2.pstash.json"} ${ovFlag}${linFlag} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.pstash.json`;
   }, [
     resolvedParts.valid,
     autoOverlap,

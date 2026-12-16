@@ -20,7 +20,7 @@ import {
   type ElnProtocolBlock,
   type ElnRegistrationTableBlock,
   type LimsDatabase,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import type { LimsPalette } from "./limsTheme";
 
 export interface StructuredElnTabProps {

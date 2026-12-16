@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { CircleDot, Dna, Globe, Plus, Upload, X } from "lucide-react";
-import { cleanPastedDna, gcContent } from "@pvault/bio-core";
+import { cleanPastedDna, gcContent } from "@pstash/bio-core";
 import { useModalFocusTrap } from "./useModalFocusTrap";
 
 export interface NewConstructModalProps {
@@ -103,7 +103,7 @@ export const NewConstructModal: React.FC<NewConstructModalProps> = ({
           ref={fileInputRef}
           type="file"
           multiple
-          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pvault.json,.json,.zip"
+          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pstash.json,.json,.zip"
           className="hidden"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {

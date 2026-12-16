@@ -155,7 +155,7 @@ export interface ScopedApiTokenRecord {
 }
 
 /**
- * In-memory (or DB-backed adapter) store for scoped API tokens (`pvault_tok_*`).
+ * In-memory (or DB-backed adapter) store for scoped API tokens (`pstash_tok_*`).
  * Only SHA-256 hashes of raw tokens are retained.
  */
 export class ScopedApiTokenStore {
@@ -176,7 +176,7 @@ export class ScopedApiTokenStore {
     ttlSeconds?: number;
   }): { rawToken: string; record: ScopedApiTokenRecord } {
     const rawSecret = crypto.randomBytes(24).toString("base64url");
-    const rawToken = `pvault_tok_${rawSecret}`;
+    const rawToken = `pstash_tok_${rawSecret}`;
     const tokenHash = ScopedApiTokenStore.hashToken(rawToken);
     const ttlMs = (params.ttlSeconds ?? 3600 * 24 * 30) * 1000;
     const rolePerms = ROLE_PERMISSIONS[params.role];
@@ -266,7 +266,7 @@ function isRbacRole(value: unknown): value is RbacRole {
 }
 
 /**
- * Issues a signed HS256 JWT carrying pVault tenant + RBAC claims.
+ * Issues a signed HS256 JWT carrying pStash tenant + RBAC claims.
  */
 export async function issueJwtToken(params: {
   secret: string;
@@ -351,7 +351,7 @@ export class TokenVerifier {
       throw new AuthError(401, "missing_token", "Bearer token is required");
     }
 
-    if (rawToken.startsWith("pvault_tok_")) {
+    if (rawToken.startsWith("pstash_tok_")) {
       if (!this.config.apiTokenStore) {
         throw new AuthError(
           401,

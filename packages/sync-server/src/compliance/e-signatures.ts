@@ -110,7 +110,7 @@ export class InMemoryStepUpVerifier implements StepUpVerifier {
       if (!secret) return false;
       const expected = crypto
         .createHmac("sha256", secret)
-        .update("pvault-stepup-totp")
+        .update("pstash-stepup-totp")
         .digest("hex")
         .slice(0, 6);
       return proof.credential === expected;
@@ -128,7 +128,7 @@ export class LocalTsaSigner implements TsaSigner {
   private readonly authority: string;
   private readonly signingSecret: string;
 
-  constructor(authority = "urn:pvault:local-tsa", signingSecret = "pvault-tsa-key") {
+  constructor(authority = "urn:pstash:local-tsa", signingSecret = "pstash-tsa-key") {
     this.authority = authority;
     this.signingSecret = signingSecret;
   }

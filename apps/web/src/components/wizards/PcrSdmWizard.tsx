@@ -9,7 +9,7 @@ import {
   type PolymeraseId,
   type PrimerPairResult,
   type TargetOrganism,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   AlertTriangle,
   ArrowRight,
@@ -627,7 +627,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
             activePair?.reverse.sequence ??
             "REV_SEQ";
       const safeName = safeFileSlug(pcrProductName || `${tplSlug}_amplicon`);
-      return `pvault clone pcr ${tplSlug}.pvault.json --fwd ${fwdSeq} --rev ${revSeq} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.pvault.json`;
+      return `pstash clone pcr ${tplSlug}.pstash.json --fwd ${fwdSeq} --rev ${revSeq} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.pstash.json`;
     }
 
     const safeSdmName = safeFileSlug(sdmProductName || `${tplSlug}_mutant`);
@@ -635,7 +635,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
       const rawFeat = sdmFeatureName || codingFeatures[0]?.name || "CDS";
       const featArg = /\s/.test(rawFeat) ? `"${rawFeat}"` : rawFeat;
       const mutArg = aaMutation.trim().toUpperCase() || "Y66H";
-      return `pvault clone sdm ${tplSlug}.pvault.json --mode codon_change --feature ${featArg} --mutation ${mutArg} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.pvault.json`;
+      return `pstash clone sdm ${tplSlug}.pstash.json --mode codon_change --feature ${featArg} --mutation ${mutArg} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.pstash.json`;
     }
 
     const pos0 = Math.max(0, Math.trunc(sdmPosition1) - 1);
@@ -647,7 +647,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
       sdmMode === "substitution" || sdmMode === "insertion"
         ? ` --seq ${cleanDnaInput(sdmNewSequence) || "ACGT"}`
         : "";
-    return `pvault clone sdm ${tplSlug}.pvault.json --mode ${sdmMode} --position ${pos0}${lenFlag}${seqFlag} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.pvault.json`;
+    return `pstash clone sdm ${tplSlug}.pstash.json --mode ${sdmMode} --position ${pos0}${lenFlag}${seqFlag} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.pstash.json`;
   }, [
     template,
     wizardMode,

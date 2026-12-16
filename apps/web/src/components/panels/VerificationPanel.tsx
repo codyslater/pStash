@@ -34,7 +34,7 @@ import {
   type SangerVerificationReport,
   type VerificationReport,
   type WholePlasmidVerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ChromatogramCanvas,
   type ChromatogramCanvasHandle,

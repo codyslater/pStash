@@ -6,7 +6,7 @@
  * reverse-complement), enabling automatic duplicate detection before registration.
  */
 
-import { reverseComplement, type MoleculeType, type Topology } from "@pvault/bio-core";
+import { reverseComplement, type MoleculeType, type Topology } from "@pstash/bio-core";
 
 /**
  * Booth's O(n) algorithm for the lexicographically minimal rotation of a string.

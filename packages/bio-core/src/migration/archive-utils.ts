@@ -1,5 +1,5 @@
 /**
- * Pure-TS archive & configuration file parsers for pVault migration:
+ * Pure-TS archive & configuration file parsers for pStash migration:
  * - ZIP reader/writer + RFC 1951 Inflate (re-exported from `../parsers/zip`)
  * - Qt QSettings / SnapGene INI parser (`parseIni`)
  * - macOS XML Property List parser (`parseXmlPlist`)

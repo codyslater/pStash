@@ -21,7 +21,7 @@ import {
   type Construct,
   type Feature,
   type TargetOrganism,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import type { InspectorPanelProps } from "./types";
 import {
   copyToClipboard,
@@ -202,7 +202,7 @@ function buildReverseTranslatedConstruct(
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "pvault",
+      sourceFormat: "pstash",
       methylation: { dam: true, dcm: true, cpg: false },
       tags: ["codon-optimized", "reverse-translated", organism],
     },
@@ -337,14 +337,14 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
   }, [isProtein, selectedTarget, cdsFeatures, selection, seqLen]);
 
   const cliCommand = useMemo(() => {
-    const fileSlug = `${construct.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.pvault`;
+    const fileSlug = `${construct.name.replace(/[^a-zA-Z0-9_-]/g, "_")}.pstash`;
     const avoidFlag =
       avoidEnzymes.length > 0 ? ` --avoid ${avoidEnzymes.join(",")}` : "";
     const rangeFlag =
       !isProtein && resolvedTarget
         ? ` --cds-start ${resolvedTarget.start + 1} --cds-end ${resolvedTarget.end}`
         : "";
-    return `pvault codon-opt ${fileSlug} --organism ${organism}${avoidFlag}${rangeFlag}`;
+    return `pstash codon-opt ${fileSlug} --organism ${organism}${avoidFlag}${rangeFlag}`;
   }, [construct.name, organism, avoidEnzymes, isProtein, resolvedTarget]);
 
   // Compute synonymous codon diffs with exact construct coordinates for click-to-jump
@@ -590,7 +590,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
       const safeName = newConstruct.name.replace(/[^a-zA-Z0-9_-]/g, "_");
       downloadTextFile(
         JSON.stringify(newConstruct, null, 2),
-        `${safeName}.pvault.json`,
+        `${safeName}.pstash.json`,
         "application/json;charset=utf-8"
       );
     }
@@ -1062,10 +1062,10 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
                 {savedNewNotice
                   ? onCreateConstruct
                     ? `Created ${result.updatedConstruct.name}`
-                    : "Downloaded .pvault.json"
+                    : "Downloaded .pstash.json"
                   : onCreateConstruct
                     ? "Create New dsDNA Construct"
-                    : "Download dsDNA Construct (.pvault.json)"}
+                    : "Download dsDNA Construct (.pstash.json)"}
               </button>
             ) : (
               <div className="space-y-1.5">
@@ -1095,7 +1095,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
                   {savedNewNotice
                     ? onCreateConstruct
                       ? `Saved as ${construct.name}_${organism}_opt`
-                      : "Downloaded .pvault.json"
+                      : "Downloaded .pstash.json"
                     : "Save as New Construct"}
                 </button>
               </div>

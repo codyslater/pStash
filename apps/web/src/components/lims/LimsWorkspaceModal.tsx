@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import type { Construct } from "@pvault/bio-core";
+import type { Construct } from "@pstash/bio-core";
 import {
   BookOpen,
   Database,
@@ -13,7 +13,7 @@ import {
 import {
   LimsDatabase,
   createDefaultLimsDatabase,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import { useModalFocusTrap } from "../common";
 import {
   downloadTextFile,
@@ -26,7 +26,7 @@ import { InventoryGridTab } from "./InventoryGridTab";
 import { StructuredElnTab } from "./StructuredElnTab";
 import { SchemaBuilderTab } from "./SchemaBuilderTab";
 
-export const LIMS_STORAGE_KEY = "pvault.lims.v1";
+export const LIMS_STORAGE_KEY = "pstash.lims.v1";
 
 export interface LimsWorkspaceModalProps {
   isOpen: boolean;
@@ -184,7 +184,7 @@ export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
             </div>
             <div>
               <h2 id={titleId} className={`text-sm font-bold tracking-tight ${p.textPrimary}`}>
-                pVault LIMS — Bio-Registry, Spatial Inventory & Structured ELN
+                pStash LIMS — Bio-Registry, Spatial Inventory & Structured ELN
               </h2>
               <p className={`text-[11px] ${p.textMuted}`}>
                 Local-first relational store • Booth circular deduplication • Echo / Opentrons / Hamilton / ZPL export
@@ -243,7 +243,7 @@ export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
               type="button"
               onClick={() =>
                 downloadTextFile(
-                  `pvault-lims-${new Date().toISOString().slice(0, 10)}.lims.json`,
+                  `pstash-lims-${new Date().toISOString().slice(0, 10)}.lims.json`,
                   db.toJSON(),
                   "application/json"
                 )

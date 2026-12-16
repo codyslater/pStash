@@ -684,7 +684,7 @@ mod tests {
             .all(|p| p.source == "snapgene"));
 
         let tmp_dir = std::env::temp_dir().join(format!(
-            "pvault_migration_test_{}",
+            "pstash_migration_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -711,7 +711,7 @@ mod tests {
     #[test]
     fn enforces_aggregate_byte_budget_across_read_batches() {
         let tmp_dir = std::env::temp_dir().join(format!(
-            "pvault_migration_budget_{}",
+            "pstash_migration_budget_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);

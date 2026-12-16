@@ -1,4 +1,4 @@
-import type { Construct, Feature, FeatureType } from "@pvault/bio-core";
+import type { Construct, Feature, FeatureType } from "@pstash/bio-core";
 
 export type PanelThemeMode = "dark" | "light";
 

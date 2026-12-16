@@ -2522,7 +2522,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pvault-desktop"
+name = "pstash-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",

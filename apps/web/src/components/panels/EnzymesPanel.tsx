@@ -17,12 +17,12 @@ import {
   findRestrictionSites,
   type CutSite,
   type MethylationState,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ENZYME_SETS,
   REBASE_ENZYME_MAP,
   type RestrictionEnzyme,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import type { InspectorPanelProps } from "./types";
 import { getPanelPalette, isDnaConstruct } from "./panelTheme";
 import {

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * @pvault/cli
- * First-class `pvault` CLI with rich ANSI output, ASCII agarose gels,
- * strict `--json` schemas, and live pVault Desktop WebSocket sync.
+ * @pstash/cli
+ * First-class `pstash` CLI with rich ANSI output, ASCII agarose gels,
+ * strict `--json` schemas, and live pStash Desktop WebSocket sync.
  */
 
 import fs from "node:fs";
@@ -62,7 +62,7 @@ export {
 export function createProgram(): Command {
   const program = new Command();
   program
-    .name("pvault")
+    .name("pstash")
     .description("Open-source molecular biology CLI & AI-agent toolkit")
     .version(CLI_VERSION)
     .addHelpText(
@@ -70,13 +70,13 @@ export function createProgram(): Command {
       [
         "",
         "Examples:",
-        "  $ pvault inspect pUC19 --json",
-        "  $ pvault digest pUC19 -e EcoRI,HindIII --gel",
-        "  $ pvault clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna",
-        "  $ pvault verify pET28a-eGFP clone1_fwd.ab1 --json",
-        "  $ pvault migrate --from snapgene --auto-detect --vault ./vault --dry-run",
-        "  $ pvault install-agent all --vault ./vault",
-        "  $ pvault git-init --dir ./vault",
+        "  $ pstash inspect pUC19 --json",
+        "  $ pstash digest pUC19 -e EcoRI,HindIII --gel",
+        "  $ pstash clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna",
+        "  $ pstash verify pET28a-eGFP clone1_fwd.ab1 --json",
+        "  $ pstash migrate --from snapgene --auto-detect --vault ./vault --dry-run",
+        "  $ pstash install-agent all --vault ./vault",
+        "  $ pstash git-init --dir ./vault",
         "",
         "Bundled starters: pUC19, pET28a-eGFP (pass directly or slice via `pUC19:400-2200:rc`).",
       ].join("\n"),

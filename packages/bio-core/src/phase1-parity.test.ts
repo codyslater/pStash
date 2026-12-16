@@ -36,7 +36,7 @@ function makeConstruct(name: string, sequence: string, topology: "circular" | "l
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "pvault",
+      sourceFormat: "pstash",
       methylation: { dam: true, dcm: true, cpg: false },
       tags: [],
     },

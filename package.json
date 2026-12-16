@@ -1,5 +1,5 @@
 {
-  "name": "pvault",
+  "name": "pstash",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -13,10 +13,10 @@
     "test": "vitest run",
     "test:core": "vitest run packages/bio-data packages/bio-core",
     "test:mcp": "vitest run packages/mcp-server packages/cli",
-    "dev:web": "npm run dev --workspace=@pvault/web",
-    "build:web": "npm run build --workspace=@pvault/web",
-    "build:cli": "npm run build --workspace=@pvault/cli",
-    "build:mcp": "npm run build --workspace=@pvault/mcp-server"
+    "dev:web": "npm run dev --workspace=@pstash/web",
+    "build:web": "npm run build --workspace=@pstash/web",
+    "build:cli": "npm run build --workspace=@pstash/cli",
+    "build:mcp": "npm run build --workspace=@pstash/mcp-server"
   },
   "devDependencies": {
     "@playwright/test": "^1.52.0",

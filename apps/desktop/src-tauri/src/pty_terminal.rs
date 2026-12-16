@@ -156,7 +156,7 @@ pub fn pty_spawn(
     let mut cmd = CommandBuilder::new(&shell_cmd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd.env("PVAULT_DESKTOP", "1");
+    cmd.env("PSTASH_DESKTOP", "1");
 
     let working_dir = cwd
         .map(PathBuf::from)

@@ -13,7 +13,7 @@ import {
   normalizeOligoSequence,
   parseOligoTable,
   reverseComplement,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   AlertTriangle,
   Check,
@@ -102,28 +102,28 @@ const EXPORT_OPTIONS: ReadonlyArray<{
     format: "idt_bulk_tsv",
     label: "IDT Bulk Input TSV",
     sublabel: ".tsv",
-    filename: "pvault-oligos-idt.tsv",
+    filename: "pstash-oligos-idt.tsv",
     mime: "text/tab-separated-values;charset=utf-8",
   },
   {
     format: "idt_plate",
     label: "96-Well IDT Plate CSV",
     sublabel: "A1..H12",
-    filename: "pvault-oligos-96well-idt.csv",
+    filename: "pstash-oligos-96well-idt.csv",
     mime: "text/csv;charset=utf-8",
   },
   {
     format: "twist_csv",
     label: "Twist Bioscience CSV",
     sublabel: ".csv",
-    filename: "pvault-oligos-twist.csv",
+    filename: "pstash-oligos-twist.csv",
     mime: "text/csv;charset=utf-8",
   },
   {
     format: "genscript_csv",
     label: "GenScript Order CSV",
     sublabel: ".csv",
-    filename: "pvault-oligos-genscript.csv",
+    filename: "pstash-oligos-genscript.csv",
     mime: "text/csv;charset=utf-8",
   },
 ];

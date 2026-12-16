@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { reverseComplement, rotateOrigin } from "@pvault/bio-core";
-import { PET28A_EGFP_CONSTRUCT, PUC19_CONSTRUCT } from "@pvault/bio-core/fixtures";
+import { reverseComplement, rotateOrigin } from "@pstash/bio-core";
+import { PET28A_EGFP_CONSTRUCT, PUC19_CONSTRUCT } from "@pstash/bio-core/fixtures";
 import {
   BUILTIN_PROTOCOL_TEMPLATES,
   DuplicateSequenceError,

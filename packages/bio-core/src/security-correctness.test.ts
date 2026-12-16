@@ -20,8 +20,8 @@ import {
   parseSnapGene,
   parseSnapGeneDetailed,
   writeSnapGene,
-  parsePvault,
-  writePvault,
+  parsePstash,
+  writePstash,
   designMutagenesis,
   replaceRange,
   deleteRange,
@@ -257,7 +257,7 @@ describe("Bio-Core Scientific Correctness, Parser Hardening & Security Regressio
 
     it("detects tampered ZIP CRC-32 checksums on stored entries", () => {
       const zip = createZipArchive([
-        { path: "hello.txt", data: "Hello pVault bioinformatics!" },
+        { path: "hello.txt", data: "Hello pStash bioinformatics!" },
       ]);
       // Tamper with a payload byte right after the 30-byte local header + 9-byte filename
       const tampered = zip.slice();
@@ -391,42 +391,42 @@ describe("Bio-Core Scientific Correctness, Parser Hardening & Security Regressio
   });
 
   // ==========================================================================
-  // 4. Native .pvault.json Strict Schema Validation
+  // 4. Native .pstash.json Strict Schema Validation
   // ==========================================================================
-  describe("Strict .pvault.json nested schema validation", () => {
+  describe("Strict .pstash.json nested schema validation", () => {
     it("rejects malformed features missing segments, invalid strand, or out-of-bounds coords", () => {
-      const validJson = JSON.parse(writePvault(PUC19_CONSTRUCT));
+      const validJson = JSON.parse(writePstash(PUC19_CONSTRUCT));
 
       // Missing segments
       const missingSegs = structuredClone(validJson);
       missingSegs.features = [{ id: "f1", name: "BadFeat", type: "CDS", strand: 1, color: "#fff" }];
-      expect(() => parsePvault(JSON.stringify(missingSegs))).toThrow(/non-empty segments array/i);
+      expect(() => parsePstash(JSON.stringify(missingSegs))).toThrow(/non-empty segments array/i);
 
       // Empty segments
       const emptySegs = structuredClone(validJson);
       emptySegs.features = [{ id: "f1", name: "EmptySegs", type: "CDS", segments: [], strand: 1, color: "#fff" }];
-      expect(() => parsePvault(JSON.stringify(emptySegs))).toThrow(/non-empty segments array/i);
+      expect(() => parsePstash(JSON.stringify(emptySegs))).toThrow(/non-empty segments array/i);
 
       // Invalid strand
       const badStrand = structuredClone(validJson);
       badStrand.features = [
         { id: "f1", name: "BadStrand", type: "CDS", segments: [{ start: 0, end: 10 }], strand: 2, color: "#fff" },
       ];
-      expect(() => parsePvault(JSON.stringify(badStrand))).toThrow(/invalid strand/i);
+      expect(() => parsePstash(JSON.stringify(badStrand))).toThrow(/invalid strand/i);
 
       // Out-of-bounds segment end
       const oobSeg = structuredClone(validJson);
       oobSeg.features = [
         { id: "f1", name: "Oob", type: "CDS", segments: [{ start: 0, end: 999999 }], strand: 1, color: "#fff" },
       ];
-      expect(() => parsePvault(JSON.stringify(oobSeg))).toThrow(/exceeds sequence length/i);
+      expect(() => parsePstash(JSON.stringify(oobSeg))).toThrow(/exceeds sequence length/i);
 
       // Malformed primer strand
       const badPrimer = structuredClone(validJson);
       badPrimer.primers = [
         { id: "p1", name: "BadP", sequence: "ACGTACGTACGTACGTACGT", start: 0, end: 20, strand: 0 },
       ];
-      expect(() => parsePvault(JSON.stringify(badPrimer))).toThrow(/strand must be 1 or -1/i);
+      expect(() => parsePstash(JSON.stringify(badPrimer))).toThrow(/strand must be 1 or -1/i);
     });
   });
 

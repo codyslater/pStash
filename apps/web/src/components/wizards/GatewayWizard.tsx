@@ -9,7 +9,7 @@ import {
   type PolymeraseId,
   type Primer,
   type PrimerOrderEntry,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ArrowDown,
   ArrowLeftRight,
@@ -405,13 +405,13 @@ export const GatewayWizard: React.FC<WizardPanelProps> = ({
     if (mode === "bp") {
       const ins = safeFileSlug(resolvedBpInsert?.construct.name || "insert");
       const don = safeFileSlug(resolvedDonor?.name || "pDONR221");
-      return `pvault clone gateway --bp ${ins}.pvault.json --donor ${don}.pvault.json${addKozak ? " --kozak" : ""} -o ${outSlug}.pvault.json`;
+      return `pstash clone gateway --bp ${ins}.pstash.json --donor ${don}.pstash.json${addKozak ? " --kozak" : ""} -o ${outSlug}.pstash.json`;
     }
     const entries = resolvedEntries.entries
-      .map((e) => `${safeFileSlug(e.name)}.pvault.json`)
+      .map((e) => `${safeFileSlug(e.name)}.pstash.json`)
       .join(" ");
     const dest = safeFileSlug(resolvedDest?.name || "pDEST17");
-    return `pvault clone gateway --lr ${entries || "pENTR.pvault.json"} --dest ${dest}.pvault.json -o ${outSlug}.pvault.json`;
+    return `pstash clone gateway --lr ${entries || "pENTR.pstash.json"} --dest ${dest}.pstash.json -o ${outSlug}.pstash.json`;
   }, [mode, simulation.result, productName, resolvedBpInsert, resolvedDonor, addKozak, resolvedEntries.entries, resolvedDest]);
 
   const handleCopyPrimer = (entry: PrimerOrderEntry) => {

@@ -1,13 +1,13 @@
 /**
  * Rich ANSI terminal formatters, ASCII agarose gel renderer, colored diff/alignment
- * views, and strict `--json` output helpers for the `pvault` CLI.
+ * views, and strict `--json` output helpers for the `pstash` CLI.
  */
 
 import type {
   ConstructDiffResult,
   GelSimulationResult,
   VerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 function useAnsi(): boolean {
   if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== "") return false;

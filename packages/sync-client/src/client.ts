@@ -202,7 +202,7 @@ function detectThreeWayConflictSimple(
  * Offline-first multiplayer CRDT sync client with persistent outbox,
  * exponential-backoff WebSocket reconnection, presence, and 3-way conflict surfacing.
  */
-export class PvaultSyncClient {
+export class PstashSyncClient {
   private readonly baseUrl: string;
   private readonly wsUrl: string;
   private readonly token: string;

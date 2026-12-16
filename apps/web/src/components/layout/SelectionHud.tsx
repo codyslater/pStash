@@ -28,7 +28,7 @@ import {
   reverseComplement,
   sliceCircular,
   translateDna,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { formatShortcut } from "../common";
 

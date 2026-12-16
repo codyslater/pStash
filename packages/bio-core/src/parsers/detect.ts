@@ -1,5 +1,5 @@
 /**
- * Magic-byte, text-header, and extension format sniffer for pVault.
+ * Magic-byte, text-header, and extension format sniffer for pStash.
  * Recognizes all Tier 1 (R/W), Tier 2 (Full Read), and Tier 3 (Proprietary/Guided) formats.
  */
 
@@ -8,7 +8,7 @@ import { isZipBytes, readZipEntries } from "./zip";
 
 export type DetectedFormatId =
   // Tier 1 (Full Read + Write)
-  | "pvault"
+  | "pstash"
   | "snapgene-dna"
   | "snapgene-rna"
   | "snapgene-prot"
@@ -61,42 +61,42 @@ const PROPRIETARY_HINTS: Record<string, ProprietaryHint> = {
   ".clc": {
     software: "QIAGEN CLC Workbench",
     guidance:
-      "In CLC Workbench, select your sequence(s) and choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
+      "In CLC Workbench, select your sequence(s) and choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pStash.",
   },
   ".sbd": {
     software: "DNASTAR Lasergene SeqBuilder",
     guidance:
-      "In SeqBuilder Pro, choose File → Export Sequence → GenBank (.gb) or SnapGene (.dna), then drag the exported file into pVault.",
+      "In SeqBuilder Pro, choose File → Export Sequence → GenBank (.gb) or SnapGene (.dna), then drag the exported file into pStash.",
   },
   ".cx5": {
     software: "Clone Manager",
     guidance:
-      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pVault.",
+      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pStash.",
   },
   ".cm5": {
     software: "Clone Manager",
     guidance:
-      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pVault.",
+      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pStash.",
   },
   ".mv": {
     software: "MacVector",
     guidance:
-      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
+      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pStash.",
   },
   ".mvn": {
     software: "MacVector",
     guidance:
-      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
+      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pStash.",
   },
   ".cow": {
     software: "SerialCloner / Legacy Binary",
     guidance:
-      "Export your construct as GenBank (.gb) or DNA Strider (.xdna), then drag the exported file into pVault.",
+      "Export your construct as GenBank (.gb) or DNA Strider (.xdna), then drag the exported file into pStash.",
   },
   ".alf": {
     software: "Pharmacia ALF Chromatogram",
     guidance:
-      "Convert the chromatogram to ABIF (.ab1) or Staden SCF (.scf) and drag into pVault.",
+      "Convert the chromatogram to ABIF (.ab1) or Staden SCF (.scf) and drag into pStash.",
   },
 };
 
@@ -416,7 +416,7 @@ export function detectFormat(
     return { format: "unknown", tier: 3, mimeType: "application/octet-stream", extension: ext || undefined };
   }
 
-  // pVault native JSON (.pvault.json)
+  // pStash native JSON (.pstash.json)
   if (text.startsWith("{")) {
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -427,11 +427,11 @@ export function detectFormat(
         typeof parsed.sequence === "string"
       ) {
         return {
-          format: "pvault",
+          format: "pstash",
           tier: 1,
           mimeType: "application/json",
-          extension: ".pvault.json",
-          software: "pVault",
+          extension: ".pstash.json",
+          software: "pStash",
         };
       }
     } catch {

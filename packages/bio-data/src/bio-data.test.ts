@@ -107,7 +107,7 @@ function bestIdentityMatch(haystack: string, needle: string): number {
   return best;
 }
 
-describe("@pvault/bio-data", () => {
+describe("@pstash/bio-data", () => {
   it("exports version string", () => {
     expect(BIO_DATA_VERSION).toBe("0.1.0");
   });

@@ -1,4 +1,4 @@
--- pVault Phase 4 & 5: Multi-Tenant CRDT Sync, Content-Addressed Blobs,
+-- pStash Phase 4 & 5: Multi-Tenant CRDT Sync, Content-Addressed Blobs,
 -- 21 CFR Part 11 Append-Only Audit Trail, and Electronic Signatures.
 -- Target: PostgreSQL 16+
 
@@ -11,15 +11,15 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 --   SET LOCAL app.workspace_id = '<uuid>';
 --   SET LOCAL app.user_id = '<uuid>';
 -- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION pvault_current_org_id() RETURNS UUID AS $$
+CREATE OR REPLACE FUNCTION pstash_current_org_id() RETURNS UUID AS $$
   SELECT NULLIF(current_setting('app.org_id', true), '')::UUID;
 $$ LANGUAGE SQL STABLE;
 
-CREATE OR REPLACE FUNCTION pvault_current_workspace_id() RETURNS UUID AS $$
+CREATE OR REPLACE FUNCTION pstash_current_workspace_id() RETURNS UUID AS $$
   SELECT NULLIF(current_setting('app.workspace_id', true), '')::UUID;
 $$ LANGUAGE SQL STABLE;
 
-CREATE OR REPLACE FUNCTION pvault_current_user_id() RETURNS UUID AS $$
+CREATE OR REPLACE FUNCTION pstash_current_user_id() RETURNS UUID AS $$
   SELECT NULLIF(current_setting('app.user_id', true), '')::UUID;
 $$ LANGUAGE SQL STABLE;
 
@@ -199,7 +199,7 @@ CREATE INDEX IF NOT EXISTS idx_esig_doc
 -- ---------------------------------------------------------------------------
 -- Immutability & Append-Only Enforcement (21 CFR Part 11)
 -- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION pvault_prevent_append_only_mutation() RETURNS TRIGGER AS $$
+CREATE OR REPLACE FUNCTION pstash_prevent_append_only_mutation() RETURNS TRIGGER AS $$
 BEGIN
   RAISE EXCEPTION '21 CFR Part 11 violation: % is append-only; % is prohibited', TG_TABLE_NAME, TG_OP;
 END;
@@ -208,19 +208,19 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_audit_events_immutable ON audit_events;
 CREATE TRIGGER trg_audit_events_immutable
   BEFORE UPDATE OR DELETE ON audit_events
-  FOR EACH ROW EXECUTE FUNCTION pvault_prevent_append_only_mutation();
+  FOR EACH ROW EXECUTE FUNCTION pstash_prevent_append_only_mutation();
 
 DROP TRIGGER IF EXISTS trg_electronic_signatures_immutable ON electronic_signatures;
 CREATE TRIGGER trg_electronic_signatures_immutable
   BEFORE UPDATE OR DELETE ON electronic_signatures
-  FOR EACH ROW EXECUTE FUNCTION pvault_prevent_append_only_mutation();
+  FOR EACH ROW EXECUTE FUNCTION pstash_prevent_append_only_mutation();
 
 DROP TRIGGER IF EXISTS trg_sync_deltas_immutable ON sync_deltas;
 CREATE TRIGGER trg_sync_deltas_immutable
   BEFORE UPDATE OR DELETE ON sync_deltas
-  FOR EACH ROW EXECUTE FUNCTION pvault_prevent_append_only_mutation();
+  FOR EACH ROW EXECUTE FUNCTION pstash_prevent_append_only_mutation();
 
-CREATE OR REPLACE FUNCTION pvault_prevent_locked_doc_mutation() RETURNS TRIGGER AS $$
+CREATE OR REPLACE FUNCTION pstash_prevent_locked_doc_mutation() RETURNS TRIGGER AS $$
 BEGIN
   IF OLD.lock_state = 'locked' THEN
     RAISE EXCEPTION '21 CFR Part 11 violation: document % is locked and cannot be modified', OLD.id;
@@ -232,7 +232,7 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_crdt_documents_locked ON crdt_documents;
 CREATE TRIGGER trg_crdt_documents_locked
   BEFORE UPDATE OR DELETE ON crdt_documents
-  FOR EACH ROW EXECUTE FUNCTION pvault_prevent_locked_doc_mutation();
+  FOR EACH ROW EXECUTE FUNCTION pstash_prevent_locked_doc_mutation();
 
 REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM PUBLIC;
 REVOKE UPDATE, DELETE, TRUNCATE ON electronic_signatures FROM PUBLIC;
@@ -265,78 +265,78 @@ ALTER TABLE audit_events FORCE ROW LEVEL SECURITY;
 ALTER TABLE electronic_signatures ENABLE ROW LEVEL SECURITY;
 ALTER TABLE electronic_signatures FORCE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS pvault_workspaces_tenant ON workspaces;
-CREATE POLICY pvault_workspaces_tenant ON workspaces
-  USING (organization_id = pvault_current_org_id())
-  WITH CHECK (organization_id = pvault_current_org_id());
+DROP POLICY IF EXISTS pstash_workspaces_tenant ON workspaces;
+CREATE POLICY pstash_workspaces_tenant ON workspaces
+  USING (organization_id = pstash_current_org_id())
+  WITH CHECK (organization_id = pstash_current_org_id());
 
-DROP POLICY IF EXISTS pvault_memberships_tenant ON memberships;
-CREATE POLICY pvault_memberships_tenant ON memberships
-  USING (organization_id = pvault_current_org_id())
-  WITH CHECK (organization_id = pvault_current_org_id());
+DROP POLICY IF EXISTS pstash_memberships_tenant ON memberships;
+CREATE POLICY pstash_memberships_tenant ON memberships
+  USING (organization_id = pstash_current_org_id())
+  WITH CHECK (organization_id = pstash_current_org_id());
 
-DROP POLICY IF EXISTS pvault_api_tokens_tenant ON api_tokens;
-CREATE POLICY pvault_api_tokens_tenant ON api_tokens
+DROP POLICY IF EXISTS pstash_api_tokens_tenant ON api_tokens;
+CREATE POLICY pstash_api_tokens_tenant ON api_tokens
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );
 
-DROP POLICY IF EXISTS pvault_crdt_documents_tenant ON crdt_documents;
-CREATE POLICY pvault_crdt_documents_tenant ON crdt_documents
+DROP POLICY IF EXISTS pstash_crdt_documents_tenant ON crdt_documents;
+CREATE POLICY pstash_crdt_documents_tenant ON crdt_documents
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );
 
-DROP POLICY IF EXISTS pvault_sync_deltas_tenant ON sync_deltas;
-CREATE POLICY pvault_sync_deltas_tenant ON sync_deltas
+DROP POLICY IF EXISTS pstash_sync_deltas_tenant ON sync_deltas;
+CREATE POLICY pstash_sync_deltas_tenant ON sync_deltas
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );
 
-DROP POLICY IF EXISTS pvault_blobs_tenant ON blobs;
-CREATE POLICY pvault_blobs_tenant ON blobs
+DROP POLICY IF EXISTS pstash_blobs_tenant ON blobs;
+CREATE POLICY pstash_blobs_tenant ON blobs
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );
 
-DROP POLICY IF EXISTS pvault_audit_events_tenant ON audit_events;
-CREATE POLICY pvault_audit_events_tenant ON audit_events
+DROP POLICY IF EXISTS pstash_audit_events_tenant ON audit_events;
+CREATE POLICY pstash_audit_events_tenant ON audit_events
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );
 
-DROP POLICY IF EXISTS pvault_electronic_signatures_tenant ON electronic_signatures;
-CREATE POLICY pvault_electronic_signatures_tenant ON electronic_signatures
+DROP POLICY IF EXISTS pstash_electronic_signatures_tenant ON electronic_signatures;
+CREATE POLICY pstash_electronic_signatures_tenant ON electronic_signatures
   USING (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   )
   WITH CHECK (
-    organization_id = pvault_current_org_id()
-    AND (pvault_current_workspace_id() IS NULL OR workspace_id = pvault_current_workspace_id())
+    organization_id = pstash_current_org_id()
+    AND (pstash_current_workspace_id() IS NULL OR workspace_id = pstash_current_workspace_id())
   );

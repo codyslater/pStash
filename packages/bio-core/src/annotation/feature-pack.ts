@@ -1,12 +1,12 @@
 /**
  * Open Feature Pack (`.cgpack`) compiler, validator, and ingestion pipeline.
  *
- * Enables scaling pVault's auto-annotation database to 8,000+ curated open features
+ * Enables scaling pStash's auto-annotation database to 8,000+ curated open features
  * from FPbase, pLannotate/Swiss-Prot, Addgene open consensus, NCBI UniVec, and iGEM/SEVA/YTK
  * without bloating the core JS bundle.
  */
 
-import type { ProteinFeatureTemplate } from "@pvault/bio-data";
+import type { ProteinFeatureTemplate } from "@pstash/bio-data";
 import type { FeatureType } from "../types/construct";
 import { normalizeSequence, reverseComplement } from "../sequence/iupac";
 import type { FeatureTemplate } from "./auto-annotate";

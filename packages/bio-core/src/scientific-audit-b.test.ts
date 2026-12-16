@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CAS_ENZYMES, scoreDoenchRS2 } from "@pvault/bio-data";
+import { CAS_ENZYMES, scoreDoenchRS2 } from "@pstash/bio-data";
 import { PET28A_EGFP_CONSTRUCT, PUC19_CONSTRUCT } from "./fixtures/starter-plasmids";
 import type { Construct, Feature } from "./types/construct";
 import type { Ab1TraceData } from "./types/alignment";

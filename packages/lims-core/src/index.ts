@@ -1,5 +1,5 @@
 /**
- * @pvault/lims-core
+ * @pstash/lims-core
  * Local-First Relational LIMS, Typed Bio-Registry, Spatial Freezer/Plate Inventory,
  * Liquid-Handler Export, and Structured ELN Engine.
  */

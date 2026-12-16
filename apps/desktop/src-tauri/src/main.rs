@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    pvault_desktop_lib::run();
+    pstash_desktop_lib::run();
 }

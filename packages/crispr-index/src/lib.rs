@@ -1660,7 +1660,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "pvault_crispr_index_{}_{}",
+            "pstash_crispr_index_{}_{}",
             name,
             std::process::id()
         ));

@@ -12,7 +12,7 @@ import {
   designPcrPrimers,
   exportPrimerOrder,
   parseOligoTable,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   VALID_POLYMERASES,

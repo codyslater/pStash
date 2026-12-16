@@ -5,7 +5,7 @@ import {
   exportGelSvg,
   simulateAgaroseGel,
   simulateDigest,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import { ansi, printError, printJson, renderAsciiGel, renderTable } from "../formatters";
 import {
   assertDnaConstruct,

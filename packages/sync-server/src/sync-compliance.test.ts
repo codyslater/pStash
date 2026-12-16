@@ -25,17 +25,17 @@ import {
   materializeDocument,
   type CrdtOperation,
 } from "./crdt/doc-engine";
-import { PvaultSyncServer } from "./server";
+import { PstashSyncServer } from "./server";
 
-const JWT_SECRET = "pvault-test-jwt-secret-32bytes-minimum!";
+const JWT_SECRET = "pstash-test-jwt-secret-32bytes-minimum!";
 const ORG_A = "11111111-1111-4111-8111-111111111111";
 const WS_A = "22222222-2222-4222-8222-222222222222";
 const ORG_B = "33333333-3333-4333-8333-333333333333";
 const WS_B = "44444444-4444-4444-8444-444444444444";
 
-describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
+describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
   let tmpBlobDir: string;
-  let server: PvaultSyncServer;
+  let server: PstashSyncServer;
   let baseUrl: string;
   let wsUrl: string;
   let auditBacking: InMemoryAuditBackingStore;
@@ -49,7 +49,7 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
   let orgBScientistToken: string;
 
   beforeAll(async () => {
-    tmpBlobDir = await fs.mkdtemp(path.join(os.tmpdir(), "pvault-sync-test-"));
+    tmpBlobDir = await fs.mkdtemp(path.join(os.tmpdir(), "pstash-sync-test-"));
     auditBacking = new InMemoryAuditBackingStore();
     stepUpVerifier = new InMemoryStepUpVerifier();
     apiTokenStore = new ScopedApiTokenStore();
@@ -58,13 +58,13 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
     stepUpVerifier.registerPassword("user-reviewer", "rev-pass-2026!");
     stepUpVerifier.registerPassword("user-qa", "qa-pass-2026!");
 
-    server = new PvaultSyncServer({
+    server = new PstashSyncServer({
       host: "127.0.0.1",
       port: 0,
       authConfig: {
         jwtHmacSecret: JWT_SECRET,
-        issuer: "https://auth.pvault.test",
-        audience: "pvault-sync",
+        issuer: "https://auth.pstash.test",
+        audience: "pstash-sync",
         apiTokenStore,
       },
       blobStore: new LocalFsBlobStore(tmpBlobDir),
@@ -84,8 +84,8 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       orgId: ORG_A,
       workspaceId: WS_A,
       role: "scientist",
-      issuer: "https://auth.pvault.test",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
     });
 
     reviewerToken = await issueJwtToken({
@@ -96,8 +96,8 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       orgId: ORG_A,
       workspaceId: WS_A,
       role: "reviewer",
-      issuer: "https://auth.pvault.test",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
     });
 
     qaAdminToken = await issueJwtToken({
@@ -108,8 +108,8 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       orgId: ORG_A,
       workspaceId: WS_A,
       role: "lab_admin",
-      issuer: "https://auth.pvault.test",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
     });
 
     viewerToken = await issueJwtToken({
@@ -120,8 +120,8 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       orgId: ORG_A,
       workspaceId: WS_A,
       role: "viewer",
-      issuer: "https://auth.pvault.test",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
     });
 
     orgBScientistToken = await issueJwtToken({
@@ -132,8 +132,8 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       orgId: ORG_B,
       workspaceId: WS_B,
       role: "scientist",
-      issuer: "https://auth.pvault.test",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
     });
   });
 
@@ -434,7 +434,7 @@ describe("pVault Sync Server & 21 CFR Part 11 Compliance Integration", () => {
     const inMemoryS3 = new Map<string, { data: Buffer; contentType: string }>();
     const s3Store = new S3HttpBlobStore({
       endpoint: "https://s3.local.test",
-      bucket: "pvault-blobs",
+      bucket: "pstash-blobs",
       region: "us-east-1",
       accessKeyId: "AKIAEXAMPLE",
       secretAccessKey: "secret-key-example",

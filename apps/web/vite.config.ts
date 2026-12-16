@@ -7,12 +7,12 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: [
-      { find: /^@pvault\/bio-data$/, replacement: path.resolve(__dirname, "../../packages/bio-data/src/index.ts") },
-      { find: /^@pvault\/bio-core$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/index.ts") },
-      { find: /^@pvault\/bio-core\/types$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/types/index.ts") },
-      { find: /^@pvault\/bio-core\/fixtures$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/fixtures/starter-plasmids.ts") },
-      { find: /^@pvault\/lims-core$/, replacement: path.resolve(__dirname, "../../packages/lims-core/src/index.ts") },
-      { find: /^@pvault\/sync-client$/, replacement: path.resolve(__dirname, "../../packages/sync-client/src/index.ts") },
+      { find: /^@pstash\/bio-data$/, replacement: path.resolve(__dirname, "../../packages/bio-data/src/index.ts") },
+      { find: /^@pstash\/bio-core$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/index.ts") },
+      { find: /^@pstash\/bio-core\/types$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/types/index.ts") },
+      { find: /^@pstash\/bio-core\/fixtures$/, replacement: path.resolve(__dirname, "../../packages/bio-core/src/fixtures/starter-plasmids.ts") },
+      { find: /^@pstash\/lims-core$/, replacement: path.resolve(__dirname, "../../packages/lims-core/src/index.ts") },
+      { find: /^@pstash\/sync-client$/, replacement: path.resolve(__dirname, "../../packages/sync-client/src/index.ts") },
     ],
   },
   server: {

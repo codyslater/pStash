@@ -16,7 +16,7 @@ import {
   CODON_TABLES,
   GENETIC_CODE_1,
   getEnzyme,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import type {
   Construct,
   CloningHistoryNode,

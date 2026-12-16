@@ -5,9 +5,9 @@ import { assertOneOf, loadConstructFromArg, writeConstructToFile } from "../io-h
 export function registerConvertCommand(program: Command): void {
   program
     .command("convert <input>")
-    .description("Convert between SnapGene .dna, GenBank .gb/.ape, FASTA, EMBL, GFF3, .pvault.json, and SVG")
+    .description("Convert between SnapGene .dna, GenBank .gb/.ape, FASTA, EMBL, GFF3, .pstash.json, and SVG")
     .requiredOption("-o, --output <out>", "Output file path")
-    .option("--format <fmt>", "Explicit output format: dna|gb|ape|fasta|embl|gff3|pvault|svg")
+    .option("--format <fmt>", "Explicit output format: dna|gb|ape|fasta|embl|gff3|pstash|svg")
     .option("--theme <theme>", "SVG theme: dark|light", "light")
     .option("--map-type <type>", "SVG map layout: circular|linear")
     .option("--json", "Output strict JSON")

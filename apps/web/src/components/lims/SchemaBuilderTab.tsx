@@ -5,7 +5,7 @@ import type {
   LimsDatabase,
   SchemaFieldDefinition,
   SchemaFieldType,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import type { LimsPalette } from "./limsTheme";
 
 export interface SchemaBuilderTabProps {

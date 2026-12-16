@@ -51,7 +51,7 @@ import { inflateRaw, inflateZlib } from "./zip";
 const SNAPGENE_MAGIC = "SnapGene";
 const ECOKI_TAG = "methylation:ecoKI";
 
-// Packet IDs that pVault regenerates on write (note: 0x01 Compressed DNA is NOT regenerated so unknown 0x01 payloads are preserved verbatim)
+// Packet IDs that pStash regenerates on write (note: 0x01 Compressed DNA is NOT regenerated so unknown 0x01 payloads are preserved verbatim)
 const REGENERATED_PACKETS = new Set<number>([
   0x00, // DNA sequence
   0x05, // Primers XML

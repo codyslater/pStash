@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { Construct, VerificationStatus } from "@pvault/bio-core";
+import type { Construct, VerificationStatus } from "@pstash/bio-core";
 import {
   AtSign,
   BookOpen,
@@ -53,7 +53,7 @@ function normalizeConstructKey(name: string): string {
   return name
     .trim()
     .toLowerCase()
-    .replace(/\.(dna|gb|gbk|ape|fa|fasta|pvault\.json)$/i, "");
+    .replace(/\.(dna|gb|gbk|ape|fa|fasta|pstash\.json)$/i, "");
 }
 
 function findConstructByName(

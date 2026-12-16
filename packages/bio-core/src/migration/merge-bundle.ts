@@ -329,7 +329,7 @@ function cloneVaultState(state: ExistingVaultState): ExistingVaultState {
 }
 
 /**
- * Merge a `MigrationBundle` into an existing pVault vault state deterministically
+ * Merge a `MigrationBundle` into an existing pStash vault state deterministically
  * and idempotently, honoring `conflictStrategy` (`"skip" | "rename" | "overwrite"`)
  * and `dryRun` preview mode.
  */

@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { diffConstructs } from "@pvault/bio-core";
+import { diffConstructs } from "@pstash/bio-core";
 import { printError, printJson, renderConstructDiff } from "../formatters";
 import { loadConstructFromArg } from "../io-helpers";
 
@@ -24,7 +24,7 @@ export function registerDiffCommand(program: Command): void {
           fileA = rawArgs[0];
           fileB = rawArgs[1];
         } else {
-          throw new Error("Usage: pvault diff <fileA> <fileB> [--json]");
+          throw new Error("Usage: pstash diff <fileA> <fileB> [--json]");
         }
 
         const a = loadConstructFromArg(fileA).construct;

@@ -299,7 +299,7 @@ export function migrateBenchlingFiles(
         }
       }
 
-      // 4. Constructs (.gb, .gbk, .fasta, .fa, .dna, .pvault.json, etc.)
+      // 4. Constructs (.gb, .gbk, .fasta, .fa, .dna, .pstash.json, etc.)
       const detected = detectFormat(entry.bytes, entry.relativePath);
       if (detected.format === "unsupported-proprietary") {
         diagnostics.push({
@@ -319,7 +319,7 @@ export function migrateBenchlingFiles(
         detected.format === "snapgene-dna" ||
         detected.format === "snapgene-rna" ||
         detected.format === "snapgene-prot" ||
-        detected.format === "pvault" ||
+        detected.format === "pstash" ||
         detected.format === "embl" ||
         detected.format === "gff3"
       ) {

@@ -7,8 +7,8 @@ import {
   type MigrationSource,
   mergeMigrationBundle,
   migrateFromFiles,
-} from "@pvault/bio-core";
-import { VaultManager, sanitizeRelativeSubpath } from "@pvault/mcp-server";
+} from "@pstash/bio-core";
+import { VaultManager, sanitizeRelativeSubpath } from "@pstash/mcp-server";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import { maybeConvertBinaryPlist, probeLocalInstallations } from "../migrate-paths";
 import { syncMigrationCompleted } from "../sync-client";
@@ -49,11 +49,11 @@ export function registerMigrateCommand(program: Command): void {
   program
     .command("migrate [paths...]")
     .description(
-      "Migrate constructs, custom features, enzyme sets, oligos, preferences, and notes from SnapGene, Benchling, ApE, or Geneious into a pVault vault",
+      "Migrate constructs, custom features, enzyme sets, oligos, preferences, and notes from SnapGene, Benchling, ApE, or Geneious into a pStash vault",
     )
     .option("--from <source>", "Source suite: snapgene|benchling|ape|geneious|auto", "auto")
     .option("--auto-detect", "Probe local OS installation directories for SnapGene/ApE/Geneious settings")
-    .option("--vault <dir>", "Destination pVault vault directory", ".")
+    .option("--vault <dir>", "Destination pStash vault directory", ".")
     .option(
       "--include <list>",
       "Comma-separated subset: constructs,features,enzymes,oligos,prefs,crispr,notes",
@@ -63,16 +63,16 @@ export function registerMigrateCommand(program: Command): void {
     .option("--keep-original", "Copy original source sequence files into vault originals/ folder")
     .option("--extract-primers", "Also harvest embedded primers from imported constructs into oligos.json")
     .option("--dry-run", "Preview counts & diagnostics without writing files")
-    .option("--sync", "Broadcast migration.completed event to live pVault Desktop app")
+    .option("--sync", "Broadcast migration.completed event to live pStash Desktop app")
     .option("--json", "Output strict JSON MigrationReport")
     .addHelpText(
       "after",
       [
         "",
         "Examples:",
-        "  $ pvault migrate --from snapgene --auto-detect --vault ~/LabVault --dry-run",
-        "  $ pvault migrate --from benchling ~/Downloads/export.zip --vault ~/LabVault --conflict skip",
-        "  $ pvault migrate --from ape --auto-detect ~/ApE_Plasmids --vault ~/LabVault --keep-original",
+        "  $ pstash migrate --from snapgene --auto-detect --vault ~/LabVault --dry-run",
+        "  $ pstash migrate --from benchling ~/Downloads/export.zip --vault ~/LabVault --conflict skip",
+        "  $ pstash migrate --from ape --auto-detect ~/ApE_Plasmids --vault ~/LabVault --keep-original",
       ].join("\n"),
     )
     .action(

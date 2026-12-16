@@ -6,7 +6,7 @@ import {
   type PrimerOrderEntry,
   type TopoTaMode,
   type TopoTaResult,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ArrowRight,
   Check,
@@ -215,7 +215,7 @@ export const TopoTaWizard: React.FC<WizardPanelProps> = ({
     const ins = safeFileSlug(resolvedInsert?.construct.name || "insert");
     const vec = safeFileSlug(selectedVector?.name || "vector");
     const out = safeFileSlug(simulation.result?.construct.name || productName || `${vec}-${ins}`);
-    return `pvault clone topo --mode ${mode} --insert ${ins}.pvault.json --vector ${vec}.pvault.json --orientation ${orientation} -o ${out}.pvault.json`;
+    return `pstash clone topo --mode ${mode} --insert ${ins}.pstash.json --vector ${vec}.pstash.json --orientation ${orientation} -o ${out}.pstash.json`;
   }, [resolvedInsert, selectedVector, simulation.result, productName, mode, orientation]);
 
   const handleCopyPrimer = (entry: PrimerOrderEntry) => {

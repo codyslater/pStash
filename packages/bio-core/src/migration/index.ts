@@ -1,5 +1,5 @@
 /**
- * Public barrel for pVault's zero-friction migration engine
+ * Public barrel for pStash's zero-friction migration engine
  * (SnapGene, Benchling, ApE, Geneious Prime).
  */
 

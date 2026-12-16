@@ -14,7 +14,7 @@ import {
   exportPrimerOrder,
   runCombinatorialBatch,
   simulatePcr,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   VALID_GOLDEN_GATE_ENZYMES,
@@ -134,11 +134,11 @@ export function registerCloneCommand(program: Command): void {
       [
         "",
         "Examples:",
-        "  $ pvault clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna --json",
-        "  $ pvault clone gibson pUC19:0-1800 insert.fa:rc --overlap 25 -o gibson.pvault.json",
-        "  $ pvault clone restriction pUC19 insert.gb -e EcoRI,HindIII -o ligated.dna",
-        "  $ pvault clone sdm pET28a-eGFP --feature eGFP --mutation Y66H -o pET28a-eBFP.dna",
-        "  $ pvault clone batch pUC19:400-2200 --slot gene=gfp.gb,rfp.gb -o ./out --primers-csv plate.csv",
+        "  $ pstash clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna --json",
+        "  $ pstash clone gibson pUC19:0-1800 insert.fa:rc --overlap 25 -o gibson.pstash.json",
+        "  $ pstash clone restriction pUC19 insert.gb -e EcoRI,HindIII -o ligated.dna",
+        "  $ pstash clone sdm pET28a-eGFP --feature eGFP --mutation Y66H -o pET28a-eBFP.dna",
+        "  $ pstash clone batch pUC19:400-2200 --slot gene=gfp.gb,rfp.gb -o ./out --primers-csv plate.csv",
       ].join("\n"),
     );
 
@@ -154,7 +154,7 @@ export function registerCloneCommand(program: Command): void {
     .option("-o, --output <out>", "Save assembled construct")
     .option("--primers-csv <file>", "Write IDT primer order CSV")
     .option("--protocol <file>", "Write Markdown bench protocol")
-    .option("--sync", "Push product to live pVault Desktop app")
+    .option("--sync", "Push product to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -212,7 +212,7 @@ export function registerCloneCommand(program: Command): void {
     .option("-o, --output <out>", "Save assembled construct")
     .option("--primers-csv <file>", "Write IDT primer order CSV")
     .option("--protocol <file>", "Write Markdown bench protocol")
-    .option("--sync", "Push product to live pVault Desktop app")
+    .option("--sync", "Push product to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -277,7 +277,7 @@ export function registerCloneCommand(program: Command): void {
     .option("--name <name>", "Product construct name")
     .option("-o, --output <out>", "Save assembled construct")
     .option("--protocol <file>", "Write Markdown bench protocol")
-    .option("--sync", "Push product to live pVault Desktop app")
+    .option("--sync", "Push product to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -339,7 +339,7 @@ export function registerCloneCommand(program: Command): void {
     .option("-o, --output <out>", "Save PCR amplicon construct")
     .option("--primers-csv <file>", "Write IDT primer order CSV")
     .option("--protocol <file>", "Write Markdown bench protocol")
-    .option("--sync", "Push product to live pVault Desktop app")
+    .option("--sync", "Push product to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -394,7 +394,7 @@ export function registerCloneCommand(program: Command): void {
     .option("-o, --output <out>", "Save mutated construct")
     .option("--primers-csv <file>", "Write IDT primer order CSV")
     .option("--protocol <file>", "Write Markdown bench protocol")
-    .option("--sync", "Push product to live pVault Desktop app")
+    .option("--sync", "Push product to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -491,7 +491,7 @@ export function registerCloneCommand(program: Command): void {
     .option("--prefix <name>", "Construct name prefix")
     .option("-o, --output <dir>", "Output directory for generated constructs")
     .option("--primers-csv <file>", "Write deduplicated 96-well plate primer CSV")
-    .option("--sync", "Push first construct to live pVault Desktop app")
+    .option("--sync", "Push first construct to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (
@@ -551,7 +551,7 @@ export function registerCloneCommand(program: Command): void {
             fs.mkdirSync(outDir, { recursive: true });
             for (const c of result.constructs) {
               const safe = c.name.replace(/[^a-zA-Z0-9._-]+/g, "_");
-              const written = writeConstructToFile(c, path.join(outDir, `${safe}.pvault.json`));
+              const written = writeConstructToFile(c, path.join(outDir, `${safe}.pstash.json`));
               writtenFiles.push(written.absolutePath);
             }
           }

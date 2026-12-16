@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Command } from "commander";
-import { DEFAULT_HTTP_MCP_PORT } from "@pvault/mcp-server";
+import { DEFAULT_HTTP_MCP_PORT } from "@pstash/mcp-server";
 import { ansi, printError, printJson } from "../formatters";
 import { DEFAULT_CLI_WS_URL } from "../sync-client";
 
@@ -98,22 +98,22 @@ export function resolveAgentConfigPath(
   }
 }
 
-function buildPVaultServerEntry(vaultDir: string): {
+function buildPStashServerEntry(vaultDir: string): {
   command: string;
   args: string[];
   env: Record<string, string>;
 } {
   return {
-    command: "pvault",
+    command: "pstash",
     args: ["mcp", "--vault", vaultDir],
     env: {
-      PVAULT_WS_URL: DEFAULT_CLI_WS_URL,
+      PSTASH_WS_URL: DEFAULT_CLI_WS_URL,
     },
   };
 }
 
 /**
- * Non-destructively merge `mcpServers.pvault` into a JSON config object,
+ * Non-destructively merge `mcpServers.pstash` into a JSON config object,
  * preserving all top-level keys and all unrelated MCP server entries.
  */
 export function mergeJsonMcpConfig(
@@ -149,8 +149,8 @@ export function mergeJsonMcpConfig(
     mcpServers = { ...(existingServersRaw as Record<string, unknown>) };
   }
 
-  const preservedServers = Object.keys(mcpServers).filter((k) => k !== "pvault");
-  mcpServers.pvault = buildPVaultServerEntry(vaultDir);
+  const preservedServers = Object.keys(mcpServers).filter((k) => k !== "pstash");
+  mcpServers.pstash = buildPStashServerEntry(vaultDir);
   root.mcpServers = mcpServers;
 
   return {
@@ -167,10 +167,10 @@ function normalizeTomlSectionHeader(header: string): string {
     .join(".");
 }
 
-function isPVaultTomlSection(normalizedHeader: string): boolean {
+function isPStashTomlSection(normalizedHeader: string): boolean {
   return (
-    normalizedHeader === "mcp_servers.pvault" ||
-    normalizedHeader.startsWith("mcp_servers.pvault.")
+    normalizedHeader === "mcp_servers.pstash" ||
+    normalizedHeader.startsWith("mcp_servers.pstash.")
   );
 }
 
@@ -210,10 +210,10 @@ function countTomlDelimiterDelta(line: string): number {
 }
 
 /**
- * Non-destructively merge `[mcp_servers.pvault]` and
- * `[mcp_servers.pvault.env]` into a Codex TOML config file while preserving
+ * Non-destructively merge `[mcp_servers.pstash]` and
+ * `[mcp_servers.pstash.env]` into a Codex TOML config file while preserving
  * all comments, top-level settings, and unrelated `[mcp_servers.*]` sections.
- * Also removes any inline `pvault = { ... }` or dotted `pvault.* = ...`
+ * Also removes any inline `pstash = { ... }` or dotted `pstash.* = ...`
  * definitions under `[mcp_servers]` so duplicate-key TOML is never produced.
  */
 export function mergeCodexTomlConfig(
@@ -230,7 +230,7 @@ export function mergeCodexTomlConfig(
   let skippingInlineDepth = 0;
 
   const sectionHeaderRegex = /^\s*\[\[?([^\]]+?)\]\]?\s*(?:#.*)?$/;
-  const pvaultInlineKeyRegex = /^\s*(?:pvault|"pvault"|'pvault')\s*(?:=|\.)/;
+  const pstashInlineKeyRegex = /^\s*(?:pstash|"pstash"|'pstash')\s*(?:=|\.)/;
   const anyServerKeyRegex = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*(?:=|\.)/;
 
   for (const line of lines) {
@@ -243,14 +243,14 @@ export function mergeCodexTomlConfig(
     if (match) {
       const normalized = normalizeTomlSectionHeader(match[1]);
       currentTable = normalized;
-      if (isPVaultTomlSection(normalized)) {
+      if (isPStashTomlSection(normalized)) {
         skippingSection = true;
         continue;
       }
       skippingSection = false;
       if (normalized.startsWith("mcp_servers.")) {
         const parts = normalized.split(".");
-        if (parts[1] && parts[1] !== "pvault") {
+        if (parts[1] && parts[1] !== "pstash") {
           preservedSet.add(parts[1]);
         }
       }
@@ -263,7 +263,7 @@ export function mergeCodexTomlConfig(
     }
 
     if (currentTable === "mcp_servers") {
-      if (pvaultInlineKeyRegex.test(line)) {
+      if (pstashInlineKeyRegex.test(line)) {
         const delta = countTomlDelimiterDelta(line);
         if (delta > 0) {
           skippingInlineDepth = delta;
@@ -273,7 +273,7 @@ export function mergeCodexTomlConfig(
       const keyMatch = anyServerKeyRegex.exec(line);
       if (keyMatch) {
         const serverKey = keyMatch[1] ?? keyMatch[2] ?? keyMatch[3];
-        if (serverKey && serverKey !== "pvault") {
+        if (serverKey && serverKey !== "pstash") {
           preservedSet.add(serverKey);
         }
       }
@@ -287,14 +287,14 @@ export function mergeCodexTomlConfig(
     keptLines.pop();
   }
 
-  const entry = buildPVaultServerEntry(vaultDir);
+  const entry = buildPStashServerEntry(vaultDir);
   const tomlBlock = [
-    "[mcp_servers.pvault]",
+    "[mcp_servers.pstash]",
     `command = ${JSON.stringify(entry.command)}`,
     `args = [${entry.args.map((a) => JSON.stringify(a)).join(", ")}]`,
     "",
-    "[mcp_servers.pvault.env]",
-    `PVAULT_WS_URL = ${JSON.stringify(entry.env.PVAULT_WS_URL)}`,
+    "[mcp_servers.pstash.env]",
+    `PSTASH_WS_URL = ${JSON.stringify(entry.env.PSTASH_WS_URL)}`,
   ].join("\n");
 
   const prefix = keptLines.length > 0 ? `${keptLines.join("\n")}\n\n` : "";
@@ -310,8 +310,8 @@ function buildChatGptInstructions(
   dryRun: boolean,
 ): InstallAgentActionResult {
   const baseUrl = `http://127.0.0.1:${port}`;
-  const startCommand = `pvault mcp --http --port ${port} --vault ${JSON.stringify(vaultDir)}`;
-  const startCommandWithToken = `pvault mcp --http --port ${port} --vault ${JSON.stringify(vaultDir)} --token <your-secret-token>`;
+  const startCommand = `pstash mcp --http --port ${port} --vault ${JSON.stringify(vaultDir)}`;
+  const startCommandWithToken = `pstash mcp --http --port ${port} --vault ${JSON.stringify(vaultDir)} --token <your-secret-token>`;
   const tunnelCommands = [
     `cloudflared tunnel --url ${baseUrl}`,
     `ngrok http ${port}`,
@@ -332,7 +332,7 @@ function buildChatGptInstructions(
       openApiEndpoint: `${baseUrl}/openapi.json`,
       tunnelCommands,
       steps: [
-        `1. Start pVault HTTP MCP server (use --token when tunneling): ${startCommandWithToken}`,
+        `1. Start pStash HTTP MCP server (use --token when tunneling): ${startCommandWithToken}`,
         `2. Open an HTTPS tunnel in a second terminal: ${tunnelCommands[0]}  (or: ${tunnelCommands[1]})`,
         `3. In ChatGPT (Settings -> Apps & Connectors -> Create / Developer Mode), set MCP Server URL to <https-tunnel-url>/mcp and add Bearer token auth if configured.`,
         `4. For ChatGPT Custom GPT Actions, import the OpenAPI 3.1.0 schema from <https-tunnel-url>/openapi.json.`,
@@ -408,7 +408,7 @@ export function runInstallAgent(
   dryRun: boolean;
   results: InstallAgentActionResult[];
 } {
-  const vaultDir = path.resolve(options.vault ?? process.env.PVAULT_VAULT ?? ".");
+  const vaultDir = path.resolve(options.vault ?? process.env.PSTASH_VAULT ?? ".");
   const port = options.port ?? DEFAULT_HTTP_MCP_PORT;
   const dryRun = Boolean(options.dryRun);
 
@@ -434,9 +434,9 @@ export function registerInstallAgentCommand(program: Command): void {
   program
     .command("install-agent <target>")
     .description(
-      `Non-destructively install pVault MCP config for an AI agent (${INSTALL_AGENT_TARGETS.join(" | ")})`,
+      `Non-destructively install pStash MCP config for an AI agent (${INSTALL_AGENT_TARGETS.join(" | ")})`,
     )
-    .option("--vault <dir>", "Default plasmid vault directory (defaults to PVAULT_VAULT or cwd)")
+    .option("--vault <dir>", "Default plasmid vault directory (defaults to PSTASH_VAULT or cwd)")
     .option("--config-dir <dir>", "Override base config directory (useful for testing)")
     .option(
       "--port <port>",
@@ -450,9 +450,9 @@ export function registerInstallAgentCommand(program: Command): void {
       [
         "",
         "Examples:",
-        "  $ pvault install-agent claude-code --vault ~/LabVault",
-        "  $ pvault install-agent codex --vault ~/LabVault --dry-run --json",
-        "  $ pvault install-agent all --vault ~/LabVault",
+        "  $ pstash install-agent claude-code --vault ~/LabVault",
+        "  $ pstash install-agent codex --vault ~/LabVault --dry-run --json",
+        "  $ pstash install-agent all --vault ~/LabVault",
       ].join("\n"),
     )
     .action(
@@ -493,7 +493,7 @@ export function registerInstallAgentCommand(program: Command): void {
 
           const headerVerb = payload.dryRun ? "Dry-run preview for" : "Installed";
           console.log(
-            `${ansi.boldGreen(headerVerb)} pVault MCP (${payload.target}) -> vault: ${payload.vaultDir}`,
+            `${ansi.boldGreen(headerVerb)} pStash MCP (${payload.target}) -> vault: ${payload.vaultDir}`,
           );
           for (const res of payload.results) {
             if (res.mode === "http-instructions" && res.instructions) {

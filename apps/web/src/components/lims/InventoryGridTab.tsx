@@ -26,7 +26,7 @@ import {
   type LimsDatabase,
   type LiquidTransferTask,
   type LocationKind,
-} from "@pvault/lims-core";
+} from "@pstash/lims-core";
 import { downloadTextFile, type LimsPalette } from "./limsTheme";
 
 export interface InventoryGridTabProps {
@@ -313,7 +313,7 @@ export const InventoryGridTab: React.FC<InventoryGridTabProps> = ({
     if (kind === "opentrons_ot2") {
       setExportPreview({
         title: `Opentrons OT-2 Python Protocol (${tasks.length} transfers)`,
-        filename: "pvault_ot2_protocol.py",
+        filename: "pstash_ot2_protocol.py",
         mime: "text/x-python",
         content: exportOpentronsPython(tasks, { robotType: "OT-2" }),
       });
@@ -322,7 +322,7 @@ export const InventoryGridTab: React.FC<InventoryGridTabProps> = ({
     if (kind === "opentrons_flex") {
       setExportPreview({
         title: `Opentrons Flex Python Protocol (${tasks.length} transfers)`,
-        filename: "pvault_flex_protocol.py",
+        filename: "pstash_flex_protocol.py",
         mime: "text/x-python",
         content: exportOpentronsPython(tasks, { robotType: "Flex" }),
       });

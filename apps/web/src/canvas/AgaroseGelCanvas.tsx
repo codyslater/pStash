@@ -26,7 +26,7 @@ import type {
   GelBand,
   GelLane,
   GelSimulationResult,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

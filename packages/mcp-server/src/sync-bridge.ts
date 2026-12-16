@@ -1,11 +1,11 @@
 /**
  * Non-blocking optional WebSocket sync bridge connecting MCP / CLI to the
- * running pVault Desktop app (`ws://127.0.0.1:47821` by default).
+ * running pStash Desktop app (`ws://127.0.0.1:47821` by default).
  *
  * Design guarantees:
  * - Zero delay / silent failure when the desktop app is not running.
  * - Never throws or blocks tool execution.
- * - Configurable via `PVAULT_WS_URL` env var or constructor option.
+ * - Configurable via `PSTASH_WS_URL` env var or constructor option.
  */
 
 import WebSocket from "ws";
@@ -15,7 +15,7 @@ import type {
   SyncEvent,
   SyncSourceClient,
   VerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 export const DEFAULT_WS_URL = "ws://127.0.0.1:47821";
 
@@ -47,9 +47,9 @@ export class SyncBridge {
   private readonly emittedEvents: ExtendedSyncEvent[] = [];
 
   constructor(options: SyncBridgeOptions = {}) {
-    this.wsUrl = options.wsUrl ?? process.env.PVAULT_WS_URL ?? DEFAULT_WS_URL;
+    this.wsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL ?? DEFAULT_WS_URL;
     this.source = options.source ?? "mcp";
-    this.enabled = options.enabled ?? process.env.PVAULT_DISABLE_SYNC !== "1";
+    this.enabled = options.enabled ?? process.env.PSTASH_DISABLE_SYNC !== "1";
     this.connectTimeoutMs = options.connectTimeoutMs ?? 500;
   }
 

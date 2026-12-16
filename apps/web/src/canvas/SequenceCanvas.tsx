@@ -31,7 +31,7 @@ import type {
   CutSite,
   Feature,
   Primer,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

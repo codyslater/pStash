@@ -289,7 +289,7 @@ impl HttpMcpManager {
 
         let mut child = cmd.spawn().map_err(|e| {
             format!(
-                "Failed to spawn pVault HTTP MCP server ({}): {}",
+                "Failed to spawn pStash HTTP MCP server ({}): {}",
                 display_cmd, e
             )
         })?;
@@ -437,22 +437,22 @@ fn claude_desktop_config_path(home: &Path) -> (PathBuf, String) {
 fn local_cli_bin_path(home: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        home.join(".local\\bin\\pvault.cmd")
+        home.join(".local\\bin\\pstash.cmd")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        home.join(".local/bin/pvault")
+        home.join(".local/bin/pstash")
     }
 }
 
 fn system_cli_bin_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        PathBuf::from("C:\\Program Files\\pVault\\pvault.cmd")
+        PathBuf::from("C:\\Program Files\\pStash\\pstash.cmd")
     }
     #[cfg(not(target_os = "windows"))]
     {
-        PathBuf::from("/usr/local/bin/pvault")
+        PathBuf::from("/usr/local/bin/pstash")
     }
 }
 
@@ -503,7 +503,7 @@ fn find_workspace_dist(rel_path: &str) -> Option<PathBuf> {
 }
 
 fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("PVAULT_CLI_PATH") {
+    if let Ok(override_path) = std::env::var("PSTASH_CLI_PATH") {
         let p = PathBuf::from(override_path.trim());
         if p.is_file() {
             return Some(p);
@@ -513,7 +513,7 @@ fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
 }
 
 fn resolve_local_mcp_entrypoint() -> Option<PathBuf> {
-    if let Ok(override_path) = std::env::var("PVAULT_MCP_PATH") {
+    if let Ok(override_path) = std::env::var("PSTASH_MCP_PATH") {
         let p = PathBuf::from(override_path.trim());
         if p.is_file() {
             return Some(p);
@@ -634,7 +634,7 @@ fn resolve_mcp_command_and_args(
             vec![cli_dist.to_string_lossy().into_owned(), "mcp".to_string()],
         )
     } else {
-        ("pvault".to_string(), vec!["mcp".to_string()])
+        ("pstash".to_string(), vec!["mcp".to_string()])
     };
 
     if let Some(vault) = vault_path.map(str::trim).filter(|v| !v.is_empty()) {
@@ -693,7 +693,7 @@ fn resolve_http_mcp_spawn(
             let sys = system_cli_bin_path();
             sys.is_file().then_some(sys)
         })
-        .or_else(|| find_in_path("pvault"));
+        .or_else(|| find_in_path("pstash"));
 
     if let Some(bin) = candidate_bin {
         let bin_str = bin.to_string_lossy().into_owned();
@@ -712,12 +712,12 @@ fn resolve_http_mcp_spawn(
     }
 
     Err(
-        "Could not locate pVault MCP server or CLI binary. Build @pvault/mcp-server (`npm run build:mcp`) or install `pvault` in PATH first."
+        "Could not locate pStash MCP server or CLI binary. Build @pstash/mcp-server (`npm run build:mcp`) or install `pstash` in PATH first."
             .to_string(),
     )
 }
 
-fn json_has_pvault_mcp(path: &Path) -> bool {
+fn json_has_pstash_mcp(path: &Path) -> bool {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(_) => return false,
@@ -729,18 +729,18 @@ fn json_has_pvault_mcp(path: &Path) -> bool {
     parsed
         .get("mcpServers")
         .and_then(Value::as_object)
-        .map(|servers| servers.contains_key("pvault"))
+        .map(|servers| servers.contains_key("pstash"))
         .unwrap_or(false)
 }
 
-fn is_pvault_toml_header(line: &str) -> bool {
+fn is_pstash_toml_header(line: &str) -> bool {
     let trimmed = line.trim();
     let no_comment = trimmed.split('#').next().unwrap_or("").trim();
     matches!(
         no_comment,
-        "[mcp_servers.pvault]"
-            | "[mcp_servers.\"pvault\"]"
-            | "[mcp_servers.'pvault']"
+        "[mcp_servers.pstash]"
+            | "[mcp_servers.\"pstash\"]"
+            | "[mcp_servers.'pstash']"
     )
 }
 
@@ -762,9 +762,9 @@ fn is_mcp_servers_root_header(line: &str) -> bool {
     )
 }
 
-fn is_inline_pvault_key(line: &str) -> bool {
+fn is_inline_pstash_key(line: &str) -> bool {
     let trimmed = line.trim();
-    for prefix in ["pvault", "\"pvault\"", "'pvault'"] {
+    for prefix in ["pstash", "\"pstash\"", "'pstash'"] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             let after = rest.trim_start();
             if after.starts_with('=') || after.starts_with('.') {
@@ -811,21 +811,21 @@ fn toml_delimiter_delta(line: &str) -> isize {
     delta
 }
 
-fn toml_has_pvault_mcp(path: &Path) -> bool {
+fn toml_has_pstash_mcp(path: &Path) -> bool {
     let raw = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(_) => return false,
     };
     let mut in_mcp_servers = false;
     for line in raw.lines() {
-        if is_pvault_toml_header(line) {
+        if is_pstash_toml_header(line) {
             return true;
         }
         if is_any_toml_table_header(line) {
             in_mcp_servers = is_mcp_servers_root_header(line);
             continue;
         }
-        if in_mcp_servers && is_inline_pvault_key(line) {
+        if in_mcp_servers && is_inline_pstash_key(line) {
             return true;
         }
     }
@@ -875,7 +875,7 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_path = parent.join(format!(
-        ".{}.pvault.tmp.{}.{}",
+        ".{}.pstash.tmp.{}.{}",
         file_name,
         std::process::id(),
         nanos
@@ -946,16 +946,16 @@ fn install_json_mcp_at(
             )
         })?;
 
-    let already_configured = servers.contains_key("pvault");
+    let already_configured = servers.contains_key("pstash");
     // Preserve unknown user fields (e.g. env, disabled, timeout) when updating an existing entry
-    match servers.get_mut("pvault").and_then(Value::as_object_mut) {
+    match servers.get_mut("pstash").and_then(Value::as_object_mut) {
         Some(existing_entry) => {
             existing_entry.insert("command".to_string(), json!(command));
             existing_entry.insert("args".to_string(), json!(args));
         }
         None => {
             servers.insert(
-                "pvault".to_string(),
+                "pstash".to_string(),
                 json!({
                     "command": command,
                     "args": args,
@@ -972,12 +972,12 @@ fn install_json_mcp_at(
 
     let message = if already_configured {
         format!(
-            "Updated existing pVault MCP server entry in {} (existing servers preserved).",
+            "Updated existing pStash MCP server entry in {} (existing servers preserved).",
             config_path.display()
         )
     } else {
         format!(
-            "Installed pVault MCP server into {} (existing servers preserved).",
+            "Installed pStash MCP server into {} (existing servers preserved).",
             config_path.display()
         )
     };
@@ -1002,7 +1002,7 @@ fn format_codex_toml_block(command: &str, args: &[String]) -> String {
         .map(|a| format!("\"{}\"", toml_escape(a)))
         .collect();
     format!(
-        "[mcp_servers.pvault]\ncommand = \"{}\"\nargs = [{}]",
+        "[mcp_servers.pstash]\ncommand = \"{}\"\nargs = [{}]",
         toml_escape(command),
         escaped_args.join(", ")
     )
@@ -1029,7 +1029,7 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
     let args_line = format!("args = [{}]", escaped_args.join(", "));
     let lines: Vec<&str> = existing.lines().collect();
 
-    // First strip any inline `pvault = { ... }` / `pvault.* = ...` keys under `[mcp_servers]`
+    // First strip any inline `pstash = { ... }` / `pstash.* = ...` keys under `[mcp_servers]`
     let mut cleaned: Vec<&str> = Vec::with_capacity(lines.len());
     let mut in_mcp_servers_root = false;
     let mut skipping_inline_depth: isize = 0;
@@ -1045,7 +1045,7 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
             cleaned.push(line);
             continue;
         }
-        if in_mcp_servers_root && is_inline_pvault_key(line) {
+        if in_mcp_servers_root && is_inline_pstash_key(line) {
             removed_inline = true;
             let delta = toml_delimiter_delta(line);
             if delta > 0 {
@@ -1056,12 +1056,12 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
         cleaned.push(line);
     }
 
-    if let Some(start_idx) = cleaned.iter().position(|line| is_pvault_toml_header(line)) {
+    if let Some(start_idx) = cleaned.iter().position(|line| is_pstash_toml_header(line)) {
         let end_idx = ((start_idx + 1)..cleaned.len())
             .find(|&i| is_any_toml_table_header(cleaned[i]))
             .unwrap_or(cleaned.len());
 
-        // Preserve all unknown keys/comments inside existing [mcp_servers.pvault]
+        // Preserve all unknown keys/comments inside existing [mcp_servers.pstash]
         let mut preserved_body: Vec<String> = Vec::new();
         let mut skip_managed_depth: isize = 0;
         for line in &cleaned[(start_idx + 1)..end_idx] {
@@ -1086,7 +1086,7 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
         for line in &cleaned[..start_idx] {
             out.push((*line).to_string());
         }
-        out.push("[mcp_servers.pvault]".to_string());
+        out.push("[mcp_servers.pstash]".to_string());
         out.push(command_line);
         out.push(args_line);
         for extra in preserved_body {
@@ -1135,12 +1135,12 @@ fn install_toml_mcp_at(
 
     let message = if already_configured {
         format!(
-            "Updated existing [mcp_servers.pvault] entry in {} (existing Codex config preserved).",
+            "Updated existing [mcp_servers.pstash] entry in {} (existing Codex config preserved).",
             config_path.display()
         )
     } else {
         format!(
-            "Installed [mcp_servers.pvault] into {} (existing Codex config preserved).",
+            "Installed [mcp_servers.pstash] into {} (existing Codex config preserved).",
             config_path.display()
         )
     };
@@ -1189,7 +1189,7 @@ fn install_cli_shim_at(
             entry.display()
         )
     } else {
-        "@echo off\r\nnpx --yes @pvault/cli %*\r\n".to_string()
+        "@echo off\r\nnpx --yes @pstash/cli %*\r\n".to_string()
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -1197,11 +1197,11 @@ fn install_cli_shim_at(
         let escaped_node = node_bin.replace('\'', "'\\''");
         let escaped_entry = entry.to_string_lossy().replace('\'', "'\\''");
         format!(
-            "#!/usr/bin/env sh\n# pVault CLI shim managed by pVault Desktop (no sudo required)\nset -e\nNODE_BIN='{}'\nif [ ! -x \"$NODE_BIN\" ]; then\n  NODE_BIN=\"$(command -v node || true)\"\nfi\nif [ -z \"$NODE_BIN\" ]; then\n  echo \"pvault error: Node.js (>=20) not found on PATH.\" >&2\n  exit 1\nfi\nexec \"$NODE_BIN\" '{}' \"$@\"\n",
+            "#!/usr/bin/env sh\n# pStash CLI shim managed by pStash Desktop (no sudo required)\nset -e\nNODE_BIN='{}'\nif [ ! -x \"$NODE_BIN\" ]; then\n  NODE_BIN=\"$(command -v node || true)\"\nfi\nif [ -z \"$NODE_BIN\" ]; then\n  echo \"pstash error: Node.js (>=20) not found on PATH.\" >&2\n  exit 1\nfi\nexec \"$NODE_BIN\" '{}' \"$@\"\n",
             escaped_node, escaped_entry
         )
     } else {
-        "#!/usr/bin/env sh\n# pVault CLI shim managed by pVault Desktop (no sudo required)\nexec npx --yes @pvault/cli \"$@\"\n"
+        "#!/usr/bin/env sh\n# pStash CLI shim managed by pStash Desktop (no sudo required)\nexec npx --yes @pstash/cli \"$@\"\n"
             .to_string()
     };
 
@@ -1251,7 +1251,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
     let claude_code_path = home.join(".claude.json");
     let claude_code_exists = claude_code_path.is_file();
     let claude_code_dir_exists = home.join(".claude").is_dir();
-    let claude_code_installed = claude_code_exists && json_has_pvault_mcp(&claude_code_path);
+    let claude_code_installed = claude_code_exists && json_has_pstash_mcp(&claude_code_path);
 
     // 2. Claude Desktop / Cowork
     let (claude_desktop_path, claude_desktop_display) = claude_desktop_config_path(&home);
@@ -1261,7 +1261,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
         .map(|p| p.is_dir())
         .unwrap_or(false);
     let claude_desktop_installed =
-        claude_desktop_exists && json_has_pvault_mcp(&claude_desktop_path);
+        claude_desktop_exists && json_has_pstash_mcp(&claude_desktop_path);
 
     // 3. Antigravity (~/.gemini/antigravity/mcp_config.json)
     let antigravity_path = home.join(".gemini/antigravity/mcp_config.json");
@@ -1270,13 +1270,13 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
         .parent()
         .map(|p| p.is_dir())
         .unwrap_or(false);
-    let antigravity_installed = antigravity_exists && json_has_pvault_mcp(&antigravity_path);
+    let antigravity_installed = antigravity_exists && json_has_pstash_mcp(&antigravity_path);
 
     // 4. OpenAI Codex (~/.codex/config.toml)
     let codex_path = home.join(".codex/config.toml");
     let codex_exists = codex_path.is_file();
     let codex_parent = codex_path.parent().map(|p| p.is_dir()).unwrap_or(false);
-    let codex_installed = codex_exists && toml_has_pvault_mcp(&codex_path);
+    let codex_installed = codex_exists && toml_has_pstash_mcp(&codex_path);
 
     let clients = vec![
         AgentClientStatus {
@@ -1325,7 +1325,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
         },
     ];
 
-    // 5. CLI PATH check (~/.local/bin/pvault and /usr/local/bin/pvault)
+    // 5. CLI PATH check (~/.local/bin/pstash and /usr/local/bin/pstash)
     let local_bin = local_cli_bin_path(&home);
     let system_bin = system_cli_bin_path();
     let active_bin = if local_bin.is_file() {
@@ -1333,14 +1333,14 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
     } else if system_bin.is_file() {
         Some(system_bin.clone())
     } else {
-        find_in_path("pvault")
+        find_in_path("pstash")
     };
     let on_path = active_bin
         .as_deref()
         .and_then(Path::parent)
         .map(dir_is_on_path)
         .unwrap_or(false)
-        || find_in_path("pvault").is_some();
+        || find_in_path("pstash").is_some();
 
     let cli_path = CliPathStatus {
         installed: active_bin.is_some(),
@@ -1360,7 +1360,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
     })
 }
 
-/// Non-destructively probes local AI coding/desktop agent configs and `pvault` CLI PATH status off the UI thread.
+/// Non-destructively probes local AI coding/desktop agent configs and `pstash` CLI PATH status off the UI thread.
 #[tauri::command]
 pub async fn detect_agent_clients(
     http_state: State<'_, HttpMcpManager>,
@@ -1371,7 +1371,7 @@ pub async fn detect_agent_clients(
         .map_err(|e| format!("Agent detection task failed: {}", e))?
 }
 
-/// Safely backs up existing config (`.bak.<ts>`) and atomically merges the `pvault` MCP server
+/// Safely backs up existing config (`.bak.<ts>`) and atomically merges the `pstash` MCP server
 /// into Claude Code, Claude Desktop / Cowork, Antigravity, or OpenAI Codex off the UI thread.
 #[tauri::command]
 pub async fn install_agent_mcp(
@@ -1407,7 +1407,7 @@ pub async fn install_agent_mcp(
     .map_err(|e| format!("Install agent task failed: {}", e))?
 }
 
-/// Installs an executable `~/.local/bin/pvault` wrapper shim off the UI thread.
+/// Installs an executable `~/.local/bin/pstash` wrapper shim off the UI thread.
 #[tauri::command]
 pub async fn install_cli_in_path() -> Result<InstallCliResult, String> {
     tokio::task::spawn_blocking(move || {
@@ -1464,7 +1464,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "pvault_agent_setup_{}_{}_{}",
+            "pstash_agent_setup_{}_{}_{}",
             label,
             std::process::id(),
             nanos
@@ -1499,7 +1499,7 @@ mod tests {
         let res = install_json_mcp_at(
             "claude_desktop",
             &cfg,
-            "/Users/lab/.local/bin/pvault",
+            "/Users/lab/.local/bin/pstash",
             &[
                 "mcp".to_string(),
                 "--vault".to_string(),
@@ -1519,20 +1519,20 @@ mod tests {
         assert_eq!(updated["mcpServers"]["filesystem"]["command"], "npx");
         assert_eq!(updated["mcpServers"]["github"]["command"], "gh-mcp");
         assert_eq!(
-            updated["mcpServers"]["pvault"]["command"],
-            "/Users/lab/.local/bin/pvault"
+            updated["mcpServers"]["pstash"]["command"],
+            "/Users/lab/.local/bin/pstash"
         );
         assert_eq!(
-            updated["mcpServers"]["pvault"]["args"],
+            updated["mcpServers"]["pstash"]["args"],
             json!(["mcp", "--vault", "/Users/lab/Vault"])
         );
-        assert!(json_has_pvault_mcp(&cfg));
+        assert!(json_has_pstash_mcp(&cfg));
 
         // Second run reports already_configured = true and still preserves sibling servers
         let res2 = install_json_mcp_at(
             "claude_desktop",
             &cfg,
-            "/Users/lab/.local/bin/pvault",
+            "/Users/lab/.local/bin/pstash",
             &["mcp".to_string()],
         )
         .expect("re-install should succeed");
@@ -1540,7 +1540,7 @@ mod tests {
         let updated2: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(updated2["mcpServers"]["filesystem"]["command"], "npx");
         assert_eq!(updated2["mcpServers"]["github"]["command"], "gh-mcp");
-        assert_eq!(updated2["mcpServers"]["pvault"]["args"], json!(["mcp"]));
+        assert_eq!(updated2["mcpServers"]["pstash"]["args"], json!(["mcp"]));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1550,13 +1550,13 @@ mod tests {
         let tmp = temp_test_dir("json_create");
         let cfg = tmp.join(".gemini/antigravity/mcp_config.json");
 
-        let res = install_json_mcp_at("antigravity", &cfg, "pvault", &["mcp".to_string()])
+        let res = install_json_mcp_at("antigravity", &cfg, "pstash", &["mcp".to_string()])
             .expect("create new json config");
         assert!(res.ok);
         assert!(!res.already_configured);
         assert!(res.backup_path.is_none());
         assert!(cfg.is_file());
-        assert!(json_has_pvault_mcp(&cfg));
+        assert!(json_has_pstash_mcp(&cfg));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1579,7 +1579,7 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         let res = install_toml_mcp_at(
             "codex",
             &cfg,
-            "/Users/lab/.local/bin/pvault",
+            "/Users/lab/.local/bin/pstash",
             &["mcp".to_string()],
         )
         .expect("toml install should succeed");
@@ -1593,12 +1593,12 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         assert!(content.contains("# User Codex config"));
         assert!(content.contains("model = \"gpt-5\""));
         assert!(content.contains("[mcp_servers.postgres]"));
-        assert!(content.contains("[mcp_servers.pvault]"));
-        assert!(content.contains("command = \"/Users/lab/.local/bin/pvault\""));
+        assert!(content.contains("[mcp_servers.pstash]"));
+        assert!(content.contains("command = \"/Users/lab/.local/bin/pstash\""));
         assert!(content.contains("args = [\"mcp\"]"));
-        assert!(toml_has_pvault_mcp(&cfg));
+        assert!(toml_has_pstash_mcp(&cfg));
 
-        // Append another unrelated section after pvault, then update pvault in place
+        // Append another unrelated section after pstash, then update pstash in place
         let with_trailing = format!(
             "{}\n[mcp_servers.linear]\ncommand = \"linear-mcp\"\nargs = []\n",
             content
@@ -1608,7 +1608,7 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         let res2 = install_toml_mcp_at(
             "codex",
             &cfg,
-            "/Users/lab/.local/bin/pvault",
+            "/Users/lab/.local/bin/pstash",
             &[
                 "mcp".to_string(),
                 "--vault".to_string(),
@@ -1622,7 +1622,7 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         assert!(updated.contains("[mcp_servers.postgres]"));
         assert!(updated.contains("[mcp_servers.linear]"));
         assert!(updated.contains("args = [\"mcp\", \"--vault\", \"/tmp/plasmids\"]"));
-        assert_eq!(updated.matches("[mcp_servers.pvault]").count(), 1);
+        assert_eq!(updated.matches("[mcp_servers.pstash]").count(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1630,7 +1630,7 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
     #[test]
     fn cli_shim_installs_executable_wrapper_in_temp_dir() {
         let tmp = temp_test_dir("cli_shim");
-        let bin_path = tmp.join(".local/bin/pvault");
+        let bin_path = tmp.join(".local/bin/pstash");
         let fake_entry = tmp.join("packages/cli/dist/index.js");
 
         let res = install_cli_shim_at(&bin_path, "/opt/homebrew/bin/node", Some(&fake_entry))
@@ -1654,14 +1654,14 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
     fn preserves_unknown_json_and_toml_fields_and_creates_versioned_backups() {
         let tmp = temp_test_dir("preserve_unknown");
 
-        // 1. JSON: preserve custom fields like `env` and `timeout` on existing pvault entry + versioned backups
+        // 1. JSON: preserve custom fields like `env` and `timeout` on existing pstash entry + versioned backups
         let json_cfg = tmp.join("claude.json");
         fs::write(
             &json_cfg,
             r#"{
   "mcpServers": {
-    "pvault": {
-      "command": "old-pvault",
+    "pstash": {
+      "command": "old-pstash",
       "args": ["mcp"],
       "env": { "CUSTOM_FLAG": "1" },
       "timeout": 45
@@ -1672,12 +1672,12 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         )
         .unwrap();
 
-        let r1 = install_json_mcp_at("claude_code", &json_cfg, "pvault", &["mcp".to_string()])
+        let r1 = install_json_mcp_at("claude_code", &json_cfg, "pstash", &["mcp".to_string()])
             .expect("json update 1");
         let r2 = install_json_mcp_at(
             "claude_code",
             &json_cfg,
-            "pvault",
+            "pstash",
             &["mcp".to_string(), "--vault".to_string(), "/v".to_string()],
         )
         .expect("json update 2");
@@ -1689,40 +1689,40 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         assert!(PathBuf::from(&bak2).is_file());
 
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&json_cfg).unwrap()).unwrap();
-        assert_eq!(parsed["mcpServers"]["pvault"]["env"]["CUSTOM_FLAG"], "1");
-        assert_eq!(parsed["mcpServers"]["pvault"]["timeout"], 45);
-        assert_eq!(parsed["mcpServers"]["pvault"]["args"], json!(["mcp", "--vault", "/v"]));
+        assert_eq!(parsed["mcpServers"]["pstash"]["env"]["CUSTOM_FLAG"], "1");
+        assert_eq!(parsed["mcpServers"]["pstash"]["timeout"], 45);
+        assert_eq!(parsed["mcpServers"]["pstash"]["args"], json!(["mcp", "--vault", "/v"]));
 
-        // 2. TOML: preserve unknown keys inside [mcp_servers.pvault] AND handle inline [mcp_servers] pvault = { ... }
+        // 2. TOML: preserve unknown keys inside [mcp_servers.pstash] AND handle inline [mcp_servers] pstash = { ... }
         let toml_cfg = tmp.join("config.toml");
         fs::write(
             &toml_cfg,
-            "[mcp_servers]\ngithub = { command = \"gh-mcp\" }\npvault = { command = \"old\" }\n",
+            "[mcp_servers]\ngithub = { command = \"gh-mcp\" }\npstash = { command = \"old\" }\n",
         )
         .unwrap();
-        assert!(toml_has_pvault_mcp(&toml_cfg));
+        assert!(toml_has_pstash_mcp(&toml_cfg));
 
-        let t1 = install_toml_mcp_at("codex", &toml_cfg, "pvault", &["mcp".to_string()])
+        let t1 = install_toml_mcp_at("codex", &toml_cfg, "pstash", &["mcp".to_string()])
             .expect("inline toml replace");
         assert!(t1.already_configured);
         let after_inline = fs::read_to_string(&toml_cfg).unwrap();
         assert!(after_inline.contains("github = { command = \"gh-mcp\" }"));
-        assert!(!after_inline.contains("pvault = {"));
-        assert_eq!(after_inline.matches("[mcp_servers.pvault]").count(), 1);
+        assert!(!after_inline.contains("pstash = {"));
+        assert_eq!(after_inline.matches("[mcp_servers.pstash]").count(), 1);
 
-        // Add custom field inside [mcp_servers.pvault] and verify it survives update
+        // Add custom field inside [mcp_servers.pstash] and verify it survives update
         let with_custom = format!("{}\nstartup_timeout_sec = 30\n", after_inline.trim_end());
         fs::write(&toml_cfg, &with_custom).unwrap();
         let _t2 = install_toml_mcp_at(
             "codex",
             &toml_cfg,
-            "/usr/local/bin/pvault",
+            "/usr/local/bin/pstash",
             &["mcp".to_string()],
         )
         .expect("toml update preserving custom field");
         let after_custom = fs::read_to_string(&toml_cfg).unwrap();
         assert!(after_custom.contains("startup_timeout_sec = 30"));
-        assert!(after_custom.contains("command = \"/usr/local/bin/pvault\""));
+        assert!(after_custom.contains("command = \"/usr/local/bin/pstash\""));
 
         let _ = fs::remove_dir_all(&tmp);
     }

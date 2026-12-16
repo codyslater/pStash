@@ -366,7 +366,7 @@ export function buildAssembledConstruct(params: {
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "pvault",
+      sourceFormat: "pstash",
       methylation: params.methylation ?? { dam: true, dcm: true, cpg: false },
       tags: params.tags ?? [],
     },

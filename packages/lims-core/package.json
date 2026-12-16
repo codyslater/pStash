@@ -1,5 +1,5 @@
 {
-  "name": "@pvault/lims-core",
+  "name": "@pstash/lims-core",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -14,7 +14,7 @@
     }
   },
   "dependencies": {
-    "@pvault/bio-core": "0.1.0"
+    "@pstash/bio-core": "0.1.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

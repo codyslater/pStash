@@ -30,7 +30,7 @@ afterEach(async () => {
   }
 });
 
-describe("@pvault/genome-api HTTP microservice", () => {
+describe("@pstash/genome-api HTTP microservice", () => {
   const spacer = "GAGTCCGAGCAGAAGAAGAA";
   const fasta = [
     ">chr1",
@@ -41,7 +41,7 @@ describe("@pvault/genome-api HTTP microservice", () => {
   const gtf = 'chr2\tRefSeq\tCDS\t21\t40\t.\t+\t0\tgene_id "ENSG2"; gene_name "TP53";\n';
 
   it("serves /health, CORS headers, and /v1/genomes for FASTA files", async () => {
-    const genomesDir = makeTempDir("pvault-genomes-");
+    const genomesDir = makeTempDir("pstash-genomes-");
     fs.writeFileSync(path.join(genomesDir, "sacCer3.fa"), fasta);
     fs.writeFileSync(path.join(genomesDir, "sacCer3.gtf"), gtf);
 
@@ -100,7 +100,7 @@ describe("@pvault/genome-api HTTP microservice", () => {
   });
 
   it("enforces request body size limits and input validation", async () => {
-    const genomesDir = makeTempDir("pvault-genomes-limit-");
+    const genomesDir = makeTempDir("pstash-genomes-limit-");
     const srv = await createGenomeApiServer({
       port: 0,
       genomesDir,
@@ -135,9 +135,9 @@ describe("@pvault/genome-api HTTP microservice", () => {
     expect(missingGenome.status).toBe(404);
   });
 
-  it("delegates to pvault-offtarget binary when .pvgenome index is present", async () => {
+  it("delegates to pstash-offtarget binary when .pvgenome index is present", async () => {
     const bin = resolveOfftargetBinary();
-    const genomesDir = makeTempDir("pvault-genomes-bin-");
+    const genomesDir = makeTempDir("pstash-genomes-bin-");
     const tmpFasta = path.join(genomesDir, "_src.fa");
     const tmpGtf = path.join(genomesDir, "_src.gtf");
     const outIdx = path.join(genomesDir, "synth_bin.pvgenome");
@@ -149,7 +149,7 @@ describe("@pvault/genome-api HTTP microservice", () => {
       // Ensure binary exists if running in fresh environment
       const here = path.dirname(fileURLToPath(import.meta.url));
       const crateDir = path.resolve(here, "../../crispr-index");
-      execFileSync("cargo", ["build", "--bin", "pvault-offtarget"], {
+      execFileSync("cargo", ["build", "--bin", "pstash-offtarget"], {
         cwd: crateDir,
         stdio: "ignore",
       });

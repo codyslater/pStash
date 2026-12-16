@@ -1,5 +1,5 @@
 {
-  "name": "@pvault/genome-api",
+  "name": "@pstash/genome-api",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -7,7 +7,7 @@
   "main": "./src/server.ts",
   "types": "./src/server.ts",
   "dependencies": {
-    "@pvault/bio-core": "0.1.0"
+    "@pstash/bio-core": "0.1.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

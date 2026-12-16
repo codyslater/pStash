@@ -6,7 +6,7 @@ import type {
   PolymeraseId,
   Primer,
   VerificationReport,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 
 export type InspectorTab =
   | "features"

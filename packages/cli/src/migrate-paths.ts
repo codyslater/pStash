@@ -1,13 +1,13 @@
 /**
  * Explicit-consent local OS installation prober for SnapGene, ApE, and Geneious Prime.
- * Only invoked when the user passes `--auto-detect` to `pvault migrate`.
+ * Only invoked when the user passes `--auto-detect` to `pstash migrate`.
  */
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { KnownAppPaths, type PlatformKey } from "@pvault/bio-core";
+import { KnownAppPaths, type PlatformKey } from "@pstash/bio-core";
 
 const BPLIST_MAGIC = Buffer.from("bplist00", "ascii");
 

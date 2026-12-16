@@ -34,7 +34,7 @@ const outPath = opts.out ?? path.resolve(process.cwd(), "packages/bio-data/dist/
 
 const dnaFeatures = COMMON_FEATURES.map((f) => ({
   ...f,
-  sourceDb: "pVault-Core",
+  sourceDb: "pStash-Core",
   license: "MIT" as const,
 }));
 const proteinFeatures = [...PROTEIN_FEATURE_TEMPLATES];
@@ -52,8 +52,8 @@ if (opts.fpbase && fs.existsSync(opts.fpbase)) {
 }
 
 const pack = buildFeaturePack({
-  id: "pvault-open-pack",
-  name: "pVault Open Feature Pack",
+  id: "pstash-open-pack",
+  name: "pStash Open Feature Pack",
   version: "1.0.0",
   description: "Open-licensed DNA + 6-frame protein plasmid feature database.",
   license: "MIT",

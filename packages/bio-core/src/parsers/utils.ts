@@ -1,5 +1,5 @@
 /**
- * Pure-TypeScript utilities for pVault sequence & trace codecs.
+ * Pure-TypeScript utilities for pStash sequence & trace codecs.
  * Zero Node-only imports: runs identically in Web Workers, Tauri, CLI, and MCP.
  */
 
@@ -264,7 +264,7 @@ export function detectMoleculeType(seq: string): MoleculeType {
   return "dsDNA";
 }
 
-/** Semantic default feature color palette for pVault. */
+/** Semantic default feature color palette for pStash. */
 export const FEATURE_COLOR_PALETTE: Record<FeatureType, string> = {
   promoter: "#F59E0B",
   enhancer: "#D97706",
@@ -633,9 +633,9 @@ export function makeSlugId(prefix: string, label: string, index?: number): strin
 export function fileStem(filename?: string): string {
   if (!filename) return "Untitled";
   const base = filename.split(/[\\/]/).pop() ?? filename;
-  // Handle compound .pvault.json, .fastq.gz
+  // Handle compound .pstash.json, .fastq.gz
   const stem = base
-    .replace(/\.pvault\.json$/i, "")
+    .replace(/\.pstash\.json$/i, "")
     .replace(/\.(fastq|fq)\.gz$/i, "")
     .replace(/\.[^.]+$/, "");
   return stem || "Untitled";
@@ -645,7 +645,7 @@ export function fileStem(filename?: string): string {
 export function fileExtension(filename?: string): string {
   if (!filename) return "";
   const base = (filename.split(/[\\/]/).pop() ?? "").toLowerCase();
-  if (base.endsWith(".pvault.json")) return ".pvault.json";
+  if (base.endsWith(".pstash.json")) return ".pstash.json";
   if (base.endsWith(".fastq.gz")) return ".fastq.gz";
   if (base.endsWith(".fq.gz")) return ".fq.gz";
   const dot = base.lastIndexOf(".");
@@ -719,7 +719,7 @@ export function normalizeOneBasedRange(
   ];
 }
 
-/** Map a SnapGene directionality value to pVault Strand. */
+/** Map a SnapGene directionality value to pStash Strand. */
 export function snapGeneDirToStrand(dir: number | string | undefined): Strand {
   const n = typeof dir === "string" ? parseInt(dir, 10) : dir;
   if (n === 1) return 1;
@@ -727,7 +727,7 @@ export function snapGeneDirToStrand(dir: number | string | undefined): Strand {
   return 0;
 }
 
-/** Map pVault Strand to SnapGene directionality integer. */
+/** Map pStash Strand to SnapGene directionality integer. */
 export function strandToSnapGeneDir(strand: Strand): number {
   if (strand === 1) return 1;
   if (strand === -1) return 2;

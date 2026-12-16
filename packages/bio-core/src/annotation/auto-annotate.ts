@@ -1,7 +1,7 @@
 /**
  * Fast circular-aware k-mer seed & extend plasmid auto-annotation engine.
  *
- * Matches a Construct against `COMMON_FEATURES` from `@pvault/bio-data` plus
+ * Matches a Construct against `COMMON_FEATURES` from `@pstash/bio-data` plus
  * optional user custom feature libraries:
  * - Fast k-mer seed indexing (default k=12, adaptive k=6/8 for short promoters/tags)
  * - Circular wrap-around extension & verification
@@ -14,7 +14,7 @@ import {
   COMMON_FEATURES,
   PROTEIN_FEATURE_TEMPLATES,
   type ProteinFeatureTemplate,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import type { Construct, Feature, FeatureSegment, FeatureType, Strand } from "../types/construct";
 import { normalizeSequence, reverseComplement } from "../sequence/iupac";
 import { translateDna } from "../sequence/translation";
@@ -32,7 +32,7 @@ export interface FeatureTemplate {
 }
 
 export interface AutoAnnotateOptions {
-  /** Feature library to search against (defaults to `COMMON_FEATURES` from `@pvault/bio-data`). */
+  /** Feature library to search against (defaults to `COMMON_FEATURES` from `@pstash/bio-data`). */
   featureLibrary?: readonly FeatureTemplate[];
   /** Additional user custom features searched alongside `featureLibrary`. */
   customFeatures?: readonly FeatureTemplate[];

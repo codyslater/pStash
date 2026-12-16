@@ -1,11 +1,11 @@
 /**
- * Safe local pVault vault I/O manager.
+ * Safe local pStash vault I/O manager.
  *
  * Reads and writes:
- * - Constructs: `.pvault.json`, `.dna`, `.rna`, `.prot`, `.gb`/`.gbk`/`.ape`, `.fa`/`.fasta`, `.embl`, `.gff3`, `.xdna`, `.geneious`, `.sbol`
+ * - Constructs: `.pstash.json`, `.dna`, `.rna`, `.prot`, `.gb`/`.gbk`/`.ape`, `.fa`/`.fasta`, `.embl`, `.gff3`, `.xdna`, `.geneious`, `.sbol`
  * - Sequencing reads/traces: `.ab1`/`.abi`/`.scf`/`.ztr`, `.fastq`/`.fq`/`.fastq.gz`, `.fa`/`.fasta`
- * - Vault libraries: `oligos.json`, `notes/*.md`, `preferences.json` (or `.pvault/preferences.json`),
- *   `.pvault/custom-features.json`, `.pvault/enzyme-sets.json`
+ * - Vault libraries: `oligos.json`, `notes/*.md`, `preferences.json` (or `.pstash/preferences.json`),
+ *   `.pstash/custom-features.json`, `.pstash/enzyme-sets.json`
  */
 
 import fs from "node:fs";
@@ -28,8 +28,8 @@ import {
   parseFastq,
   parseTrace,
   serializeConstruct,
-  writePvault,
-} from "@pvault/bio-core";
+  writePstash,
+} from "@pstash/bio-core";
 
 export interface VaultConstructSummary {
   id: string;
@@ -55,7 +55,7 @@ export interface VaultNoteSummary {
 }
 
 const CONSTRUCT_EXTENSIONS = new Set([
-  ".pvault.json",
+  ".pstash.json",
   ".dna",
   ".rna",
   ".prot",
@@ -78,14 +78,14 @@ const CONSTRUCT_EXTENSIONS = new Set([
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
-  ".pvault",
+  ".pstash",
   "originals",
   "dist",
 ]);
 
 function isConstructFilename(filename: string): boolean {
   const lower = filename.toLowerCase();
-  if (lower.endsWith(".pvault.json")) return true;
+  if (lower.endsWith(".pstash.json")) return true;
   const ext = path.extname(lower);
   return CONSTRUCT_EXTENSIONS.has(ext);
 }
@@ -102,8 +102,8 @@ export function sanitizeFilename(name: string): string {
 
 export function extensionForFormat(format: ExportFormat | "svg"): string {
   switch (format) {
-    case "pvault":
-      return ".pvault.json";
+    case "pstash":
+      return ".pstash.json";
     case "dna":
       return ".dna";
     case "rna":
@@ -127,7 +127,7 @@ export function extensionForFormat(format: ExportFormat | "svg"): string {
 
 export function formatFromFilename(filename: string): ExportFormat | "svg" {
   const lower = filename.toLowerCase();
-  if (lower.endsWith(".pvault.json")) return "pvault";
+  if (lower.endsWith(".pstash.json")) return "pstash";
   const ext = path.extname(lower);
   switch (ext) {
     case ".dna":
@@ -156,7 +156,7 @@ export function formatFromFilename(filename: string): ExportFormat | "svg" {
     case ".svg":
       return "svg";
     default:
-      return "pvault";
+      return "pstash";
   }
 }
 
@@ -224,7 +224,7 @@ export class VaultManager {
   private lastLoadedConstructs: LoadedVaultConstruct[] | null = null;
 
   constructor(vaultDir?: string, options?: VaultManagerOptions) {
-    this.rootDir = path.resolve(vaultDir ?? process.env.PVAULT_VAULT ?? process.cwd());
+    this.rootDir = path.resolve(vaultDir ?? process.env.PSTASH_VAULT ?? process.cwd());
     this.allowExternalPaths = Boolean(options?.allowExternalPaths);
   }
 
@@ -339,9 +339,9 @@ export class VaultManager {
         } catch {
           // ignore invalid relative path
         }
-        if (!trimmed.endsWith(".pvault.json")) {
+        if (!trimmed.endsWith(".pstash.json")) {
           try {
-            directCandidates.push(this.resolvePath(`${trimmed}.pvault.json`));
+            directCandidates.push(this.resolvePath(`${trimmed}.pstash.json`));
           } catch {
             // ignore
           }
@@ -379,7 +379,7 @@ export class VaultManager {
 
     const nameOrFileMatches = loadedAll.filter((entry) => {
       const base = path.basename(entry.absolutePath).toLowerCase();
-      const stem = base.replace(/\.pvault\.json$/i, "").replace(/\.[^.]+$/, "");
+      const stem = base.replace(/\.pstash\.json$/i, "").replace(/\.[^.]+$/, "");
       return (
         entry.construct.name.toLowerCase() === lowerRef ||
         base === lowerRef ||
@@ -400,7 +400,7 @@ export class VaultManager {
   }
 
   /**
-   * Save a construct inside the vault (defaults to `<sanitized-name>.pvault.json`).
+   * Save a construct inside the vault (defaults to `<sanitized-name>.pstash.json`).
    */
   saveConstruct(
     construct: Construct,
@@ -411,9 +411,9 @@ export class VaultManager {
       options?.format ??
       (options?.relativePath
         ? (formatFromFilename(options.relativePath) === "svg"
-            ? "pvault"
+            ? "pstash"
             : (formatFromFilename(options.relativePath) as ExportFormat))
-        : "pvault");
+        : "pstash");
 
     let relPath = options?.relativePath;
     if (!relPath) {
@@ -426,7 +426,7 @@ export class VaultManager {
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
 
     const serialized =
-      format === "pvault" ? writePvault(construct, true) : serializeConstruct(construct, format);
+      format === "pstash" ? writePstash(construct, true) : serializeConstruct(construct, format);
     if (typeof serialized === "string") {
       fs.writeFileSync(absPath, serialized, "utf8");
     } else {
@@ -531,7 +531,7 @@ export class VaultManager {
   }
 
   readCustomFeatures(): CustomFeatureEntry[] {
-    const p = path.join(this.rootDir, ".pvault", "custom-features.json");
+    const p = path.join(this.rootDir, ".pstash", "custom-features.json");
     if (!fs.existsSync(p)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
@@ -542,7 +542,7 @@ export class VaultManager {
   }
 
   writeCustomFeatures(features: CustomFeatureEntry[]): string {
-    const dir = path.join(this.rootDir, ".pvault");
+    const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "custom-features.json");
     fs.writeFileSync(p, `${JSON.stringify(features, null, 2)}\n`, "utf8");
@@ -550,7 +550,7 @@ export class VaultManager {
   }
 
   readEnzymeSets(): CustomEnzymeSet[] {
-    const p = path.join(this.rootDir, ".pvault", "enzyme-sets.json");
+    const p = path.join(this.rootDir, ".pstash", "enzyme-sets.json");
     if (!fs.existsSync(p)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
@@ -561,7 +561,7 @@ export class VaultManager {
   }
 
   writeEnzymeSets(sets: CustomEnzymeSet[]): string {
-    const dir = path.join(this.rootDir, ".pvault");
+    const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "enzyme-sets.json");
     fs.writeFileSync(p, `${JSON.stringify(sets, null, 2)}\n`, "utf8");
@@ -571,7 +571,7 @@ export class VaultManager {
   readPreferences(): UserPreferencesMigration | undefined {
     const candidates = [
       path.join(this.rootDir, "preferences.json"),
-      path.join(this.rootDir, ".pvault", "preferences.json"),
+      path.join(this.rootDir, ".pstash", "preferences.json"),
     ];
     for (const p of candidates) {
       if (fs.existsSync(p)) {
@@ -589,7 +589,7 @@ export class VaultManager {
     this.ensureVaultDir();
     const rootPrefs = path.join(this.rootDir, "preferences.json");
     fs.writeFileSync(rootPrefs, `${JSON.stringify(prefs, null, 2)}\n`, "utf8");
-    const hiddenDir = path.join(this.rootDir, ".pvault");
+    const hiddenDir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(hiddenDir, { recursive: true });
     fs.writeFileSync(
       path.join(hiddenDir, "preferences.json"),
@@ -600,7 +600,7 @@ export class VaultManager {
   }
 
   readCrisprGuides(): ImportedCrisprEntry[] {
-    const p = path.join(this.rootDir, ".pvault", "crispr-guides.json");
+    const p = path.join(this.rootDir, ".pstash", "crispr-guides.json");
     if (!fs.existsSync(p)) return [];
     try {
       const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
@@ -611,7 +611,7 @@ export class VaultManager {
   }
 
   writeCrisprGuides(guides: ImportedCrisprEntry[]): string {
-    const dir = path.join(this.rootDir, ".pvault");
+    const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "crispr-guides.json");
     fs.writeFileSync(p, `${JSON.stringify(guides, null, 2)}\n`, "utf8");
@@ -786,7 +786,7 @@ export class VaultManager {
           (existingDir === "." ? "" : existingDir);
         const saved = this.saveConstruct(construct, {
           folder: targetFolder || undefined,
-          format: "pvault",
+          format: "pstash",
         });
         if (
           replacedExisting.relativePath !== saved.relativePath &&
@@ -802,7 +802,7 @@ export class VaultManager {
       const folder = this.resolveFolderForConstruct(construct, constructFolderMap);
       const saved = this.saveConstruct(construct, {
         folder: folder || undefined,
-        format: "pvault",
+        format: "pstash",
       });
       writtenConstructs.push(saved.relativePath);
     }

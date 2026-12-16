@@ -3,7 +3,7 @@ import {
   findOrfs,
   findRestrictionSites,
   gcContent,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import { loadConstructFromArg, parseStrictInt } from "../io-helpers";
 

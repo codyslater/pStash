@@ -1,5 +1,5 @@
 /**
- * MCP Resources exposing pVault vault constructs, oligo library, and preferences.
+ * MCP Resources exposing pStash vault constructs, oligo library, and preferences.
  */
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -8,11 +8,11 @@ import type { VaultManager } from "./vault-io";
 export function registerVaultResources(server: McpServer, vault: VaultManager): void {
   server.registerResource(
     "vault-constructs",
-    "pvault://vault/constructs",
+    "pstash://vault/constructs",
     {
       title: "Vault Constructs Index",
       description:
-        "JSON index of all DNA, RNA, and protein constructs in the active pVault vault.",
+        "JSON index of all DNA, RNA, and protein constructs in the active pStash vault.",
       mimeType: "application/json",
     },
     async (uri) => {
@@ -39,7 +39,7 @@ export function registerVaultResources(server: McpServer, vault: VaultManager): 
 
   server.registerResource(
     "vault-oligos",
-    "pvault://vault/oligos",
+    "pstash://vault/oligos",
     {
       title: "Vault Oligo Library",
       description: "JSON library of saved cloning and sequencing primers/oligos in the vault.",
@@ -69,11 +69,11 @@ export function registerVaultResources(server: McpServer, vault: VaultManager): 
 
   server.registerResource(
     "vault-preferences",
-    "pvault://vault/preferences",
+    "pstash://vault/preferences",
     {
       title: "Vault Preferences & Custom Libraries",
       description:
-        "Active pVault vault preferences, custom feature count, and custom enzyme sets.",
+        "Active pStash vault preferences, custom feature count, and custom enzyme sets.",
       mimeType: "application/json",
     },
     async (uri) => {

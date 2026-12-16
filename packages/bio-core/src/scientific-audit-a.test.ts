@@ -4,7 +4,7 @@ import {
   computePotapovMatrix,
   getEnzyme,
   reverseComplementOverhang,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import type { Construct, Feature } from "./types/construct";
 import { reverseComplement } from "./sequence/iupac";
 import {
@@ -52,7 +52,7 @@ function makeConstruct(
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "pvault",
+      sourceFormat: "pstash",
       methylation: { dam: true, dcm: true, cpg: false },
       tags: [],
       ...(overrides.metadata ?? {}),

@@ -1,5 +1,5 @@
 /**
- * Automated 21 CFR Part 11 IQ / OQ / PQ Validation Report Generator for pVault.
+ * Automated 21 CFR Part 11 IQ / OQ / PQ Validation Report Generator for pStash.
  *
  * Usage:
  *   npx tsx scripts/run-iq-oq-pq.ts [--out-dir <dir>]
@@ -15,17 +15,17 @@ import { fileURLToPath } from "node:url";
 import {
   BIO_CORE_VERSION,
   parseGenBank,
-  parsePvault,
+  parsePstash,
   PUC19_CONSTRUCT,
   reverseComplement,
   STARTER_PLASMIDS,
   translateDna,
   writeGenBank,
-  writePvault,
+  writePstash,
 } from "../packages/bio-core/src/index";
 import {
   InMemoryOutboxStorage,
-  PvaultSyncClient,
+  PstashSyncClient,
 } from "../packages/sync-client/src/index";
 import {
   applyCrdtOperations,
@@ -37,7 +37,7 @@ import {
   issueJwtToken,
   LocalFsBlobStore,
   materializeDocument,
-  PvaultSyncServer,
+  PstashSyncServer,
   sha256Hex,
   verifyAuditChain,
 } from "../packages/sync-server/src/index";
@@ -55,7 +55,7 @@ interface CheckRecord {
 }
 
 interface IqOqPqReport {
-  schema: "pvault.part11.iq_oq_pq.v1";
+  schema: "pstash.part11.iq_oq_pq.v1";
   generatedAt: string;
   reportDate: string;
   environment: {
@@ -130,7 +130,7 @@ async function main(): Promise<void> {
       assert.ok(major >= 20, `Expected Node >= 20, got ${process.versions.node}`);
       const digest = crypto
         .createHash("sha256")
-        .update("pvault-iq-selftest", "utf8")
+        .update("pstash-iq-selftest", "utf8")
         .digest("hex");
       assert.equal(digest.length, 64);
       return `Node v${process.versions.node} (${process.platform}/${process.arch}); SHA-256 verified (${digest.slice(0, 12)}...)`;
@@ -176,7 +176,7 @@ async function main(): Promise<void> {
     await runCheck(
       "OQ-01",
       "OQ",
-      "@pvault/bio-core Sequence, Translation & GenBank/pVault Roundtrip",
+      "@pstash/bio-core Sequence, Translation & GenBank/pStash Roundtrip",
       () => {
         assert.equal(STARTER_PLASMIDS.length, 3);
         assert.equal(PUC19_CONSTRUCT.sequence.length, 2686);
@@ -187,11 +187,11 @@ async function main(): Promise<void> {
         const parsedGb = parseGenBank(gbText);
         assert.equal(parsedGb.sequence.length, PUC19_CONSTRUCT.sequence.length);
 
-        const pvaultJson = writePvault(PUC19_CONSTRUCT);
-        const parsedPv = parsePvault(pvaultJson);
+        const pstashJson = writePstash(PUC19_CONSTRUCT);
+        const parsedPv = parsePstash(pstashJson);
         assert.equal(parsedPv.name, PUC19_CONSTRUCT.name);
         assert.equal(parsedPv.sequence, PUC19_CONSTRUCT.sequence);
-        return `pUC19 (${PUC19_CONSTRUCT.sequence.length} bp) GenBank & .pvault.json lossless roundtrip passed`;
+        return `pUC19 (${PUC19_CONSTRUCT.sequence.length} bp) GenBank & .pstash.json lossless roundtrip passed`;
       },
     ),
   );
@@ -247,26 +247,26 @@ async function main(): Promise<void> {
   // =========================================================================
   // PQ — Performance & 21 CFR Part 11 Compliance Qualification
   // =========================================================================
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pvault-iqoqpq-"));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pstash-iqoqpq-"));
   const auditBacking = new InMemoryAuditBackingStore();
   const stepUpVerifier = new InMemoryStepUpVerifier();
   stepUpVerifier.registerPassword("pq-scientist", "sci-secret-11");
   stepUpVerifier.registerPassword("pq-reviewer", "rev-secret-11");
   stepUpVerifier.registerPassword("pq-qa", "qa-secret-11");
 
-  const jwtSecret = "pvault-iqoqpq-validation-secret-32b!";
+  const jwtSecret = "pstash-iqoqpq-validation-secret-32b!";
   const ORG = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const WS = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const ORG_OTHER = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const WS_OTHER = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
-  const server = new PvaultSyncServer({
+  const server = new PstashSyncServer({
     host: "127.0.0.1",
     port: 0,
     authConfig: {
       jwtHmacSecret: jwtSecret,
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     },
     blobStore: new LocalFsBlobStore(tmpDir),
     auditBacking,
@@ -283,8 +283,8 @@ async function main(): Promise<void> {
       orgId: ORG,
       workspaceId: WS,
       role: "scientist",
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     });
     const revTok = await issueJwtToken({
       secret: jwtSecret,
@@ -294,8 +294,8 @@ async function main(): Promise<void> {
       orgId: ORG,
       workspaceId: WS,
       role: "reviewer",
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     });
     const qaTok = await issueJwtToken({
       secret: jwtSecret,
@@ -305,8 +305,8 @@ async function main(): Promise<void> {
       orgId: ORG,
       workspaceId: WS,
       role: "lab_admin",
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     });
     const viewerTok = await issueJwtToken({
       secret: jwtSecret,
@@ -316,8 +316,8 @@ async function main(): Promise<void> {
       orgId: ORG,
       workspaceId: WS,
       role: "viewer",
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     });
     const crossOrgTok = await issueJwtToken({
       secret: jwtSecret,
@@ -327,8 +327,8 @@ async function main(): Promise<void> {
       orgId: ORG_OTHER,
       workspaceId: WS_OTHER,
       role: "org_admin",
-      issuer: "https://auth.pvault.validation",
-      audience: "pvault-sync",
+      issuer: "https://auth.pstash.validation",
+      audience: "pstash-sync",
     });
 
     checks.push(
@@ -365,7 +365,7 @@ async function main(): Promise<void> {
           );
           assert.equal(crossRead.status, 403);
 
-          const client = new PvaultSyncClient({
+          const client = new PstashSyncClient({
             baseUrl: url,
             token: sciTok,
             orgId: ORG,
@@ -548,7 +548,7 @@ async function main(): Promise<void> {
   const failedChecks = checks.length - passedChecks;
 
   const unsignedReport = {
-    schema: "pvault.part11.iq_oq_pq.v1" as const,
+    schema: "pstash.part11.iq_oq_pq.v1" as const,
     generatedAt,
     reportDate,
     environment: {
@@ -578,7 +578,7 @@ async function main(): Promise<void> {
   };
 
   const markdownLines = [
-    `# pVault 21 CFR Part 11 IQ / OQ / PQ Validation Report`,
+    `# pStash 21 CFR Part 11 IQ / OQ / PQ Validation Report`,
     ``,
     `- **Report Date:** ${reportDate}`,
     `- **Generated At (UTC):** ${generatedAt}`,

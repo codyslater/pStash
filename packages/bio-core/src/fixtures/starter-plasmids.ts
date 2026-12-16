@@ -1,5 +1,5 @@
 /**
- * Scientifically accurate starter plasmid fixtures bundled with pVault.
+ * Scientifically accurate starter plasmid fixtures bundled with pStash.
  *
  * - pUC19: Authentic 2,686 bp sequence (GenBank L09137.2 / NEB standard).
  * - pET28a-eGFP: Authentic 6,052 bp pET-28a(+) backbone with in-frame 6xHis-eGFP
@@ -553,7 +553,7 @@ export const PET28A_EGFP_CONSTRUCT: Construct = {
   metadata: {
     createdAt: FIXTURE_TIMESTAMP,
     updatedAt: FIXTURE_TIMESTAMP,
-    sourceFormat: "pvault",
+    sourceFormat: "pstash",
     methylation: { dam: true, dcm: true, cpg: false },
     tags: ["starter", "expression", "T7", "eGFP", "KanR"],
     inventory: {
@@ -675,7 +675,7 @@ export const PX330_CAS9_CONSTRUCT: Construct = {
   metadata: {
     createdAt: FIXTURE_TIMESTAMP,
     updatedAt: FIXTURE_TIMESTAMP,
-    sourceFormat: "pvault",
+    sourceFormat: "pstash",
     methylation: { dam: true, dcm: true, cpg: false },
     tags: ["starter", "crispr", "SpCas9", "mammalian", "AmpR"],
     inventory: {

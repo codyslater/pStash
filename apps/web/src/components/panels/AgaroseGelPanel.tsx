@@ -20,14 +20,14 @@ import {
   simulateDigest,
   type DigestFragment,
   type GelLaneInput,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   DEFAULT_LADDER_ID,
   DNA_LADDER_LIST,
   ENZYME_SETS,
   REBASE_ENZYME_MAP,
   REBASE_ENZYMES,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import {
   AgaroseGelCanvas,
   type AgaroseGelCanvasHandle,
@@ -922,7 +922,7 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
                   <input
                     type="text"
                     aria-label="Custom restriction enzymes for new gel lane"
-                    list="pvault-gel-enzymes"
+                    list="pstash-gel-enzymes"
                     value={customEnzymeInput}
                     onChange={(e) => {
                       setCustomEnzymeInput(e.target.value);
@@ -931,7 +931,7 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
                     placeholder="Add custom lane (e.g. NcoI + NotI)..."
                     className={`flex-1 rounded-md px-2 py-1 text-[11px] ${p.input}`}
                   />
-                  <datalist id="pvault-gel-enzymes">
+                  <datalist id="pstash-gel-enzymes">
                     {ENZYME_SETS.common.map((name) => (
                       <option key={name} value={name} />
                     ))}

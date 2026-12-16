@@ -128,8 +128,8 @@ impl BridgeState {
 }
 
 /// Starts the local loopback WebSocket hub (`ws://127.0.0.1:47821`) that relays
-/// `SyncEvent` payloads between `pvault` CLI, MCP servers, and the Desktop WebView,
-/// while also emitting Tauri `"pvault://sync"` events.
+/// `SyncEvent` payloads between `pstash` CLI, MCP servers, and the Desktop WebView,
+/// while also emitting Tauri `"pstash://sync"` events.
 pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
     let port = state.port;
     tauri::async_runtime::spawn(async move {
@@ -144,7 +144,7 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
             }
             Err(err) => {
                 eprintln!(
-                    "[pvault-ws-bridge] Could not bind {} (another instance may be running): {}",
+                    "[pstash-ws-bridge] Could not bind {} (another instance may be running): {}",
                     addr, err
                 );
                 return;
@@ -246,9 +246,9 @@ async fn handle_client_connection(
                     });
 
                     // Also emit native Tauri event for listeners subscribing via @tauri-apps/api/event
-                    let _ = app.emit("pvault://sync", &parsed);
+                    let _ = app.emit("pstash://sync", &parsed);
 
-                    // If CLI requested `pvault open` with focusWindow, bring main window forward
+                    // If CLI requested `pstash open` with focusWindow, bring main window forward
                     if parsed.get("type").and_then(|v| v.as_str()) == Some("construct.opened") {
                         let should_focus = parsed
                             .get("payload")
@@ -297,7 +297,7 @@ pub fn ws_bridge_broadcast(
     let serialized =
         serde_json::to_string(&event).map_err(|e| format!("Invalid SyncEvent JSON: {}", e))?;
     let delivered = state.broadcast_internal(serialized);
-    let _ = app.emit("pvault://sync", &event);
+    let _ = app.emit("pstash://sync", &event);
     Ok(delivered)
 }
 

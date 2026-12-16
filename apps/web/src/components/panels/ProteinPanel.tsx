@@ -12,7 +12,7 @@ import {
   translateSixFrames,
   type Feature,
   type ProteaseId,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   Activity,
   AlertTriangle,

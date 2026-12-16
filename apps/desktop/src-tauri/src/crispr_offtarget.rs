@@ -1,5 +1,5 @@
 //! Tauri v2 command module for whole-genome CRISPR `.pvgenome` indexing & off-target search.
-//! Reads and writes `~/.pvault/genomes/*.pvgenome` using the PAM-centric 2-bit packed format.
+//! Reads and writes `~/.pstash/genomes/*.pvgenome` using the PAM-centric 2-bit packed format.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -306,8 +306,8 @@ const CFD_MISMATCH_WEIGHTS: [[[f64; 20]; 4]; 4] = [
 
 fn default_genomes_dir() -> Result<PathBuf, String> {
     let home = dirs::home_dir()
-        .ok_or_else(|| "Unable to resolve user home directory for ~/.pvault/genomes".to_string())?;
-    Ok(home.join(".pvault").join("genomes"))
+        .ok_or_else(|| "Unable to resolve user home directory for ~/.pstash/genomes".to_string())?;
+    Ok(home.join(".pstash").join("genomes"))
 }
 
 fn sanitize_genome_id(raw: &str) -> Result<String, String> {
@@ -1491,7 +1491,7 @@ fn search_index(
     })
 }
 
-/// List all installed `.pvgenome` indices in `~/.pvault/genomes/`.
+/// List all installed `.pvgenome` indices in `~/.pstash/genomes/`.
 #[tauri::command]
 pub async fn crispr_list_genomes() -> Result<Vec<GenomeIndexInfo>, String> {
     tokio::task::spawn_blocking(|| {
@@ -1541,7 +1541,7 @@ pub async fn crispr_list_genomes() -> Result<Vec<GenomeIndexInfo>, String> {
     .map_err(|e| format!("Failed joining genome list task: {}", e))?
 }
 
-/// Build a `.pvgenome` index from FASTA (+ optional GTF/GFF3) into `~/.pvault/genomes/<genome_id>.pvgenome`.
+/// Build a `.pvgenome` index from FASTA (+ optional GTF/GFF3) into `~/.pstash/genomes/<genome_id>.pvgenome`.
 #[tauri::command]
 pub async fn crispr_build_genome_index(
     fasta_path: String,
@@ -1583,7 +1583,7 @@ pub async fn crispr_build_genome_index(
     .map_err(|e| format!("Failed joining index build task: {}", e))?
 }
 
-/// Search candidate spacers against an installed `.pvgenome` index in `~/.pvault/genomes/`.
+/// Search candidate spacers against an installed `.pvgenome` index in `~/.pstash/genomes/`.
 #[tauri::command]
 pub async fn crispr_search_offtargets(
     request: SearchOffTargetsRequest,

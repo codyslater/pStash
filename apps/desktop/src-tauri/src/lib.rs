@@ -55,7 +55,7 @@ fn is_supported_open_file(path: &std::path::Path) -> bool {
         return false;
     }
     let lower = path.to_string_lossy().to_lowercase();
-    if lower.ends_with(".pvault.json") {
+    if lower.ends_with(".pstash.json") {
         return true;
     }
     path.extension()
@@ -165,7 +165,7 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     {
         let app_menu = Submenu::with_items(
             app,
-            "pVault",
+            "pStash",
             true,
             &[
                 &PredefinedMenuItem::about(app, None, None)?,
@@ -188,7 +188,7 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let ws_port = std::env::var("PVAULT_WS_PORT")
+    let ws_port = std::env::var("PSTASH_WS_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(DEFAULT_WS_BRIDGE_PORT);
@@ -214,7 +214,7 @@ pub fn run() {
 
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
-                let _ = app_handle.emit("pvault://menu", id);
+                let _ = app_handle.emit("pstash://menu", id);
             });
 
             // Apply native macOS vibrancy or Windows Mica/Acrylic
@@ -228,7 +228,7 @@ pub fn run() {
             // Queue & emit any CLI argv files passed on launch
             if !cli_files.is_empty() {
                 app.state::<PendingOpenFiles>().push_paths(cli_files.clone());
-                let _ = app.emit("pvault://open-files", &cli_files);
+                let _ = app.emit("pstash://open-files", &cli_files);
             }
 
             Ok(())
@@ -261,7 +261,7 @@ pub fn run() {
             crispr_offtarget::crispr_search_offtargets,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building pVault desktop application");
+        .expect("error while building pStash desktop application");
 
     app.run(|app_handle, event| match event {
         #[cfg(target_os = "macos")]
@@ -274,7 +274,7 @@ pub fn run() {
                 .collect();
             if !paths.is_empty() {
                 app_handle.state::<PendingOpenFiles>().push_paths(paths.clone());
-                let _ = app_handle.emit("pvault://open-files", &paths);
+                let _ = app_handle.emit("pstash://open-files", &paths);
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.set_focus();

@@ -1,5 +1,5 @@
 /**
- * Canonical domain model for nucleic acid & protein constructs in pVault.
+ * Canonical domain model for nucleic acid & protein constructs in pStash.
  *
  * Coordinate convention:
  * - All internal sequence coordinates are 0-indexed half-open intervals `[start, end)`.
@@ -16,7 +16,7 @@ export type MoleculeType = "dsDNA" | "ssDNA" | "RNA" | "protein";
 export type Strand = 1 | -1 | 0;
 
 export type SourceFormat =
-  | "pvault"
+  | "pstash"
   | "dna"
   | "genbank"
   | "fasta"

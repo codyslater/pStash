@@ -1,4 +1,4 @@
--- pVault LIMS Phase 3 Relational Schema
+-- pStash LIMS Phase 3 Relational Schema
 -- Compatible with SQLite 3.38+ and PostgreSQL 14+ (standard ANSI SQL types + JSON text columns)
 
 CREATE TABLE IF NOT EXISTS entity_schemas (

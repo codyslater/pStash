@@ -51,7 +51,7 @@ async function dismissQuickStartIfOpen(page: Page) {
   }
 }
 
-test.describe("pVault Workbench E2E & Visual Verification", () => {
+test.describe("pStash Workbench E2E & Visual Verification", () => {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
 
@@ -70,8 +70,8 @@ test.describe("pVault Workbench E2E & Visual Verification", () => {
 
     // Clear persisted state so every test starts cleanly in Dark Mode on pET28a-eGFP
     await page.addInitScript(() => {
-      window.localStorage.removeItem("pvault.workbench.v1");
-      window.localStorage.removeItem("pvault.prefs.v1");
+      window.localStorage.removeItem("pstash.workbench.v1");
+      window.localStorage.removeItem("pstash.prefs.v1");
     });
 
     await page.goto("/", { waitUntil: "networkidle" });
@@ -462,7 +462,7 @@ test.describe("pVault Workbench E2E & Visual Verification", () => {
     await expect(page.locator("html")).toHaveAttribute("data-font-preset", "native");
     await page.getByRole("tab", { name: /CLI & AI Agents/ }).click();
     await expect(page.getByRole("button", { name: "Claude Code" })).toBeVisible();
-    await expect(page.getByText("claude mcp add pvault")).toBeVisible();
+    await expect(page.getByText("claude mcp add pstash")).toBeVisible();
     await expect(page.getByText("ChatGPT Work / Web").first()).toBeVisible();
 
     // Open 3-Step Migration Wizard directly from Settings
@@ -667,7 +667,7 @@ test.describe("pVault Workbench E2E & Visual Verification", () => {
   test("10. Quick-Start Onboarding Tour & '?' Keyboard Shortcuts Modal", async ({ page }) => {
     // Fresh load should display Quick-Start Tour automatically
     const tourDialog = page.getByRole("dialog", {
-      name: "Welcome to pVault — Quick-Start Tour",
+      name: "Welcome to pStash — Quick-Start Tour",
     });
     await expect(tourDialog).toBeVisible();
     await expect(tourDialog).toContainText("Step 1 of 4");

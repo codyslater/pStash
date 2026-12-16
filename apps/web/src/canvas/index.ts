@@ -1,5 +1,5 @@
 /**
- * @pvault/web — 120fps Retina HTML5 Canvas 2D Scientific Visualization Engines.
+ * @pstash/web — 120fps Retina HTML5 Canvas 2D Scientific Visualization Engines.
  */
 
 export * from "./theme";

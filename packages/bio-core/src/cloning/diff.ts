@@ -1,6 +1,6 @@
 /**
- * Semantic DNA construct diff engine (`diffConstructs`) powering `pvault diff`
- * and the `.dna` / `.pvault` Git diff driver.
+ * Semantic DNA construct diff engine (`diffConstructs`) powering `pstash diff`
+ * and the `.dna` / `.pstash` Git diff driver.
  *
  * Reports:
  * - Circular origin-rotation alignment (`circularOffset`)

@@ -1,4 +1,4 @@
-import type { Construct, PolymeraseId, Primer } from "@pvault/bio-core";
+import type { Construct, PolymeraseId, Primer } from "@pstash/bio-core";
 
 export type WizardTab =
   | "gibson"

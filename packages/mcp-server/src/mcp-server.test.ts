@@ -11,16 +11,16 @@ import {
   concatBytes,
   createZipArchive,
   encodeUtf8,
-  writePvault,
+  writePstash,
   writeGenBank,
   writeSnapGene,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import {
   ALL_TOOL_NAMES,
-  type PVaultMcpServerInstance,
+  type PStashMcpServerInstance,
   SyncBridge,
   VaultManager,
-  createPVaultMcpServer,
+  createPStashMcpServer,
   getServerInfo,
 } from "./index";
 
@@ -127,24 +127,24 @@ async function callJsonTool<T = Record<string, unknown>>(
   return parsed;
 }
 
-describe("@pvault/mcp-server E2E", () => {
+describe("@pstash/mcp-server E2E", () => {
   let tmpDir: string;
   let vaultDir: string;
   let externalDir: string;
-  let mcpInstance: PVaultMcpServerInstance;
+  let mcpInstance: PStashMcpServerInstance;
   let client: Client;
   let wss: WebSocketServer;
   const receivedWsEvents: Array<{ type: string; source: string }> = [];
 
   beforeAll(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pvault-mcp-test-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-mcp-test-"));
     vaultDir = path.join(tmpDir, "vault");
     externalDir = path.join(tmpDir, "external");
     fs.mkdirSync(vaultDir, { recursive: true });
     fs.mkdirSync(externalDir, { recursive: true });
 
-    // Seed vault with canonical pUC19 (.pvault.json) and pET28a-eGFP (.dna)
-    fs.writeFileSync(path.join(vaultDir, "pUC19.pvault.json"), writePvault(PUC19_CONSTRUCT), "utf8");
+    // Seed vault with canonical pUC19 (.pstash.json) and pET28a-eGFP (.dna)
+    fs.writeFileSync(path.join(vaultDir, "pUC19.pstash.json"), writePstash(PUC19_CONSTRUCT), "utf8");
     fs.writeFileSync(
       path.join(vaultDir, "pET28a-eGFP.dna"),
       writeSnapGene(PET28A_EGFP_CONSTRUCT, { format: "dna" }),
@@ -154,8 +154,8 @@ describe("@pvault/mcp-server E2E", () => {
     const internalBsaICds =
       "ATGGCTAGCAAAGGTCTCAAAGTTACCGGCGAAGAACTGTTCACCGGCGTTGTGCCGATCCTGGTGGAACTGGATGGCGACGTGAACGGCCACAAATTCAGCGTGTCCGGCGAGGGTGAAGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACCCTCGTGACCACCCTGACCTACGGCGTGCAGTGCTTCAGCCGCTAA";
     fs.writeFileSync(
-      path.join(vaultDir, "InsertWithBsaI.pvault.json"),
-      writePvault({
+      path.join(vaultDir, "InsertWithBsaI.pstash.json"),
+      writePstash({
         ...PUC19_CONSTRUCT,
         id: "insert-bsai",
         name: "InsertWithBsaI",
@@ -194,7 +194,7 @@ describe("@pvault/mcp-server E2E", () => {
       });
     });
 
-    mcpInstance = createPVaultMcpServer({
+    mcpInstance = createPStashMcpServer({
       vaultDir,
       allowExternalPaths: true,
       wsUrl: `ws://127.0.0.1:${port}`,
@@ -202,7 +202,7 @@ describe("@pvault/mcp-server E2E", () => {
     });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    client = new Client({ name: "pvault-test-client", version: "0.1.0" });
+    client = new Client({ name: "pstash-test-client", version: "0.1.0" });
     await Promise.all([
       mcpInstance.server.connect(serverTransport),
       client.connect(clientTransport),
@@ -226,10 +226,10 @@ describe("@pvault/mcp-server E2E", () => {
 
     const resourcesRes = await client.listResources();
     const uris = resourcesRes.resources.map((r) => r.uri);
-    expect(uris).toContain("pvault://vault/constructs");
-    expect(uris).toContain("pvault://vault/oligos");
+    expect(uris).toContain("pstash://vault/constructs");
+    expect(uris).toContain("pstash://vault/oligos");
 
-    const constructsResource = await client.readResource({ uri: "pvault://vault/constructs" });
+    const constructsResource = await client.readResource({ uri: "pstash://vault/constructs" });
     const parsedRes = JSON.parse(
       (constructsResource.contents[0] as { text: string }).text,
     ) as { count: number };
@@ -258,7 +258,7 @@ describe("@pvault/mcp-server E2E", () => {
       },
     );
     expect(created.ok).toBe(true);
-    expect(created.relativePath).toBe("TestAmplicon.pvault.json");
+    expect(created.relativePath).toBe("TestAmplicon.pstash.json");
 
     const list = await callJsonTool<{ count: number; constructs: Array<{ name: string }> }>(
       client,
@@ -381,7 +381,7 @@ describe("@pvault/mcp-server E2E", () => {
       enzyme: "BsaI",
       organism: "ecoli",
       save: true,
-      outputPath: "InsertDomesticated.pvault.json",
+      outputPath: "InsertDomesticated.pstash.json",
     });
     expect(dom.sitesRemoved).toBe(1);
     expect(dom.sitesRemaining).toBe(0);
@@ -655,15 +655,15 @@ describe("@pvault/mcp-server E2E", () => {
   });
 });
 
-describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
+describe("@pstash/mcp-server Security & Hardening Regression Suite", () => {
   let tmpDir: string;
   let vaultDir: string;
   let outsideDir: string;
-  let secureInstance: PVaultMcpServerInstance;
+  let secureInstance: PStashMcpServerInstance;
   let secureClient: Client;
 
   beforeAll(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pvault-mcp-sec-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-mcp-sec-"));
     vaultDir = path.join(tmpDir, "vault");
     outsideDir = path.join(tmpDir, "outside");
     fs.mkdirSync(path.join(vaultDir, "Vectors"), { recursive: true });
@@ -692,13 +692,13 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
       ),
     );
     fs.writeFileSync(
-      path.join(outsideDir, "secret.pvault.json"),
-      writePvault({ ...PUC19_CONSTRUCT, id: "secret-out", name: "SecretOutside" }),
+      path.join(outsideDir, "secret.pstash.json"),
+      writePstash({ ...PUC19_CONSTRUCT, id: "secret-out", name: "SecretOutside" }),
       "utf8",
     );
 
     // Default allowExternalPaths = false
-    secureInstance = createPVaultMcpServer({
+    secureInstance = createPStashMcpServer({
       vaultDir,
       enableSync: false,
     });
@@ -714,7 +714,7 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
   });
 
   it("blocks external reads, writes, migrations, and symlink escapes by default", async () => {
-    const outsideSecret = path.join(outsideDir, "secret.pvault.json");
+    const outsideSecret = path.join(outsideDir, "secret.pstash.json");
     const outsideWrite = path.join(outsideDir, "pwned.gb");
 
     // 1. External construct read rejected
@@ -740,14 +740,14 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
     expect(migRes.isError).toBe(true);
 
     // 4. Symlink escape inside vault blocked by realpathSync
-    const symlinkFile = path.join(vaultDir, "escape.pvault.json");
+    const symlinkFile = path.join(vaultDir, "escape.pstash.json");
     const symlinkDir = path.join(vaultDir, "escape_dir");
     fs.symlinkSync(outsideSecret, symlinkFile);
     fs.symlinkSync(outsideDir, symlinkDir);
 
     const symlinkRead = await secureClient.callTool({
       name: "construct_get",
-      arguments: { construct: "escape.pvault.json" },
+      arguments: { construct: "escape.pstash.json" },
     });
     expect(symlinkRead.isError).toBe(true);
 
@@ -813,9 +813,9 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
       conflictStrategy: "skip",
     });
     expect(mig.ok).toBe(true);
-    expect(mig.writtenConstructs).toEqual(["ProjectB/FreshPlasmid.pvault.json"]);
+    expect(mig.writtenConstructs).toEqual(["ProjectB/FreshPlasmid.pstash.json"]);
     // Existing construct in Vectors/Existing.dna MUST NOT be duplicated at vault root!
-    expect(fs.existsSync(path.join(vaultDir, "Existing.pvault.json"))).toBe(false);
+    expect(fs.existsSync(path.join(vaultDir, "Existing.pstash.json"))).toBe(false);
     expect(fs.existsSync(path.join(vaultDir, "Vectors", "Existing.dna"))).toBe(true);
   });
 
@@ -823,13 +823,13 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
     fs.mkdirSync(path.join(vaultDir, "FolderA"), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, "FolderB"), { recursive: true });
     fs.writeFileSync(
-      path.join(vaultDir, "FolderA", "DupPlasmid.pvault.json"),
-      writePvault({ ...PUC19_CONSTRUCT, id: "dup-a", name: "DupPlasmid" }),
+      path.join(vaultDir, "FolderA", "DupPlasmid.pstash.json"),
+      writePstash({ ...PUC19_CONSTRUCT, id: "dup-a", name: "DupPlasmid" }),
       "utf8",
     );
     fs.writeFileSync(
-      path.join(vaultDir, "FolderB", "DupPlasmid.pvault.json"),
-      writePvault({ ...PUC19_CONSTRUCT, id: "dup-b", name: "DupPlasmid" }),
+      path.join(vaultDir, "FolderB", "DupPlasmid.pstash.json"),
+      writePstash({ ...PUC19_CONSTRUCT, id: "dup-b", name: "DupPlasmid" }),
       "utf8",
     );
 
@@ -864,7 +864,7 @@ describe("@pvault/mcp-server Security & Hardening Regression Suite", () => {
     // Esp3I is accepted in prompt & Golden Gate schema
     const esp3iPrompt = await secureClient.getPrompt({
       name: "design_golden_gate_cloning",
-      arguments: { backbone: "Vectors/Existing.dna", inserts: "ProjectB/FreshPlasmid.pvault.json", enzyme: "Esp3I" },
+      arguments: { backbone: "Vectors/Existing.dna", inserts: "ProjectB/FreshPlasmid.pstash.json", enzyme: "Esp3I" },
     });
     expect(esp3iPrompt.messages.length).toBeGreaterThan(0);
 

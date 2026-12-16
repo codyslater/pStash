@@ -32,7 +32,7 @@ import {
   type PrimerOrderFormat,
   type PrimerPairResult,
   type SecondaryStructureResult,
-} from "@pvault/bio-core";
+} from "@pstash/bio-core";
 import type { InspectorPanelProps } from "./types";
 import {
   copyToClipboard,

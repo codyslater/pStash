@@ -12,14 +12,14 @@ function runCliJson<T = Record<string, unknown>>(args: string[]): T {
     env: {
       ...process.env,
       NO_COLOR: "1",
-      PVAULT_DISABLE_SYNC: "1",
+      PSTASH_DISABLE_SYNC: "1",
     },
   });
   expect(res.status, `CLI stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
   return JSON.parse(res.stdout) as T;
 }
 
-describe("@pvault/cli install-agent & mcp --http", () => {
+describe("@pstash/cli install-agent & mcp --http", () => {
   let tmpDir: string;
   let vaultDir: string;
 
@@ -27,7 +27,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
     if (!fs.existsSync(CLI_BIN)) {
       throw new Error(`Built CLI binary not found at ${CLI_BIN}. Run npm run build:cli first.`);
     }
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pvault-install-agent-test-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-install-agent-test-"));
     vaultDir = path.join(tmpDir, "lab-vault");
     fs.mkdirSync(vaultDir, { recursive: true });
   });
@@ -81,8 +81,8 @@ describe("@pvault/cli install-agent & mcp --http", () => {
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-postgres"],
     });
-    expect(mergedClaude.mcpServers.pvault.command).toBe("pvault");
-    expect(mergedClaude.mcpServers.pvault.args).toEqual(["mcp", "--vault", vaultDir]);
+    expect(mergedClaude.mcpServers.pstash.command).toBe("pstash");
+    expect(mergedClaude.mcpServers.pstash.args).toEqual(["mcp", "--vault", vaultDir]);
 
     // Pre-populate claude_desktop_config.json and test claude-cowork alias
     const desktopPath = path.join(configDir, "claude_desktop_config.json");
@@ -104,7 +104,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
       mcpServers: Record<string, unknown>;
     };
     expect(mergedDesktop.mcpServers.filesystem).toBeDefined();
-    expect(mergedDesktop.mcpServers.pvault).toBeDefined();
+    expect(mergedDesktop.mcpServers.pstash).toBeDefined();
 
     // Test antigravity creating a brand-new mcp_config.json when absent
     const agRes = runCliJson<{
@@ -116,7 +116,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
     const agConfig = JSON.parse(fs.readFileSync(agRes.results[0].configPath, "utf8")) as {
       mcpServers: Record<string, { command: string; args: string[] }>;
     };
-    expect(agConfig.mcpServers.pvault.args).toEqual(["mcp", "--vault", vaultDir]);
+    expect(agConfig.mcpServers.pstash.args).toEqual(["mcp", "--vault", vaultDir]);
   });
 
   it("non-destructively merges OpenAI Codex TOML config and stays idempotent on repeat runs", () => {
@@ -153,22 +153,22 @@ describe("@pvault/cli install-agent & mcp --http", () => {
     expect(updated).toContain('model = "o3"');
     expect(updated).toContain("[mcp_servers.github]");
     expect(updated).toContain('GITHUB_TOKEN = "keep-me"');
-    expect(updated).toContain("[mcp_servers.pvault]");
-    expect(updated).toContain("[mcp_servers.pvault.env]");
+    expect(updated).toContain("[mcp_servers.pstash]");
+    expect(updated).toContain("[mcp_servers.pstash.env]");
     expect(updated).toContain(JSON.stringify(vaultDir));
 
-    // Second run with a new vault path replaces pvault section without duplicating it
+    // Second run with a new vault path replaces pstash section without duplicating it
     const vault2 = path.join(tmpDir, "lab-vault-2");
     runCliJson(["install-agent", "codex", "--config-dir", configDir, "--vault", vault2, "--json"]);
     const updatedTwice = fs.readFileSync(codexPath, "utf8");
-    const pvaultMatches = updatedTwice.match(/\[mcp_servers\.pvault\]/g) ?? [];
-    expect(pvaultMatches).toHaveLength(1);
+    const pstashMatches = updatedTwice.match(/\[mcp_servers\.pstash\]/g) ?? [];
+    expect(pstashMatches).toHaveLength(1);
     expect(updatedTwice).toContain("[mcp_servers.github]");
     expect(updatedTwice).toContain(JSON.stringify(vault2));
     expect(updatedTwice).not.toContain(JSON.stringify(vaultDir));
   });
 
-  it("removes inline pvault = { ... } under [mcp_servers] in Codex TOML without creating duplicate keys", () => {
+  it("removes inline pstash = { ... } under [mcp_servers] in Codex TOML without creating duplicate keys", () => {
     const configDir = path.join(tmpDir, "toml-inline-configs");
     fs.mkdirSync(configDir, { recursive: true });
 
@@ -176,8 +176,8 @@ describe("@pvault/cli install-agent & mcp --http", () => {
     const inlineToml = [
       "[mcp_servers]",
       'github = { command = "github-mcp", args = ["serve"] }',
-      'pvault = { command = "old-pvault", args = ["mcp"] }',
-      'pvault.timeout = 30',
+      'pstash = { command = "old-pstash", args = ["mcp"] }',
+      'pstash.timeout = 30',
       "",
     ].join("\n");
     fs.writeFileSync(codexPath, inlineToml, "utf8");
@@ -192,9 +192,9 @@ describe("@pvault/cli install-agent & mcp --http", () => {
 
     const merged = fs.readFileSync(codexPath, "utf8");
     expect(merged).toContain('github = { command = "github-mcp", args = ["serve"] }');
-    expect(merged).not.toContain('pvault = {');
-    expect(merged).not.toContain('pvault.timeout');
-    expect(merged.match(/\[mcp_servers\.pvault\]/g)).toHaveLength(1);
+    expect(merged).not.toContain('pstash = {');
+    expect(merged).not.toContain('pstash.timeout');
+    expect(merged.match(/\[mcp_servers\.pstash\]/g)).toHaveLength(1);
   });
 
   it("supports chatgpt instructions and --dry-run for all targets without touching disk", () => {
@@ -224,12 +224,12 @@ describe("@pvault/cli install-agent & mcp --http", () => {
     expect(fs.existsSync(dryDir)).toBe(false);
     const chatgpt = dryAll.results.find((r) => r.target === "chatgpt");
     expect(chatgpt?.dryRun).toBe(true);
-    expect(chatgpt?.instructions?.startCommand).toContain("pvault mcp --http --port 47822");
+    expect(chatgpt?.instructions?.startCommand).toContain("pstash mcp --http --port 47822");
     expect(chatgpt?.instructions?.mcpEndpoint).toBe("http://127.0.0.1:47822/mcp");
     expect(chatgpt?.instructions?.tunnelCommands.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("launches `pvault mcp --http --port 0` and responds to /health", async () => {
+  it("launches `pstash mcp --http --port 0` and responds to /health", async () => {
     const child = spawn(
       process.execPath,
       [CLI_BIN, "mcp", "--http", "--port", "0", "--host", "127.0.0.1", "--vault", vaultDir],
@@ -237,7 +237,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
         env: {
           ...process.env,
           NO_COLOR: "1",
-          PVAULT_DISABLE_SYNC: "1",
+          PSTASH_DISABLE_SYNC: "1",
         },
       },
     );
@@ -246,7 +246,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
       const healthUrl = await new Promise<string>((resolve, reject) => {
         let output = "";
         const timer = setTimeout(() => {
-          reject(new Error(`Timed out waiting for pvault mcp --http startup. Output:\n${output}`));
+          reject(new Error(`Timed out waiting for pstash mcp --http startup. Output:\n${output}`));
         }, 8000);
 
         child.stdout.on("data", (chunk) => {
@@ -262,7 +262,7 @@ describe("@pvault/cli install-agent & mcp --http", () => {
         });
         child.once("exit", (code) => {
           clearTimeout(timer);
-          reject(new Error(`pvault mcp --http exited early (code=${code}). Output:\n${output}`));
+          reject(new Error(`pstash mcp --http exited early (code=${code}). Output:\n${output}`));
         });
       });
 

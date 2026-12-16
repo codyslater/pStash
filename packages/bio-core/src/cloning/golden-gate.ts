@@ -15,7 +15,7 @@ import {
   getEnzyme,
   isPalindromicOverhang,
   reverseComplementOverhang,
-} from "@pvault/bio-data";
+} from "@pstash/bio-data";
 import type {
   CloningResult,
   DomesticationMutation,
