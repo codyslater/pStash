@@ -23,6 +23,47 @@ html[data-font-preset="publication"] {
   --font-mono: Menlo, "SF Mono", Consolas, monospace;
 }
 
+/* Adaptive UI Text Scale (macOS Pro Default · Compact · Large) */
+:root,
+html[data-ui-scale="default"] {
+  --cg-fs-micro: 10.5px;
+  --cg-fs-meta: 11.5px;
+  --cg-fs-body: 12.5px;
+  --cg-fs-13: 13.5px;
+  --text-xs: 13px;
+  --text-xs--line-height: 1.42;
+  --text-sm: 14.5px;
+  --text-sm--line-height: 1.45;
+  --text-base: 16.5px;
+  --text-base--line-height: 1.5;
+}
+
+html[data-ui-scale="compact"] {
+  --cg-fs-micro: 9.5px;
+  --cg-fs-meta: 10.5px;
+  --cg-fs-body: 11.5px;
+  --cg-fs-13: 13px;
+  --text-xs: 12px;
+  --text-xs--line-height: 1.38;
+  --text-sm: 13.5px;
+  --text-sm--line-height: 1.42;
+  --text-base: 15.5px;
+  --text-base--line-height: 1.48;
+}
+
+html[data-ui-scale="large"] {
+  --cg-fs-micro: 11.5px;
+  --cg-fs-meta: 12.5px;
+  --cg-fs-body: 13.5px;
+  --cg-fs-13: 14.5px;
+  --text-xs: 14px;
+  --text-xs--line-height: 1.45;
+  --text-sm: 15.5px;
+  --text-sm--line-height: 1.48;
+  --text-base: 17.5px;
+  --text-base--line-height: 1.52;
+}
+
 :root {
 
   /* Dark Mode (Default — Obsidian Slate) */
@@ -361,4 +402,25 @@ html.light {
 /* Ensure xterm fits cleanly inside terminal drawer */
 .xterm {
   padding: 6px 10px;
+}
+
+/* Harmonized typography overrides for arbitrary pixel classes so every panel scales cleanly without breaking Canvas 2D geometry */
+:where(html) .text-\[8px\],
+:where(html) .text-\[9px\],
+:where(html) .text-\[9\.5px\] {
+  font-size: var(--cg-fs-micro);
+}
+
+:where(html) .text-\[10px\],
+:where(html) .text-\[10\.5px\] {
+  font-size: var(--cg-fs-meta);
+}
+
+:where(html) .text-\[11px\],
+:where(html) .text-\[11\.5px\] {
+  font-size: var(--cg-fs-body);
+}
+
+:where(html) .text-\[13px\] {
+  font-size: var(--cg-fs-13);
 }

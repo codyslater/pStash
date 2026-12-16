@@ -440,6 +440,25 @@ export function App() {
         return;
       }
 
+      // Cmd++ / Cmd+= / Cmd+- / Cmd+0 -> Adjust UI Text Size (Compact / Default / Large)
+      if (mod && !e.altKey) {
+        if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          store.stepUiScale(1);
+          return;
+        }
+        if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          store.stepUiScale(-1);
+          return;
+        }
+        if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          store.resetUiScale();
+          return;
+        }
+      }
+
       // Guard remaining workbench shortcuts while a modal is open
       if (anyModalOpen) return;
 

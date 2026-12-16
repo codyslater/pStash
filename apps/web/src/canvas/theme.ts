@@ -12,6 +12,59 @@ export type CanvasThemeMode = "dark" | "light";
 
 export type FontPreset = "native" | "plex" | "source" | "publication";
 
+export type UiScale = "compact" | "default" | "large";
+
+export interface UiScaleDefinition {
+  id: UiScale;
+  name: string;
+  tagline: string;
+  bodyPx: string;
+  xtermFontSize: number;
+}
+
+export const UI_SCALE_ORDER: readonly UiScale[] = ["compact", "default", "large"];
+
+export const UI_SCALE_PRESETS: Record<UiScale, UiScaleDefinition> = {
+  compact: {
+    id: "compact",
+    name: "Compact",
+    tagline: "Dense Lab",
+    bodyPx: "11.5–12px",
+    xtermFontSize: 12,
+  },
+  default: {
+    id: "default",
+    name: "Default",
+    tagline: "macOS Pro",
+    bodyPx: "12.5–13px",
+    xtermFontSize: 13,
+  },
+  large: {
+    id: "large",
+    name: "Large",
+    tagline: "Comfortable",
+    bodyPx: "13.5–14px",
+    xtermFontSize: 14.5,
+  },
+};
+
+export const UI_SCALE_LIST: ReadonlyArray<UiScaleDefinition> = [
+  UI_SCALE_PRESETS.compact,
+  UI_SCALE_PRESETS.default,
+  UI_SCALE_PRESETS.large,
+];
+
+export function resolveUiScale(raw?: string | null): UiScale {
+  if (raw === "compact" || raw === "default" || raw === "large") {
+    return raw;
+  }
+  return "default";
+}
+
+export function getUiScaleXtermFontSize(scale?: UiScale): number {
+  return UI_SCALE_PRESETS[resolveUiScale(scale)].xtermFontSize;
+}
+
 export interface FontPresetDefinition {
   id: FontPreset;
   name: string;

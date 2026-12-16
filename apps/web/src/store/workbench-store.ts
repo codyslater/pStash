@@ -69,11 +69,14 @@ import {
   DEFAULT_SEQUENCE_TRACKS,
   type FontPreset,
   type SequenceTrackVisibility,
+  UI_SCALE_ORDER,
+  type UiScale,
   getCanvasFonts,
   resolveFontPreset,
+  resolveUiScale,
 } from "../canvas";
 
-export type { FontPreset };
+export type { FontPreset, UiScale };
 
 export type ViewMode = "split" | "map" | "sequence";
 export type MapMode = "circular" | "linear";
@@ -479,6 +482,7 @@ interface PersistedDocumentsSnapshot {
 interface PersistedPrefsSnapshot {
   theme?: ThemeMode;
   fontPreset?: FontPreset;
+  uiScale?: UiScale;
   colorBlindSafe?: boolean;
   defaultPolymerase?: PolymeraseId;
   viewMode?: ViewMode;
@@ -615,6 +619,7 @@ function writePrefsNow(state: WorkbenchState): void {
     const prefs: PersistedPrefsSnapshot = {
       theme: state.theme,
       fontPreset: state.fontPreset,
+      uiScale: state.uiScale,
       colorBlindSafe: state.colorBlindSafe,
       defaultPolymerase: state.defaultPolymerase,
       viewMode: state.viewMode,
@@ -686,6 +691,11 @@ function applyFontPreset(preset: FontPreset): void {
   document.documentElement.dataset.fontPreset = resolveFontPreset(preset);
 }
 
+function applyUiScale(scale: UiScale): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.uiScale = resolveUiScale(scale);
+}
+
 function applyThemeClass(theme: ThemeMode, animate = false): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -745,6 +755,7 @@ export interface WorkbenchState {
   mapMode: MapMode;
   theme: ThemeMode;
   fontPreset: FontPreset;
+  uiScale: UiScale;
   colorBlindSafe: boolean;
   publicationMode: boolean;
   lastSyncPulseAt: number;
@@ -826,6 +837,9 @@ export interface WorkbenchState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setFontPreset: (preset: FontPreset) => void;
+  setUiScale: (scale: UiScale) => void;
+  stepUiScale: (delta: 1 | -1) => void;
+  resetUiScale: () => void;
   setColorBlindSafe: (enabled: boolean) => void;
   togglePublicationMode: () => void;
   setDefaultPolymerase: (pol: PolymeraseId) => void;
@@ -1008,9 +1022,11 @@ const initialActiveEnzymes: string[] = hasPersistedEnzymes
 
 const initialTheme: ThemeMode = persistedPrefs.theme === "light" ? "light" : "dark";
 const initialFontPreset: FontPreset = resolveFontPreset(persistedPrefs.fontPreset);
+const initialUiScale: UiScale = resolveUiScale(persistedPrefs.uiScale);
 const initialQuickStartDismissed = Boolean(persistedPrefs.quickStartDismissed);
 applyThemeClass(initialTheme);
 applyFontPreset(initialFontPreset);
+applyUiScale(initialUiScale);
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   constructs: initialConstructs,
@@ -1036,6 +1052,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   mapMode: persistedPrefs.mapMode === "linear" ? "linear" : "circular",
   theme: initialTheme,
   fontPreset: initialFontPreset,
+  uiScale: initialUiScale,
   colorBlindSafe: Boolean(persistedPrefs.colorBlindSafe),
   publicationMode: false,
   lastSyncPulseAt: 0,
@@ -1293,6 +1310,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const next = resolveFontPreset(preset);
     applyFontPreset(next);
     set({ fontPreset: next });
+    writePrefsNow(get());
+  },
+
+  setUiScale: (scale) => {
+    const next = resolveUiScale(scale);
+    applyUiScale(next);
+    set({ uiScale: next });
+    writePrefsNow(get());
+  },
+
+  stepUiScale: (delta) => {
+    const curIdx = UI_SCALE_ORDER.indexOf(get().uiScale);
+    const nextIdx = Math.max(
+      0,
+      Math.min(UI_SCALE_ORDER.length - 1, (curIdx === -1 ? 1 : curIdx) + delta),
+    );
+    const next = UI_SCALE_ORDER[nextIdx];
+    if (next !== get().uiScale) {
+      applyUiScale(next);
+      set({ uiScale: next });
+      writePrefsNow(get());
+    }
+  },
+
+  resetUiScale: () => {
+    applyUiScale("default");
+    set({ uiScale: "default" });
     writePrefsNow(get());
   },
 
@@ -3050,9 +3094,13 @@ if (typeof window !== "undefined") {
         if (prefs.fontPreset) {
           applyFontPreset(prefs.fontPreset);
         }
+        if (prefs.uiScale) {
+          applyUiScale(prefs.uiScale);
+        }
         useWorkbenchStore.setState((prev) => ({
           theme: prefs.theme === "light" ? "light" : prefs.theme === "dark" ? "dark" : prev.theme,
           fontPreset: prefs.fontPreset ? resolveFontPreset(prefs.fontPreset) : prev.fontPreset,
+          uiScale: prefs.uiScale ? resolveUiScale(prefs.uiScale) : prev.uiScale,
           colorBlindSafe:
             typeof prefs.colorBlindSafe === "boolean"
               ? prefs.colorBlindSafe

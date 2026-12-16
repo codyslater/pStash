@@ -30,9 +30,9 @@ import {
   cleanPastedDna,
 } from "@pstash/bio-core";
 import { REBASE_ENZYMES } from "@pstash/bio-data";
-import { FONT_PRESET_LIST } from "../../canvas";
+import { FONT_PRESET_LIST, UI_SCALE_LIST } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
-import { ConfirmModal, getTauriInvoke, useModalFocusTrap } from "../common";
+import { ConfirmModal, formatShortcut, getTauriInvoke, useModalFocusTrap } from "../common";
 import { IntegrationsSettingsTab } from "./IntegrationsSettingsTab";
 
 type SettingsTab = "general" | "libraries" | "agents" | "integrations";
@@ -224,6 +224,8 @@ export const SettingsModal: React.FC = () => {
   const setTheme = useWorkbenchStore((s) => s.setTheme);
   const fontPreset = useWorkbenchStore((s) => s.fontPreset);
   const setFontPreset = useWorkbenchStore((s) => s.setFontPreset);
+  const uiScale = useWorkbenchStore((s) => s.uiScale);
+  const setUiScale = useWorkbenchStore((s) => s.setUiScale);
   const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
   const setColorBlindSafe = useWorkbenchStore((s) => s.setColorBlindSafe);
   const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
@@ -915,6 +917,64 @@ export const SettingsModal: React.FC = () => {
                           </button>
                         );
                       })}
+                    </div>
+
+                    {/* UI Text Size / Density Selector */}
+                    <div
+                      className={`mt-3 p-3.5 rounded-xl border ${
+                        isDark
+                          ? "bg-[#1A1E2B]/50 border-white/[0.08]"
+                          : "bg-slate-50 border-slate-200"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-2.5">
+                        <div>
+                          <div className="text-xs font-semibold">UI Text Size</div>
+                          <p className={`text-[11px] mt-0.5 ${mutedText}`}>
+                            Scales panels, inspectors, modals &amp; terminal without distorting canvas coordinates
+                          </p>
+                        </div>
+                        <span className={`font-mono text-[10.5px] shrink-0 ${mutedText}`}>
+                          {formatShortcut("+", { mod: true })} / {formatShortcut("-", { mod: true })} / {formatShortcut("0", { mod: true })}
+                        </span>
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label="UI text size"
+                        className="grid grid-cols-3 gap-2"
+                      >
+                        {UI_SCALE_LIST.map((opt) => {
+                          const active = uiScale === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => setUiScale(opt.id)}
+                              className={`px-3 py-2 rounded-lg border text-left transition-all cursor-pointer ${
+                                active
+                                  ? isDark
+                                    ? "border-indigo-400/70 bg-indigo-500/15 ring-1 ring-indigo-400/25"
+                                    : "border-indigo-600 bg-indigo-50 ring-1 ring-indigo-500/20"
+                                  : isDark
+                                    ? "border-white/[0.08] bg-[#12151E]/70 hover:border-white/20"
+                                    : "border-slate-200 bg-white hover:border-slate-300"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-xs font-semibold">{opt.name}</span>
+                                <span className={`font-mono text-[10px] ${mutedText}`}>
+                                  {opt.bodyPx}
+                                </span>
+                              </div>
+                              <div className={`text-[10.5px] mt-0.5 ${mutedText}`}>
+                                {opt.tagline}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
 

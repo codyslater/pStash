@@ -216,4 +216,30 @@ describe("workbench-store reliability & data integrity", () => {
     store.setFontPreset("native");
     expect(useWorkbenchStore.getState().fontPreset).toBe("native");
   });
+
+  it("persists uiScale and supports stepping/resetting via shortcuts", () => {
+    const store = useWorkbenchStore.getState();
+    expect(store.uiScale).toBe("default");
+
+    store.stepUiScale(1);
+    expect(useWorkbenchStore.getState().uiScale).toBe("large");
+    if (typeof document !== "undefined") {
+      expect(document.documentElement.dataset.uiScale).toBe("large");
+    }
+
+    store.stepUiScale(-1);
+    expect(useWorkbenchStore.getState().uiScale).toBe("default");
+
+    store.stepUiScale(-1);
+    expect(useWorkbenchStore.getState().uiScale).toBe("compact");
+
+    store.resetUiScale();
+    expect(useWorkbenchStore.getState().uiScale).toBe("default");
+    if (typeof window !== "undefined") {
+      const saved = JSON.parse(window.localStorage.getItem(PREFS_KEY) || "{}") as {
+        uiScale?: string;
+      };
+      expect(saved.uiScale).toBe("default");
+    }
+  });
 });

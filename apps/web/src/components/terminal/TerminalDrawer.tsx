@@ -29,7 +29,7 @@ import {
   type ExportFileFormat,
   useWorkbenchStore,
 } from "../../store/workbench-store";
-import { getCanvasFonts } from "../../canvas";
+import { getCanvasFonts, getUiScaleXtermFontSize } from "../../canvas";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
 import { getTauriInvoke, isTauriEnvironment } from "../common";
 
@@ -101,6 +101,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const setOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const theme = useWorkbenchStore((s) => s.theme);
   const fontPreset = useWorkbenchStore((s) => s.fontPreset);
+  const uiScale = useWorkbenchStore((s) => s.uiScale);
   const constructs = useWorkbenchStore((s) => s.constructs);
   const constructRevisions = useWorkbenchStore((s) => s.constructRevisions);
   const customFeatures = useWorkbenchStore((s) => s.customFeatures);
@@ -158,6 +159,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const xtermInstanceRef = useRef<{
     options: {
       fontFamily?: string;
+      fontSize?: number;
       theme?: {
         background?: string;
         foreground?: string;
@@ -196,10 +198,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   }, [isOpen, tab]);
 
-  // Update xterm typography in place and refit once font faces settle (M7)
+  // Update xterm typography & size in place and refit once font faces settle (M7)
   useEffect(() => {
     if (!xtermInstanceRef.current) return;
     xtermInstanceRef.current.options.fontFamily = getCanvasFonts(fontPreset).fontMono;
+    xtermInstanceRef.current.options.fontSize = getUiScaleXtermFontSize(uiScale);
     xtermRefitRef.current?.();
     let active = true;
     const fonts = typeof document !== "undefined" ? document.fonts : undefined;
@@ -211,7 +214,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     return () => {
       active = false;
     };
-  }, [fontPreset]);
+  }, [fontPreset, uiScale]);
 
   // Update xterm theme in place without tearing down the PTY session (H1)
   useEffect(() => {
@@ -290,7 +293,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         const initialThemeDark = useWorkbenchStore.getState().theme === "dark";
         const term = new Terminal({
           cursorBlink: true,
-          fontSize: 12,
+          fontSize: getUiScaleXtermFontSize(useWorkbenchStore.getState().uiScale),
           fontFamily: getCanvasFonts(useWorkbenchStore.getState().fontPreset).fontMono,
           theme: buildXtermTheme(initialThemeDark),
         });

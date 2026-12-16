@@ -44,6 +44,10 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({
         { keys: formatShortcut("3", { alt: true, shift: true }), desc: "Sequence-Only View" },
         { keys: formatShortcut("B", { mod: true }), desc: "Toggle Left Vault Sidebar" },
         { keys: formatShortcut("B", { mod: true, shift: true }), desc: "Toggle Right Inspector Panel" },
+        {
+          keys: `${formatShortcut("+", { mod: true })} / ${formatShortcut("-", { mod: true })} / ${formatShortcut("0", { mod: true })}`,
+          desc: "Increase, decrease, or reset UI text size",
+        },
       ],
     },
     {
