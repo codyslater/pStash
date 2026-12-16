@@ -26,6 +26,7 @@ import {
   classifySingleSubstitution,
   indexCodingFeatures,
 } from "../alignment/variant-classifier";
+import { designCas13Guides, isCas13Enzyme } from "./cas13";
 
 function mod(n: number, m: number): number {
   return ((n % m) + m) % m;
@@ -565,6 +566,9 @@ export function designCrisprGuides(
   options: CrisprOptions = {},
 ): CrisprResult {
   const casEnzyme: CasEnzymeType = options.casEnzyme ?? "SpCas9";
+  if (isCas13Enzyme(casEnzyme)) {
+    return designCas13Guides(construct, { ...options, casEnzyme });
+  }
   const spec = CAS_ENZYMES[casEnzyme];
   const seq = construct.sequence.toUpperCase().replace(/U/g, "T");
   const seqLen = seq.length;

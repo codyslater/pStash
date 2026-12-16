@@ -21,6 +21,10 @@ export * from "./crispr/index";
 export * from "./export/index";
 export * from "./ai/index";
 export * from "./integrations/index";
+export * from "./databases/index";
+export * from "./rna/index";
+export * from "./protein/index";
+export * from "./assays/index";
 
 // Disambiguate `reverseComplement` (exported by both `./sequence/index` and `./parsers/utils`);
 // expose the canonical IUPAC + RNA-aware implementation from `./sequence/index`.

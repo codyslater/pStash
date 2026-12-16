@@ -19,6 +19,8 @@ import { LeftSidebarRail } from "./components/vault";
 import { RightInspectorPanel } from "./components/panels";
 import { CloningWizardModal } from "./components/wizards";
 import { LimsWorkspaceModal } from "./components/lims";
+import { Wave1ToolsModal, Wave2BioStudioModal } from "./components/tools";
+import { CloningCampaignBoard, MultiplayerPresenceBar } from "./components/campaign";
 import {
   AiCopilotSidebar,
   BioDiagnosticsBar,
@@ -123,6 +125,16 @@ export function App() {
   const dismissQuickStart = useWorkbenchStore((s) => s.dismissQuickStart);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
+  const wave1ToolsOpen = useWorkbenchStore((s) => s.wave1ToolsOpen);
+  const wave1ToolsTab = useWorkbenchStore((s) => s.wave1ToolsTab);
+  const closeWave1Tools = useWorkbenchStore((s) => s.closeWave1Tools);
+  const wave2StudioOpen = useWorkbenchStore((s) => s.wave2StudioOpen);
+  const wave2StudioTab = useWorkbenchStore((s) => s.wave2StudioTab);
+  const closeWave2Studio = useWorkbenchStore((s) => s.closeWave2Studio);
+  const campaignBoardOpen = useWorkbenchStore((s) => s.campaignBoardOpen);
+  const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
+  const collabModalOpen = useWorkbenchStore((s) => s.collabModalOpen);
+  const setCollabModalOpen = useWorkbenchStore((s) => s.setCollabModalOpen);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
@@ -404,7 +416,11 @@ export function App() {
         store.wizardState.isOpen ||
         store.newConstructOpen ||
         store.quickStartOpen ||
-        store.shortcutsOpen;
+        store.shortcutsOpen ||
+        store.wave1ToolsOpen ||
+        store.wave2StudioOpen ||
+        store.campaignBoardOpen ||
+        store.collabModalOpen;
 
       // Cmd+K / Ctrl+K -> Command Palette (only when no other modal is open)
       if (mod && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
@@ -1070,6 +1086,24 @@ export function App() {
       {/* Overlays & Modals */}
       <InlineAiBar />
       <BioProposalDrawer />
+      <Wave1ToolsModal
+        isOpen={wave1ToolsOpen}
+        initialTab={wave1ToolsTab}
+        onClose={closeWave1Tools}
+      />
+      <Wave2BioStudioModal
+        isOpen={wave2StudioOpen}
+        initialTab={wave2StudioTab}
+        onClose={closeWave2Studio}
+      />
+      <CloningCampaignBoard
+        isOpen={campaignBoardOpen}
+        onClose={() => setCampaignBoardOpen(false)}
+      />
+      <MultiplayerPresenceBar
+        isOpen={collabModalOpen}
+        onClose={() => setCollabModalOpen(false)}
+      />
       <CommandPalette activeConstruct={activeConstruct} cutSites={cutSites} />
 
       <CloningWizardModal

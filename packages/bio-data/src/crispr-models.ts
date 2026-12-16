@@ -8,15 +8,30 @@
  * - Kleinstiver BP et al. (2015) / Walton RT et al. (2020, Science) for SpRY / xCas9 / Cas12a.
  */
 
-export type CasEnzymeType = "SpCas9" | "SaCas9" | "Cas12a" | "SpRY" | "xCas9";
+export type CasEnzymeType =
+  | "SpCas9"
+  | "SaCas9"
+  | "Cas12a"
+  | "SpRY"
+  | "xCas9"
+  | "RfxCas13d"
+  | "LwaCas13a"
+  | "PspCas13b";
 
 export interface CasEnzymeSpec {
   id: CasEnzymeType;
   name: string;
+  targetNucleicAcid?: "DNA" | "RNA";
   pam: string;
   pamSide: "3_prime" | "5_prime";
   spacerLength: number;
   cutOffsetFromPam: number;
+  /** Direct repeat sequence for RNA-targeting Cas13 orthologs (5' or 3' of spacer). */
+  directRepeat?: string;
+  directRepeatSide?: "5_prime" | "3_prime";
+  /** Optional 5' PFS motif (e.g., "D" for PspCas13b) and 3' PFS motif(s) (e.g., ["H"] for LwaCas13a). */
+  pfs5Prime?: string;
+  pfs3Prime?: string[];
   /** Empirically active CBE/ABE base-editing window in 1-based protospacer coordinates [start, end]. */
   baseEditingWindow: [number, number];
   defaultCloningAdapters?: {
@@ -91,6 +106,7 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
   xCas9: {
     id: "xCas9",
     name: "Broad-PAM SpCas9 variant (xCas9 3.7)",
+    targetNucleicAcid: "DNA",
     pam: "NG",
     pamSide: "3_prime",
     spacerLength: 20,
@@ -101,6 +117,63 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
       forwardPrefix: "CACC",
       reversePrefix: "AAAC",
       prependGForU6: true,
+    },
+  },
+  RfxCas13d: {
+    id: "RfxCas13d",
+    name: "Ruminococcus flavefaciens Cas13d (CasRx · RNA)",
+    targetNucleicAcid: "RNA",
+    pam: "",
+    pamSide: "3_prime",
+    spacerLength: 23,
+    cutOffsetFromPam: 0,
+    directRepeat: "AACCCCTACCAACTGGTCGGGGTTTGAAAC",
+    directRepeatSide: "5_prime",
+    baseEditingWindow: [15, 21],
+    defaultCloningAdapters: {
+      vector: "pXR003_BbsI",
+      forwardPrefix: "AAAC",
+      reversePrefix: "AAAA",
+      prependGForU6: false,
+    },
+  },
+  LwaCas13a: {
+    id: "LwaCas13a",
+    name: "Leptotrichia wadei Cas13a (RNA · 3′ H PFS)",
+    targetNucleicAcid: "RNA",
+    pam: "H",
+    pamSide: "3_prime",
+    spacerLength: 28,
+    cutOffsetFromPam: 0,
+    directRepeat: "GATTTAGACTACCCCAAAAACGAAGGGGACTAAAAC",
+    directRepeatSide: "5_prime",
+    pfs3Prime: ["H"],
+    baseEditingWindow: [12, 20],
+    defaultCloningAdapters: {
+      vector: "pXR003_BbsI",
+      forwardPrefix: "AAAC",
+      reversePrefix: "AAAA",
+      prependGForU6: false,
+    },
+  },
+  PspCas13b: {
+    id: "PspCas13b",
+    name: "Prevotella sp. P5-125 Cas13b (RNA · 5′ D + 3′ NAN/NNA PFS)",
+    targetNucleicAcid: "RNA",
+    pam: "NAN",
+    pamSide: "3_prime",
+    spacerLength: 30,
+    cutOffsetFromPam: 0,
+    directRepeat: "GTTGTGGAAGGTCCAGTTTTGAGGGGCTATTACAAC",
+    directRepeatSide: "3_prime",
+    pfs5Prime: "D",
+    pfs3Prime: ["NAN", "NNA"],
+    baseEditingWindow: [14, 24],
+    defaultCloningAdapters: {
+      vector: "pLentiRNAGuide_BsmBI",
+      forwardPrefix: "CACC",
+      reversePrefix: "AAAC",
+      prependGForU6: false,
     },
   },
 };
@@ -122,6 +195,22 @@ export const CRISPR_CLONING_VECTORS: Record<string, CrisprCloningVectorPreset> =
     forwardPrefix: "CACC",
     reversePrefix: "AAAC",
     prependGForU6: true,
+  },
+  pXR003_BbsI: {
+    id: "pXR003_BbsI",
+    name: "pXR003 CasRx gRNA (BbsI)",
+    enzyme: "BbsI",
+    forwardPrefix: "AAAC",
+    reversePrefix: "AAAA",
+    prependGForU6: false,
+  },
+  pLentiRNAGuide_BsmBI: {
+    id: "pLentiRNAGuide_BsmBI",
+    name: "pLentiRNAGuide Cas13 (BsmBI)",
+    enzyme: "BsmBI",
+    forwardPrefix: "CACC",
+    reversePrefix: "AAAC",
+    prependGForU6: false,
   },
   lentiCRISPRv2_BsmBI: {
     id: "lentiCRISPRv2_BsmBI",

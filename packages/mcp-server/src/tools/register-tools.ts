@@ -23,8 +23,11 @@ import {
   type TopoTaMode,
   GoogleWorkspaceClient,
   NotionClient,
+  analyzeAntibody,
+  analyzeGrowthCurve,
   analyzeHeteroDimer,
   analyzeProtein,
+  analyzeQpcrDdCt,
   analyzeSecondaryStructure,
   autoAnnotateConstruct,
   buildConstructNotionPayload,
@@ -46,6 +49,7 @@ import {
   designCrisprGuides,
   designMutagenesis,
   designPcrPrimers,
+  designPrimeEditing,
   diagnoseConstruct,
   diffConstructs,
   digestProteinWithProteases,
@@ -54,18 +58,29 @@ import {
   exportConstructPdf,
   exportLinearMapSvg,
   exportPrimerOrder,
+  fetchAddgenePlasmid,
+  fetchEnsemblGene,
+  fetchIgemPart,
+  fetchNcbiGenBank,
+  fetchUniProtEntry,
   findOrfs,
   findRestrictionSites,
+  fitDoseResponse4PL,
+  foldRnaMfe,
   gcContent,
   insertSequence,
+  isCas13Enzyme,
   mergeMigrationBundle,
   migrateFromFiles,
   normalizeSequence,
   optimizeCodons,
+  parsePlateTable,
   predictSecondaryStructure,
   replaceRange,
   rotateOrigin,
   runCombinatorialBatch,
+  runLocalBlast,
+  screenForSynthesis,
   searchMotif,
   serializeConstruct,
   simulateAgaroseGel,
@@ -136,6 +151,13 @@ export const ALL_TOOL_NAMES = [
   "cloning_compose_plan",
   "notion_sync",
   "google_workspace_sync",
+  "db_fetch_public_sequence",
+  "sequence_blast_local",
+  "construct_synthesis_screen",
+  "crispr_design_prime_editing",
+  "protein_analyze_antibody",
+  "rna_fold_mfe",
+  "assay_analyze_plate",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -143,7 +165,16 @@ export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
 const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
 const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
 const GoldenGateEnzymeEnum = z.enum(["BsaI", "BsmBI", "BbsI", "Esp3I", "SapI", "PaqCI"]);
-const CasEnzymeEnum = z.enum(["SpCas9", "SaCas9", "Cas12a", "SpRY", "xCas9"]);
+const CasEnzymeEnum = z.enum([
+  "SpCas9",
+  "SaCas9",
+  "Cas12a",
+  "SpRY",
+  "xCas9",
+  "RfxCas13d",
+  "LwaCas13a",
+  "PspCas13b",
+]);
 
 function assertDnaConstruct(construct: Construct, toolName: string): void {
   if (construct.moleculeType === "protein" || construct.moleculeType === "RNA") {
@@ -1648,7 +1679,7 @@ export function registerAllTools(
     {
       title: "Design CRISPR Guide RNAs",
       description:
-        "Scan a construct or feature for SpCas9, SaCas9, Cas12a, SpRY, or xCas9 PAM sites, rank by Doench 2016 score and specificity, and generate cloning duplex oligos.",
+        "Scan a construct or feature for DNA-targeting (SpCas9, SaCas9, Cas12a, SpRY, xCas9) or RNA-targeting Cas13 (RfxCas13d/CasRx, LwaCas13a, PspCas13b) guide RNAs, rank by efficacy/specificity, and generate cloning duplex oligos + IVT crRNA.",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         casEnzyme: CasEnzymeEnum.optional().default("SpCas9"),
@@ -1658,13 +1689,24 @@ export function registerAllTools(
         maxGuides: z.number().int().min(1).max(100).optional().default(15),
         excludePolyT: z.boolean().optional().default(true),
         includeBaseEditing: z.boolean().optional().default(true),
-        cloningVector: z.enum(["pX330_BbsI", "lentiCRISPRv2_BsmBI", "none"]).optional().default("pX330_BbsI"),
+        cloningVector: z
+          .enum(["pX330_BbsI", "lentiCRISPRv2_BsmBI", "pXR003_BbsI", "pLentiRNAGuide_BsmBI", "none"])
+          .optional(),
       },
     },
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
-        assertDnaConstruct(construct, "crispr_design_guides");
+        if (isCas13Enzyme(args.casEnzyme)) {
+          assertNucleicConstruct(construct, "crispr_design_guides");
+        } else {
+          assertDnaConstruct(construct, "crispr_design_guides");
+        }
+        const defaultVector = isCas13Enzyme(args.casEnzyme)
+          ? args.casEnzyme === "PspCas13b"
+            ? "pLentiRNAGuide_BsmBI"
+            : "pXR003_BbsI"
+          : "pX330_BbsI";
         const result = designCrisprGuides(construct, {
           casEnzyme: args.casEnzyme,
           targetFeatureName: args.targetFeatureName,
@@ -1673,7 +1715,7 @@ export function registerAllTools(
           maxGuides: args.maxGuides,
           excludePolyT: args.excludePolyT,
           includeBaseEditing: args.includeBaseEditing,
-          cloningVector: args.cloningVector,
+          cloningVector: args.cloningVector ?? defaultVector,
         });
         return okResult({ ok: true, result });
       } catch (err) {
@@ -2713,6 +2755,242 @@ export function registerAllTools(
           loaded.construct,
         );
         return okResult({ ok: true, ...deck });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 44. db_fetch_public_sequence
+  server.registerTool(
+    "db_fetch_public_sequence",
+    {
+      title: "Fetch Sequence from Addgene, NCBI, UniProt, Ensembl, or iGEM",
+      description:
+        "Fetch a fully annotated sequence from Addgene (#ID), NCBI GenBank/RefSeq, UniProt, Ensembl (with exon/intron/CDS), or iGEM Registry and optionally save it into the active vault.",
+      inputSchema: {
+        source: z.enum(["addgene", "ncbi", "uniprot", "ensembl", "igem"]),
+        accessionOrSymbol: z.string().min(1),
+        species: z.string().optional().default("homo_sapiens"),
+        saveToVault: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const res =
+          args.source === "addgene"
+            ? await fetchAddgenePlasmid(args.accessionOrSymbol)
+            : args.source === "ncbi"
+              ? await fetchNcbiGenBank(args.accessionOrSymbol)
+              : args.source === "uniprot"
+                ? await fetchUniProtEntry(args.accessionOrSymbol)
+                : args.source === "ensembl"
+                  ? await fetchEnsemblGene(args.accessionOrSymbol, args.species)
+                  : await fetchIgemPart(args.accessionOrSymbol);
+        let savedPath: string | undefined;
+        if (args.saveToVault) {
+          savedPath = vault.saveConstruct(res.construct).relativePath;
+          sync.emitConstructCreated(res.construct, savedPath, true);
+        }
+        return okResult({
+          ok: true,
+          source: res.source,
+          accession: res.accession,
+          name: res.construct.name,
+          length: res.construct.sequence.length,
+          featureCount: res.construct.features.length,
+          alphaFoldId: res.alphaFoldId,
+          pdbIds: res.pdbIds,
+          savedPath,
+          externalUrl: res.externalUrl,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 45. sequence_blast_local
+  server.registerTool(
+    "sequence_blast_local",
+    {
+      title: "Run Local Vault BLAST (blastn / blastp / blastx)",
+      description:
+        "Run fast circular-aware local seed-and-extend BLAST across all constructs in the active pStash vault, returning bit-scores, E-values, % identity, and gapped HSP alignments.",
+      inputSchema: {
+        querySequence: z.string().min(11),
+        program: z.enum(["blastn", "blastp", "blastx"]).optional(),
+        maxHits: z.number().int().min(1).max(50).optional().default(10),
+      },
+    },
+    async (args) => {
+      try {
+        const list = vault.listConstructs();
+        const subjects: Construct[] = [];
+        for (const item of list.slice(0, 100)) {
+          try {
+            subjects.push(vault.loadConstruct(item.relativePath).construct);
+          } catch {
+            // skip unreadable
+          }
+        }
+        const report = runLocalBlast(args.querySequence, subjects, {
+          program: args.program,
+          maxHits: args.maxHits,
+        });
+        return okResult({ ok: true, ...report });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 46. construct_synthesis_screen
+  server.registerTool(
+    "construct_synthesis_screen",
+    {
+      title: "Screen Construct for Twist / IDT / GenScript Gene Synthesis",
+      description:
+        "Evaluate manufacturability (repeats, homopolymers, extreme GC windows, terminal hairpins, forbidden Type IIS sites) and return a 0-100 complexity score with vendor verdicts.",
+      inputSchema: {
+        nameOrPath: z.string().optional(),
+        sequence: z.string().optional(),
+        forbiddenEnzymes: z.array(z.string()).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const target = args.sequence
+          ? args.sequence
+          : args.nameOrPath
+            ? vault.loadConstruct(args.nameOrPath).construct
+            : (() => {
+                throw new Error("Provide either nameOrPath or sequence.");
+              })();
+        const report = screenForSynthesis(target, { forbiddenEnzymes: args.forbiddenEnzymes });
+        return okResult({ ok: true, ...report });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 47. crispr_design_prime_editing
+  server.registerTool(
+    "crispr_design_prime_editing",
+    {
+      title: "Design Prime Editing pegRNA / epegRNA + PE3 Nick Guides",
+      description:
+        "Design ranked Prime Editing pegRNAs with Tm-matched PBS, RT template, optional tevopreQ1/mpknot epegRNA protection motif, PE3 opposite-strand nicking ngRNA, and BsaI Golden Gate cloning oligos.",
+      inputSchema: {
+        construct: z.string(),
+        editPosition: z.number().int().min(0),
+        mode: z.enum(["substitution", "insertion", "deletion"]),
+        refLength: z.number().int().min(0).optional(),
+        newSequence: z.string().optional(),
+        epegMotif: z.enum(["tevopreQ1", "mpknot", "none"]).optional().default("tevopreQ1"),
+        useSpRY: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "crispr_design_prime_editing");
+        const result = designPrimeEditing(construct, {
+          editPosition: args.editPosition,
+          mode: args.mode,
+          refLength: args.refLength,
+          newSequence: args.newSequence,
+          epegMotif: args.epegMotif,
+          useSpRY: args.useSpRY,
+        });
+        return okResult({ ok: true, ...result });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 48. protein_analyze_antibody
+  server.registerTool(
+    "protein_analyze_antibody",
+    {
+      title: "Annotate Antibody CDRs (IMGT) & Scan Developability Liabilities",
+      description:
+        "Call VH/VL/VHH FR1–4 and CDR1–3 boundaries and scan chemical developability liabilities (deamidation, isomerization, oxidation, N-glycosylation, unpaired Cys, hydrophobic patches).",
+      inputSchema: {
+        aminoAcidSequence: z.string().min(20),
+      },
+    },
+    async (args) => {
+      try {
+        return okResult({ ok: true, ...analyzeAntibody(args.aminoAcidSequence) });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 49. rna_fold_mfe
+  server.registerTool(
+    "rna_fold_mfe",
+    {
+      title: "Predict RNA Secondary Structure (MFE & Dot-Bracket)",
+      description:
+        "Compute Turner nearest-neighbor minimum free energy (MFE) RNA secondary structure, dot-bracket notation, and base pairs for sgRNAs, pegRNAs, shRNAs, riboswitches, or 5'-UTRs.",
+      inputSchema: {
+        sequence: z.string().min(6),
+      },
+    },
+    async (args) => {
+      try {
+        return okResult({ ok: true, ...foldRnaMfe(args.sequence) });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 50. assay_analyze_plate
+  server.registerTool(
+    "assay_analyze_plate",
+    {
+      title: "Analyze Plate Reader / qPCR ΔΔCt / IC50 4PL / Growth Curve Assays",
+      description:
+        "Parse 96/384-well plate matrices or run deterministic Livak 2^-ΔΔCt qPCR, 4-Parameter Logistic IC50/EC50 regression, or OD600 microbial doubling-time analysis.",
+      inputSchema: {
+        mode: z.enum(["plate_parse", "qpcr_ddct", "dose_response_4pl", "growth_curve"]),
+        plateText: z.string().optional(),
+        qpcrSamples: z
+          .array(
+            z.object({
+              sampleName: z.string(),
+              isControl: z.boolean().optional(),
+              targetCt: z.array(z.number()),
+              referenceCt: z.array(z.number()),
+            }),
+          )
+          .optional(),
+        dosePoints: z
+          .array(z.object({ concentration: z.number().positive(), response: z.number() }))
+          .optional(),
+        growthPoints: z
+          .array(z.object({ timeHours: z.number(), od600: z.number().positive() }))
+          .optional(),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.mode === "plate_parse") {
+          return okResult({ ok: true, ...parsePlateTable(args.plateText ?? "") });
+        }
+        if (args.mode === "qpcr_ddct") {
+          return okResult({ ok: true, results: analyzeQpcrDdCt(args.qpcrSamples ?? []) });
+        }
+        if (args.mode === "dose_response_4pl") {
+          return okResult({ ok: true, ...fitDoseResponse4PL(args.dosePoints ?? []) });
+        }
+        return okResult({ ok: true, ...analyzeGrowthCurve(args.growthPoints ?? []) });
       } catch (err) {
         return errResult(err);
       }

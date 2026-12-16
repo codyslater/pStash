@@ -216,12 +216,12 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 43 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(43);
+  it("registers all 50 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(50);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(43);
+    expect(names).toHaveLength(50);
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
@@ -273,6 +273,23 @@ describe("@pstash/mcp-server E2E", () => {
     );
     expect(pin.ok).toBe(true);
     expect(pin.callout.label).toBe("BsaI check");
+
+    const cas13 = await callJsonTool<{ ok: boolean; result: { guides: Array<{ spacer: string }> } }>(
+      client,
+      "crispr_design_guides",
+      { construct: "pUC19", casEnzyme: "RfxCas13d", maxGuides: 5 },
+    );
+    expect(cas13.ok).toBe(true);
+    expect(cas13.result.guides.length).toBeGreaterThan(0);
+    expect(cas13.result.guides[0].spacer.length).toBe(23);
+
+    const blast = await callJsonTool<{ ok: boolean; hits: Array<{ subjectName: string }> }>(
+      client,
+      "sequence_blast_local",
+      { querySequence: PUC19_CONSTRUCT.sequence.slice(100, 220), program: "blastn" },
+    );
+    expect(blast.ok).toBe(true);
+    expect(blast.hits.length).toBeGreaterThan(0);
   });
 
   it("creates, lists, fetches, edits, searches, auto-annotates, and exports constructs", async () => {

@@ -148,6 +148,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
+  const openWave1Tools = useWorkbenchStore((s) => s.openWave1Tools);
+  const openWave2Studio = useWorkbenchStore((s) => s.openWave2Studio);
+  const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
+  const setCollabModalOpen = useWorkbenchStore((s) => s.setCollabModalOpen);
   const addToast = useWorkbenchStore((s) => s.addToast);
 
   const [query, setQuery] = useState("");
@@ -501,6 +505,138 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         keywords: "batch combinatorial library 96 well plate",
         onSelect: () => {
           openWizard("batch");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-public-dbs",
+        group: "Actions",
+        title: "Import from Public Bio-Databases",
+        subtitle: "Addgene · NCBI GenBank · UniProt · Ensembl Exons · iGEM",
+        icon: <Globe className={`w-4 h-4 ${isDark ? "text-sky-400" : "text-sky-700"}`} />,
+        keywords: "addgene ncbi uniprot ensembl igem database import fetch gene",
+        onSelect: () => {
+          openWave1Tools("databases");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-blast",
+        group: "Actions",
+        title: "Local Vault & NCBI BLAST",
+        subtitle: "blastn / blastp / blastx homology search across vault",
+        icon: <Search className={`w-4 h-4 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
+        keywords: "blast blastn blastp homology search align vault ncbi",
+        onSelect: () => {
+          openWave1Tools("blast");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-msa-phylo",
+        group: "Actions",
+        title: "MSA & Phylogenetic Tree Studio",
+        subtitle: "Align multiple constructs + Neighbor-Joining / UPGMA Newick tree",
+        icon: <GitMerge className={`w-4 h-4 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />,
+        keywords: "msa multiple sequence alignment phylogeny tree clustal newick nj upgma",
+        onSelect: () => {
+          openWave1Tools("msa");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-synthesis-calc",
+        group: "Actions",
+        title: "Synthesis Pre-Flight & Bench Calculators",
+        subtitle: "Twist/IDT screener + silent fix · Gibson/GG mix · ng/uL↔nM · Oligo TE",
+        icon: <FlaskConical className={`w-4 h-4 ${isDark ? "text-amber-400" : "text-amber-700"}`} />,
+        keywords: "synthesis twist idt genscript calculator molar ratio resuspension dilution",
+        onSelect: () => {
+          openWave1Tools("synthesis");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-cas13-prime",
+        group: "Actions",
+        title: "Cas13 RNA-Targeting & Prime Editing Studio",
+        subtitle: "RfxCas13d (CasRx) · LwaCas13a · PspCas13b · pegRNA/epegRNA + PE3",
+        icon: <Sparkles className={`w-4 h-4 ${isDark ? "text-indigo-400" : "text-indigo-700"}`} />,
+        keywords: "cas13 casrx rfxcas13d lwacas13a pspcas13b rna prime editing pegrna epegrna",
+        onSelect: () => {
+          openWave2Studio("editing");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-ice-ngs",
+        group: "Actions",
+        title: "Sanger ICE Deconvolution & Amplicon NGS Editing",
+        subtitle: "Quantify % Indel, % Knockout, % HDR & base-editing frequencies",
+        icon: <FlaskConical className={`w-4 h-4 ${isDark ? "text-rose-400" : "text-rose-700"}`} />,
+        keywords: "ice tide crispresso sanger ngs amplicon indel knockout hdr editing",
+        onSelect: () => {
+          openWave2Studio("quant");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-qpcr-lamp",
+        group: "Actions",
+        title: "qPCR TaqMan & 6-Primer LAMP Designer",
+        subtitle: "Hydrolysis probes (+9°C Tm, exon junctions) & isothermal LAMP",
+        icon: <Dna className={`w-4 h-4 ${isDark ? "text-teal-400" : "text-teal-700"}`} />,
+        keywords: "qpcr taqman probe lamp isothermal primer exon junction",
+        onSelect: () => {
+          openWave2Studio("qpcr");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-3d-biologics",
+        group: "Actions",
+        title: "3D Structure · Antibody IMGT · Viral QC · RNA Folding",
+        subtitle: "AlphaFold/PDB 3D viewer, CDR liabilities, AAV/Lenti cap, MFE RNA arcs",
+        icon: <Sparkles className={`w-4 h-4 ${isDark ? "text-violet-400" : "text-violet-700"}`} />,
+        keywords: "3d structure alphafold pdb antibody imgt cdr viral aav lentivirus rna fold mfe ivt",
+        onSelect: () => {
+          openWave2Studio("structure");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-assays",
+        group: "Actions",
+        title: "Assay Studio (Plate · qPCR ΔΔCt · 4PL IC50 · OD600)",
+        subtitle: "96/384-well heatmaps, fold-change, dose-response & microbial growth",
+        icon: <BookOpen className={`w-4 h-4 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />,
+        keywords: "assay plate reader qpcr ddct ic50 ec50 4pl growth curve od600 prism",
+        onSelect: () => {
+          openWave2Studio("assays");
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-campaign",
+        group: "Actions",
+        title: "Cloning Campaign Kanban Board",
+        subtitle: "Track constructs Designed → Verified → -80°C Stocked · Notion/Sheets sync",
+        icon: <Layers className={`w-4 h-4 ${isDark ? "text-indigo-400" : "text-indigo-700"}`} />,
+        keywords: "campaign kanban board sprint tracking notion sheets",
+        onSelect: () => {
+          setCampaignBoardOpen(true);
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-collab",
+        group: "Actions",
+        title: "Multiplayer Sync Room & Pinned Sequence Comments",
+        subtitle: "Live teammate cursors, @mentions & sequence review threads",
+        icon: <Globe className={`w-4 h-4 ${isDark ? "text-sky-400" : "text-sky-700"}`} />,
+        keywords: "multiplayer collab sync comments mentions presence room",
+        onSelect: () => {
+          setCollabModalOpen(true);
           setOpen(false);
         },
       },

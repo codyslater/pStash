@@ -5,3 +5,4 @@ export {
   type CodonOptimizerOverrides,
   type SilentDomesticationCandidate,
 } from "./optimizer";
+export * from "./synthesis-screen";

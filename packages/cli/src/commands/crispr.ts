@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { type CasEnzymeType, designCrisprGuides } from "@pstash/bio-core";
+import { type CasEnzymeType, designCrisprGuides, isCas13Enzyme } from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   assertDnaConstruct,
@@ -22,44 +22,69 @@ function normalizeCasName(raw: string): CasEnzymeType {
       return "SpRY";
     case "xcas9":
       return "xCas9";
+    case "rfxcas13d":
+    case "casrx":
+    case "cas13d":
+      return "RfxCas13d";
+    case "lwacas13a":
+    case "cas13a":
+      return "LwaCas13a";
+    case "pspcas13b":
+    case "cas13b":
+      return "PspCas13b";
     default:
-      throw new Error(`Unsupported Cas enzyme "${raw}". Expected SpCas9|SaCas9|Cas12a|SpRY|xCas9.`);
+      throw new Error(
+        `Unsupported Cas enzyme "${raw}". Expected SpCas9|SaCas9|Cas12a|SpRY|xCas9|RfxCas13d|LwaCas13a|PspCas13b.`,
+      );
   }
 }
 
 export function registerCrisprCommand(program: Command): void {
   program
     .command("crispr <file>")
-    .description("Design ranked CRISPR gRNAs with Doench Rule Set 2 scores, off-target specificity, and cloning oligos")
-    .option("--cas <enzyme>", "Cas enzyme: SpCas9|SaCas9|Cas12a|SpRY|xCas9", "SpCas9")
+    .description("Design ranked CRISPR gRNAs (DNA Cas9/Cas12a or RNA-targeting Cas13d/13a/13b) and cloning oligos")
+    .option("--cas <enzyme>", "Cas enzyme: SpCas9|SaCas9|Cas12a|SpRY|xCas9|RfxCas13d|LwaCas13a|PspCas13b")
+    .option("--enzyme <enzyme>", "Alias for --cas")
     .option("--feature <name>", "Restrict scan to a named feature (e.g. eGFP)")
     .option("--start <bp>", "0-indexed start coordinate")
     .option("--end <bp>", "0-indexed exclusive end coordinate")
     .option("--top <n>", "Maximum number of ranked guides to return", "10")
-    .option("--vector <preset>", "Cloning oligo preset: pX330_BbsI|lentiCRISPRv2_BsmBI|none", "pX330_BbsI")
+    .option("--vector <preset>", "Cloning oligo preset: pX330_BbsI|lentiCRISPRv2_BsmBI|pXR003_BbsI|pLentiRNAGuide_BsmBI|none")
     .option("--allow-polyt", "Include guides containing Pol III TTTT tracts")
     .option("--json", "Output strict JSON")
     .action(
       (
         file: string,
         opts: {
-          cas: string;
+          cas?: string;
+          enzyme?: string;
           feature?: string;
           start?: string;
           end?: string;
           top: string;
-          vector: "pX330_BbsI" | "lentiCRISPRv2_BsmBI" | "none";
+          vector?: "pX330_BbsI" | "lentiCRISPRv2_BsmBI" | "pXR003_BbsI" | "pLentiRNAGuide_BsmBI" | "none";
           allowPolyt?: boolean;
           json?: boolean;
         },
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
-          assertDnaConstruct(construct, "crispr");
-          const casEnzyme = normalizeCasName(opts.cas);
+          const casEnzyme = normalizeCasName(opts.enzyme ?? opts.cas ?? "SpCas9");
+          if (isCas13Enzyme(casEnzyme)) {
+            if (construct.moleculeType === "protein") {
+              throw new Error(`crispr (${casEnzyme}) requires a DNA or RNA construct, not protein.`);
+            }
+          } else {
+            assertDnaConstruct(construct, "crispr");
+          }
+          const defaultVector = isCas13Enzyme(casEnzyme)
+            ? casEnzyme === "PspCas13b"
+              ? "pLentiRNAGuide_BsmBI"
+              : "pXR003_BbsI"
+            : "pX330_BbsI";
           const cloningVector = assertOneOf(
-            opts.vector,
-            ["pX330_BbsI", "lentiCRISPRv2_BsmBI", "none"] as const,
+            opts.vector ?? defaultVector,
+            ["pX330_BbsI", "lentiCRISPRv2_BsmBI", "pXR003_BbsI", "pLentiRNAGuide_BsmBI", "none"] as const,
             "--vector",
           );
           const targetStart =

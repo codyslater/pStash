@@ -15,6 +15,7 @@ import type { Construct, Feature, GoldenGateEnzyme, VerificationReport } from ".
 import { findRestrictionSites } from "../enzymes/digest";
 import { gcContent } from "../sequence/iupac";
 import { extractFeatureSequence, translateDna } from "../sequence/translation";
+import { auditViralVector } from "./viral-qc";
 
 export type BioDiagnosticSeverity = "error" | "warning" | "info";
 
@@ -453,6 +454,26 @@ export function diagnoseConstruct(
           break;
         }
       }
+    }
+  }
+
+  // 6. Viral Vector Packaging QC (AAV 4.7 kb / Lentivirus 9.5 kb + internal polyA)
+  const viral = auditViralVector(construct);
+  if (viral.vectorKind !== "none") {
+    for (const vf of viral.findings) {
+      if (vf.severity === "info") continue;
+      diagnostics.push({
+        id: vf.id,
+        severity: vf.severity,
+        category: "composition",
+        code: viral.vectorKind === "aav" ? "AAV_PACKAGING_LIMIT" : "LENTI_PACKAGING_QC",
+        title: vf.title,
+        message: vf.message,
+        range: vf.range,
+        quickFix: vf.range
+          ? { kind: "focus_range", label: "Inspect locus", start: vf.range.start, end: vf.range.end }
+          : undefined,
+      });
     }
   }
 

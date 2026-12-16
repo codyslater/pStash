@@ -787,6 +787,12 @@ export interface WorkbenchState {
   inlineAiOpen: boolean;
   aiComposerOpen: boolean;
   wetLabTriageOpen: boolean;
+  wave1ToolsOpen: boolean;
+  wave1ToolsTab: "databases" | "blast" | "msa" | "synthesis" | "calculators";
+  wave2StudioOpen: boolean;
+  wave2StudioTab: "editing" | "quant" | "qpcr" | "structure" | "assays";
+  campaignBoardOpen: boolean;
+  collabModalOpen: boolean;
   aiProviderConfig: AiProviderConfig;
   notionConfig: NotionIntegrationConfig;
   googleConfig: GoogleIntegrationConfig;
@@ -902,6 +908,12 @@ export interface WorkbenchState {
   setInlineAiOpen: (open: boolean) => void;
   setAiComposerOpen: (open: boolean) => void;
   setWetLabTriageOpen: (open: boolean) => void;
+  openWave1Tools: (tab?: "databases" | "blast" | "msa" | "synthesis" | "calculators") => void;
+  closeWave1Tools: () => void;
+  openWave2Studio: (tab?: "editing" | "quant" | "qpcr" | "structure" | "assays") => void;
+  closeWave2Studio: () => void;
+  setCampaignBoardOpen: (open: boolean) => void;
+  setCollabModalOpen: (open: boolean) => void;
   setAiProviderConfig: (patch: Partial<AiProviderConfig>) => void;
   setNotionConfig: (patch: Partial<NotionIntegrationConfig>) => void;
   setGoogleConfig: (patch: Partial<GoogleIntegrationConfig>) => void;
@@ -1094,6 +1106,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   inlineAiOpen: false,
   aiComposerOpen: false,
   wetLabTriageOpen: false,
+  wave1ToolsOpen: false,
+  wave1ToolsTab: "databases",
+  wave2StudioOpen: false,
+  wave2StudioTab: "editing",
+  campaignBoardOpen: false,
+  collabModalOpen: false,
   aiProviderConfig: (() => {
     try {
       const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.ai.config.v1") : null;
@@ -2130,6 +2148,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setInlineAiOpen: (inlineAiOpen) => set({ inlineAiOpen }),
   setAiComposerOpen: (aiComposerOpen) => set({ aiComposerOpen }),
   setWetLabTriageOpen: (wetLabTriageOpen) => set({ wetLabTriageOpen }),
+  openWave1Tools: (tab = "databases") => set({ wave1ToolsOpen: true, wave1ToolsTab: tab }),
+  closeWave1Tools: () => set({ wave1ToolsOpen: false }),
+  openWave2Studio: (tab = "editing") => set({ wave2StudioOpen: true, wave2StudioTab: tab }),
+  closeWave2Studio: () => set({ wave2StudioOpen: false }),
+  setCampaignBoardOpen: (campaignBoardOpen) => set({ campaignBoardOpen }),
+  setCollabModalOpen: (collabModalOpen) => set({ collabModalOpen }),
 
   setAiProviderConfig: (patch) => {
     const next = { ...get().aiProviderConfig, ...patch };

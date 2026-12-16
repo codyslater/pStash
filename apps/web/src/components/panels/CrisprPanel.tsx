@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   designCrisprGuides,
+  isCas13Enzyme,
   listAvailableGenomes,
   predictGuideFrameshift,
   queryWholeGenomeOffTargets,
@@ -53,12 +54,17 @@ const CAS_LIST: CasEnzymeType[] = [
   "Cas12a",
   "SpRY",
   "xCas9",
+  "RfxCas13d",
+  "LwaCas13a",
+  "PspCas13b",
 ];
 
 type CloningVectorChoice =
   | "cas12a_default"
   | "pX330_BbsI"
   | "lentiCRISPRv2_BsmBI"
+  | "pXR003_BbsI"
+  | "pLentiRNAGuide_BsmBI"
   | "none";
 
 function splitOligoHighlight(
@@ -155,7 +161,9 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
 }) => {
   const p = getPanelPalette(theme);
 
-  const [casEnzyme, setCasEnzyme] = useState<CasEnzymeType>("SpCas9");
+  const [casEnzyme, setCasEnzyme] = useState<CasEnzymeType>(() =>
+    construct.moleculeType === "RNA" ? "RfxCas13d" : "SpCas9"
+  );
   const [targetMode, setTargetMode] = useState<string>("auto");
   const [minGc, setMinGc] = useState(25);
   const [maxGc, setMaxGc] = useState(75);
@@ -199,7 +207,11 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     setCopiedGuideId(null);
     setAddedOligoGuideId(null);
     setExpandedHitGuideIds(new Set());
-  }, [construct.id]);
+    if (construct.moleculeType === "RNA" && !isCas13Enzyme(casEnzyme)) {
+      setCasEnzyme("RfxCas13d");
+      setCloningVector("pXR003_BbsI");
+    }
+  }, [construct.id, construct.moleculeType]);
 
   // Probe native Tauri .pvgenome indices on mount, or HTTP Genome API lazily when a whole-genome target is chosen
   useEffect(() => {
@@ -229,13 +241,25 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     setCasEnzyme(cas);
     if (cas === "Cas12a" && cloningVector !== "none") {
       setCloningVector("cas12a_default");
-    } else if (cas !== "Cas12a" && cloningVector === "cas12a_default") {
-      setCloningVector("pX330_BbsI");
+    } else if (isCas13Enzyme(cas) && cloningVector !== "none") {
+      setCloningVector(cas === "PspCas13b" ? "pLentiRNAGuide_BsmBI" : "pXR003_BbsI");
+    } else if (!isCas13Enzyme(cas) && cas !== "Cas12a") {
+      if (
+        cloningVector === "cas12a_default" ||
+        cloningVector === "pXR003_BbsI" ||
+        cloningVector === "pLentiRNAGuide_BsmBI"
+      ) {
+        setCloningVector("pX330_BbsI");
+      }
     }
   };
 
+  const canRunCrisprOnConstruct =
+    isDnaConstruct(construct) ||
+    (construct.moleculeType === "RNA" && isCas13Enzyme(casEnzyme));
+
   const crisprResult = useMemo(() => {
-    if (!isDnaConstruct(construct)) {
+    if (!canRunCrisprOnConstruct) {
       return {
         constructId: construct.id,
         casEnzyme,
@@ -476,7 +500,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     });
   };
 
-  if (!isDnaConstruct(construct)) {
+  if (construct.moleculeType === "protein") {
     return (
       <NonDnaGuard
         construct={construct}
@@ -718,6 +742,12 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                 <option value="cas12a_default">
                   Cas12a Default (pY010 BsmBI)
                 </option>
+              )}
+              {isCas13Enzyme(casEnzyme) && (
+                <>
+                  <option value="pXR003_BbsI">pXR003 CasRx (BbsI)</option>
+                  <option value="pLentiRNAGuide_BsmBI">pLentiRNAGuide (BsmBI)</option>
+                </>
               )}
               <option value="pX330_BbsI">pX330 (BbsI)</option>
               <option value="lentiCRISPRv2_BsmBI">lentiCRISPRv2 (BsmBI)</option>

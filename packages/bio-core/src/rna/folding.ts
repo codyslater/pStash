@@ -1,0 +1,294 @@
+/**
+ * RNA Secondary Structure MFE Folding (Zuker-style Turner nearest-neighbor DP)
+ * & mRNA / IVT Therapeutic Design (Uridine Depletion + UTR/PolyA Cassettes).
+ *
+ * Powers:
+ * - Track D Cas13 crRNA–Direct-Repeat folding integrity & local target-RNA accessibility
+ * - Track D Prime Editing epegRNA 3' motif/linker screening
+ * - Track E RNA Arc Diagram Canvas (`RnaArcCanvas.tsx`) for sgRNAs, shRNAs, riboswitches, 5'-UTRs
+ */
+
+import type { TargetOrganism } from "../types/index";
+import { CODON_TABLES } from "@pstash/bio-data";
+import { translateDna } from "../sequence/translation";
+
+export interface RnaBasePair {
+  i: number;
+  j: number;
+  pair: string;
+}
+
+export interface RnaFoldResult {
+  sequence: string;
+  dotBracket: string;
+  /** Minimum Free Energy in kcal/mol (more negative = more stable secondary structure). */
+  mfeKcalMol: number;
+  pairs: RnaBasePair[];
+  pairedFraction: number;
+  maxStemLength: number;
+}
+
+const VALID_PAIRS = new Set(["AU", "UA", "GC", "CG", "GU", "UG"]);
+
+// Simplified Turner 2004 base-pair stacking energies (kcal/mol)
+const STACK_ENERGY: Record<string, number> = {
+  "GC:GC": -3.3,
+  "GC:CG": -2.4,
+  "CG:GC": -3.4,
+  "CG:CG": -3.3,
+  "GC:AU": -2.2,
+  "GC:UA": -2.4,
+  "CG:AU": -2.1,
+  "CG:UA": -2.1,
+  "AU:GC": -2.1,
+  "AU:CG": -2.2,
+  "UA:GC": -2.4,
+  "UA:CG": -2.1,
+  "AU:AU": -0.9,
+  "AU:UA": -1.3,
+  "UA:AU": -1.1,
+  "UA:UA": -0.9,
+  "GC:GU": -1.5,
+  "GC:UG": -2.1,
+  "CG:GU": -1.4,
+  "CG:UG": -2.5,
+  "GU:GC": -2.5,
+  "UG:GC": -1.5,
+  "GU:CG": -2.1,
+  "UG:CG": -1.4,
+  "AU:GU": -0.6,
+  "AU:UG": -1.4,
+  "UA:GU": -1.0,
+  "UA:UG": -1.3,
+  "GU:AU": -1.3,
+  "UG:AU": -1.0,
+  "GU:UA": -0.6,
+  "UG:UA": -1.4,
+  "GU:GU": -0.5,
+  "GU:UG": -1.3,
+  "UG:GU": -0.3,
+  "UG:UG": -0.5,
+};
+
+const PAIR_INIT_ENERGY: Record<string, number> = {
+  GC: -2.1,
+  CG: -2.1,
+  AU: -0.9,
+  UA: -0.9,
+  GU: -0.5,
+  UG: -0.5,
+};
+
+function canPair(a: string, b: string): boolean {
+  return VALID_PAIRS.has(a + b);
+}
+
+/**
+ * Compute approximate Minimum Free Energy (MFE) RNA secondary structure using
+ * dynamic programming with Turner nearest-neighbor stacking + hairpin loop initiation.
+ * Capped at 320 nt for interactive <25ms latency.
+ */
+export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
+  const seq = rawSeq
+    .toUpperCase()
+    .replace(/T/g, "U")
+    .replace(/[^ACGU]/g, "")
+    .slice(0, maxLen);
+  const n = seq.length;
+  if (n < 6) {
+    return {
+      sequence: seq,
+      dotBracket: ".".repeat(n),
+      mfeKcalMol: 0,
+      pairs: [],
+      pairedFraction: 0,
+      maxStemLength: 0,
+    };
+  }
+
+  const MIN_LOOP = 3;
+  // W[i*n + j] = best MFE on [i..j], V[i*n + j] = best MFE given (i,j) paired
+  const INF = 1e6;
+  const W = new Float32Array(n * n);
+  const V = new Float32Array(n * n).fill(INF);
+  const choice = new Int16Array(n * n); // -1 unpaired left, -2 unpaired right, -3 paired, >=0 bifurcation k
+
+  const idx = (i: number, j: number) => i * n + j;
+
+  for (let span = MIN_LOOP + 1; span < n; span++) {
+    for (let i = 0; i + span < n; i++) {
+      const j = i + span;
+      const a = seq[i];
+      const b = seq[j];
+      const pKey = a + b;
+
+      if (canPair(a, b)) {
+        const loopLen = j - i - 1;
+        // Hairpin loop initiation penalty (Turner approximation)
+        const hairpinPenalty =
+          loopLen === 3 ? 5.4 : loopLen === 4 ? 5.6 : loopLen <= 6 ? 5.7 : 5.7 + 1.05 * Math.log(loopLen / 6);
+        let bestV = hairpinPenalty + (PAIR_INIT_ENERGY[pKey] ?? -0.5);
+
+        // Stacked pair (i,j) enclosing (i+1, j-1)
+        const innerV = V[idx(i + 1, j - 1)];
+        if (innerV < INF / 2) {
+          const innerKey = seq[i + 1] + seq[j - 1];
+          const stack = STACK_ENERGY[`${pKey}:${innerKey}`] ?? -1.0;
+          if (innerV + stack < bestV) bestV = innerV + stack;
+        }
+
+        // Bulge / internal loop or multiloop enclosed by (i,j)
+        const innerW = W[idx(i + 1, j - 1)];
+        const enclose = innerW + (PAIR_INIT_ENERGY[pKey] ?? -0.5) + 1.4;
+        if (enclose < bestV) bestV = enclose;
+
+        V[idx(i, j)] = bestV;
+      }
+
+      let bestW = W[idx(i + 1, j)];
+      let bestChoice = -1;
+
+      if (W[idx(i, j - 1)] < bestW) {
+        bestW = W[idx(i, j - 1)];
+        bestChoice = -2;
+      }
+      if (V[idx(i, j)] < bestW) {
+        bestW = V[idx(i, j)];
+        bestChoice = -3;
+      }
+      // Bifurcation (skip step for speed on long RNAs)
+      const step = n > 140 ? 2 : 1;
+      for (let k = i + MIN_LOOP; k < j - MIN_LOOP; k += step) {
+        const split = W[idx(i, k)] + W[idx(k + 1, j)];
+        if (split < bestW) {
+          bestW = split;
+          bestChoice = k;
+        }
+      }
+
+      W[idx(i, j)] = bestW;
+      choice[idx(i, j)] = bestChoice;
+    }
+  }
+
+  // Traceback pairs
+  const pairs: RnaBasePair[] = [];
+  const stack: Array<[number, number]> = [[0, n - 1]];
+  while (stack.length > 0) {
+    const [i, j] = stack.pop()!;
+    if (j - i <= MIN_LOOP) continue;
+    const c = choice[idx(i, j)];
+    if (c === -1) {
+      stack.push([i + 1, j]);
+    } else if (c === -2) {
+      stack.push([i, j - 1]);
+    } else if (c === -3) {
+      pairs.push({ i, j, pair: seq[i] + seq[j] });
+      stack.push([i + 1, j - 1]);
+    } else if (c >= i && c < j) {
+      stack.push([i, c]);
+      stack.push([c + 1, j]);
+    }
+  }
+
+  pairs.sort((a, b) => a.i - b.i);
+  const chars = new Array<string>(n).fill(".");
+  for (const p of pairs) {
+    chars[p.i] = "(";
+    chars[p.j] = ")";
+  }
+
+  // Compute max contiguous stem length
+  const pairMap = new Map<number, number>(pairs.map((p) => [p.i, p.j]));
+  let maxStem = 0;
+  for (const p of pairs) {
+    if (pairMap.get(p.i - 1) === p.j + 1) continue;
+    let len = 1;
+    while (pairMap.get(p.i + len) === p.j - len) len++;
+    if (len > maxStem) maxStem = len;
+  }
+
+  const mfe = Math.round(W[idx(0, n - 1)] * 100) / 100;
+  return {
+    sequence: seq,
+    dotBracket: chars.join(""),
+    mfeKcalMol: mfe > 0 ? 0 : mfe,
+    pairs,
+    pairedFraction: Math.round(((pairs.length * 2) / n) * 1000) / 1000,
+    maxStemLength: maxStem,
+  };
+}
+
+export interface MrnaIvtOptimizationResult {
+  originalRna: string;
+  optimizedRna: string;
+  proteinSequence: string;
+  originalUridinePercent: number;
+  optimizedUridinePercent: number;
+  utr5Preset: string;
+  utr3Preset: string;
+  polyALength: number;
+  fullIvtTranscript: string;
+}
+
+const STANDARD_5UTR_HBA1 = "ACAUUUGCUUCUGACACAACUGUGUUCACUAGCAACCUCAAACAGACACC";
+const STANDARD_3UTR_HBB = "GCUCGCUUUCUUGCUGUCCAAUUUCUAUUAAAGGUUCCUUUGUUCCCUAAGUCCAACUACUAAACUGGGGGAUAUUAUGAAGGGCCUUGAGCAUCUGGAUUCUGCCUAAUAAAAAACAUUUAUUUUCAUUGC";
+
+/**
+ * Uridine-deplete a coding sequence for N1-methylpseudouridine IVT mRNA therapeutics
+ * (minimizes TLR7/8 innate immune activation while keeping 100% protein identity & good host CAI).
+ */
+export function optimizeMrnaIvt(
+  codingDnaOrRna: string,
+  options: { organism?: TargetOrganism; polyALength?: number } = {},
+): MrnaIvtOptimizationResult {
+  const organism = options.organism ?? "human";
+  const polyALength = options.polyALength ?? 100;
+  const dna = codingDnaOrRna.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
+  const cleanLen = dna.length - (dna.length % 3);
+  const trimmedDna = dna.slice(0, cleanLen);
+  const protein = translateDna(trimmedDna, { stopAtFirstStop: false });
+  const table = CODON_TABLES[organism];
+
+  // Group synonymous codons by amino acid
+  const byAa = new Map<string, Array<{ codon: string; uCount: number; fraction: number }>>();
+  for (const [codon, entry] of Object.entries(table.entries)) {
+    const uCount = (codon.match(/T/g) ?? []).length;
+    const list = byAa.get(entry.aminoAcid) ?? [];
+    list.push({ codon, uCount, fraction: entry.fraction });
+    byAa.set(entry.aminoAcid, list);
+  }
+
+  const outCodons: string[] = [];
+  for (let i = 0; i < trimmedDna.length; i += 3) {
+    const orig = trimmedDna.slice(i, i + 3);
+    const aa = table.entries[orig]?.aminoAcid;
+    const candidates = aa ? byAa.get(aa) : undefined;
+    if (!candidates || candidates.length === 0) {
+      outCodons.push(orig);
+      continue;
+    }
+    // Prefer lowest uridine count among codons with viable usage (>= 12% fraction)
+    const viable = candidates.filter((c) => c.fraction >= 0.12);
+    const pool = viable.length > 0 ? viable : candidates;
+    pool.sort((a, b) => a.uCount - b.uCount || b.fraction - a.fraction);
+    outCodons.push(pool[0].codon);
+  }
+
+  const origRna = trimmedDna.replace(/T/g, "U");
+  const optRna = outCodons.join("").replace(/T/g, "U");
+  const pctU = (s: string) =>
+    s.length === 0 ? 0 : Math.round((((s.match(/U/g) ?? []).length) / s.length) * 1000) / 10;
+
+  return {
+    originalRna: origRna,
+    optimizedRna: optRna,
+    proteinSequence: protein,
+    originalUridinePercent: pctU(origRna),
+    optimizedUridinePercent: pctU(optRna),
+    utr5Preset: "HBA1 5′ UTR (50 nt)",
+    utr3Preset: "HBB 3′ UTR (132 nt)",
+    polyALength,
+    fullIvtTranscript: `${STANDARD_5UTR_HBA1}${optRna}${STANDARD_3UTR_HBB}${"A".repeat(polyALength)}`,
+  };
+}

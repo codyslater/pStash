@@ -60,3 +60,5 @@ export {
   type ScanPrimerBindingsOptions,
   type ScanPrimerBindingsResult,
 } from "./freezer-scan";
+export * from "./bench-calculators";
+export * from "./qpcr-lamp";

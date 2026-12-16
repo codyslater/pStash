@@ -4,6 +4,7 @@ pub mod fs_vault;
 pub mod integrations;
 pub mod mcp_bridge;
 pub mod migration_probe;
+pub mod oauth;
 pub mod pty_terminal;
 
 use agent_setup::HttpMcpManager;
@@ -263,6 +264,7 @@ pub fn run() {
             integrations::api_proxy_request,
             integrations::detect_google_drive_folders,
             integrations::write_local_drive_files,
+            oauth::oauth_pkce_login,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pStash desktop application");

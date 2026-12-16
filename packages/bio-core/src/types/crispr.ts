@@ -4,7 +4,15 @@
 
 import type { Construct, CrisprGuide } from "./construct";
 
-export type CasEnzymeType = "SpCas9" | "SaCas9" | "Cas12a" | "SpRY" | "xCas9";
+export type CasEnzymeType =
+  | "SpCas9"
+  | "SaCas9"
+  | "Cas12a"
+  | "SpRY"
+  | "xCas9"
+  | "RfxCas13d"
+  | "LwaCas13a"
+  | "PspCas13b";
 
 export interface CasEnzymeSpec {
   id: CasEnzymeType;
@@ -41,8 +49,13 @@ export interface CrisprOptions {
   excludePolyT?: boolean;
   /** Evaluate CBE (C->T) and ABE (A->G) base-editing windows (positions 4-8). */
   includeBaseEditing?: boolean;
-  /** Cloning vector preset for duplex oligo generation (default: "pX330_BbsI"). */
-  cloningVector?: "pX330_BbsI" | "lentiCRISPRv2_BsmBI" | "none";
+  /** Cloning vector preset for duplex oligo generation (default: "pX330_BbsI", or "pXR003_BbsI"/"pLentiRNAGuide_BsmBI" for Cas13). */
+  cloningVector?:
+    | "pX330_BbsI"
+    | "lentiCRISPRv2_BsmBI"
+    | "pXR003_BbsI"
+    | "pLentiRNAGuide_BsmBI"
+    | "none";
   /** Maximum ranked guides to return (default: 25). */
   maxGuides?: number;
 }

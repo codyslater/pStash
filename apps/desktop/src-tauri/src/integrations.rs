@@ -18,12 +18,23 @@ use std::path::{Component, Path, PathBuf};
 const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "api.notion.com",
     "www.googleapis.com",
+    "oauth2.googleapis.com",
     "sheets.googleapis.com",
     "docs.googleapis.com",
     "slides.googleapis.com",
     "api.anthropic.com",
     "api.openai.com",
     "generativelanguage.googleapis.com",
+    "eutils.ncbi.nlm.nih.gov",
+    "blast.ncbi.nlm.nih.gov",
+    "www.addgene.org",
+    "media.addgene.org",
+    "rest.uniprot.org",
+    "rest.ensembl.org",
+    "parts.igem.org",
+    "data.rcsb.org",
+    "files.rcsb.org",
+    "alphafold.ebi.ac.uk",
 ];
 
 const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
