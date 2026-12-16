@@ -1,0 +1,29 @@
+{
+  "name": "crackgene",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:core": "vitest run packages/bio-data packages/bio-core",
+    "test:mcp": "vitest run packages/mcp-server packages/cli",
+    "dev:web": "npm run dev --workspace=@crackgene/web",
+    "build:web": "npm run build --workspace=@crackgene/web",
+    "build:cli": "npm run build --workspace=@crackgene/cli",
+    "build:mcp": "npm run build --workspace=@crackgene/mcp-server"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}
