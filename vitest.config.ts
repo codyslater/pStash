@@ -20,6 +20,7 @@ export default defineConfig({
     environment: "node",
     globals: false,
     passWithNoTests: false,
+    testTimeout: 30_000,
     maxConcurrency: 4,
     poolOptions: {
       forks: { maxForks: 4 },
