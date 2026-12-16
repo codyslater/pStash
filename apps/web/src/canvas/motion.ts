@@ -13,12 +13,43 @@ export interface SpringValue {
   velocity: number;
 }
 
-/** Checks OS / browser `prefers-reduced-motion: reduce` preference safely. */
+let cachedReducedMotion: boolean | null = null;
+let cachedMatchMediaFn: ((query: string) => MediaQueryList) | null = null;
+let reducedMotionMql: MediaQueryList | null = null;
+
+function handleReducedMotionChange(e: MediaQueryListEvent): void {
+  cachedReducedMotion = e.matches;
+}
+
+/**
+ * Checks OS / browser `prefers-reduced-motion: reduce` preference safely,
+ * cached via a module-level MediaQueryList listener (zero per-frame allocations).
+ */
 export function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return false;
   }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (cachedReducedMotion === null || cachedMatchMediaFn !== window.matchMedia) {
+    if (reducedMotionMql) {
+      reducedMotionMql.removeEventListener?.("change", handleReducedMotionChange);
+    }
+    cachedMatchMediaFn = window.matchMedia;
+    const mql = window.matchMedia("(prefers-reduced-motion: reduce)");
+    reducedMotionMql = mql;
+    cachedReducedMotion = Boolean(mql?.matches);
+    mql?.addEventListener?.("change", handleReducedMotionChange);
+  }
+  return cachedReducedMotion;
+}
+
+/** Resets cached reduced-motion state (intended for unit tests). */
+export function resetReducedMotionCache(): void {
+  if (reducedMotionMql) {
+    reducedMotionMql.removeEventListener?.("change", handleReducedMotionChange);
+    reducedMotionMql = null;
+  }
+  cachedReducedMotion = null;
+  cachedMatchMediaFn = null;
 }
 
 /** Clamps a rAF delta-time (in ms) into seconds safe against tab-background spikes. */

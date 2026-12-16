@@ -5,9 +5,14 @@
  * primitives shared across all 5 scientific visualization canvases.
  */
 
+import { useEffect, useState } from "react";
 import type { BaseChannel, Feature, FeatureType } from "@crackgene/bio-core";
 
 export type CanvasThemeMode = "dark" | "light";
+
+export interface CanvasThemeOptions {
+  colorBlindSafe?: boolean;
+}
 
 export const FONT_SANS =
   '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
@@ -17,6 +22,7 @@ export const FONT_MONO =
 
 export interface CanvasTheme {
   mode: CanvasThemeMode;
+  colorBlindSafe: boolean;
   bg: string;
   bgElevated: string;
   bgSubtle: string;
@@ -45,6 +51,7 @@ export interface CanvasTheme {
   verificationWarn: string;
   verificationErr: string;
   verificationUncovered: string;
+  mismatchFill: string;
   gcHigh: string;
   gcLow: string;
   gcBaseline: string;
@@ -56,7 +63,11 @@ export interface CanvasTheme {
   tooltipText: string;
   tooltipMuted: string;
   bases: Record<BaseChannel | "U" | "N", string>;
+  /** Precomputed 0.85-opacity complement-strand colors (zero per-frame rgba string allocations). */
+  basesComplement: Record<BaseChannel | "U" | "N", string>;
   baseBg: Record<BaseChannel | "U" | "N", string>;
+  /** 4-dye Sanger electropherogram channel colors. */
+  traceDyes: Record<BaseChannel, string>;
   codonStartBg: string;
   codonStartText: string;
   codonStopBg: string;
@@ -131,21 +142,179 @@ const SEMANTIC_LIGHT_FEATURES: Record<string, string> = {
   source: "#64748B",
 };
 
+const CB_DARK_FEATURES: Record<string, string> = {
+  promoter: "#E69F00", // Okabe-Ito Orange
+  enhancer: "#F0E442", // Okabe-Ito Yellow
+  RBS: "#D55E00", // Okabe-Ito Vermilion
+  operator: "#D55E00",
+  regulatory: "#E69F00",
+  CDS: "#56B4E9", // Okabe-Ito Sky Blue
+  gene: "#0072B2", // Okabe-Ito Blue
+  exon: "#56B4E9",
+  intron: "#8B9BB2",
+  reporter: "#00D2A0", // High-contrast Bluish-Green
+  tag: "#38BDF8",
+  signal_peptide: "#56B4E9",
+  linker: "#94A3B8",
+  resistance: "#009E73", // Okabe-Ito Bluish-Green
+  rep_origin: "#CC79A7", // Okabe-Ito Reddish-Purple
+  oriT: "#CC79A7",
+  terminator: "#D55E00",
+  polyA_signal: "#D55E00",
+  primer_bind: "#009E73",
+  gRNA: "#00D2A0",
+  sgRNA_scaffold: "#56B4E9",
+  MCS: "#CC79A7",
+  LTR: "#CC79A7",
+  recombination_site: "#CC79A7",
+  protein_bind: "#E69F00",
+  misc_binding: "#94A3B8",
+  ncRNA: "#56B4E9",
+  misc_feature: "#8B9BB2",
+  source: "#64748B",
+};
+
+const CB_LIGHT_FEATURES: Record<string, string> = {
+  promoter: "#B45309", // Deep Okabe-Ito Amber
+  enhancer: "#A16207",
+  RBS: "#C84B00", // Deep Vermilion
+  operator: "#C84B00",
+  regulatory: "#B45309",
+  CDS: "#0060B0", // Deep Okabe-Ito Blue
+  gene: "#0072B2",
+  exon: "#0284C7",
+  intron: "#526071",
+  reporter: "#007259", // Deep Bluish-Green
+  tag: "#0369A1",
+  signal_peptide: "#0060B0",
+  linker: "#475569",
+  resistance: "#007259",
+  rep_origin: "#9D3B77", // Deep Reddish-Purple
+  oriT: "#9D3B77",
+  terminator: "#C84B00",
+  polyA_signal: "#C84B00",
+  primer_bind: "#007259",
+  gRNA: "#007259",
+  sgRNA_scaffold: "#0072B2",
+  MCS: "#9D3B77",
+  LTR: "#9D3B77",
+  recombination_site: "#9D3B77",
+  protein_bind: "#B45309",
+  misc_binding: "#475569",
+  ncRNA: "#0060B0",
+  misc_feature: "#526071",
+  source: "#526071",
+};
+
+const HEX_RGB_CACHE = new Map<string, { r: number; g: number; b: number }>();
+
+/**
+ * Parses a #RRGGBB or #RGB hex string into RGB channels (memoized).
+ */
+export function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const cached = HEX_RGB_CACHE.get(hex);
+  if (cached) return cached;
+
+  const clean = hex.replace("#", "").trim();
+  let result: { r: number; g: number; b: number } = { r: 99, g: 102, b: 241 };
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      result = { r, g, b };
+    }
+  } else if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      result = { r, g, b };
+    }
+  }
+
+  if (HEX_RGB_CACHE.size > 512) {
+    HEX_RGB_CACHE.clear();
+  }
+  HEX_RGB_CACHE.set(hex, result);
+  return result;
+}
+
+/**
+ * Converts a hex color into an rgba() string with the requested alpha.
+ */
+export function withAlpha(hex: string, alpha: number): string {
+  const { r, g, b } = hexToRgb(hex);
+  const clamped = Math.max(0, Math.min(1, alpha));
+  return `rgba(${r}, ${g}, ${b}, ${clamped.toFixed(3)})`;
+}
+
+function precomputeComplementBases(
+  bases: Record<BaseChannel | "U" | "N", string>,
+  alpha = 0.85
+): Record<BaseChannel | "U" | "N", string> {
+  return {
+    A: withAlpha(bases.A, alpha),
+    C: withAlpha(bases.C, alpha),
+    G: withAlpha(bases.G, alpha),
+    T: withAlpha(bases.T, alpha),
+    U: withAlpha(bases.U, alpha),
+    N: withAlpha(bases.N, alpha),
+  };
+}
+
+const DARK_BASES: Record<BaseChannel | "U" | "N", string> = {
+  A: "#34D399", // Emerald
+  C: "#60A5FA", // Blue
+  G: "#FBBF24", // Amber
+  T: "#FB7185", // Rose
+  U: "#FB7185",
+  N: "#94A3B8",
+};
+
+const LIGHT_BASES: Record<BaseChannel | "U" | "N", string> = {
+  A: "#047857", // Deep Emerald (5.48:1 on white)
+  C: "#2563EB", // Deep Blue
+  G: "#B45309", // Deep Amber
+  T: "#E11D48", // Deep Rose
+  U: "#E11D48",
+  N: "#526071",
+};
+
+const CB_DARK_BASES: Record<BaseChannel | "U" | "N", string> = {
+  A: "#00D2A0", // Bluish-green (Deut/Prot ΔE > 22)
+  C: "#56B4E9", // Sky blue
+  G: "#E2E8F0", // Classic ABI light-neutral
+  T: "#F97316", // Vermilion-orange
+  U: "#F97316",
+  N: "#94A3B8",
+};
+
+const CB_LIGHT_BASES: Record<BaseChannel | "U" | "N", string> = {
+  A: "#007259", // Deep bluish-green (Deut/Prot ΔE > 22)
+  C: "#0060B0", // Deep Okabe-Ito blue
+  G: "#334155", // Classic Sanger slate
+  T: "#C84B00", // Deep vermilion-orange
+  U: "#C84B00",
+  N: "#526071",
+};
+
 export const DARK_THEME: CanvasTheme = {
   mode: "dark",
+  colorBlindSafe: false,
   bg: "#0B0D12",
-  bgElevated: "#121621",
+  bgElevated: "#12151E",
   bgSubtle: "#161B28",
-  surfaceGlass: "rgba(18, 22, 33, 0.86)",
-  border: "rgba(148, 163, 184, 0.16)",
-  borderStrong: "rgba(148, 163, 184, 0.32)",
+  surfaceGlass: "rgba(18, 21, 30, 0.88)",
+  border: "rgba(255, 255, 255, 0.08)",
+  borderStrong: "rgba(148, 163, 184, 0.30)",
   textPrimary: "#F1F5F9",
   textSecondary: "#CBD5E1",
-  textMuted: "#64748B",
+  textMuted: "#8B9BB2",
   ringTrack: "rgba(148, 163, 184, 0.10)",
-  ringBackbone: "rgba(203, 213, 225, 0.42)",
+  ringBackbone: "rgba(203, 213, 225, 0.46)",
   ringTick: "rgba(148, 163, 184, 0.28)",
-  ringTickMajor: "rgba(226, 232, 240, 0.58)",
+  ringTickMajor: "rgba(226, 232, 240, 0.62)",
   selectionFill: "rgba(99, 102, 241, 0.20)",
   selectionStroke: "#818CF8",
   selectionHandle: "#A5B4FC",
@@ -161,24 +330,19 @@ export const DARK_THEME: CanvasTheme = {
   verificationWarn: "#F59E0B",
   verificationErr: "#F43F5E",
   verificationUncovered: "rgba(148, 163, 184, 0.18)",
+  mismatchFill: "#E11D48",
   gcHigh: "rgba(6, 182, 212, 0.65)",
   gcLow: "rgba(245, 158, 11, 0.65)",
-  gcBaseline: "rgba(148, 163, 184, 0.20)",
+  gcBaseline: "rgba(148, 163, 184, 0.22)",
   crisprHigh: "#10B981",
   crisprMid: "#F59E0B",
   crisprLow: "#F43F5E",
-  tooltipBg: "rgba(15, 19, 28, 0.94)",
+  tooltipBg: "rgba(15, 19, 28, 0.95)",
   tooltipBorder: "rgba(148, 163, 184, 0.26)",
   tooltipText: "#F8FAFC",
   tooltipMuted: "#94A3B8",
-  bases: {
-    A: "#34D399", // Emerald
-    C: "#60A5FA", // Blue
-    G: "#FBBF24", // Amber
-    T: "#FB7185", // Rose
-    U: "#FB7185",
-    N: "#94A3B8",
-  },
+  bases: DARK_BASES,
+  basesComplement: precomputeComplementBases(DARK_BASES, 0.85),
   baseBg: {
     A: "rgba(16, 185, 129, 0.12)",
     C: "rgba(59, 130, 246, 0.12)",
@@ -186,6 +350,12 @@ export const DARK_THEME: CanvasTheme = {
     T: "rgba(244, 63, 94, 0.12)",
     U: "rgba(244, 63, 94, 0.12)",
     N: "rgba(148, 163, 184, 0.10)",
+  },
+  traceDyes: {
+    A: "#10B981",
+    C: "#3B82F6",
+    G: "#F59E0B",
+    T: "#F43F5E",
   },
   codonStartBg: "rgba(16, 185, 129, 0.28)",
   codonStartText: "#6EE7B7",
@@ -199,25 +369,26 @@ export const DARK_THEME: CanvasTheme = {
 
 export const LIGHT_THEME: CanvasTheme = {
   mode: "light",
+  colorBlindSafe: false,
   bg: "#FFFFFF",
   bgElevated: "#F8FAFC",
   bgSubtle: "#F1F5F9",
-  surfaceGlass: "rgba(255, 255, 255, 0.92)",
+  surfaceGlass: "rgba(255, 255, 255, 0.94)",
   border: "rgba(15, 23, 42, 0.12)",
   borderStrong: "rgba(15, 23, 42, 0.26)",
   textPrimary: "#0F172A",
   textSecondary: "#334155",
-  textMuted: "#64748B",
+  textMuted: "#526071",
   ringTrack: "rgba(15, 23, 42, 0.06)",
-  ringBackbone: "rgba(15, 23, 42, 0.55)",
-  ringTick: "rgba(15, 23, 42, 0.22)",
-  ringTickMajor: "rgba(15, 23, 42, 0.65)",
-  selectionFill: "rgba(79, 70, 229, 0.14)",
+  ringBackbone: "rgba(30, 41, 59, 0.72)",
+  ringTick: "rgba(15, 23, 42, 0.24)",
+  ringTickMajor: "rgba(15, 23, 42, 0.70)",
+  selectionFill: "rgba(79, 70, 229, 0.12)",
   selectionStroke: "#4F46E5",
   selectionHandle: "#3730A3",
   hoverGlow: "rgba(15, 23, 42, 0.20)",
   leaderLine: "rgba(51, 65, 85, 0.45)",
-  leaderLineMuted: "rgba(100, 116, 139, 0.28)",
+  leaderLineMuted: "rgba(82, 96, 113, 0.30)",
   enzymeUnique: "#0F172A",
   enzymeMulti: "#475569",
   enzymeBlocked: "#E11D48",
@@ -227,31 +398,32 @@ export const LIGHT_THEME: CanvasTheme = {
   verificationWarn: "#D97706",
   verificationErr: "#E11D48",
   verificationUncovered: "rgba(15, 23, 42, 0.12)",
+  mismatchFill: "#E11D48",
   gcHigh: "rgba(8, 145, 178, 0.72)",
   gcLow: "rgba(217, 119, 6, 0.72)",
   gcBaseline: "rgba(15, 23, 42, 0.16)",
   crisprHigh: "#059669",
   crisprMid: "#D97706",
   crisprLow: "#E11D48",
-  tooltipBg: "rgba(15, 23, 42, 0.94)",
-  tooltipBorder: "rgba(15, 23, 42, 0.20)",
+  tooltipBg: "rgba(15, 23, 42, 0.95)",
+  tooltipBorder: "rgba(15, 23, 42, 0.22)",
   tooltipText: "#F8FAFC",
   tooltipMuted: "#CBD5E1",
-  bases: {
-    A: "#059669", // Deep Emerald
-    C: "#2563EB", // Deep Blue
-    G: "#B45309", // Deep Amber
-    T: "#E11D48", // Deep Rose
-    U: "#E11D48",
-    N: "#64748B",
-  },
+  bases: LIGHT_BASES,
+  basesComplement: precomputeComplementBases(LIGHT_BASES, 0.85),
   baseBg: {
-    A: "rgba(5, 150, 105, 0.08)",
+    A: "rgba(4, 120, 87, 0.08)",
     C: "rgba(37, 99, 235, 0.08)",
     G: "rgba(180, 83, 9, 0.08)",
     T: "rgba(225, 29, 72, 0.08)",
     U: "rgba(225, 29, 72, 0.08)",
-    N: "rgba(100, 116, 139, 0.08)",
+    N: "rgba(82, 96, 113, 0.08)",
+  },
+  traceDyes: {
+    A: "#047857",
+    C: "#2563EB",
+    G: "#334155",
+    T: "#E11D48",
   },
   codonStartBg: "rgba(5, 150, 105, 0.18)",
   codonStartText: "#047857",
@@ -263,20 +435,102 @@ export const LIGHT_THEME: CanvasTheme = {
   featurePalette: SEMANTIC_LIGHT_FEATURES,
 };
 
-export function getCanvasTheme(mode: CanvasThemeMode = "dark"): CanvasTheme {
-  return mode === "light" ? LIGHT_THEME : DARK_THEME;
+export const DARK_CB_THEME: CanvasTheme = {
+  ...DARK_THEME,
+  colorBlindSafe: true,
+  enzymeBlocked: "#F97316",
+  verificationOk: "#56B4E9",
+  verificationWarn: "#E69F00",
+  verificationErr: "#F97316",
+  mismatchFill: "#C84B00",
+  crisprHigh: "#56B4E9",
+  crisprMid: "#E69F00",
+  crisprLow: "#F97316",
+  bases: CB_DARK_BASES,
+  basesComplement: precomputeComplementBases(CB_DARK_BASES, 0.85),
+  baseBg: {
+    A: "rgba(0, 210, 160, 0.12)",
+    C: "rgba(86, 180, 233, 0.12)",
+    G: "rgba(226, 232, 240, 0.10)",
+    T: "rgba(249, 115, 22, 0.13)",
+    U: "rgba(249, 115, 22, 0.13)",
+    N: "rgba(148, 163, 184, 0.10)",
+  },
+  traceDyes: {
+    A: "#00D2A0",
+    C: "#56B4E9",
+    G: "#E2E8F0",
+    T: "#F97316",
+  },
+  codonStartBg: "rgba(86, 180, 233, 0.28)",
+  codonStartText: "#7DD3FC",
+  codonStopBg: "rgba(249, 115, 22, 0.28)",
+  codonStopText: "#FDBA74",
+  featurePalette: CB_DARK_FEATURES,
+};
+
+export const LIGHT_CB_THEME: CanvasTheme = {
+  ...LIGHT_THEME,
+  colorBlindSafe: true,
+  enzymeBlocked: "#C84B00",
+  verificationOk: "#0072B2",
+  verificationWarn: "#B45309",
+  verificationErr: "#C84B00",
+  mismatchFill: "#C84B00",
+  crisprHigh: "#0072B2",
+  crisprMid: "#B45309",
+  crisprLow: "#C84B00",
+  bases: CB_LIGHT_BASES,
+  basesComplement: precomputeComplementBases(CB_LIGHT_BASES, 0.85),
+  baseBg: {
+    A: "rgba(0, 114, 89, 0.09)",
+    C: "rgba(0, 96, 176, 0.09)",
+    G: "rgba(51, 65, 85, 0.08)",
+    T: "rgba(200, 75, 0, 0.09)",
+    U: "rgba(200, 75, 0, 0.09)",
+    N: "rgba(82, 96, 113, 0.08)",
+  },
+  traceDyes: {
+    A: "#007259",
+    C: "#0060B0",
+    G: "#334155",
+    T: "#C84B00",
+  },
+  codonStartBg: "rgba(0, 114, 178, 0.18)",
+  codonStartText: "#0060B0",
+  codonStopBg: "rgba(200, 75, 0, 0.18)",
+  codonStopText: "#9A3412",
+  featurePalette: CB_LIGHT_FEATURES,
+};
+
+export function getCanvasTheme(
+  mode: CanvasThemeMode = "dark",
+  options?: CanvasThemeOptions
+): CanvasTheme {
+  const cb = Boolean(options?.colorBlindSafe);
+  if (mode === "light") {
+    return cb ? LIGHT_CB_THEME : LIGHT_THEME;
+  }
+  return cb ? DARK_CB_THEME : DARK_THEME;
 }
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 
 /**
  * Resolves a feature's semantic display color, honoring explicit custom hex colors
- * while falling back to the CrackGene jewel-toned semantic palette.
+ * while falling back to the CrackGene jewel-toned semantic palette (or Okabe-Ito
+ * palette when colorBlindSafe mode is enabled).
  */
 export function getFeatureColor(
   feature: Pick<Feature, "type" | "color">,
-  theme: CanvasTheme
+  theme: CanvasTheme,
+  options?: CanvasThemeOptions
 ): string {
+  const cb = options?.colorBlindSafe ?? theme.colorBlindSafe;
+  if (cb) {
+    const palette = theme.mode === "light" ? CB_LIGHT_FEATURES : CB_DARK_FEATURES;
+    return palette[feature.type as FeatureType] ?? palette.misc_feature;
+  }
   if (feature.color && HEX_COLOR_RE.test(feature.color.trim())) {
     return feature.color.trim();
   }
@@ -284,69 +538,141 @@ export function getFeatureColor(
   return byType ?? theme.featurePalette.misc_feature;
 }
 
-/**
- * Parses a #RRGGBB or #RGB hex string into RGB channels.
- */
-export function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  const clean = hex.replace("#", "").trim();
-  if (clean.length === 3) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return { r, g, b };
-  }
-  if (clean.length >= 6) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
-      return { r, g, b };
-    }
-  }
-  return { r: 99, g: 102, b: 241 };
+function srgbToLinear(channel255: number): number {
+  const c = channel255 / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
 /**
- * Converts a hex color into an rgba() string with the requested alpha.
+ * Computes WCAG 2.1 sRGB relative luminance in [0, 1].
  */
-export function withAlpha(hex: string, alpha: number): string {
+export function getRelativeLuminance(hex: string): number {
   const { r, g, b } = hexToRgb(hex);
-  const clamped = Math.max(0, Math.min(1, alpha));
-  return `rgba(${r}, ${g}, ${b}, ${clamped.toFixed(3)})`;
+  return (
+    0.2126 * srgbToLinear(r) +
+    0.7152 * srgbToLinear(g) +
+    0.0722 * srgbToLinear(b)
+  );
 }
 
+const DARK_INK_LUMINANCE = getRelativeLuminance("#0F172A");
+
 /**
- * Returns high-contrast foreground text color (#FFFFFF or #0F172A) for a fill color.
+ * Returns the higher-contrast foreground text color (#FFFFFF or #0F172A) for a fill color
+ * using true WCAG 2.1 sRGB relative luminance contrast ratios.
  */
 export function getContrastTextColor(hex: string): string {
-  const { r, g, b } = hexToRgb(hex);
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  return luminance > 0.6 ? "#0F172A" : "#FFFFFF";
+  const lum = getRelativeLuminance(hex);
+  const contrastWhite = 1.05 / (lum + 0.05);
+  const contrastDark = (lum + 0.05) / (DARK_INK_LUMINANCE + 0.05);
+  return contrastDark >= contrastWhite ? "#0F172A" : "#FFFFFF";
 }
 
 /**
- * Configures an HTML5 Canvas element for crisp Retina (devicePixelRatio) rendering.
- * Returns the 2D context scaled to CSS pixel coordinates.
+ * Truncates text cleanly with an ellipsis (`…`) to fit within `maxWidth` CSS pixels
+ * without horizontally squashing glyphs.
+ */
+export function truncateTextWithEllipsis(
+  ctx: Pick<CanvasRenderingContext2D, "measureText">,
+  text: string,
+  maxWidth: number
+): string {
+  if (!text || maxWidth <= 0) return "";
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const ellipsis = "…";
+  const ellipsisW = ctx.measureText(ellipsis).width;
+  if (ellipsisW > maxWidth) return "";
+
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(text.slice(0, mid) + ellipsis).width <= maxWidth) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo <= 0) return ellipsis;
+  return `${text.slice(0, lo).trimEnd()}${ellipsis}`;
+}
+
+/**
+ * Snaps 1px hairline coordinates to half-pixels on 1× non-Retina displays for crisp strokes.
+ */
+export function snapHairline(coord: number, dpr?: number): number {
+  const ratio =
+    dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+  return ratio <= 1.01 ? Math.round(coord) + 0.5 : coord;
+}
+
+/**
+ * Configures an HTML5 Canvas element for crisp Retina (devicePixelRatio) rendering,
+ * avoiding fractional-width bilinear blurring with exact targetW/cssWidth scaling.
  */
 export function setupRetinaCanvas(
   canvas: HTMLCanvasElement,
   cssWidth: number,
-  cssHeight: number
+  cssHeight: number,
+  options?: { dpr?: number; alpha?: boolean }
 ): CanvasRenderingContext2D | null {
-  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 3) : 1;
-  const targetW = Math.max(1, Math.floor(cssWidth * dpr));
-  const targetH = Math.max(1, Math.floor(cssHeight * dpr));
+  const dpr =
+    options?.dpr ??
+    (typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 3) : 1);
+  const safeW = Math.max(1, cssWidth);
+  const safeH = Math.max(1, cssHeight);
+  const targetW = Math.max(1, Math.round(safeW * dpr));
+  const targetH = Math.max(1, Math.round(safeH * dpr));
 
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
   }
 
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: options?.alpha ?? false });
   if (!ctx) return null;
 
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(targetW / safeW, 0, 0, targetH / safeH, 0, 0);
   return ctx;
+}
+
+/**
+ * React hook that tracks `window.devicePixelRatio` across multi-monitor Retina ↔ 1×
+ * transitions and triggers a re-render / callback immediately when DPR changes.
+ */
+export function useDevicePixelRatio(onChange?: (dpr: number) => void): number {
+  const [dpr, setDpr] = useState<number>(() =>
+    typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 3) : 1
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    let mql: MediaQueryList | null = null;
+    const handleChange = () => {
+      const next = Math.min(window.devicePixelRatio || 1, 3);
+      setDpr(next);
+      onChange?.(next);
+      subscribe();
+    };
+    const subscribe = () => {
+      if (mql) {
+        mql.removeEventListener?.("change", handleChange);
+      }
+      const cur = window.devicePixelRatio || 1;
+      mql = window.matchMedia(`(resolution: ${cur}dppx)`);
+      mql.addEventListener?.("change", handleChange);
+    };
+    subscribe();
+    return () => {
+      if (mql) {
+        mql.removeEventListener?.("change", handleChange);
+      }
+    };
+  }, [onChange]);
+
+  return dpr;
 }
 
 /**
@@ -447,16 +773,17 @@ export function drawCanvasTooltip(
   ctx.fillStyle = theme.tooltipText;
   ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
-  ctx.fillText(title, cursorX, titleY, boxW - padX * 2 - (accentColor ? 13 : 0));
+  const maxTitleW = boxW - padX * 2 - (accentColor ? 13 : 0);
+  ctx.fillText(truncateTextWithEllipsis(ctx, title, maxTitleW), cursorX, titleY);
 
   ctx.font = `400 11px ${FONT_MONO}`;
   ctx.fillStyle = theme.tooltipMuted;
+  const maxLineW = boxW - padX * 2;
   for (let i = 0; i < lines.length; i++) {
     ctx.fillText(
-      lines[i],
+      truncateTextWithEllipsis(ctx, lines[i], maxLineW),
       x + padX,
-      y + padY + titleH + 3 + (i + 1) * lineH - 3,
-      boxW - padX * 2
+      y + padY + titleH + 3 + (i + 1) * lineH - 3
     );
   }
   ctx.restore();

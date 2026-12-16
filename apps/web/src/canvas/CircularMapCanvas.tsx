@@ -3,12 +3,14 @@
  *
  * Features:
  * - Zero React re-renders during pan, zoom, drag-selection, or hover (ref-backed camera + coalesced rAF).
+ * - Dynamic horizontal/vertical radius budgeting so radial callout labels never collide with arcs or squash.
  * - Automatic inner/outer concentric track lane packing with directional 5'->3' curved arrow polygons.
- * - Radial de-colliding callout labels with clean elbow leaders for features & restriction sites.
- * - Unique cutters in bold; methylation-blocked sites with `*` warning indicator.
+ * - Radial de-colliding callout labels with clean elbow leaders & ellipsis truncation.
+ * - Unique cutters in bold; methylation-blocked sites with `*` warning indicator; culled sites as 5px backbone ticks.
  * - Primer binding arrows with angled 5' flap tails & optional CRISPR gRNA score pins.
- * - Optional GC% radial sparkline ring & Sequencing Verification Coverage Ring (emerald + rose mismatch ticks).
- * - Origin-wrapping interactive selection arc (`onSelectionChange({ start, end, wrapsOrigin })`).
+ * - Optional GC% radial sparkline ring & Sequencing Verification Coverage Ring (with color-blind-safe mismatch triangles).
+ * - Origin-wrapping interactive selection arc with draggable endpoint handles (`onSelectionChange`).
+ * - Crisp 1800×1800 offscreen Publication Mode PNG export & 280ms construct-switch entrance reveal.
  */
 
 import React, {
@@ -28,6 +30,7 @@ import type {
   VerificationReport,
 } from "@crackgene/bio-core";
 import {
+  type CanvasTheme,
   type CanvasThemeMode,
   FONT_MONO,
   FONT_SANS,
@@ -36,11 +39,15 @@ import {
   getFeatureColor,
   setupRetinaCanvas,
   traceRoundedRect,
+  truncateTextWithEllipsis,
+  useDevicePixelRatio,
   withAlpha,
 } from "./theme";
 import {
   type CircularArcHitTarget,
+  type NormalizedRange,
   type PackedInterval,
+  type Point2D,
   type PositionedRadialLabel,
   type RadialLabelInput,
   type SequenceSelection,
@@ -65,9 +72,17 @@ import {
   computeFrameDtSec,
   damp,
   easeOutCubic,
+  easeOutQuart,
   prefersReducedMotion,
   stepSpring,
 } from "./motion";
+
+export type CircularCanvasHit =
+  | { kind: "feature"; feature: Feature; x: number; y: number }
+  | { kind: "enzyme"; site: CutSite; x: number; y: number }
+  | { kind: "primer"; primer: Primer; x: number; y: number }
+  | { kind: "crispr"; guide: CrisprGuide; x: number; y: number }
+  | { kind: "ring"; bp: number; x: number; y: number };
 
 export interface CircularMapCanvasProps {
   construct: Construct;
@@ -78,6 +93,7 @@ export interface CircularMapCanvasProps {
   selectedFeatureId?: string | null;
   selectedCutSiteKey?: string | null;
   theme?: CanvasThemeMode;
+  colorBlindSafe?: boolean;
   showEnzymes?: boolean;
   uniqueCuttersOnly?: boolean;
   showPrimers?: boolean;
@@ -85,6 +101,8 @@ export interface CircularMapCanvasProps {
   showGcRing?: boolean;
   showVerificationRing?: boolean;
   showLabels?: boolean;
+  /** Show bottom-right floating +/-/1:1 zoom buttons (defaults to false since SplitWorkbench provides controls). */
+  showZoomControls?: boolean;
   /** Timestamp (e.g. Date.now()) triggering a 650ms luminous live-sync ripple pulse. */
   syncPulseAt?: number;
   /** Clean print-white manuscript publication mode (<=10 unique cutters, zero UI overlays). */
@@ -96,6 +114,10 @@ export interface CircularMapCanvasProps {
   onCutSiteClick?: (site: CutSite) => void;
   onPrimerClick?: (primer: Primer) => void;
   onCrisprClick?: (guide: CrisprGuide) => void;
+  onContextMenuCanvas?: (
+    e: React.MouseEvent<HTMLCanvasElement>,
+    hit: CircularCanvasHit | null
+  ) => void;
 }
 
 export interface CircularMapCanvasHandle {
@@ -104,13 +126,6 @@ export interface CircularMapCanvasHandle {
   resetView: () => void;
   exportPng: () => string | null;
 }
-
-type HoverPayload =
-  | { kind: "feature"; feature: Feature; x: number; y: number }
-  | { kind: "enzyme"; site: CutSite; x: number; y: number }
-  | { kind: "primer"; primer: Primer; x: number; y: number }
-  | { kind: "crispr"; guide: CrisprGuide; x: number; y: number }
-  | { kind: "ring"; bp: number; x: number; y: number };
 
 interface LabelHitBox {
   x: number;
@@ -139,19 +154,35 @@ interface CameraState {
 }
 
 interface DragState {
-  mode: "none" | "pan" | "select";
+  mode: "none" | "pan" | "select" | "resize-start" | "resize-end";
   startX: number;
   startY: number;
   startPanX: number;
   startPanY: number;
   anchorBp: number;
+  fixedBp: number;
   lastAngle: number;
   cumulativeDeltaAngle: number;
   moved: boolean;
 }
 
+interface SelectionHandleCache {
+  startPt: Point2D;
+  endPt: Point2D;
+  norm: NormalizedRange;
+}
+
 function getCutSiteKey(site: CutSite): string {
   return `${site.enzymeName}@${site.topCut}`;
+}
+
+function getHoverSignature(hit: CircularCanvasHit | null): string | null {
+  if (!hit || hit.kind === "ring") return null;
+  if (hit.kind === "feature") return `f:${hit.feature.id}`;
+  if (hit.kind === "enzyme") return `e:${getCutSiteKey(hit.site)}`;
+  if (hit.kind === "primer") return `p:${hit.primer.id}`;
+  if (hit.kind === "crispr") return `c:${hit.guide.id}`;
+  return null;
 }
 
 export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMapCanvasProps>(
@@ -165,6 +196,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       selectedFeatureId = null,
       selectedCutSiteKey = null,
       theme: themeMode = "dark",
+      colorBlindSafe = false,
       showEnzymes = true,
       uniqueCuttersOnly = false,
       showPrimers = true,
@@ -172,6 +204,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showGcRing = true,
       showVerificationRing = true,
       showLabels = true,
+      showZoomControls = false,
       syncPulseAt,
       publicationMode = false,
       className = "",
@@ -181,6 +214,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       onCutSiteClick,
       onPrimerClick,
       onCrisprClick,
+      onContextMenuCanvas,
     },
     ref
   ) {
@@ -204,31 +238,41 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       startPanX: 0,
       startPanY: 0,
       anchorBp: 0,
+      fixedBp: 0,
       lastAngle: 0,
       cumulativeDeltaAngle: 0,
       moved: false,
     });
 
-    const hoverRef = useRef<HoverPayload | null>(null);
+    const hoverRef = useRef<CircularCanvasHit | null>(null);
     const lastNotifiedFeatureIdRef = useRef<string | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
+    const lastSelectionEmitTsRef = useRef<number>(0);
     const rafIdRef = useRef<number | null>(null);
     const lastFrameTsRef = useRef<number>(0);
     const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
     const selRevealRef = useRef<SpringValue>({ value: 1, velocity: 0 });
+    /** Sentinel `-1` means "initialize on next rAF frameNow" (avoids Safari/WebKit clock skew). */
     const pulseStartRef = useRef<number | null>(null);
     const lastSyncPulsePropRef = useRef<number | undefined>(syncPulseAt);
+    const entranceStartRef = useRef<number | null>(null);
+    const prevConstructIdRef = useRef<string>(construct.id);
 
     // Hit-test caches rebuilt on each render frame (zero React state!)
     const featureTargetsRef = useRef<CircularArcHitTarget<Feature>[]>([]);
     const primerTargetsRef = useRef<CircularArcHitTarget<Primer>[]>([]);
     const crisprTargetsRef = useRef<PointHitTarget<CrisprGuide>[]>([]);
     const labelHitBoxesRef = useRef<LabelHitBox[]>([]);
+    const selHandlesRef = useRef<SelectionHandleCache | null>(null);
     const geomCacheRef = useRef({ cx: 320, cy: 260, baseRadius: 150 });
 
     // Sync incoming controlled selection prop into ref without clobbering active drag
     useEffect(() => {
-      if (dragRef.current.mode !== "select") {
+      if (
+        dragRef.current.mode !== "select" &&
+        dragRef.current.mode !== "resize-start" &&
+        dragRef.current.mode !== "resize-end"
+      ) {
         const prev = activeSelectionRef.current;
         const changed =
           selection !== null &&
@@ -248,7 +292,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     const seqLength = Math.max(1, construct.sequence.length);
     const activeGuides = crisprGuides ?? construct.crisprGuides ?? [];
     const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
-    const theme = useMemo(() => getCanvasTheme(effectiveThemeMode), [effectiveThemeMode]);
+    const theme = useMemo(
+      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe }),
+      [effectiveThemeMode, colorBlindSafe]
+    );
 
     // Precompute GC% and radial GC profile (memoized on sequence)
     const gcPercent = useMemo(
@@ -279,7 +326,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         data: Feature;
       }> = [];
 
-      const gapBp = Math.max(12, Math.round(seqLength * 0.008));
+      const gapBp = Math.max(2, Math.round(seqLength * 0.0005));
 
       for (const f of construct.features) {
         const span = getFeatureCircularSpan(f, seqLength);
@@ -383,12 +430,14 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showVerificationRing,
       showLabels,
       publicationMode,
+      colorBlindSafe,
       onSelectionChange,
       onFeatureClick,
       onFeatureHover,
       onCutSiteClick,
       onPrimerClick,
       onCrisprClick,
+      onContextMenuCanvas,
     });
 
     propsRef.current = {
@@ -411,898 +460,1207 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       showVerificationRing,
       showLabels,
       publicationMode,
+      colorBlindSafe,
       onSelectionChange,
       onFeatureClick,
       onFeatureHover,
       onCutSiteClick,
       onPrimerClick,
       onCrisprClick,
+      onContextMenuCanvas,
     };
 
-    const drawFrame = useCallback((nowTs?: number) => {
-      rafIdRef.current = null;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
+    const clampPan = useCallback((panX: number, panY: number) => {
       const { width, height } = sizeRef.current;
-      if (width <= 0 || height <= 0) return;
+      const { baseRadius } = geomCacheRef.current;
+      const limitX = baseRadius * 1.5 + width * 0.4;
+      const limitY = baseRadius * 1.5 + height * 0.4;
+      return {
+        x: Math.max(-limitX, Math.min(limitX, panX)),
+        y: Math.max(-limitY, Math.min(limitY, panY)),
+      };
+    }, []);
 
-      const ctx = setupRetinaCanvas(canvas, width, height);
-      if (!ctx) return;
-
-      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
-      const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
-      lastFrameTsRef.current = frameNow;
-
-      const cam = cameraRef.current;
-      // Frame-rate-independent exponential camera damping (identical feel on 60Hz & 120Hz ProMotion)
-      const dz = cam.targetZoom - cam.zoom;
-      const dx = cam.targetPanX - cam.panX;
-      const dy = cam.targetPanY - cam.panY;
-      let needsAnotherFrame = false;
-
-      if (Math.abs(dz) > 0.0008 || Math.abs(dx) > 0.15 || Math.abs(dy) > 0.15) {
-        cam.zoom = damp(cam.zoom, cam.targetZoom, 14, dt);
-        cam.panX = damp(cam.panX, cam.targetPanX, 14, dt);
-        cam.panY = damp(cam.panY, cam.targetPanY, 14, dt);
-        if (
-          Math.abs(cam.targetZoom - cam.zoom) > 0.0008 ||
-          Math.abs(cam.targetPanX - cam.panX) > 0.15 ||
-          Math.abs(cam.targetPanY - cam.panY) > 0.15
-        ) {
-          needsAnotherFrame = true;
-        } else {
-          cam.zoom = cam.targetZoom;
-          cam.panX = cam.targetPanX;
-          cam.panY = cam.targetPanY;
+    /**
+     * Core scene renderer shared between live interactive frames and crisp 1800×1800 offscreen export.
+     */
+    const renderScene = useCallback(
+      (
+        ctx: CanvasRenderingContext2D,
+        width: number,
+        height: number,
+        opts: {
+          zoom: number;
+          panX: number;
+          panY: number;
+          dt: number;
+          frameNow: number;
+          arcReveal: number;
+          scaleSettle: number;
+          labelAlpha: number;
+          isExport: boolean;
+          overridePub?: boolean;
+          overrideTheme?: CanvasTheme;
         }
-      } else {
-        cam.zoom = cam.targetZoom;
-        cam.panX = cam.targetPanX;
-        cam.panY = cam.targetPanY;
-      }
+      ): boolean => {
+        const p = propsRef.current;
+        const pub = opts.overridePub ?? p.publicationMode;
+        const t = opts.overrideTheme ?? p.theme;
+        const len = p.seqLength;
+        const hover = opts.isExport ? null : hoverRef.current;
+        let needsAnotherFrame = false;
 
-      const p = propsRef.current;
-      const t = p.theme;
-      const len = p.seqLength;
-      const hover = hoverRef.current;
-      const pub = p.publicationMode;
-
-      // Clear background
-      ctx.fillStyle = t.bg;
-      ctx.fillRect(0, 0, width, height);
-
-      // Subtle radial ambient glow in Dark Mode for depth (hidden in publication mode)
-      if (!pub && t.mode === "dark") {
-        const glow = ctx.createRadialGradient(
-          width / 2 + cam.panX,
-          height / 2 + cam.panY,
-          10,
-          width / 2 + cam.panX,
-          height / 2 + cam.panY,
-          Math.max(width, height) * 0.55
-        );
-        glow.addColorStop(0, "rgba(99, 102, 241, 0.06)");
-        glow.addColorStop(0.55, "rgba(15, 23, 42, 0.02)");
-        glow.addColorStop(1, "rgba(11, 13, 18, 0)");
-        ctx.fillStyle = glow;
+        // Clear background
+        ctx.fillStyle = t.bg;
         ctx.fillRect(0, 0, width, height);
-      }
 
-      const minDim = Math.min(width, height);
-      const radiusFactor = width < 480 ? 0.245 : 0.285;
-      const baseRadius = Math.max(58, Math.min(width * radiusFactor, height * 0.285, minDim * 0.285)) * cam.zoom;
-      const cx = width / 2 + cam.panX;
-      const cy = height / 2 + cam.panY;
-      geomCacheRef.current = { cx, cy, baseRadius };
-
-      const lod = computeCircularLod(len, cam.zoom, baseRadius / Math.max(0.1, cam.zoom));
-      const trackThickness = Math.max(8, Math.min(16, baseRadius * 0.072));
-      const trackGap = Math.max(3, trackThickness * 0.32);
-
-      // Reset hit-test caches
-      const featureHits: CircularArcHitTarget<Feature>[] = [];
-      const primerHits: CircularArcHitTarget<Primer>[] = [];
-      const crisprHits: PointHitTarget<CrisprGuide>[] = [];
-      const labelHits: LabelHitBox[] = [];
-
-      // 1. Optional GC% radial sparkline ring (innermost concentric data ring)
-      const innerLanes = Math.max(1, p.packedFeatures.inner.laneCount);
-      const innerFeatureFloor =
-        baseRadius - 8 - innerLanes * (trackThickness + trackGap);
-      if (!pub && p.showGcRing && innerFeatureFloor > 52) {
-        const gcMidR = Math.max(44, innerFeatureFloor - 14);
-        const gcAmp = Math.min(10, Math.max(5, baseRadius * 0.048));
-
-        // 50% GC baseline circle
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(cx, cy, gcMidR, 0, TWO_PI);
-        ctx.strokeStyle = t.gcBaseline;
-        ctx.lineWidth = 1;
-        ctx.setLineDash([2, 3]);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Radial GC wave
-        const bins = p.gcProfile.length;
-        ctx.beginPath();
-        for (let i = 0; i <= bins; i++) {
-          const val = p.gcProfile[i % bins];
-          const delta = (val - 0.5) * 2 * gcAmp;
-          const a = -Math.PI / 2 + (i / bins) * TWO_PI;
-          const pt = polarToCartesian(cx, cy, gcMidR + delta, a);
-          if (i === 0) ctx.moveTo(pt.x, pt.y);
-          else ctx.lineTo(pt.x, pt.y);
-        }
-        ctx.closePath();
-        ctx.fillStyle = withAlpha("#06B6D4", t.mode === "dark" ? 0.12 : 0.1);
-        ctx.fill();
-        ctx.strokeStyle = t.gcHigh;
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      // 2. Optional Sequencing Verification Coverage Ring (emerald = covered, rose = mismatch ticks)
-      const outerLanes = Math.max(1, p.packedFeatures.outer.laneCount);
-      const outerFeatureCeiling =
-        baseRadius + 8 + outerLanes * (trackThickness + trackGap);
-
-      let outerCursorR = outerFeatureCeiling;
-
-      if (!pub && p.showVerificationRing && p.verification) {
-        const verR = outerCursorR + 8;
-        outerCursorR = verR + 7;
-
-        ctx.save();
-        // Base uncovered track
-        ctx.beginPath();
-        ctx.arc(cx, cy, verR, 0, TWO_PI);
-        ctx.strokeStyle = t.verificationUncovered;
-        ctx.lineWidth = 4;
-        ctx.stroke();
-
-        // Covered intervals in luminous emerald
-        ctx.lineWidth = 4.5;
-        ctx.lineCap = "butt";
-        for (const interval of p.verification.coverageIntervals) {
-          if (interval.depth <= 0) continue;
-          const a1 = bpToAngle(interval.start, len);
-          const a2 = bpToAngle(interval.end, len);
-          if (a2 <= a1) continue;
-          ctx.beginPath();
-          ctx.arc(cx, cy, verR, a1, a2, false);
-          ctx.strokeStyle = t.verificationOk;
-          ctx.stroke();
+        // Subtle radial ambient glow in Dark Mode for depth (hidden in publication mode)
+        if (!pub && t.mode === "dark") {
+          const glow = ctx.createRadialGradient(
+            width / 2 + opts.panX,
+            height / 2 + opts.panY,
+            10,
+            width / 2 + opts.panX,
+            height / 2 + opts.panY,
+            Math.max(width, height) * 0.55
+          );
+          glow.addColorStop(0, "rgba(99, 102, 241, 0.06)");
+          glow.addColorStop(0.55, "rgba(15, 23, 42, 0.02)");
+          glow.addColorStop(1, "rgba(11, 13, 18, 0)");
+          ctx.fillStyle = glow;
+          ctx.fillRect(0, 0, width, height);
         }
 
-        // Rose mismatch ticks at every variant coordinate
-        for (const variant of p.verification.variants) {
-          const a = bpToAngle(variant.refPos, len);
-          const innerPt = polarToCartesian(cx, cy, verR - 5.5, a);
-          const outerPt = polarToCartesian(cx, cy, verR + 5.5, a);
-          ctx.beginPath();
-          ctx.moveTo(innerPt.x, innerPt.y);
-          ctx.lineTo(outerPt.x, outerPt.y);
-          ctx.strokeStyle = t.verificationErr;
-          ctx.lineWidth = 2.2;
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
+        // Dynamic horizontal & vertical budget sizing so outer tracks + elbow + labels NEVER collide or squash
+        const minDim = Math.min(width, height);
+        const outerLanes = Math.max(1, p.packedFeatures.outer.laneCount);
+        const innerLanes = Math.max(1, p.packedFeatures.inner.laneCount);
+        const hasVerification = !pub && p.showVerificationRing && Boolean(p.verification);
+        const hasPrimers = !pub && p.showPrimers && p.packedPrimers.items.length > 0;
+        const isCompact = width < 480;
+        const labelColumnW = p.showLabels
+          ? Math.max(54, Math.min(118, width * (isCompact ? 0.155 : 0.19)))
+          : 12;
+        const labelRingGap = p.showLabels ? (isCompact ? 8 : 16) : 6;
+        const elbowLen = p.showLabels ? (isCompact ? 6 : 12) : 0;
 
-      // 3. Interactive Selection Arc (translucent luminous wedge + smooth reveal sweep)
-      const sel = activeSelectionRef.current;
-      if (!pub && sel) {
-        const norm = normalizeCircularRange(
-          sel.start,
-          sel.end,
-          len,
-          p.construct.topology === "circular",
-          sel.wrapsOrigin
-        );
-        if (norm.length > 0) {
-          if (stepSpring(selRevealRef.current, 1, 260, 24, dt)) {
-            needsAnotherFrame = true;
-          }
-          const reveal = Math.max(0.05, Math.min(1, selRevealRef.current.value));
-          const aStart = bpToAngle(norm.start, len);
-          const sweep = (norm.length / len) * TWO_PI * reveal;
-          const aEnd = aStart + sweep;
-          const wedgeInner = Math.max(36, innerFeatureFloor - 4);
-          const wedgeOuter = outerCursorR + 10;
+        // 2-step fixed-point sizing for baseRadius given track thickness
+        let unzoomedR = Math.max(76, minDim * 0.27);
+        for (let iter = 0; iter < 2; iter++) {
+          const tt = Math.max(6.5, Math.min(14.5, unzoomedR * 0.072));
+          const tg = Math.max(2, tt * 0.26);
+          const budgetOuterLanes = isCompact ? Math.min(outerLanes, 2) : Math.min(outerLanes, 3);
+          const outerTracksPx = 6 + budgetOuterLanes * (tt + tg);
+          const verExtra = hasVerification ? 11 : 0;
+          const primerExtra = hasPrimers ? 6 + Math.min(p.packedPrimers.laneCount, 1) * 6 : 0;
+          const outerStackPx = outerTracksPx + verExtra + primerExtra + 2;
+
+          const horizAvail = width / 2 - outerStackPx - labelRingGap - elbowLen - labelColumnW - 4;
+          const vertAvail = height / 2 - outerStackPx - (p.showLabels ? 24 : 14) - 14;
+          const minR = Math.min(82, width * 0.215);
+          unzoomedR = Math.max(minR, Math.min(minDim * 0.305, horizAvail, vertAvail));
+        }
+
+        const baseRadius = unzoomedR * opts.zoom * opts.scaleSettle;
+        const cx = width / 2 + opts.panX;
+        const cy = height / 2 + opts.panY;
+
+        if (!opts.isExport) {
+          geomCacheRef.current = { cx, cy, baseRadius };
+        }
+
+        const lod = computeCircularLod(len, opts.zoom, unzoomedR);
+        const trackThickness = Math.max(6.5, Math.min(14.5, baseRadius * 0.072));
+        const trackGap = Math.max(2, trackThickness * 0.26);
+        const revealEndAngle = -Math.PI / 2 + TWO_PI * opts.arcReveal;
+
+        // Reset hit-test caches
+        const featureHits: CircularArcHitTarget<Feature>[] = [];
+        const primerHits: CircularArcHitTarget<Primer>[] = [];
+        const crisprHits: PointHitTarget<CrisprGuide>[] = [];
+        const labelHits: LabelHitBox[] = [];
+        let nextSelHandles: SelectionHandleCache | null = null;
+
+        // Compute inner/outer structural radii
+        const innerFeatureFloor =
+          baseRadius - 7 - innerLanes * (trackThickness + trackGap);
+        const tickNumberR = innerFeatureFloor - 12;
+
+        // 1. Optional GC% radial sparkline ring (placed cleanly inside coordinate numbers)
+        let gcInnerEdgeR = tickNumberR - 5;
+        if (!pub && p.showGcRing && tickNumberR > 62) {
+          const gcMidR = Math.max(46, tickNumberR - 13);
+          const gcAmp = Math.min(8, Math.max(4, baseRadius * 0.04));
+          gcInnerEdgeR = gcMidR - gcAmp - 4;
 
           ctx.save();
           ctx.beginPath();
-          ctx.arc(cx, cy, wedgeOuter, aStart, aEnd, false);
-          ctx.arc(cx, cy, wedgeInner, aEnd, aStart, true);
-          ctx.closePath();
-          ctx.fillStyle = t.selectionFill;
-          ctx.fill();
+          ctx.arc(cx, cy, gcMidR, -Math.PI / 2, revealEndAngle);
+          ctx.strokeStyle = t.gcBaseline;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-          // Outer glowing arc highlight
+          const bins = p.gcProfile.length;
+          const maxBin = Math.max(1, Math.round(bins * opts.arcReveal));
           ctx.beginPath();
-          ctx.arc(cx, cy, baseRadius, aStart, aEnd, false);
-          ctx.strokeStyle = t.selectionStroke;
-          ctx.lineWidth = 3;
+          for (let i = 0; i <= maxBin; i++) {
+            const val = p.gcProfile[i % bins];
+            const delta = (val - 0.5) * 2 * gcAmp;
+            const a = -Math.PI / 2 + (i / bins) * TWO_PI;
+            const pt = polarToCartesian(cx, cy, gcMidR + delta, a);
+            if (i === 0) ctx.moveTo(pt.x, pt.y);
+            else ctx.lineTo(pt.x, pt.y);
+          }
+          if (opts.arcReveal >= 0.999) {
+            ctx.closePath();
+            ctx.fillStyle = withAlpha("#06B6D4", t.mode === "dark" ? 0.12 : 0.1);
+            ctx.fill();
+          }
+          ctx.strokeStyle = t.gcHigh;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 2. Optional Sequencing Verification Coverage Ring (covered + mismatch ticks with outward triangles!)
+        const outerFeatureCeiling =
+          baseRadius + 7 + outerLanes * (trackThickness + trackGap);
+        let outerCursorR = outerFeatureCeiling;
+
+        if (hasVerification && p.verification) {
+          const verR = outerCursorR + 8;
+          outerCursorR = verR + 8;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, verR, -Math.PI / 2, revealEndAngle);
+          ctx.strokeStyle = t.verificationUncovered;
+          ctx.lineWidth = 4;
           ctx.stroke();
 
-          // Crisp radial start/end boundary ticks + handles
-          for (const boundaryAngle of [aStart, aEnd]) {
-            const p0 = polarToCartesian(cx, cy, wedgeInner, boundaryAngle);
-            const p1 = polarToCartesian(cx, cy, wedgeOuter, boundaryAngle);
+          ctx.lineWidth = 4.5;
+          ctx.lineCap = "butt";
+          ctx.strokeStyle = t.verificationOk;
+          for (const interval of p.verification.coverageIntervals) {
+            if (interval.depth <= 0) continue;
+            const a1 = bpToAngle(interval.start, len);
+            const a2 = Math.min(revealEndAngle, bpToAngle(interval.end, len));
+            if (a2 <= a1) continue;
             ctx.beginPath();
-            ctx.moveTo(p0.x, p0.y);
-            ctx.lineTo(p1.x, p1.y);
-            ctx.strokeStyle = t.selectionStroke;
-            ctx.lineWidth = 1.5;
+            ctx.arc(cx, cy, verR, a1, a2, false);
+            ctx.stroke();
+          }
+
+          // Mismatch ticks + outward radial triangles (color-blind-safe redundant shape!)
+          for (const variant of p.verification.variants) {
+            const a = bpToAngle(variant.refPos, len);
+            if (a > revealEndAngle) continue;
+            const innerPt = polarToCartesian(cx, cy, verR - 5, a);
+            const outerPt = polarToCartesian(cx, cy, verR + 4.5, a);
+            ctx.beginPath();
+            ctx.moveTo(innerPt.x, innerPt.y);
+            ctx.lineTo(outerPt.x, outerPt.y);
+            ctx.strokeStyle = t.verificationErr;
+            ctx.lineWidth = 2;
             ctx.stroke();
 
-            const handlePt = polarToCartesian(cx, cy, baseRadius, boundaryAngle);
+            // Outward radial triangle at variant position
+            const triTip = polarToCartesian(cx, cy, verR + 10.5, a);
+            const baseAngleSpan = 4.2 / Math.max(30, verR + 4.5);
+            const triLeft = polarToCartesian(cx, cy, verR + 4.2, a - baseAngleSpan);
+            const triRight = polarToCartesian(cx, cy, verR + 4.2, a + baseAngleSpan);
             ctx.beginPath();
-            ctx.arc(handlePt.x, handlePt.y, 4.2, 0, TWO_PI);
-            ctx.fillStyle = t.selectionHandle;
+            ctx.moveTo(triTip.x, triTip.y);
+            ctx.lineTo(triLeft.x, triLeft.y);
+            ctx.lineTo(triRight.x, triRight.y);
+            ctx.closePath();
+            ctx.fillStyle = t.verificationErr;
             ctx.fill();
             ctx.strokeStyle = t.bg;
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = 0.8;
             ctx.stroke();
           }
           ctx.restore();
         }
-      }
 
-      // 4. Main Backbone Ring + Coordinate Ticks
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, baseRadius, 0, TWO_PI);
-      ctx.strokeStyle = t.ringBackbone;
-      ctx.lineWidth = pub ? 2.2 : 2;
-      ctx.stroke();
+        // 3. Interactive Selection Arc (translucent luminous wedge + smooth reveal sweep + draggable handles)
+        const sel = opts.isExport ? null : activeSelectionRef.current;
+        if (!pub && sel) {
+          const norm = normalizeCircularRange(
+            sel.start,
+            sel.end,
+            len,
+            p.construct.topology === "circular",
+            sel.wrapsOrigin
+          );
+          if (norm.length > 0) {
+            if (!opts.isExport && stepSpring(selRevealRef.current, 1, 260, 24, opts.dt)) {
+              needsAnotherFrame = true;
+            }
+            const reveal = Math.max(0.05, Math.min(1, selRevealRef.current.value));
+            const aStart = bpToAngle(norm.start, len);
+            const sweep = (norm.length / len) * TWO_PI * reveal;
+            const aEnd = aStart + sweep;
+            const wedgeInner = Math.max(34, innerFeatureFloor - 4);
+            const wedgeOuter = outerCursorR + 9;
 
-      // Optional 650ms CLI/MCP Live-Sync Concentric Ripple Pulse
-      if (!pub && pulseStartRef.current !== null) {
-        const elapsed = frameNow - pulseStartRef.current;
-        const duration = 650;
-        if (elapsed < duration) {
-          const rawP = Math.max(0, Math.min(1, elapsed / duration));
-          const eased = easeOutCubic(rawP);
-          const rippleR = baseRadius + 48 * eased;
-          const opacity = (1 - eased) * 0.52;
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(cx, cy, rippleR, 0, TWO_PI);
-          ctx.strokeStyle = withAlpha(t.mode === "dark" ? "#22D3EE" : "#4F46E5", opacity);
-          ctx.lineWidth = 3 * (1 - rawP) + 0.8;
-          ctx.stroke();
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cx, cy, wedgeOuter, aStart, aEnd, false);
+            ctx.arc(cx, cy, wedgeInner, aEnd, aStart, true);
+            ctx.closePath();
+            ctx.fillStyle = t.selectionFill;
+            ctx.fill();
 
-          ctx.beginPath();
-          ctx.arc(cx, cy, baseRadius + 24 * eased, 0, TWO_PI);
-          ctx.strokeStyle = withAlpha("#6366F1", opacity * 0.65);
-          ctx.lineWidth = 1.6 * (1 - rawP) + 0.5;
-          ctx.stroke();
-          ctx.restore();
-          needsAnotherFrame = true;
-        } else {
-          pulseStartRef.current = null;
+            ctx.beginPath();
+            ctx.arc(cx, cy, baseRadius, aStart, aEnd, false);
+            ctx.strokeStyle = t.selectionStroke;
+            ctx.lineWidth = 3;
+            ctx.stroke();
+
+            const startPt = polarToCartesian(cx, cy, baseRadius, aStart);
+            const endPt = polarToCartesian(cx, cy, baseRadius, aEnd);
+            nextSelHandles = { startPt, endPt, norm };
+
+            for (const [boundaryAngle, handlePt] of [
+              [aStart, startPt],
+              [aEnd, endPt],
+            ] as const) {
+              const p0 = polarToCartesian(cx, cy, wedgeInner, boundaryAngle);
+              const p1 = polarToCartesian(cx, cy, wedgeOuter, boundaryAngle);
+              ctx.beginPath();
+              ctx.moveTo(p0.x, p0.y);
+              ctx.lineTo(p1.x, p1.y);
+              ctx.strokeStyle = t.selectionStroke;
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+
+              ctx.beginPath();
+              ctx.arc(handlePt.x, handlePt.y, 4.6, 0, TWO_PI);
+              ctx.fillStyle = t.selectionHandle;
+              ctx.fill();
+              ctx.strokeStyle = t.bg;
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
         }
-      }
 
-      // Subtle concentric inner/outer track guide rings
-      ctx.beginPath();
-      ctx.arc(cx, cy, baseRadius + 4, 0, TWO_PI);
-      ctx.strokeStyle = t.ringTrack;
-      ctx.lineWidth = 1;
-      ctx.stroke();
+        // 4. Main Backbone Ring + Batched Coordinate Ticks
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseRadius, -Math.PI / 2, revealEndAngle);
+        ctx.strokeStyle = pub ? "#1E293B" : t.ringBackbone;
+        ctx.lineWidth = pub ? 2.4 : 2;
+        ctx.stroke();
 
-      // Origin 12 o'clock notch
-      const originTop = polarToCartesian(cx, cy, baseRadius - 6, -Math.PI / 2);
-      const originBot = polarToCartesian(cx, cy, baseRadius + 6, -Math.PI / 2);
-      ctx.beginPath();
-      ctx.moveTo(originTop.x, originTop.y);
-      ctx.lineTo(originBot.x, originBot.y);
-      ctx.strokeStyle = t.textSecondary;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
+        // Optional 650ms CLI/MCP Live-Sync Concentric Ripple Pulse
+        if (!pub && !opts.isExport && pulseStartRef.current !== null) {
+          if (pulseStartRef.current < 0) {
+            pulseStartRef.current = opts.frameNow;
+          }
+          const elapsed = opts.frameNow - pulseStartRef.current;
+          const duration = 650;
+          if (elapsed < duration) {
+            const rawP = Math.max(0, Math.min(1, elapsed / duration));
+            const eased = easeOutCubic(rawP);
+            const rippleR = baseRadius + 48 * eased;
+            const opacity = (1 - eased) * 0.52;
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cx, cy, rippleR, 0, TWO_PI);
+            ctx.strokeStyle = withAlpha(t.mode === "dark" ? "#22D3EE" : "#4F46E5", opacity);
+            ctx.lineWidth = 3 * (1 - rawP) + 0.8;
+            ctx.stroke();
 
-      // Minor ticks
-      if (lod.showMinorTicks && lod.minorTickStep > 0) {
-        ctx.strokeStyle = t.ringTick;
+            ctx.beginPath();
+            ctx.arc(cx, cy, baseRadius + 24 * eased, 0, TWO_PI);
+            ctx.strokeStyle = withAlpha("#6366F1", opacity * 0.65);
+            ctx.lineWidth = 1.6 * (1 - rawP) + 0.5;
+            ctx.stroke();
+            ctx.restore();
+            needsAnotherFrame = true;
+          } else {
+            pulseStartRef.current = null;
+          }
+        }
+
+        // Subtle outer track guide ring
+        ctx.beginPath();
+        ctx.arc(cx, cy, baseRadius + 4, -Math.PI / 2, revealEndAngle);
+        ctx.strokeStyle = t.ringTrack;
         ctx.lineWidth = 1;
-        for (let bp = 0; bp < len; bp += lod.minorTickStep) {
-          if (bp % lod.majorTickStep === 0) continue;
-          const a = bpToAngle(bp, len);
-          const p0 = polarToCartesian(cx, cy, baseRadius - 3, a);
-          const p1 = polarToCartesian(cx, cy, baseRadius, a);
+        ctx.stroke();
+
+        // Origin 12 o'clock notch
+        const originTop = polarToCartesian(cx, cy, baseRadius - 6, -Math.PI / 2);
+        const originBot = polarToCartesian(cx, cy, baseRadius + 6, -Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(originTop.x, originTop.y);
+        ctx.lineTo(originBot.x, originBot.y);
+        ctx.strokeStyle = pub ? "#0F172A" : t.textSecondary;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
+
+        // Batched minor ticks (single beginPath + stroke!)
+        if (lod.showMinorTicks && lod.minorTickStep > 0) {
           ctx.beginPath();
+          for (let bp = 0; bp < len; bp += lod.minorTickStep) {
+            if (bp % lod.majorTickStep === 0) continue;
+            const a = bpToAngle(bp, len);
+            if (a > revealEndAngle) break;
+            const p0 = polarToCartesian(cx, cy, baseRadius - 3, a);
+            const p1 = polarToCartesian(cx, cy, baseRadius, a);
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+          }
+          ctx.strokeStyle = t.ringTick;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+
+        // Batched major ticks on backbone
+        ctx.beginPath();
+        const majorTickBps: number[] = [];
+        for (let bp = 0; bp < len; bp += lod.majorTickStep) {
+          if (bp > 0 && len - bp < lod.majorTickStep * 0.45) continue;
+          const a = bpToAngle(bp, len);
+          if (a > revealEndAngle) break;
+          majorTickBps.push(bp);
+          const p0 = polarToCartesian(cx, cy, baseRadius - 6, a);
+          const p1 = polarToCartesian(cx, cy, baseRadius + 1, a);
           ctx.moveTo(p0.x, p0.y);
           ctx.lineTo(p1.x, p1.y);
-          ctx.stroke();
         }
-      }
-
-      // Major ticks + coordinate numbers
-      ctx.font = `500 9.5px ${FONT_MONO}`;
-      ctx.fillStyle = t.textMuted;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      for (let bp = 0; bp < len; bp += lod.majorTickStep) {
-        // Avoid crowding the origin with a near-end tick
-        if (bp > 0 && len - bp < lod.majorTickStep * 0.45) continue;
-        const a = bpToAngle(bp, len);
-        const p0 = polarToCartesian(cx, cy, baseRadius - 6, a);
-        const p1 = polarToCartesian(cx, cy, baseRadius + 1, a);
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
         ctx.strokeStyle = t.ringTickMajor;
         ctx.lineWidth = 1.25;
         ctx.stroke();
-
-        if (baseRadius > 78) {
-          const labelPt = polarToCartesian(cx, cy, baseRadius - 16, a);
-          const labelStr = bp === 0 ? "1" : bp >= 10000 ? `${(bp / 1000).toFixed(0)}k` : `${bp}`;
-          ctx.fillText(labelStr, labelPt.x, labelPt.y);
-        }
-      }
-      ctx.restore();
-
-      // 5. Concentric Feature Tracks (outer = forward/undirected, inner = reverse)
-      const hoverSprings = hoverSpringsRef.current;
-      const activeFeatureIds = new Set<string>();
-
-      const drawFeatureTrack = (
-        packed: PackedInterval<Feature>[],
-        direction: "outer" | "inner"
-      ) => {
-        for (const item of packed) {
-          const feat = item.data;
-          const sweep = (item.length / len) * TWO_PI;
-          if (sweep < lod.minFeatureArcRad && feat.id !== p.selectedFeatureId) continue;
-
-          activeFeatureIds.add(feat.id);
-          const startAngle = bpToAngle(item.start, len);
-          const endAngle = startAngle + Math.max(sweep, 0.014);
-
-          const baseInnerR =
-            direction === "outer"
-              ? baseRadius + 7 + item.lane * (trackThickness + trackGap)
-              : Math.max(
-                  28,
-                  baseRadius - 7 - (item.lane + 1) * trackThickness - item.lane * trackGap
-                );
-          const baseOuterR = baseInnerR + trackThickness;
-
-          const color = getFeatureColor(feat, t);
-          const isHovered = !pub && hover?.kind === "feature" && hover.feature.id === feat.id;
-          const isSelected = !pub && p.selectedFeatureId === feat.id;
-
-          let spring = hoverSprings.get(feat.id);
-          if (isHovered && !spring) {
-            spring = { value: 0, velocity: 0 };
-            hoverSprings.set(feat.id, spring);
-          }
-          let hoverProgress = 0;
-          if (spring) {
-            const target = isHovered ? 1 : 0;
-            const moving = stepSpring(spring, target, 320, 26, dt);
-            if (moving) needsAnotherFrame = true;
-            hoverProgress = Math.max(0, Math.min(1.25, spring.value));
-            if (!moving && target === 0) {
-              hoverSprings.delete(feat.id);
-            }
-          }
-
-          const liftPx = hoverProgress * 3.5 * (direction === "outer" ? 1 : -1);
-          const innerR = Math.max(22, baseInnerR + liftPx);
-          const outerR = Math.max(innerR + 4, baseOuterR + liftPx);
-
-          ctx.save();
-          traceCurvedArrowArc(ctx, cx, cy, innerR, outerR, startAngle, endAngle, feat.strand);
-
-          const glowBlur = isSelected ? Math.max(14, 13 * hoverProgress) : 13 * hoverProgress;
-          if (glowBlur > 0.2) {
-            ctx.shadowColor = withAlpha(color, 0.45 + 0.25 * Math.min(1, hoverProgress));
-            ctx.shadowBlur = glowBlur;
-          }
-
-          const baseAlpha = pub ? 0.92 : t.mode === "dark" ? 0.84 : 0.88;
-          const fillAlpha = isSelected
-            ? 0.98
-            : baseAlpha + (0.98 - baseAlpha) * Math.min(1, hoverProgress);
-          ctx.fillStyle = withAlpha(color, fillAlpha);
-          ctx.fill();
-
-          ctx.shadowColor = "transparent";
-          ctx.shadowBlur = 0;
-
-          ctx.strokeStyle = isSelected
-            ? t.mode === "dark"
-              ? "#FFFFFF"
-              : "#0F172A"
-            : hoverProgress > 0.15
-              ? t.hoverGlow
-              : withAlpha(color, 1);
-          ctx.lineWidth = isSelected ? 2 : 0.9 + 0.65 * Math.min(1, hoverProgress);
-          ctx.stroke();
-          ctx.restore();
-
-          featureHits.push({
-            id: feat.id,
-            start: item.start,
-            end: item.end,
-            wrapsOrigin: Boolean(item.wrapsOrigin),
-            innerRadius: baseInnerR,
-            outerRadius: baseOuterR,
-            data: feat,
-          });
-        }
-      };
-
-      drawFeatureTrack(p.packedFeatures.outer.items, "outer");
-      drawFeatureTrack(p.packedFeatures.inner.items, "inner");
-
-      // Clean up stale feature hover springs (e.g., after construct switch)
-      for (const id of hoverSprings.keys()) {
-        if (!activeFeatureIds.has(id)) hoverSprings.delete(id);
-      }
-
-      // 6. Primer Binding Arrows with 5' Flap Tails
-      if (!pub && p.showPrimers && p.packedPrimers.items.length > 0) {
-        const primerBaseR = outerCursorR + 9;
-        const primerStep = 8;
-        outerCursorR = primerBaseR + p.packedPrimers.laneCount * primerStep + 4;
-
-        for (const item of p.packedPrimers.items) {
-          const primer = item.data;
-          const r = primerBaseR + item.lane * primerStep;
-          const startA = bpToAngle(item.start, len);
-          const sweep = Math.max((item.length / len) * TWO_PI, 0.032);
-          const endA = startA + sweep;
-          const color = primer.color || t.primerDefault;
-          const isHovered = hover?.kind === "primer" && hover.primer.id === primer.id;
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.arc(cx, cy, r, startA, endA, false);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = isHovered ? 3.2 : 2.1;
-          ctx.lineCap = "round";
-          ctx.stroke();
-
-          // Directional 3' arrowhead
-          const tipAngle = primer.strand === 1 ? endA : startA;
-          const backAngle = primer.strand === 1 ? endA - 0.035 : startA + 0.035;
-          const tipPt = polarToCartesian(cx, cy, r, tipAngle);
-          const leftWing = polarToCartesian(cx, cy, r + 3.6, backAngle);
-          const rightWing = polarToCartesian(cx, cy, r - 3.6, backAngle);
-          ctx.beginPath();
-          ctx.moveTo(tipPt.x, tipPt.y);
-          ctx.lineTo(leftWing.x, leftWing.y);
-          ctx.lineTo(rightWing.x, rightWing.y);
-          ctx.closePath();
-          ctx.fillStyle = color;
-          ctx.fill();
-
-          // 5' non-annealing flap tail (angled outward)
-          if (primer.tailLength && primer.tailLength > 0) {
-            const fivePrimeAngle = primer.strand === 1 ? startA : endA;
-            const flapDir = primer.strand === 1 ? -0.055 : 0.055;
-            const flapStart = polarToCartesian(cx, cy, r, fivePrimeAngle);
-            const flapEnd = polarToCartesian(cx, cy, r + 9, fivePrimeAngle + flapDir);
-            ctx.beginPath();
-            ctx.moveTo(flapStart.x, flapStart.y);
-            ctx.lineTo(flapEnd.x, flapEnd.y);
-            ctx.strokeStyle = t.primerFlap;
-            ctx.lineWidth = 1.6;
-            ctx.setLineDash([2, 2]);
-            ctx.stroke();
-            ctx.setLineDash([]);
-          }
-          ctx.restore();
-
-          primerHits.push({
-            id: primer.id,
-            start: item.start,
-            end: item.end,
-            wrapsOrigin: Boolean(item.wrapsOrigin),
-            innerRadius: r - 4,
-            outerRadius: r + 4,
-            data: primer,
-          });
-        }
-      }
-
-      // 7. Optional CRISPR gRNA Pins
-      if (!pub && p.showCrispr && p.activeGuides.length > 0) {
-        const pinR = baseRadius + 4;
-        for (const guide of p.activeGuides.slice(0, 40)) {
-          const a = bpToAngle(guide.cutPosition, len);
-          const basePt = polarToCartesian(cx, cy, baseRadius, a);
-          const headPt = polarToCartesian(cx, cy, pinR + 10, a);
-          const color =
-            guide.onTargetScore >= 65
-              ? t.crisprHigh
-              : guide.onTargetScore >= 40
-                ? t.crisprMid
-                : t.crisprLow;
-          const isHovered = hover?.kind === "crispr" && hover.guide.id === guide.id;
-
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(basePt.x, basePt.y);
-          ctx.lineTo(headPt.x, headPt.y);
-          ctx.strokeStyle = withAlpha(color, 0.75);
-          ctx.lineWidth = 1.25;
-          ctx.stroke();
-
-          // Diamond pin head
-          const s = isHovered ? 4.8 : 3.6;
-          ctx.beginPath();
-          ctx.moveTo(headPt.x, headPt.y - s);
-          ctx.lineTo(headPt.x + s, headPt.y);
-          ctx.lineTo(headPt.x, headPt.y + s);
-          ctx.lineTo(headPt.x - s, headPt.y);
-          ctx.closePath();
-          ctx.fillStyle = color;
-          ctx.fill();
-          ctx.strokeStyle = t.bg;
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.restore();
-
-          crisprHits.push({ x: headPt.x, y: headPt.y, radius: 7, data: guide });
-        }
-      }
-
-      // 8. Restriction Enzyme Cut Ticks + Radial De-Colliding Callout Labels
-      const labelInputs: RadialLabelInput<
-        { kind: "feature"; feature: Feature } | { kind: "enzyme"; site: CutSite }
-      >[] = [];
-
-      // Feature callouts
-      if (p.showLabels) {
-        for (const hit of featureHits) {
-          const feat = hit.data;
-          const span = normalizeCircularRange(hit.start, hit.end, len, true, hit.wrapsOrigin);
-          const midBp = (span.start + span.length / 2) % len;
-          const angle = bpToAngle(midBp, len);
-          const prio =
-            feat.id === p.selectedFeatureId
-              ? 100
-              : feat.type === "CDS" || feat.type === "resistance" || feat.type === "rep_origin"
-                ? 40
-                : 25;
-          labelInputs.push({
-            id: `feat:${feat.id}`,
-            text: feat.label || feat.name,
-            angle,
-            anchorRadius: hit.outerRadius,
-            color: getFeatureColor(feat, t),
-            bold: feat.id === p.selectedFeatureId || feat.type === "CDS",
-            priority: prio,
-            data: { kind: "feature", feature: feat },
-          });
-        }
-      }
-
-      // Restriction cut site ticks & callouts
-      const enzymeTickR = outerCursorR + 4;
-      for (const site of p.visibleCutSites) {
-        const a = bpToAngle(site.topCut, len);
-        const isUnique = (site.totalCutsForEnzyme ?? 1) === 1;
-        const isBlocked = site.methylationBlocked;
-        const isSelected = p.selectedCutSiteKey === getCutSiteKey(site);
-
-        const p0 = polarToCartesian(cx, cy, baseRadius, a);
-        const p1 = polarToCartesian(cx, cy, enzymeTickR, a);
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.strokeStyle = isBlocked
-          ? t.enzymeBlocked
-          : isSelected
-            ? t.selectionStroke
-            : isUnique
-              ? withAlpha(t.enzymeUnique, 0.55)
-              : withAlpha(t.enzymeMulti, 0.35);
-        ctx.lineWidth = isSelected ? 1.8 : isUnique ? 1.15 : 0.8;
-        if (isBlocked) ctx.setLineDash([2, 2]);
-        ctx.stroke();
         ctx.restore();
 
+        // 5. Concentric Feature Tracks (outer = forward/undirected, inner = reverse)
+        const hoverSprings = hoverSpringsRef.current;
+        const activeFeatureIds = new Set<string>();
+
+        const drawFeatureTrack = (
+          packed: PackedInterval<Feature>[],
+          direction: "outer" | "inner"
+        ) => {
+          for (const item of packed) {
+            const feat = item.data;
+            const sweep = (item.length / len) * TWO_PI;
+            if (sweep < lod.minFeatureArcRad && feat.id !== p.selectedFeatureId) continue;
+
+            const startAngle = bpToAngle(item.start, len);
+            if (startAngle > revealEndAngle) continue;
+            const fullEnd = startAngle + Math.max(sweep, 0.014);
+            const endAngle = Math.min(fullEnd, revealEndAngle);
+            if (endAngle <= startAngle + 0.001) continue;
+
+            activeFeatureIds.add(feat.id);
+
+            const baseInnerR =
+              direction === "outer"
+                ? baseRadius + 7 + item.lane * (trackThickness + trackGap)
+                : Math.max(
+                    26,
+                    baseRadius - 7 - (item.lane + 1) * trackThickness - item.lane * trackGap
+                  );
+            const baseOuterR = baseInnerR + trackThickness;
+
+            const color = getFeatureColor(feat, t);
+            const isHovered =
+              !pub && !opts.isExport && hover?.kind === "feature" && hover.feature.id === feat.id;
+            const isSelected = !pub && !opts.isExport && p.selectedFeatureId === feat.id;
+
+            let hoverProgress = 0;
+            if (!opts.isExport) {
+              let spring = hoverSprings.get(feat.id);
+              if (isHovered && !spring) {
+                spring = { value: 0, velocity: 0 };
+                hoverSprings.set(feat.id, spring);
+              }
+              if (spring) {
+                const target = isHovered ? 1 : 0;
+                const moving = stepSpring(spring, target, 320, 26, opts.dt);
+                if (moving) needsAnotherFrame = true;
+                hoverProgress = Math.max(0, Math.min(1.25, spring.value));
+                if (!moving && target === 0) {
+                  hoverSprings.delete(feat.id);
+                }
+              }
+            }
+
+            const liftPx = hoverProgress * 3.5 * (direction === "outer" ? 1 : -1);
+            const innerR = Math.max(22, baseInnerR + liftPx);
+            const outerR = Math.max(innerR + 4, baseOuterR + liftPx);
+
+            traceCurvedArrowArc(ctx, cx, cy, innerR, outerR, startAngle, endAngle, feat.strand);
+
+            const glowBlur = isSelected ? Math.max(14, 13 * hoverProgress) : 13 * hoverProgress;
+            if (glowBlur > 0.2) {
+              ctx.shadowColor = withAlpha(color, 0.45 + 0.25 * Math.min(1, hoverProgress));
+              ctx.shadowBlur = glowBlur;
+            }
+
+            const baseAlpha = pub ? 0.94 : t.mode === "dark" ? 0.85 : 0.89;
+            const fillAlpha = isSelected
+              ? 0.98
+              : baseAlpha + (0.98 - baseAlpha) * Math.min(1, hoverProgress);
+            ctx.fillStyle = withAlpha(color, fillAlpha);
+            ctx.fill();
+
+            if (glowBlur > 0.2) {
+              ctx.shadowColor = "transparent";
+              ctx.shadowBlur = 0;
+            }
+
+            ctx.strokeStyle = isSelected
+              ? t.mode === "dark"
+                ? "#FFFFFF"
+                : "#0F172A"
+              : hoverProgress > 0.15
+                ? t.hoverGlow
+                : withAlpha(color, 1);
+            ctx.lineWidth = isSelected ? 2 : 0.9 + 0.65 * Math.min(1, hoverProgress);
+            ctx.stroke();
+
+            featureHits.push({
+              id: feat.id,
+              start: item.start,
+              end: item.end,
+              wrapsOrigin: Boolean(item.wrapsOrigin),
+              innerRadius: baseInnerR,
+              outerRadius: baseOuterR,
+              minSweepRad: 0.014,
+              data: feat,
+            });
+          }
+        };
+
+        drawFeatureTrack(p.packedFeatures.outer.items, "outer");
+        drawFeatureTrack(p.packedFeatures.inner.items, "inner");
+
+        if (!opts.isExport) {
+          for (const id of hoverSprings.keys()) {
+            if (!activeFeatureIds.has(id)) hoverSprings.delete(id);
+          }
+        }
+
+        // Draw coordinate tick numbers AFTER inner features, cleanly inside `innerFeatureFloor - 12`!
+        if (tickNumberR > 42 && majorTickBps.length > 0) {
+          ctx.save();
+          ctx.font = `500 10px ${FONT_MONO}`;
+          ctx.fillStyle = t.textMuted;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          for (const bp of majorTickBps) {
+            const a = bpToAngle(bp, len);
+            const labelPt = polarToCartesian(cx, cy, tickNumberR, a);
+            const labelStr = bp === 0 ? "1" : bp >= 10000 ? `${(bp / 1000).toFixed(0)}k` : `${bp}`;
+            ctx.fillText(labelStr, labelPt.x, labelPt.y);
+          }
+          ctx.restore();
+        }
+
+        // 6. Primer Binding Arrows with 5' Flap Tails
+        if (hasPrimers) {
+          const primerBaseR = outerCursorR + 9;
+          const primerStep = 8;
+          outerCursorR = primerBaseR + p.packedPrimers.laneCount * primerStep + 4;
+
+          for (const item of p.packedPrimers.items) {
+            const primer = item.data;
+            const r = primerBaseR + item.lane * primerStep;
+            const startA = bpToAngle(item.start, len);
+            if (startA > revealEndAngle) continue;
+            const sweep = Math.max((item.length / len) * TWO_PI, 0.032);
+            const endA = Math.min(startA + sweep, revealEndAngle);
+            const color = primer.color || t.primerDefault;
+            const isHovered =
+              !opts.isExport && hover?.kind === "primer" && hover.primer.id === primer.id;
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cx, cy, r, startA, endA, false);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = isHovered ? 3.2 : 2.1;
+            ctx.lineCap = "round";
+            ctx.stroke();
+
+            const tipAngle = primer.strand === 1 ? endA : startA;
+            const backAngle = primer.strand === 1 ? endA - 0.035 : startA + 0.035;
+            const tipPt = polarToCartesian(cx, cy, r, tipAngle);
+            const leftWing = polarToCartesian(cx, cy, r + 3.6, backAngle);
+            const rightWing = polarToCartesian(cx, cy, r - 3.6, backAngle);
+            ctx.beginPath();
+            ctx.moveTo(tipPt.x, tipPt.y);
+            ctx.lineTo(leftWing.x, leftWing.y);
+            ctx.lineTo(rightWing.x, rightWing.y);
+            ctx.closePath();
+            ctx.fillStyle = color;
+            ctx.fill();
+
+            if (primer.tailLength && primer.tailLength > 0) {
+              const fivePrimeAngle = primer.strand === 1 ? startA : endA;
+              const flapDir = primer.strand === 1 ? -0.055 : 0.055;
+              const flapStart = polarToCartesian(cx, cy, r, fivePrimeAngle);
+              const flapEnd = polarToCartesian(cx, cy, r + 9, fivePrimeAngle + flapDir);
+              ctx.beginPath();
+              ctx.moveTo(flapStart.x, flapStart.y);
+              ctx.lineTo(flapEnd.x, flapEnd.y);
+              ctx.strokeStyle = t.primerFlap;
+              ctx.lineWidth = 1.6;
+              ctx.setLineDash([2, 2]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            ctx.restore();
+
+            primerHits.push({
+              id: primer.id,
+              start: item.start,
+              end: item.end,
+              wrapsOrigin: Boolean(item.wrapsOrigin),
+              innerRadius: r - 4,
+              outerRadius: r + 4,
+              minSweepRad: 0.032,
+              data: primer,
+            });
+          }
+        }
+
+        // 7. Optional CRISPR gRNA Pins
+        if (!pub && p.showCrispr && p.activeGuides.length > 0) {
+          const pinR = baseRadius + 4;
+          for (const guide of p.activeGuides.slice(0, 40)) {
+            const a = bpToAngle(guide.cutPosition, len);
+            if (a > revealEndAngle) continue;
+            const basePt = polarToCartesian(cx, cy, baseRadius, a);
+            const headPt = polarToCartesian(cx, cy, pinR + 10, a);
+            const color =
+              guide.onTargetScore >= 65
+                ? t.crisprHigh
+                : guide.onTargetScore >= 40
+                  ? t.crisprMid
+                  : t.crisprLow;
+            const isHovered =
+              !opts.isExport && hover?.kind === "crispr" && hover.guide.id === guide.id;
+
+            ctx.beginPath();
+            ctx.moveTo(basePt.x, basePt.y);
+            ctx.lineTo(headPt.x, headPt.y);
+            ctx.strokeStyle = withAlpha(color, 0.75);
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+
+            const s = isHovered ? 4.8 : 3.6;
+            ctx.beginPath();
+            ctx.moveTo(headPt.x, headPt.y - s);
+            ctx.lineTo(headPt.x + s, headPt.y);
+            ctx.lineTo(headPt.x, headPt.y + s);
+            ctx.lineTo(headPt.x - s, headPt.y);
+            ctx.closePath();
+            ctx.fillStyle = color;
+            ctx.fill();
+            ctx.strokeStyle = t.bg;
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            crisprHits.push({ x: headPt.x, y: headPt.y, radius: 7, data: guide });
+          }
+        }
+
+        // 8. Radial De-Colliding Callout Layout FIRST, then draw enzyme ticks (full spokes ONLY for surviving labels; 5px backbone ticks for culled!)
+        const enzymeTickR = outerCursorR + 4;
+        const labelInputs: RadialLabelInput<
+          { kind: "feature"; feature: Feature } | { kind: "enzyme"; site: CutSite }
+        >[] = [];
+
         if (p.showLabels) {
-          const labelText = isBlocked ? `${site.enzymeName}*` : site.enzymeName;
-          labelInputs.push({
-            id: `enz:${getCutSiteKey(site)}`,
-            text: labelText,
-            subtext: `${site.topCut + 1}`,
-            angle: a,
-            anchorRadius: enzymeTickR,
-            color: isBlocked
+          for (const hit of featureHits) {
+            const feat = hit.data;
+            const span = normalizeCircularRange(hit.start, hit.end, len, true, hit.wrapsOrigin);
+            const midBp = (span.start + span.length / 2) % len;
+            const angle = bpToAngle(midBp, len);
+            const prio =
+              feat.id === p.selectedFeatureId
+                ? 100
+                : feat.type === "CDS" || feat.type === "resistance" || feat.type === "rep_origin"
+                  ? 44
+                  : 28;
+            // Anchor inner features cleanly at outer edge of backbone so leaders never cut across inner tracks
+            const anchorR = Math.max(hit.outerRadius, baseRadius);
+            labelInputs.push({
+              id: `feat:${feat.id}`,
+              text: feat.label || feat.name,
+              angle,
+              anchorRadius: anchorR,
+              color: getFeatureColor(feat, t),
+              bold: pub || feat.id === p.selectedFeatureId || feat.type === "CDS",
+              priority: prio,
+              data: { kind: "feature", feature: feat },
+            });
+          }
+
+          for (const site of p.visibleCutSites) {
+            const a = bpToAngle(site.topCut, len);
+            const isUnique = (site.totalCutsForEnzyme ?? 1) === 1;
+            const isBlocked = site.methylationBlocked;
+            const isSelected = p.selectedCutSiteKey === getCutSiteKey(site);
+            const labelText = isBlocked ? `${site.enzymeName}*` : site.enzymeName;
+            labelInputs.push({
+              id: `enz:${getCutSiteKey(site)}`,
+              text: labelText,
+              subtext: `${site.topCut + 1}`,
+              angle: a,
+              anchorRadius: enzymeTickR,
+              color: isBlocked
+                ? t.enzymeBlocked
+                : isSelected
+                  ? t.selectionStroke
+                  : pub
+                    ? "#334155"
+                    : isUnique
+                      ? t.enzymeUnique
+                      : t.enzymeMulti,
+              bold: !pub && (isUnique || isSelected),
+              warning: isBlocked,
+              priority: isSelected ? 110 : isUnique ? 35 : 12,
+              data: { kind: "enzyme", site },
+            });
+          }
+        }
+
+        const labelRadius = outerCursorR + labelRingGap;
+        const maxEnzymeBudget = width < 420 ? Math.min(lod.maxEnzymeLabels, 10) : lod.maxEnzymeLabels;
+        const positioned: PositionedRadialLabel<
+          { kind: "feature"; feature: Feature } | { kind: "enzyme"; site: CutSite }
+        >[] =
+          p.showLabels && labelInputs.length > 0
+            ? layoutRadialLabels(labelInputs, {
+                cx,
+                cy,
+                labelRadius,
+                elbowLength: elbowLen,
+                minVerticalGap: 16,
+                minY: opts.isExport ? 36 : 46,
+                maxY: height - (opts.isExport ? 36 : 38),
+                maxLabels: lod.maxFeatureLabels + maxEnzymeBudget,
+              })
+            : [];
+
+        const labeledEnzymeIds = new Set<string>();
+        for (const lbl of positioned) {
+          if (lbl.data?.kind === "enzyme") {
+            labeledEnzymeIds.add(lbl.id);
+          }
+        }
+
+        // Draw restriction cut site ticks: full spoke to enzymeTickR ONLY if labeled; short 5px backbone tick if culled!
+        if (p.visibleCutSites.length > 0) {
+          ctx.save();
+          // Fast batched pass for unlabeled non-blocked short backbone ticks
+          ctx.beginPath();
+          for (const site of p.visibleCutSites) {
+            const key = `enz:${getCutSiteKey(site)}`;
+            if (labeledEnzymeIds.has(key) || site.methylationBlocked) continue;
+            const a = bpToAngle(site.topCut, len);
+            if (a > revealEndAngle) continue;
+            const p0 = polarToCartesian(cx, cy, baseRadius, a);
+            const p1 = polarToCartesian(cx, cy, baseRadius + 5, a);
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+          }
+          ctx.strokeStyle = withAlpha(t.enzymeMulti, 0.42);
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+
+          // Individual pass for labeled sites and blocked sites
+          for (const site of p.visibleCutSites) {
+            const key = `enz:${getCutSiteKey(site)}`;
+            const isLabeled = labeledEnzymeIds.has(key);
+            const isBlocked = site.methylationBlocked;
+            if (!isLabeled && !isBlocked) continue;
+
+            const a = bpToAngle(site.topCut, len);
+            if (a > revealEndAngle) continue;
+            const isUnique = (site.totalCutsForEnzyme ?? 1) === 1;
+            const isSelected = p.selectedCutSiteKey === getCutSiteKey(site);
+
+            const p0 = polarToCartesian(cx, cy, baseRadius, a);
+            const p1 = polarToCartesian(
+              cx,
+              cy,
+              isLabeled ? enzymeTickR : baseRadius + 5,
+              a
+            );
+
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.strokeStyle = isBlocked
               ? t.enzymeBlocked
               : isSelected
                 ? t.selectionStroke
-                : isUnique
-                  ? t.enzymeUnique
-                  : t.enzymeMulti,
-            bold: isUnique || isSelected,
-            warning: isBlocked,
-            priority: isSelected ? 110 : isUnique ? 35 : 12,
-            data: { kind: "enzyme", site },
-          });
+                : pub
+                  ? "rgba(51, 65, 85, 0.55)"
+                  : isUnique
+                    ? withAlpha(t.enzymeUnique, 0.55)
+                    : withAlpha(t.enzymeMulti, 0.35);
+            ctx.lineWidth = isSelected ? 1.8 : isUnique ? 1.15 : 0.8;
+            if (isBlocked) ctx.setLineDash([2, 2]);
+            ctx.stroke();
+            if (isBlocked) ctx.setLineDash([]);
+          }
+          ctx.restore();
         }
-      }
 
-      if (p.showLabels && labelInputs.length > 0) {
-        const isCompact = width < 480;
-        const labelRadius = outerCursorR + (isCompact ? 16 : 24);
-        const elbowLen = isCompact ? 8 : 14;
-        const positioned: PositionedRadialLabel<
-          { kind: "feature"; feature: Feature } | { kind: "enzyme"; site: CutSite }
-        >[] = layoutRadialLabels(labelInputs, {
-          cx,
-          cy,
-          labelRadius,
-          elbowLength: elbowLen,
-          minVerticalGap: 16,
-          minY: 46,
-          maxY: height - 42,
-          maxLabels: lod.maxFeatureLabels + lod.maxEnzymeLabels,
-        });
+        // Draw positioned radial labels with crisp ellipsis truncation & staggered entrance fade
+        if (positioned.length > 0 && opts.labelAlpha > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = opts.labelAlpha;
+          ctx.textBaseline = "middle";
+          const edgePad = opts.isExport ? 20 : 8;
 
-        ctx.save();
-        ctx.textBaseline = "middle";
-        const edgePad = 8;
-        for (const lbl of positioned) {
-          const isFeat = lbl.data?.kind === "feature";
-          const isHovered =
-            (hover?.kind === "feature" &&
-              lbl.data?.kind === "feature" &&
-              hover.feature.id === lbl.data.feature.id) ||
-            (hover?.kind === "enzyme" &&
-              lbl.data?.kind === "enzyme" &&
-              getCutSiteKey(hover.site) === getCutSiteKey(lbl.data.site));
+          for (const lbl of positioned) {
+            const isFeat = lbl.data?.kind === "feature";
+            const isHovered =
+              !opts.isExport &&
+              ((hover?.kind === "feature" &&
+                lbl.data?.kind === "feature" &&
+                hover.feature.id === lbl.data.feature.id) ||
+                (hover?.kind === "enzyme" &&
+                  lbl.data?.kind === "enzyme" &&
+                  getCutSiteKey(hover.site) === getCutSiteKey(lbl.data.site)));
 
-          // Clamp label anchor inside horizontal viewport so callout labels never clip off canvas edges
-          const clampedLabelX =
-            lbl.side === "right"
-              ? Math.min(lbl.labelPoint.x, width - 58)
-              : Math.max(lbl.labelPoint.x, 58);
-          const clampedKneeX =
-            lbl.side === "right"
-              ? Math.min(lbl.knee.x, clampedLabelX - 4)
-              : Math.max(lbl.knee.x, clampedLabelX + 4);
+            // Keep label column outside outer arcs while staying inside viewport
+            const minRightX = cx + outerCursorR + 6;
+            const maxLeftX = cx - outerCursorR - 6;
+            const clampedLabelX =
+              lbl.side === "right"
+                ? Math.max(minRightX, Math.min(lbl.labelPoint.x, width - 48))
+                : Math.min(maxLeftX, Math.max(lbl.labelPoint.x, 48));
+            const clampedKneeX =
+              lbl.side === "right"
+                ? Math.min(lbl.knee.x, clampedLabelX - 4)
+                : Math.max(lbl.knee.x, clampedLabelX + 4);
 
-          // Elbow leader line: anchor -> knee -> labelPoint
-          ctx.beginPath();
-          ctx.moveTo(lbl.anchor.x, lbl.anchor.y);
-          ctx.lineTo(clampedKneeX, lbl.knee.y);
-          ctx.lineTo(clampedLabelX, lbl.labelPoint.y);
-          ctx.strokeStyle = isHovered
-            ? lbl.color
-            : lbl.warning
-              ? withAlpha(t.enzymeBlocked, 0.55)
-              : isFeat
-                ? withAlpha(lbl.color, 0.52)
-                : t.leaderLine;
-          ctx.lineWidth = isHovered ? 1.5 : 0.9;
-          ctx.stroke();
-
-          // Small anchor dot for features
-          if (isFeat) {
+            // Elbow leader line: anchor -> knee -> labelPoint
             ctx.beginPath();
-            ctx.arc(clampedLabelX, lbl.labelPoint.y, 2.5, 0, TWO_PI);
-            ctx.fillStyle = lbl.color;
-            ctx.fill();
-          }
+            ctx.moveTo(lbl.anchor.x, lbl.anchor.y);
+            ctx.lineTo(clampedKneeX, lbl.knee.y);
+            ctx.lineTo(clampedLabelX, lbl.labelPoint.y);
+            ctx.strokeStyle = isHovered
+              ? lbl.color
+              : lbl.warning
+                ? withAlpha(t.enzymeBlocked, 0.58)
+                : isFeat
+                  ? withAlpha(lbl.color, 0.55)
+                  : t.leaderLine;
+            ctx.lineWidth = isHovered ? 1.5 : 0.9;
+            ctx.stroke();
 
-          // Text label
-          ctx.font = `${pub || lbl.bold ? 600 : 400} ${isFeat ? 11 : 10}px ${
-            isFeat ? FONT_SANS : FONT_MONO
-          }`;
-          ctx.textAlign = lbl.align;
-          const textX = clampedLabelX + (lbl.side === "right" ? 5 : -5);
-          const availW = Math.max(
-            32,
-            lbl.side === "right" ? width - edgePad - textX : textX - edgePad
-          );
-          const measuredW = ctx.measureText(lbl.text).width;
-          const renderedW = Math.min(measuredW, availW);
+            if (isFeat) {
+              ctx.beginPath();
+              ctx.arc(clampedLabelX, lbl.labelPoint.y, 2.5, 0, TWO_PI);
+              ctx.fillStyle = lbl.color;
+              ctx.fill();
+            }
 
-          if (isHovered) {
-            const pillX = lbl.side === "right" ? textX - 4 : textX - renderedW - 4;
-            traceRoundedRect(ctx, pillX, lbl.y - 8, renderedW + 8, 16, 4);
-            ctx.fillStyle = withAlpha(lbl.color, t.mode === "dark" ? 0.18 : 0.12);
-            ctx.fill();
-          }
+            // Publication Mode visual hierarchy: bold #0F172A major feature names, clean #334155 monospace enzymes
+            const fontWeight = pub
+              ? isFeat
+                ? 700
+                : 500
+              : lbl.bold
+                ? 600
+                : 400;
+            const fontSize = isFeat ? (pub ? 11.5 : 11) : 10.5;
+            ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? FONT_SANS : FONT_MONO}`;
+            ctx.textAlign = lbl.align;
 
-          ctx.fillStyle = isFeat
-            ? isHovered
-              ? t.textPrimary
-              : t.textSecondary
-            : lbl.color;
-          ctx.fillText(lbl.text, textX, lbl.y, availW);
+            const textX = clampedLabelX + (lbl.side === "right" ? 5 : -5);
+            const availW = Math.max(
+              36,
+              lbl.side === "right" ? width - edgePad - textX : textX - edgePad
+            );
 
-          if (lbl.subtext && baseRadius > 105) {
-            ctx.font = `400 9px ${FONT_MONO}`;
-            const subW = ctx.measureText(lbl.subtext).width;
-            if (renderedW + 5 + subW <= availW) {
+            // Reserve subtext space if it fits cleanly alongside label
+            let subtextRendered = false;
+            let subW = 0;
+            if (lbl.subtext && baseRadius > 100) {
+              ctx.font = `400 10px ${FONT_MONO}`;
+              subW = ctx.measureText(lbl.subtext).width;
+              ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? FONT_SANS : FONT_MONO}`;
+            }
+
+            const fullW = ctx.measureText(lbl.text).width;
+            const canShowSub =
+              Boolean(lbl.subtext) && subW > 0 && fullW + 5 + subW <= availW;
+            const textBudget = canShowSub ? availW - subW - 5 : availW;
+            const displayText = truncateTextWithEllipsis(ctx, lbl.text, textBudget);
+            const renderedW = ctx.measureText(displayText).width;
+            const totalHitW = canShowSub ? renderedW + 5 + subW : renderedW;
+
+            if (isHovered) {
+              const pillX = lbl.side === "right" ? textX - 4 : textX - totalHitW - 4;
+              traceRoundedRect(ctx, pillX, lbl.y - 8, totalHitW + 8, 16, 4);
+              ctx.fillStyle = withAlpha(lbl.color, t.mode === "dark" ? 0.18 : 0.12);
+              ctx.fill();
+            }
+
+            ctx.fillStyle = pub
+              ? isFeat
+                ? "#0F172A"
+                : lbl.warning
+                  ? t.enzymeBlocked
+                  : "#334155"
+              : isFeat
+                ? isHovered
+                  ? t.textPrimary
+                  : t.textSecondary
+                : lbl.color;
+            ctx.fillText(displayText, textX, lbl.y);
+
+            if (canShowSub && lbl.subtext) {
+              subtextRendered = true;
+              ctx.font = `400 10px ${FONT_MONO}`;
               ctx.fillStyle = t.textMuted;
               const subX =
                 lbl.side === "right" ? textX + renderedW + 5 : textX - renderedW - 5;
               ctx.fillText(lbl.subtext, subX, lbl.y);
             }
+
+            if (lbl.data) {
+              const hitW = subtextRendered ? totalHitW : renderedW;
+              const hitX = lbl.side === "right" ? textX - 4 : textX - hitW - 4;
+              labelHits.push({
+                x: hitX,
+                y: lbl.y - 8,
+                width: hitW + 8,
+                height: 16,
+                payload: lbl.data,
+              });
+            }
           }
-
-          if (lbl.data) {
-            const hitX = lbl.side === "right" ? textX - 4 : textX - renderedW - 4;
-            labelHits.push({
-              x: hitX,
-              y: lbl.y - 8,
-              width: renderedW + 8,
-              height: 16,
-              payload: lbl.data,
-            });
-          }
-        }
-        ctx.restore();
-      }
-
-      // 9. Central Construct Info Hub (Title, Size, Topology Badge, GC%, Verification Badge)
-      if (baseRadius >= 62) {
-        ctx.save();
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-
-        const maxCenterW = Math.max(80, innerFeatureFloor * 1.45);
-        const titleSize = Math.max(12, Math.min(18, baseRadius * 0.11));
-        ctx.font = `600 ${titleSize}px ${FONT_SANS}`;
-        ctx.fillStyle = t.textPrimary;
-        ctx.fillText(p.construct.name, cx, cy - 18, maxCenterW);
-
-        ctx.font = `500 ${Math.max(10.5, titleSize * 0.72)}px ${FONT_MONO}`;
-        ctx.fillStyle = t.textSecondary;
-        ctx.fillText(
-          `${formatBp(len)} · ${p.gcPercent.toFixed(1)}% GC`,
-          cx,
-          cy + 2,
-          maxCenterW
-        );
-
-        // Topology pill badge
-        const badgeText = p.construct.topology === "circular" ? "CIRCULAR" : "LINEAR";
-        ctx.font = `600 9px ${FONT_MONO}`;
-        const badgeW = ctx.measureText(badgeText).width + 14;
-        const badgeY = cy + 16;
-        traceRoundedRect(ctx, cx - badgeW / 2, badgeY, badgeW, 16, 8);
-        ctx.fillStyle = t.bgSubtle;
-        ctx.fill();
-        ctx.strokeStyle = t.borderStrong;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = t.textMuted;
-        ctx.fillText(badgeText, cx, badgeY + 8.5);
-
-        // Optional verification status micro-pill (hidden in publication mode)
-        if (!pub && p.verification && innerFeatureFloor > 78) {
-          const vText = p.verification.passed
-            ? `✓ VERIFIED ${p.verification.coveragePercent.toFixed(0)}%`
-            : `${p.verification.variants.length} VARIANT${p.verification.variants.length === 1 ? "" : "S"}`;
-          const vColor = p.verification.passed ? t.verificationOk : t.verificationErr;
-          ctx.font = `600 9px ${FONT_MONO}`;
-          const vw = ctx.measureText(vText).width + 14;
-          const vy = badgeY + 21;
-          traceRoundedRect(ctx, cx - vw / 2, vy, vw, 16, 8);
-          ctx.fillStyle = withAlpha(vColor, 0.14);
-          ctx.fill();
-          ctx.strokeStyle = withAlpha(vColor, 0.45);
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.fillStyle = vColor;
-          ctx.fillText(vText, cx, vy + 8.5);
-        }
-        ctx.restore();
-      }
-
-      // 10. Live Selection HUD Pill (top-left of canvas when selection is active; hidden in publication mode)
-      if (!pub && sel) {
-        const norm = normalizeCircularRange(
-          sel.start,
-          sel.end,
-          len,
-          p.construct.topology === "circular",
-          sel.wrapsOrigin
-        );
-        if (norm.length > 0) {
-          const dispStart = norm.start + 1;
-          const dispEnd = norm.end === 0 ? len : norm.end;
-          const selText = `${dispStart.toLocaleString()}..${dispEnd.toLocaleString()} · ${formatBp(norm.length)}${norm.wrapsOrigin ? " (origin wrap)" : ""}`;
-          ctx.save();
-          ctx.font = `500 11px ${FONT_MONO}`;
-          const tw = ctx.measureText(selText).width;
-          traceRoundedRect(ctx, 14, 14, tw + 22, 26, 7);
-          ctx.fillStyle = t.surfaceGlass;
-          ctx.fill();
-          ctx.strokeStyle = withAlpha(t.selectionStroke, 0.55);
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.fillStyle = t.selectionStroke;
-          ctx.beginPath();
-          ctx.arc(24, 27, 3.2, 0, TWO_PI);
-          ctx.fill();
-          ctx.fillStyle = t.textPrimary;
-          ctx.textAlign = "left";
-          ctx.textBaseline = "middle";
-          ctx.fillText(selText, 32, 27);
           ctx.restore();
         }
-      }
 
-      // Commit hit-test caches
-      featureTargetsRef.current = featureHits;
-      primerTargetsRef.current = primerHits;
-      crisprTargetsRef.current = crisprHits;
-      labelHitBoxesRef.current = labelHits;
+        // 9. Central Construct Info Hub (guarded against innerFeatureFloor so it never collides!)
+        if (baseRadius >= 56 && innerFeatureFloor >= 38) {
+          ctx.save();
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
 
-      // 11. Hover Tooltip (zero React re-renders!)
-      if (hover && dragRef.current.mode === "none") {
-        if (hover.kind === "feature") {
-          const f = hover.feature;
-          const span = getFeatureCircularSpan(f, len);
-          const color = getFeatureColor(f, t);
-          const lines = [
-            `${f.type} · ${f.strand === 1 ? "5' → 3' (+)" : f.strand === -1 ? "3' ← 5' (−)" : "undirected"}`,
-            `${span.start + 1}..${span.end === 0 ? len : span.end} (${formatBp(span.length)})`,
-          ];
-          if (f.notes) lines.push(f.notes.slice(0, 48));
-          drawCanvasTooltip(ctx, t, width, height, hover.x, hover.y, f.name, lines, color);
-        } else if (hover.kind === "enzyme") {
-          const s = hover.site;
-          const uniqueTag = (s.totalCutsForEnzyme ?? 1) === 1 ? "Unique cutter" : `${s.totalCutsForEnzyme} sites`;
-          const lines = [
-            `${s.recognitionSeq} · cut ${s.topCut + 1}/${s.bottomCut + 1}`,
-            `${uniqueTag} · ${s.overhang.type.replace("_", "' ")}${s.overhang.sequence ? ` (${s.overhang.sequence})` : ""}`,
-          ];
-          if (s.methylationBlocked) {
-            lines.push(`⚠ Blocked by ${s.methylationWarnings.join(", ").toUpperCase()} methylation`);
-          }
-          drawCanvasTooltip(
-            ctx,
-            t,
-            width,
-            height,
-            hover.x,
-            hover.y,
-            s.methylationBlocked ? `${s.enzymeName}*` : s.enzymeName,
-            lines,
-            s.methylationBlocked ? t.enzymeBlocked : t.selectionStroke
+          const compactHub = innerFeatureFloor < 78 || gcInnerEdgeR < 58;
+          const maxCenterW = Math.max(
+            78,
+            Math.min(innerFeatureFloor * 1.56, gcInnerEdgeR * 1.92)
           );
-        } else if (hover.kind === "primer") {
-          const pr = hover.primer;
-          const lines = [
-            `${pr.strand === 1 ? "Forward (+)" : "Reverse (−)"} · ${pr.sequence.length} nt`,
-            `${pr.start + 1}..${pr.end}${pr.tm ? ` · Tm ${pr.tm.toFixed(1)}°C` : ""}`,
-          ];
-          if (pr.tailLength) lines.push(`5' flap tail: ${pr.tailLength} nt`);
-          drawCanvasTooltip(ctx, t, width, height, hover.x, hover.y, pr.name, lines, pr.color || t.primerDefault);
-        } else if (hover.kind === "crispr") {
-          const g = hover.guide;
-          const lines = [
-            `${g.casEnzyme} · PAM ${g.pam} · cut ${g.cutPosition + 1}`,
-            `On-target ${g.onTargetScore.toFixed(0)} · Spec ${g.specificityScore.toFixed(0)} · GC ${g.gcPercent.toFixed(0)}%`,
-          ];
-          drawCanvasTooltip(ctx, t, width, height, hover.x, hover.y, g.spacer, lines, t.crisprHigh);
-        }
-      }
+          const titleSize = Math.max(11.5, Math.min(18, baseRadius * 0.11));
+          ctx.font = `${pub ? 700 : 600} ${titleSize}px ${FONT_SANS}`;
+          ctx.fillStyle = t.textPrimary;
+          const titleY = compactHub ? cy - 8 : pub ? cy - 12 : cy - 18;
+          ctx.fillText(
+            truncateTextWithEllipsis(ctx, p.construct.name, maxCenterW),
+            cx,
+            titleY
+          );
 
-      if (needsAnotherFrame) {
-        rafIdRef.current = requestAnimationFrame(drawFrame);
-      } else {
-        lastFrameTsRef.current = 0;
-      }
-    }, []);
+          const subFontSize = Math.max(10.5, titleSize * 0.72);
+          ctx.font = `500 ${subFontSize}px ${FONT_MONO}`;
+          ctx.fillStyle = t.textSecondary;
+
+          if (pub) {
+            // Publication Mode: clean typographic subtitle without UI badge chrome
+            const topoTitle =
+              p.construct.topology === "circular" ? "Circular" : "Linear";
+            ctx.fillText(
+              truncateTextWithEllipsis(ctx, `${formatBp(len)} · ${topoTitle}`, maxCenterW),
+              cx,
+              cy + 7
+            );
+            if (!compactHub) {
+              ctx.font = `400 10.5px ${FONT_MONO}`;
+              ctx.fillStyle = t.textMuted;
+              ctx.fillText(`${p.gcPercent.toFixed(1)}% GC`, cx, cy + 22);
+            }
+          } else if (compactHub) {
+            const compactSub =
+              maxCenterW >= 104
+                ? `${formatBp(len)} · ${p.gcPercent.toFixed(0)}% GC`
+                : formatBp(len);
+            ctx.fillText(
+              truncateTextWithEllipsis(ctx, compactSub, maxCenterW),
+              cx,
+              cy + 9
+            );
+          } else {
+            ctx.fillText(
+              truncateTextWithEllipsis(
+                ctx,
+                `${formatBp(len)} · ${p.gcPercent.toFixed(1)}% GC`,
+                maxCenterW
+              ),
+              cx,
+              cy + 2
+            );
+
+            // Topology pill badge
+            const badgeText = p.construct.topology === "circular" ? "CIRCULAR" : "LINEAR";
+            ctx.font = `600 10px ${FONT_MONO}`;
+            const badgeW = ctx.measureText(badgeText).width + 14;
+            const badgeY = cy + 16;
+            traceRoundedRect(ctx, cx - badgeW / 2, badgeY, badgeW, 17, 8.5);
+            ctx.fillStyle = t.bgSubtle;
+            ctx.fill();
+            ctx.strokeStyle = t.borderStrong;
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.fillStyle = t.textMuted;
+            ctx.fillText(badgeText, cx, badgeY + 9);
+
+            // Optional verification status micro-pill (only when ample inner room)
+            if (p.verification && innerFeatureFloor > 86) {
+              const vText = p.verification.passed
+                ? `✓ VERIFIED ${p.verification.coveragePercent.toFixed(0)}%`
+                : `▲ ${p.verification.variants.length} VARIANT${p.verification.variants.length === 1 ? "" : "S"}`;
+              const vColor = p.verification.passed ? t.verificationOk : t.verificationErr;
+              ctx.font = `600 10px ${FONT_MONO}`;
+              const vw = ctx.measureText(vText).width + 14;
+              const vy = badgeY + 21;
+              traceRoundedRect(ctx, cx - vw / 2, vy, vw, 17, 8.5);
+              ctx.fillStyle = withAlpha(vColor, 0.14);
+              ctx.fill();
+              ctx.strokeStyle = withAlpha(vColor, 0.45);
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.fillStyle = vColor;
+              ctx.fillText(vText, cx, vy + 9);
+            }
+          }
+          ctx.restore();
+        }
+
+        // 10. Live Selection HUD Pill (top-left of canvas when selection is active; hidden in publication/export)
+        if (!pub && !opts.isExport && sel) {
+          const norm = normalizeCircularRange(
+            sel.start,
+            sel.end,
+            len,
+            p.construct.topology === "circular",
+            sel.wrapsOrigin
+          );
+          if (norm.length > 0) {
+            const dispStart = norm.start + 1;
+            const dispEnd = norm.end === 0 ? len : norm.end;
+            const selText = `${dispStart.toLocaleString()}..${dispEnd.toLocaleString()} · ${formatBp(norm.length)}${norm.wrapsOrigin ? " (origin wrap)" : ""}`;
+            ctx.save();
+            ctx.font = `500 11px ${FONT_MONO}`;
+            const maxPillW = Math.max(120, width - 28);
+            const clippedSelText = truncateTextWithEllipsis(ctx, selText, maxPillW - 26);
+            const tw = ctx.measureText(clippedSelText).width;
+            traceRoundedRect(ctx, 14, 14, tw + 22, 26, 7);
+            ctx.fillStyle = t.surfaceGlass;
+            ctx.fill();
+            ctx.strokeStyle = withAlpha(t.selectionStroke, 0.55);
+            ctx.lineWidth = 1;
+            ctx.stroke();
+            ctx.fillStyle = t.selectionStroke;
+            ctx.beginPath();
+            ctx.arc(24, 27, 3.2, 0, TWO_PI);
+            ctx.fill();
+            ctx.fillStyle = t.textPrimary;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "middle";
+            ctx.fillText(clippedSelText, 32, 27);
+            ctx.restore();
+          }
+        }
+
+        // Commit hit-test caches for live viewport
+        if (!opts.isExport) {
+          featureTargetsRef.current = featureHits;
+          primerTargetsRef.current = primerHits;
+          crisprTargetsRef.current = crisprHits;
+          labelHitBoxesRef.current = labelHits;
+          selHandlesRef.current = nextSelHandles;
+        }
+
+        // 11. Hover Tooltip (zero React re-renders!)
+        if (!opts.isExport && hover && dragRef.current.mode === "none") {
+          if (hover.kind === "feature") {
+            const f = hover.feature;
+            const span = getFeatureCircularSpan(f, len);
+            const color = getFeatureColor(f, t);
+            const lines = [
+              `${f.type} · ${f.strand === 1 ? "5' → 3' (+)" : f.strand === -1 ? "3' ← 5' (−)" : "undirected"}`,
+              `${span.start + 1}..${span.end === 0 ? len : span.end} (${formatBp(span.length)})`,
+            ];
+            if (f.notes) lines.push(f.notes.slice(0, 48));
+            drawCanvasTooltip(ctx, t, width, height, hover.x, hover.y, f.name, lines, color);
+          } else if (hover.kind === "enzyme") {
+            const s = hover.site;
+            const uniqueTag =
+              (s.totalCutsForEnzyme ?? 1) === 1
+                ? "Unique cutter"
+                : `${s.totalCutsForEnzyme} sites`;
+            const lines = [
+              `${s.recognitionSeq} · cut ${s.topCut + 1}/${s.bottomCut + 1}`,
+              `${uniqueTag} · ${s.overhang.type.replace("_", "' ")}${s.overhang.sequence ? ` (${s.overhang.sequence})` : ""}`,
+            ];
+            if (s.methylationBlocked) {
+              lines.push(
+                `⚠ Blocked by ${s.methylationWarnings.join(", ").toUpperCase()} methylation`
+              );
+            }
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              s.methylationBlocked ? `${s.enzymeName}*` : s.enzymeName,
+              lines,
+              s.methylationBlocked ? t.enzymeBlocked : t.selectionStroke
+            );
+          } else if (hover.kind === "primer") {
+            const pr = hover.primer;
+            const lines = [
+              `${pr.strand === 1 ? "Forward (+)" : "Reverse (−)"} · ${pr.sequence.length} nt`,
+              `${pr.start + 1}..${pr.end}${pr.tm ? ` · Tm ${pr.tm.toFixed(1)}°C` : ""}`,
+            ];
+            if (pr.tailLength) lines.push(`5' flap tail: ${pr.tailLength} nt`);
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              pr.name,
+              lines,
+              pr.color || t.primerDefault
+            );
+          } else if (hover.kind === "crispr") {
+            const g = hover.guide;
+            const lines = [
+              `${g.casEnzyme} · PAM ${g.pam} · cut ${g.cutPosition + 1}`,
+              `On-target ${g.onTargetScore.toFixed(0)} · Spec ${g.specificityScore.toFixed(0)} · GC ${g.gcPercent.toFixed(0)}%`,
+            ];
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              g.spacer,
+              lines,
+              t.crisprHigh
+            );
+          }
+        }
+
+        return needsAnotherFrame;
+      },
+      []
+    );
+
+    const drawFrame = useCallback(
+      (nowTs?: number) => {
+        rafIdRef.current = null;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const { width, height } = sizeRef.current;
+        if (width <= 0 || height <= 0) return;
+
+        const ctx = setupRetinaCanvas(canvas, width, height);
+        if (!ctx) return;
+
+        const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+        const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+        lastFrameTsRef.current = frameNow;
+
+        const cam = cameraRef.current;
+        const dz = cam.targetZoom - cam.zoom;
+        const dx = cam.targetPanX - cam.panX;
+        const dy = cam.targetPanY - cam.panY;
+        let needsAnotherFrame = false;
+
+        if (Math.abs(dz) > 0.0008 || Math.abs(dx) > 0.15 || Math.abs(dy) > 0.15) {
+          cam.zoom = damp(cam.zoom, cam.targetZoom, 14, dt);
+          cam.panX = damp(cam.panX, cam.targetPanX, 14, dt);
+          cam.panY = damp(cam.panY, cam.targetPanY, 14, dt);
+          if (
+            Math.abs(cam.targetZoom - cam.zoom) > 0.0008 ||
+            Math.abs(cam.targetPanX - cam.panX) > 0.15 ||
+            Math.abs(cam.targetPanY - cam.panY) > 0.15
+          ) {
+            needsAnotherFrame = true;
+          } else {
+            cam.zoom = cam.targetZoom;
+            cam.panX = cam.targetPanX;
+            cam.panY = cam.targetPanY;
+          }
+        } else {
+          cam.zoom = cam.targetZoom;
+          cam.panX = cam.targetPanX;
+          cam.panY = cam.targetPanY;
+        }
+
+        // 280ms easeOutQuart construct-switch entrance arc reveal (skipped in Publication Mode / reduced motion)
+        let arcReveal = 1;
+        let scaleSettle = 1;
+        let labelAlpha = 1;
+        if (entranceStartRef.current !== null) {
+          if (propsRef.current.publicationMode || prefersReducedMotion()) {
+            entranceStartRef.current = null;
+          } else {
+            if (entranceStartRef.current < 0) {
+              entranceStartRef.current = frameNow;
+            }
+            const elapsed = Math.max(0, frameNow - entranceStartRef.current);
+            const rawT = Math.min(1, elapsed / 280);
+            const eased = easeOutQuart(rawT);
+            arcReveal = Math.max(0.02, eased);
+            scaleSettle = 0.96 + 0.04 * eased;
+            labelAlpha = Math.max(0, Math.min(1, (elapsed - 60) / 220));
+            if (rawT < 1 || labelAlpha < 1) {
+              needsAnotherFrame = true;
+            } else {
+              entranceStartRef.current = null;
+              arcReveal = 1;
+              scaleSettle = 1;
+              labelAlpha = 1;
+            }
+          }
+        }
+
+        const sceneNeedsMore = renderScene(ctx, width, height, {
+          zoom: cam.zoom,
+          panX: cam.panX,
+          panY: cam.panY,
+          dt,
+          frameNow,
+          arcReveal,
+          scaleSettle,
+          labelAlpha,
+          isExport: false,
+        });
+
+        if (needsAnotherFrame || sceneNeedsMore) {
+          rafIdRef.current = requestAnimationFrame(drawFrame);
+        } else {
+          lastFrameTsRef.current = 0;
+        }
+      },
+      [renderScene]
+    );
 
     const scheduleRender = useCallback(() => {
       if (rafIdRef.current === null) {
@@ -1310,12 +1668,40 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       }
     }, [drawFrame]);
 
+    // Multi-monitor Retina <-> 1x sharpness listener
+    useDevicePixelRatio(scheduleRender);
+
+    // Reset camera + clear hover/drag + play 280ms entrance reveal on construct switch
+    useEffect(() => {
+      if (prevConstructIdRef.current !== construct.id) {
+        prevConstructIdRef.current = construct.id;
+        cameraRef.current = {
+          zoom: 1,
+          panX: 0,
+          panY: 0,
+          targetZoom: 1,
+          targetPanX: 0,
+          targetPanY: 0,
+        };
+        hoverRef.current = null;
+        dragRef.current.mode = "none";
+        dragRef.current.moved = false;
+        hoverSpringsRef.current.clear();
+        if (!propsRef.current.publicationMode && !prefersReducedMotion()) {
+          entranceStartRef.current = -1;
+        } else {
+          entranceStartRef.current = null;
+        }
+        scheduleRender();
+      }
+    }, [construct.id, scheduleRender]);
+
     // Trigger 650ms luminous live-sync ripple pulse when CLI/MCP updates construct
     useEffect(() => {
       if (syncPulseAt && syncPulseAt !== lastSyncPulsePropRef.current) {
         lastSyncPulsePropRef.current = syncPulseAt;
         if (!prefersReducedMotion()) {
-          pulseStartRef.current = performance.now();
+          pulseStartRef.current = -1;
           scheduleRender();
         }
       }
@@ -1333,6 +1719,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       selectedFeatureId,
       selectedCutSiteKey,
       themeMode,
+      colorBlindSafe,
       showEnzymes,
       uniqueCuttersOnly,
       showPrimers,
@@ -1369,7 +1756,6 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       };
     }, [scheduleRender]);
 
-    // Imperative handle
     const zoomBy = useCallback(
       (factor: number) => {
         const cam = cameraRef.current;
@@ -1387,19 +1773,51 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       scheduleRender();
     }, [scheduleRender]);
 
+    const exportPng = useCallback((): string | null => {
+      const liveCanvas = canvasRef.current;
+      if (!liveCanvas) return null;
+
+      if (propsRef.current.publicationMode && typeof document !== "undefined") {
+        // Render crisp centered 1800×1800 publication figure (900×900 CSS @ 2× DPR)
+        const offscreen = document.createElement("canvas");
+        const cssDim = 900;
+        const ctx = setupRetinaCanvas(offscreen, cssDim, cssDim, { dpr: 2, alpha: false });
+        if (ctx) {
+          renderScene(ctx, cssDim, cssDim, {
+            zoom: 1,
+            panX: 0,
+            panY: 0,
+            dt: 1 / 60,
+            frameNow: performance.now(),
+            arcReveal: 1,
+            scaleSettle: 1,
+            labelAlpha: 1,
+            isExport: true,
+            overridePub: true,
+            overrideTheme: getCanvasTheme("light", {
+              colorBlindSafe: propsRef.current.colorBlindSafe,
+            }),
+          });
+          return offscreen.toDataURL("image/png");
+        }
+      }
+
+      return liveCanvas.toDataURL("image/png");
+    }, [renderScene]);
+
     useImperativeHandle(
       ref,
       () => ({
         zoomIn: () => zoomBy(1.25),
         zoomOut: () => zoomBy(0.8),
         resetView,
-        exportPng: () => canvasRef.current?.toDataURL("image/png") ?? null,
+        exportPng,
       }),
-      [zoomBy, resetView]
+      [zoomBy, resetView, exportPng]
     );
 
     // Hit-testing helper in CSS pixel space
-    const hitTestPoint = useCallback((x: number, y: number): HoverPayload | null => {
+    const hitTestPoint = useCallback((x: number, y: number): CircularCanvasHit | null => {
       const { cx, cy, baseRadius } = geomCacheRef.current;
       const len = propsRef.current.seqLength;
 
@@ -1421,13 +1839,13 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         }
       }
 
-      // 3. Primers
+      // 3. Primers (with angular minSweepRad padding)
       const primerHit = hitTestCircularArcs(x, y, cx, cy, len, primerTargetsRef.current, 4);
       if (primerHit) {
         return { kind: "primer", primer: primerHit.data, x, y };
       }
 
-      // 4. Feature arcs
+      // 4. Feature arcs (with angular minSweepRad padding)
       const featHit = hitTestCircularArcs(x, y, cx, cy, len, featureTargetsRef.current, 3);
       if (featHit) {
         return { kind: "feature", feature: featHit.data, x, y };
@@ -1443,7 +1861,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       return null;
     }, []);
 
-    // Pointer & wheel interactions (non-passive wheel listener for pinch-zoom)
+    // Pointer & wheel interactions (MacBook trackpad pinch-zoom vs 2-finger pan)
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -1455,30 +1873,47 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const my = e.clientY - rect.top;
         const cam = cameraRef.current;
 
-        if (e.ctrlKey || e.metaKey || Math.abs(e.deltaX) < 2) {
-          // Trackpad pinch or vertical wheel zoom centered under cursor
-          const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.008 : 0.0022));
+        const isPinchZoom = e.ctrlKey || e.metaKey;
+        const isMouseWheel =
+          e.deltaMode !== 0 || (e.deltaX === 0 && Math.abs(e.deltaY) >= 40);
+
+        if (isPinchZoom || isMouseWheel) {
+          const factor = Math.exp(-e.deltaY * (isPinchZoom ? 0.0085 : 0.0022));
           const nextZoom = Math.max(0.55, Math.min(6, cam.targetZoom * factor));
           const ratio = nextZoom / cam.targetZoom;
           const cx = sizeRef.current.width / 2 + cam.targetPanX;
           const cy = sizeRef.current.height / 2 + cam.targetPanY;
-          cam.targetPanX += (mx - cx) * (1 - ratio);
-          cam.targetPanY += (my - cy) * (1 - ratio);
+          const clamped = clampPan(
+            cam.targetPanX + (mx - cx) * (1 - ratio),
+            cam.targetPanY + (my - cy) * (1 - ratio)
+          );
+          cam.targetPanX = clamped.x;
+          cam.targetPanY = clamped.y;
           cam.targetZoom = nextZoom;
         } else {
-          // Two-finger horizontal/diagonal trackpad pan
-          cam.targetPanX -= e.deltaX;
-          cam.targetPanY -= e.deltaY;
+          // Smooth MacBook two-finger trackpad pan
+          const clamped = clampPan(cam.targetPanX - e.deltaX, cam.targetPanY - e.deltaY);
+          cam.targetPanX = clamped.x;
+          cam.targetPanY = clamped.y;
         }
         scheduleRender();
       };
 
       canvas.addEventListener("wheel", onWheel, { passive: false });
       return () => canvas.removeEventListener("wheel", onWheel);
-    }, [scheduleRender]);
+    }, [clampPan, scheduleRender]);
+
+    const emitThrottledSelection = useCallback((sel: SequenceSelection | null, immediate = false) => {
+      const now = performance.now();
+      if (immediate || now - lastSelectionEmitTsRef.current >= 33) {
+        lastSelectionEmitTsRef.current = now;
+        propsRef.current.onSelectionChange?.(sel);
+      }
+    }, []);
 
     const handlePointerDown = useCallback(
       (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (e.button === 2) return; // Let contextmenu handle right-click
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
@@ -1491,6 +1926,28 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const angle = Math.atan2(y - cy, x - cx);
         const bp = angleToBp(angle, propsRef.current.seqLength);
 
+        // 1. Check draggable selection endpoint handles first
+        const handles = selHandlesRef.current;
+        if (!propsRef.current.publicationMode && handles) {
+          const hitStart = Math.hypot(x - handles.startPt.x, y - handles.startPt.y) <= 10;
+          const hitEnd = Math.hypot(x - handles.endPt.x, y - handles.endPt.y) <= 10;
+          if (hitStart || hitEnd) {
+            dragRef.current = {
+              mode: hitStart ? "resize-start" : "resize-end",
+              startX: x,
+              startY: y,
+              startPanX: cameraRef.current.targetPanX,
+              startPanY: cameraRef.current.targetPanY,
+              anchorBp: hitStart ? handles.norm.start : handles.norm.end,
+              fixedBp: hitStart ? handles.norm.end : handles.norm.start,
+              lastAngle: angle,
+              cumulativeDeltaAngle: 0,
+              moved: false,
+            };
+            return;
+          }
+        }
+
         const isPanModifier = e.button === 1 || e.shiftKey || e.altKey;
         const nearRing = dist >= baseRadius * 0.52 && dist <= baseRadius * 1.48;
 
@@ -1502,6 +1959,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             startPanX: cameraRef.current.targetPanX,
             startPanY: cameraRef.current.targetPanY,
             anchorBp: bp,
+            fixedBp: bp,
             lastAngle: angle,
             cumulativeDeltaAngle: 0,
             moved: false,
@@ -1514,6 +1972,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             startPanX: cameraRef.current.targetPanX,
             startPanY: cameraRef.current.targetPanY,
             anchorBp: bp,
+            fixedBp: bp,
             lastAngle: angle,
             cumulativeDeltaAngle: 0,
             moved: false,
@@ -1536,10 +1995,36 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           const dx = x - drag.startX;
           const dy = y - drag.startY;
           if (Math.hypot(dx, dy) > 3) drag.moved = true;
-          cameraRef.current.targetPanX = drag.startPanX + dx;
-          cameraRef.current.targetPanY = drag.startPanY + dy;
+          const clamped = clampPan(drag.startPanX + dx, drag.startPanY + dy);
+          cameraRef.current.targetPanX = clamped.x;
+          cameraRef.current.targetPanY = clamped.y;
           canvas.style.cursor = "grabbing";
           scheduleRender();
+          return;
+        }
+
+        if (drag.mode === "resize-start" || drag.mode === "resize-end") {
+          const { cx, cy } = geomCacheRef.current;
+          if (Math.hypot(x - drag.startX, y - drag.startY) > 2) drag.moved = true;
+          if (drag.moved) {
+            const len = propsRef.current.seqLength;
+            const curBp = angleToBp(Math.atan2(y - cy, x - cx), len);
+            const isCirc = propsRef.current.construct.topology === "circular";
+            const rawStart = drag.mode === "resize-start" ? curBp : drag.fixedBp;
+            const rawEnd = drag.mode === "resize-end" ? curBp : drag.fixedBp;
+            if (rawStart !== rawEnd) {
+              const norm = normalizeCircularRange(rawStart, rawEnd, len, isCirc);
+              const nextSel: SequenceSelection = {
+                start: norm.start,
+                end: norm.end,
+                wrapsOrigin: norm.wrapsOrigin,
+              };
+              activeSelectionRef.current = nextSel;
+              emitThrottledSelection(nextSel, false);
+              canvas.style.cursor = "grabbing";
+              scheduleRender();
+            }
+          }
           return;
         }
 
@@ -1553,7 +2038,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             let step = angle - drag.lastAngle;
             if (step > Math.PI) step -= TWO_PI;
             if (step < -Math.PI) step += TWO_PI;
-            drag.cumulativeDeltaAngle += step;
+            drag.cumulativeDeltaAngle = Math.max(
+              -TWO_PI,
+              Math.min(TWO_PI, drag.cumulativeDeltaAngle + step)
+            );
             drag.lastAngle = angle;
 
             const nextSel = circularDragToSelection(
@@ -1562,15 +2050,32 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               propsRef.current.seqLength
             );
             activeSelectionRef.current = nextSel;
-            propsRef.current.onSelectionChange?.(nextSel);
+            emitThrottledSelection(nextSel, false);
             canvas.style.cursor = "crosshair";
             scheduleRender();
           }
           return;
         }
 
-        // Idle hover
+        // Idle hover: check selection handles for cursor cue first
+        const handles = selHandlesRef.current;
+        if (
+          !propsRef.current.publicationMode &&
+          handles &&
+          (Math.hypot(x - handles.startPt.x, y - handles.startPt.y) <= 10 ||
+            Math.hypot(x - handles.endPt.x, y - handles.endPt.y) <= 10)
+        ) {
+          canvas.style.cursor = "ew-resize";
+          if (hoverRef.current && hoverRef.current.kind !== "ring") {
+            hoverRef.current = null;
+            scheduleRender();
+          }
+          return;
+        }
+
+        const prevSig = getHoverSignature(hoverRef.current);
         const hit = hitTestPoint(x, y);
+        const nextSig = getHoverSignature(hit);
         hoverRef.current = hit;
 
         const hoveredFeat = hit?.kind === "feature" ? hit.feature : null;
@@ -1587,9 +2092,13 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         } else {
           canvas.style.cursor = "grab";
         }
-        scheduleRender();
+
+        // Bail out of redraws when hovering empty space / ring (zero idle GPU wakeups!)
+        if (prevSig !== null || nextSig !== null) {
+          scheduleRender();
+        }
       },
-      [hitTestPoint, scheduleRender]
+      [clampPan, emitThrottledSelection, hitTestPoint, scheduleRender]
     );
 
     const handlePointerUp = useCallback(
@@ -1601,7 +2110,15 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const y = e.clientY - rect.top;
         const drag = dragRef.current;
 
-        if (!drag.moved) {
+        if (
+          drag.moved &&
+          (drag.mode === "select" ||
+            drag.mode === "resize-start" ||
+            drag.mode === "resize-end")
+        ) {
+          // Commit final selection immediately on pointerup
+          emitThrottledSelection(activeSelectionRef.current, true);
+        } else if (!drag.moved) {
           const hit = hitTestPoint(x, y);
           if (hit?.kind === "feature") {
             propsRef.current.onFeatureClick?.(hit.feature);
@@ -1613,7 +2130,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
                 wrapsOrigin: span.wrapsOrigin,
               };
               activeSelectionRef.current = featSel;
-              propsRef.current.onSelectionChange?.(featSel);
+              emitThrottledSelection(featSel, true);
             }
           } else if (hit?.kind === "enzyme") {
             propsRef.current.onCutSiteClick?.(hit.site);
@@ -1623,7 +2140,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             propsRef.current.onCrisprClick?.(hit.guide);
           } else if (activeSelectionRef.current) {
             activeSelectionRef.current = null;
-            propsRef.current.onSelectionChange?.(null);
+            emitThrottledSelection(null, true);
           }
         }
 
@@ -1634,24 +2151,56 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         }
         scheduleRender();
       },
-      [hitTestPoint, scheduleRender]
+      [emitThrottledSelection, hitTestPoint, scheduleRender]
     );
 
     const handlePointerLeave = useCallback(() => {
       if (dragRef.current.mode === "none") {
+        const hadTooltip = getHoverSignature(hoverRef.current) !== null;
         hoverRef.current = null;
         if (lastNotifiedFeatureIdRef.current !== null) {
           lastNotifiedFeatureIdRef.current = null;
           propsRef.current.onFeatureHover?.(null);
         }
-        scheduleRender();
+        if (hadTooltip) {
+          scheduleRender();
+        }
       }
     }, [scheduleRender]);
 
+    const handleContextMenu = useCallback(
+      (e: React.MouseEvent<HTMLCanvasElement>) => {
+        if (!propsRef.current.onContextMenuCanvas) return;
+        e.preventDefault();
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const hit = hitTestPoint(e.clientX - rect.left, e.clientY - rect.top);
+        propsRef.current.onContextMenuCanvas(e, hit);
+      },
+      [hitTestPoint]
+    );
+
+    const handleKeyDown = useCallback(
+      (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          zoomBy(1.25);
+        } else if (e.key === "-" || e.key === "_") {
+          e.preventDefault();
+          zoomBy(0.8);
+        } else if (e.key === "0") {
+          e.preventDefault();
+          resetView();
+        }
+      },
+      [resetView, zoomBy]
+    );
+
     const btnClass =
       themeMode === "light"
-        ? "h-7 w-7 rounded-md border border-slate-200 bg-white/90 text-slate-700 shadow-xs hover:bg-slate-100 active:scale-95 transition"
-        : "h-7 w-7 rounded-md border border-slate-700/70 bg-slate-900/85 text-slate-200 shadow-xs hover:bg-slate-800 active:scale-95 transition";
+        ? "cg-press-sm h-7 w-7 rounded-md border border-slate-200 bg-white/90 text-slate-700 shadow-xs hover:bg-slate-100"
+        : "cg-press-sm h-7 w-7 rounded-md border border-slate-700/70 bg-slate-900/85 text-slate-200 shadow-xs hover:bg-slate-800";
 
     return (
       <div
@@ -1661,23 +2210,27 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       >
         <canvas
           ref={canvasRef}
+          role="img"
+          tabIndex={0}
           className="block h-full w-full touch-none"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerLeave}
+          onContextMenu={handleContextMenu}
+          onKeyDown={handleKeyDown}
           onDoubleClick={resetView}
-          aria-label={`Circular plasmid map of ${construct.name}`}
+          aria-label={`Circular plasmid map of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features. Press plus, minus, or zero to zoom.`}
         />
 
-        {/* Minimal Floating Zoom/Reset Controls (hidden in Publication Mode for clean figures) */}
-        {!publicationMode && (
+        {/* Optional Floating Zoom/Reset Controls (off by default when embedded in SplitWorkbench) */}
+        {showZoomControls && !publicationMode && (
           <div className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-1">
             <button
               type="button"
               onClick={() => zoomBy(1.25)}
               className={btnClass}
-              title="Zoom in"
+              title="Zoom in (+)"
               aria-label="Zoom in"
             >
               +
@@ -1686,7 +2239,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               type="button"
               onClick={() => zoomBy(0.8)}
               className={btnClass}
-              title="Zoom out"
+              title="Zoom out (-)"
               aria-label="Zoom out"
             >
               −
@@ -1695,7 +2248,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               type="button"
               onClick={resetView}
               className={`${btnClass} w-auto px-2 font-mono text-[11px]`}
-              title="Reset view (double-click)"
+              title="Reset view (0 or double-click)"
               aria-label="Reset view"
             >
               1:1

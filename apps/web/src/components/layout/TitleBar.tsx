@@ -1,37 +1,76 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Camera,
+  ChevronDown,
   CircleDot,
   Columns2,
   Command,
+  Copy,
   Dna,
+  Download,
   GitMerge,
-  Minus,
+  HelpCircle,
+  Keyboard,
   Moon,
   PanelLeft,
   PanelRight,
+  Pencil,
   Plus,
   Radio,
   Redo2,
+  RefreshCw,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
   Undo2,
   X,
 } from "lucide-react";
+import type { Construct } from "@crackgene/bio-core";
 import {
+  type ExportFileFormat,
   type MapMode,
   type ViewMode,
   useWorkbenchStore,
 } from "../../store/workbench-store";
+import {
+  ContextMenu,
+  type ContextMenuItem,
+  VerificationStatusIcon,
+  formatShortcut,
+  isTauriEnvironment,
+} from "../common";
 
-const isTauriEnv =
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const isTauriEnv = isTauriEnvironment();
+
+const LinearDnaIcon: React.FC<{ className?: string }> = ({ className = "w-3.5 h-3.5" }) => (
+  <svg viewBox="0 0 16 16" className={className} fill="none" aria-hidden="true">
+    <line x1="2" y1="6.5" x2="14" y2="6.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    <line x1="2" y1="9.5" x2="14" y2="9.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" opacity="0.6" />
+    <line x1="5" y1="4.5" x2="5" y2="11.5" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
+    <line x1="11" y1="4.5" x2="11" y2="11.5" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
+  </svg>
+);
+
+const EXPORT_ITEMS: ReadonlyArray<{
+  format: ExportFileFormat;
+  label: string;
+  ext: string;
+}> = [
+  { format: "dna", label: "SnapGene Binary", ext: ".dna" },
+  { format: "gb", label: "GenBank Flatfile", ext: ".gb" },
+  { format: "ape", label: "ApE Plasmid", ext: ".ape" },
+  { format: "fasta", label: "FASTA Sequence", ext: ".fasta" },
+  { format: "cgene", label: "CrackGene JSON", ext: ".cgene.json" },
+  { format: "svg", label: "Publication Vector SVG", ext: ".svg" },
+];
 
 export const TitleBar: React.FC = () => {
   const constructs = useWorkbenchStore((s) => s.constructs);
   const openTabIds = useWorkbenchStore((s) => s.openTabIds);
   const activeConstructId = useWorkbenchStore((s) => s.activeConstructId);
   const dirtyConstructIds = useWorkbenchStore((s) => s.dirtyConstructIds);
+  const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
   const viewMode = useWorkbenchStore((s) => s.viewMode);
   const mapMode = useWorkbenchStore((s) => s.mapMode);
   const theme = useWorkbenchStore((s) => s.theme);
@@ -39,12 +78,16 @@ export const TitleBar: React.FC = () => {
   const rightInspectorOpen = useWorkbenchStore((s) => s.rightInspectorOpen);
   const terminalOpen = useWorkbenchStore((s) => s.terminalOpen);
   const wsBridgeStatus = useWorkbenchStore((s) => s.wsBridgeStatus);
-  const canUndo = useWorkbenchStore((s) => s.undoStack.length > 0);
-  const canRedo = useWorkbenchStore((s) => s.redoStack.length > 0);
+  const undoStack = useWorkbenchStore((s) => s.undoStack);
+  const redoStack = useWorkbenchStore((s) => s.redoStack);
 
   const selectConstruct = useWorkbenchStore((s) => s.selectConstruct);
   const closeTab = useWorkbenchStore((s) => s.closeTab);
-  const createNewConstruct = useWorkbenchStore((s) => s.createNewConstruct);
+  const renameConstruct = useWorkbenchStore((s) => s.renameConstruct);
+  const duplicateConstruct = useWorkbenchStore((s) => s.duplicateConstruct);
+  const toggleTopology = useWorkbenchStore((s) => s.toggleTopology);
+  const exportConstruct = useWorkbenchStore((s) => s.exportConstruct);
+  const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
   const setViewMode = useWorkbenchStore((s) => s.setViewMode);
   const setMapMode = useWorkbenchStore((s) => s.setMapMode);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
@@ -53,30 +96,150 @@ export const TitleBar: React.FC = () => {
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
+  const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
+  const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
   const undo = useWorkbenchStore((s) => s.undo);
   const redo = useWorkbenchStore((s) => s.redo);
+
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [helpMenuOpen, setHelpMenuOpen] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    x: number;
+    y: number;
+    construct: Construct;
+  } | null>(null);
+
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const helpMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen && !helpMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(target)) {
+        setExportMenuOpen(false);
+      }
+      if (helpMenuOpen && helpMenuRef.current && !helpMenuRef.current.contains(target)) {
+        setHelpMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setExportMenuOpen(false);
+        setHelpMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [exportMenuOpen, helpMenuOpen]);
 
   const isDark = theme === "dark";
   const openTabs = openTabIds
     .map((id) => constructs.find((c) => c.id === id))
     .filter((c): c is NonNullable<typeof c> => Boolean(c));
+  const activeConstruct =
+    constructs.find((c) => c.id === activeConstructId) ?? null;
 
-  const viewOptions: Array<{ id: ViewMode; label: string }> = [
-    { id: "map", label: "Map" },
-    { id: "split", label: "Split" },
-    { id: "sequence", label: "Sequence" },
+  const canUndo = undoStack.length > 0;
+  const canRedo = redoStack.length > 0;
+  const lastUndoSummary = undoStack[undoStack.length - 1]?.summary;
+  const lastRedoSummary = redoStack[redoStack.length - 1]?.summary;
+  const undoTooltip = canUndo
+    ? `Undo: ${lastUndoSummary} (${formatShortcut("Z", { mod: true })})`
+    : `Undo (${formatShortcut("Z", { mod: true })})`;
+  const redoTooltip = canRedo
+    ? `Redo: ${lastRedoSummary} (${formatShortcut("Z", { mod: true, shift: true })})`
+    : `Redo (${formatShortcut("Z", { mod: true, shift: true })})`;
+
+  const isLinearActive = activeConstruct?.topology === "linear";
+  const displayedMapMode: MapMode = isLinearActive ? "linear" : mapMode;
+
+  const viewOptions: Array<{ id: ViewMode; label: string; shortcut: string }> = [
+    { id: "map", label: "Map", shortcut: formatShortcut("1", { alt: true, shift: true }) },
+    { id: "split", label: "Split", shortcut: formatShortcut("2", { alt: true, shift: true }) },
+    { id: "sequence", label: "Sequence", shortcut: formatShortcut("3", { alt: true, shift: true }) },
   ];
 
   const mapOptions: Array<{ id: MapMode; label: string; icon: React.ReactNode }> = [
     { id: "circular", label: "Circular", icon: <CircleDot className="w-3.5 h-3.5" /> },
-    { id: "linear", label: "Linear", icon: <Minus className="w-3.5 h-3.5" /> },
+    { id: "linear", label: "Linear", icon: <LinearDnaIcon className="w-3.5 h-3.5" /> },
   ];
+
+  const commitRename = () => {
+    if (renamingId && renameDraft.trim()) {
+      renameConstruct(renamingId, renameDraft.trim());
+    }
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const tabMenuItems: ContextMenuItem[] = tabContextMenu
+    ? [
+        {
+          id: "rename",
+          label: "Rename Construct",
+          icon: <Pencil className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            setRenamingId(tabContextMenu.construct.id);
+            setRenameDraft(tabContextMenu.construct.name);
+          },
+        },
+        {
+          id: "duplicate",
+          label: "Duplicate Construct",
+          icon: <Copy className="w-3.5 h-3.5" />,
+          onSelect: () => duplicateConstruct(tabContextMenu.construct.id),
+        },
+        {
+          id: "topology",
+          label:
+            tabContextMenu.construct.topology === "circular"
+              ? "Convert to Linear"
+              : "Convert to Circular",
+          icon: <RefreshCw className="w-3.5 h-3.5" />,
+          disabled: tabContextMenu.construct.moleculeType === "protein",
+          onSelect: () => toggleTopology(tabContextMenu.construct.id),
+        },
+        {
+          id: "export-dna",
+          label: "Export SnapGene (.dna)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          separatorBefore: true,
+          onSelect: () => exportConstruct(tabContextMenu.construct, "dna"),
+        },
+        {
+          id: "export-gb",
+          label: "Export GenBank (.gb)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => exportConstruct(tabContextMenu.construct, "gb"),
+        },
+        {
+          id: "export-svg",
+          label: "Export Vector Map (.svg)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => exportConstruct(tabContextMenu.construct, "svg"),
+        },
+        {
+          id: "close-tab",
+          label: "Close Tab",
+          icon: <X className="w-3.5 h-3.5" />,
+          separatorBefore: true,
+          onSelect: () => closeTab(tabContextMenu.construct.id),
+        },
+      ]
+    : [];
 
   return (
     <header
       data-tauri-drag-region
-      className={`h-11 shrink-0 flex items-center gap-2 border-b px-2.5 select-none transition-colors ${
+      className={`h-11 shrink-0 flex items-center gap-1.5 border-b px-2.5 select-none transition-colors ${
         isTauriEnv ? "pl-[76px]" : "pl-2.5"
       } ${
         isDark
@@ -86,17 +249,17 @@ export const TitleBar: React.FC = () => {
     >
       {/* Left: Brand & Sidebar Toggle */}
       <div className="flex items-center gap-1.5 shrink-0" data-no-drag>
-        <div className="flex items-center gap-1.5 pr-1">
+        <div className="flex items-center gap-1.5 pr-0.5">
           <div className="w-6 h-6 rounded-md bg-gradient-to-br from-indigo-500 via-cyan-500 to-emerald-400 p-[1px] shadow-sm shadow-indigo-500/20">
             <div
               className={`w-full h-full rounded-[5px] flex items-center justify-center ${
                 isDark ? "bg-[#0B0D12]" : "bg-white"
               }`}
             >
-              <Dna className="w-3.5 h-3.5 text-cyan-400" />
+              <Dna className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
             </div>
           </div>
-          <span className="text-[13px] font-semibold tracking-tight hidden xl:inline">
+          <span className="text-[13px] font-semibold tracking-tight hidden 2xl:inline">
             CrackGene
           </span>
         </div>
@@ -104,105 +267,180 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setLeftSidebarOpen(!leftSidebarOpen)}
-          title="Toggle Vault Sidebar"
-          className={`p-1.5 rounded-md transition-colors ${
+          aria-label="Toggle Left Vault Sidebar"
+          aria-pressed={leftSidebarOpen}
+          title={`Toggle Vault Sidebar (${formatShortcut("B", { mod: true })})`}
+          className={`p-1.5 rounded-md transition-colors cursor-pointer ${
             leftSidebarOpen
               ? isDark
                 ? "bg-white/[0.08] text-slate-100"
                 : "bg-slate-200/80 text-slate-900"
               : isDark
                 ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                : "text-slate-500 hover:bg-slate-200/60 hover:text-slate-800"
+                : "text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
           }`}
         >
           <PanelLeft className="w-3.5 h-3.5" />
         </button>
       </div>
 
-      {/* Center-Left: Open Construct Tabs */}
+      {/* Center-Left: Keyboard-Accessible Construct Tablist */}
       <div
         data-no-drag
         className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar py-1"
       >
-        {openTabs.map((construct) => {
-          const isActive = construct.id === activeConstructId;
-          const isDirty = dirtyConstructIds.includes(construct.id);
-          const verifyStatus = construct.metadata.inventory?.sequenceVerified;
-          return (
-            <div
-              key={construct.id}
-              onClick={() => selectConstruct(construct.id)}
-              role="tab"
-              aria-selected={isActive}
-              className={`group flex items-center gap-1.5 h-7 pl-2.5 pr-1.5 rounded-md text-xs font-medium cursor-pointer shrink-0 max-w-[190px] border transition-all ${
-                isActive
-                  ? isDark
-                    ? "bg-[#1A1E2B] border-white/[0.12] text-slate-100 shadow-sm"
-                    : "bg-white border-slate-300/80 text-slate-900 shadow-xs"
-                  : isDark
-                    ? "bg-transparent border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                    : "bg-transparent border-transparent text-slate-500 hover:bg-slate-200/60 hover:text-slate-800"
-              }`}
-            >
-              {construct.topology === "circular" ? (
-                <CircleDot
-                  className={`w-3 h-3 shrink-0 ${
-                    isActive ? "text-cyan-400" : "text-slate-500"
-                  }`}
-                />
-              ) : (
-                <Minus
-                  className={`w-3 h-3 shrink-0 ${
-                    isActive ? "text-indigo-400" : "text-slate-500"
-                  }`}
-                />
-              )}
-              <span className="truncate">{construct.name}</span>
+        <div
+          role="tablist"
+          aria-label="Open constructs"
+          className="flex items-center gap-1 min-w-0"
+        >
+          {openTabs.map((construct, tabIdx) => {
+            const isActive = construct.id === activeConstructId;
+            const isDirty = dirtyConstructIds.includes(construct.id) && persistenceStatus !== "saved";
+            const verifyStatus = construct.metadata.inventory?.sequenceVerified ?? "unverified";
+            const isRenaming = renamingId === construct.id;
 
-              {verifyStatus === "verified" && (
-                <span
-                  title="Sequence Verified"
-                  className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
-                />
-              )}
-              {verifyStatus === "mismatches" && (
-                <span
-                  title="Sequencing Mismatches Detected"
-                  className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0"
-                />
-              )}
-              {isDirty && (
-                <span
-                  title="Modified in session"
-                  className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0"
-                />
-              )}
-
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(construct.id);
+            return (
+              <div
+                key={construct.id}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabContextMenu({ x: e.clientX, y: e.clientY, construct });
                 }}
-                title={`Close ${construct.name}`}
-                className={`ml-0.5 p-0.5 rounded opacity-60 group-hover:opacity-100 transition-opacity ${
-                  isDark ? "hover:bg-white/10" : "hover:bg-slate-200"
+                className={`group flex items-center gap-0.5 h-7 rounded-md text-xs font-medium shrink-0 max-w-[200px] border transition-all ${
+                  isActive
+                    ? isDark
+                      ? "bg-[#1A1E2B] border-white/[0.12] text-slate-100 shadow-sm"
+                      : "bg-white border-slate-300/90 text-slate-900 shadow-xs"
+                    : isDark
+                      ? "bg-transparent border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                      : "bg-transparent border-transparent text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
                 }`}
               >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          );
-        })}
+                {isRenaming ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitRename();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setRenamingId(null);
+                      }
+                    }}
+                    aria-label={`Rename ${construct.name}`}
+                    className={`h-6 px-2 mx-0.5 w-32 rounded border text-xs ${
+                      isDark
+                        ? "bg-[#0B0D12] border-cyan-400 text-slate-100"
+                        : "bg-white border-indigo-500 text-slate-900"
+                    }`}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    tabIndex={isActive ? 0 : -1}
+                    onClick={() => selectConstruct(construct.id)}
+                    onDoubleClick={() => {
+                      setRenamingId(construct.id);
+                      setRenameDraft(construct.name);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowRight") {
+                        e.preventDefault();
+                        const next = openTabs[(tabIdx + 1) % openTabs.length];
+                        if (next) selectConstruct(next.id);
+                      } else if (e.key === "ArrowLeft") {
+                        e.preventDefault();
+                        const prev =
+                          openTabs[(tabIdx - 1 + openTabs.length) % openTabs.length];
+                        if (prev) selectConstruct(prev.id);
+                      } else if (e.key === "F2") {
+                        e.preventDefault();
+                        setRenamingId(construct.id);
+                        setRenameDraft(construct.name);
+                      }
+                    }}
+                    title={`${construct.name} · Double-click to rename · Right-click for actions`}
+                    className="flex items-center gap-1.5 h-full pl-2 pr-1 min-w-0 cursor-pointer"
+                  >
+                    {construct.topology === "circular" ? (
+                      <CircleDot
+                        className={`w-3 h-3 shrink-0 ${
+                          isActive
+                            ? isDark
+                              ? "text-cyan-400"
+                              : "text-cyan-700"
+                            : isDark
+                              ? "text-slate-400"
+                              : "text-slate-500"
+                        }`}
+                      />
+                    ) : (
+                      <LinearDnaIcon
+                        className={`w-3 h-3 shrink-0 ${
+                          isActive
+                            ? isDark
+                              ? "text-indigo-400"
+                              : "text-indigo-700"
+                            : isDark
+                              ? "text-slate-400"
+                              : "text-slate-500"
+                        }`}
+                      />
+                    )}
+                    <span className="truncate">{construct.name}</span>
+
+                    {verifyStatus !== "unverified" && (
+                      <VerificationStatusIcon
+                        status={verifyStatus}
+                        isDark={isDark}
+                        size="xs"
+                      />
+                    )}
+                    {isDirty && (
+                      <span
+                        title="Saving changes..."
+                        aria-label="Unsaved changes"
+                        className="text-[11px] font-bold text-indigo-400 shrink-0 leading-none"
+                      >
+                        *
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => closeTab(construct.id)}
+                  aria-label={`Close ${construct.name}`}
+                  title={`Close ${construct.name}`}
+                  className={`mr-1 p-0.5 rounded opacity-60 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer ${
+                    isDark ? "hover:bg-white/10" : "hover:bg-slate-200"
+                  }`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
 
         <button
           type="button"
-          onClick={() => createNewConstruct()}
-          title="New Construct"
-          className={`p-1 rounded-md shrink-0 transition-colors ${
+          onClick={() => setNewConstructOpen(true)}
+          aria-label="New Construct"
+          title="New Construct (paste DNA/FASTA or import)"
+          className={`p-1 rounded-md shrink-0 transition-colors cursor-pointer ${
             isDark
               ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-              : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+              : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
           }`}
         >
           <Plus className="w-3.5 h-3.5" />
@@ -210,18 +448,19 @@ export const TitleBar: React.FC = () => {
       </div>
 
       {/* Right Controls */}
-      <div className="flex items-center gap-1.5 shrink-0" data-no-drag>
-        {/* Undo / Redo */}
-        <div className="hidden lg:flex items-center gap-0.5 mr-0.5">
+      <div className="flex items-center gap-1 shrink-0" data-no-drag>
+        {/* Undo / Redo (hidden below xl so 1024px tabs stay roomy) */}
+        <div className="hidden xl:flex items-center gap-0.5 mr-0.5">
           <button
             type="button"
             disabled={!canUndo}
             onClick={undo}
-            title="Undo (Cmd+Z)"
-            className={`p-1.5 rounded-md transition-colors disabled:opacity-30 disabled:pointer-events-none ${
+            aria-label={undoTooltip}
+            title={undoTooltip}
+            className={`p-1.5 rounded-md transition-colors cursor-pointer disabled:opacity-30 disabled:pointer-events-none ${
               isDark
                 ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-100"
-                : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
+                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
             }`}
           >
             <Undo2 className="w-3.5 h-3.5" />
@@ -230,31 +469,32 @@ export const TitleBar: React.FC = () => {
             type="button"
             disabled={!canRedo}
             onClick={redo}
-            title="Redo (Cmd+Shift+Z)"
-            className={`p-1.5 rounded-md transition-colors disabled:opacity-30 disabled:pointer-events-none ${
+            aria-label={redoTooltip}
+            title={redoTooltip}
+            className={`p-1.5 rounded-md transition-colors cursor-pointer disabled:opacity-30 disabled:pointer-events-none ${
               isDark
                 ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-100"
-                : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
+                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
             }`}
           >
             <Redo2 className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* View Mode Segmented Control (GPU-composited sliding active pill) */}
+        {/* View Mode Segmented Control */}
         <div
+          role="group"
+          aria-label="Workbench layout view"
           className={`relative grid grid-cols-3 p-0.5 rounded-lg border text-[11px] font-medium ${
             isDark
               ? "bg-[#0B0D12] border-white/[0.08]"
-              : "bg-slate-200/60 border-slate-300/60"
+              : "bg-slate-200/70 border-slate-300/70"
           }`}
         >
           <span
             aria-hidden="true"
             className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/3)] rounded-md transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-              isDark
-                ? "bg-[#1A1E2B] shadow-xs"
-                : "bg-white shadow-xs"
+              isDark ? "bg-[#1A1E2B] shadow-xs" : "bg-white shadow-xs"
             }`}
             style={{
               transform: `translateX(${Math.max(
@@ -269,8 +509,9 @@ export const TitleBar: React.FC = () => {
               <button
                 key={opt.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setViewMode(opt.id)}
-                title={`${opt.label} View`}
+                title={`${opt.label} View (${opt.shortcut})`}
                 className={`relative z-10 px-2 py-1 rounded-md transition-colors flex items-center justify-center gap-1 cursor-pointer ${
                   active
                     ? isDark
@@ -288,13 +529,15 @@ export const TitleBar: React.FC = () => {
           })}
         </div>
 
-        {/* Map Mode Switch (Circular / Linear) with sliding pill */}
+        {/* Map Mode Switch (Circular / Linear) */}
         {viewMode !== "sequence" && (
           <div
+            role="group"
+            aria-label="Map projection"
             className={`relative hidden sm:grid grid-cols-2 p-0.5 rounded-lg border ${
               isDark
                 ? "bg-[#0B0D12] border-white/[0.08]"
-                : "bg-slate-200/60 border-slate-300/60"
+                : "bg-slate-200/70 border-slate-300/70"
             }`}
           >
             <span
@@ -303,25 +546,33 @@ export const TitleBar: React.FC = () => {
                 isDark ? "bg-[#1A1E2B]" : "bg-white shadow-xs"
               }`}
               style={{
-                transform: `translateX(${mapMode === "linear" ? 100 : 0}%)`,
+                transform: `translateX(${displayedMapMode === "linear" ? 100 : 0}%)`,
               }}
             />
             {mapOptions.map((opt) => {
-              const active = mapMode === opt.id;
+              const active = displayedMapMode === opt.id;
+              const disabled = opt.id === "circular" && Boolean(isLinearActive);
               return (
                 <button
                   key={opt.id}
                   type="button"
+                  disabled={disabled}
+                  aria-label={`${opt.label} Map`}
+                  aria-pressed={active}
                   onClick={() => setMapMode(opt.id)}
-                  title={`${opt.label} Map`}
-                  className={`relative z-10 p-1 rounded-md transition-colors flex items-center justify-center cursor-pointer ${
+                  title={
+                    disabled
+                      ? "Linear construct — convert to circular to view circular map"
+                      : `${opt.label} Map`
+                  }
+                  className={`relative z-10 p-1 rounded-md transition-colors flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
                     active
                       ? isDark
                         ? "text-cyan-300"
                         : "text-cyan-700"
                       : isDark
                         ? "text-slate-400 hover:text-slate-200"
-                        : "text-slate-500 hover:text-slate-800"
+                        : "text-slate-600 hover:text-slate-900"
                   }`}
                 >
                   {opt.icon}
@@ -335,31 +586,130 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => openWizard()}
-          className="cg-press h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 bg-indigo-500 hover:bg-indigo-400 text-white shadow-sm shadow-indigo-500/25 cursor-pointer"
+          className="cg-press h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/25 cursor-pointer"
         >
           <GitMerge className="w-3.5 h-3.5" />
           <span>Clone</span>
         </button>
 
+        {/* Top-Level Export Dropdown */}
+        {activeConstruct && (
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setHelpMenuOpen(false);
+                setExportMenuOpen((v) => !v);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={exportMenuOpen}
+              aria-label="Export active construct"
+              title={`Export ${activeConstruct.name}`}
+              className={`h-7 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                isDark
+                  ? "bg-[#0B0D12] border-white/[0.09] text-slate-200 hover:border-white/20 hover:bg-white/[0.06]"
+                  : "bg-white border-slate-300 text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Export</span>
+              <ChevronDown className="w-3 h-3 opacity-70" />
+            </button>
+
+            {exportMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Export formats"
+                className={`absolute right-0 top-full mt-1.5 z-50 w-56 rounded-xl border p-1 shadow-2xl backdrop-blur-xl cg-modal-in ${
+                  isDark
+                    ? "bg-[#161A26]/98 border-white/15 text-slate-100"
+                    : "bg-white border-slate-200 text-slate-900"
+                }`}
+              >
+                <div
+                  className={`px-2.5 py-1 text-[11px] font-semibold truncate ${
+                    isDark ? "text-slate-400" : "text-slate-600"
+                  }`}
+                >
+                  Export {activeConstruct.name}
+                </div>
+                {EXPORT_ITEMS.map((item) => (
+                  <button
+                    key={item.format}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      exportConstruct(activeConstruct, item.format);
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                      isDark
+                        ? "text-slate-200 hover:bg-indigo-500/20 hover:text-white"
+                        : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    <span
+                      className={`font-mono text-[11px] ${
+                        isDark ? "text-slate-400" : "text-slate-500"
+                      }`}
+                    >
+                      {item.ext}
+                    </span>
+                  </button>
+                ))}
+                {activeConstruct.topology === "circular" && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setExportMenuOpen(false);
+                      window.dispatchEvent(new CustomEvent("crackgene:export-png"));
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                      isDark
+                        ? "text-slate-200 hover:bg-indigo-500/20 hover:text-white"
+                        : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5" />
+                      Retina Map Snapshot
+                    </span>
+                    <span
+                      className={`font-mono text-[11px] ${
+                        isDark ? "text-slate-400" : "text-slate-500"
+                      }`}
+                    >
+                      .png
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Cmd+K Command Palette Trigger Pill */}
         <button
           type="button"
           onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (Cmd+K)"
+          aria-label={`Command Palette (${formatShortcut("K", { mod: true })})`}
+          title={`Command Palette (${formatShortcut("K", { mod: true })})`}
           className={`h-7 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
             isDark
-              ? "bg-[#0B0D12] border-white/[0.09] text-slate-400 hover:border-white/20 hover:text-slate-200"
-              : "bg-white border-slate-300/80 text-slate-500 hover:border-slate-400 hover:text-slate-800"
+              ? "bg-[#0B0D12] border-white/[0.09] text-slate-300 hover:border-white/20 hover:text-slate-100"
+              : "bg-white border-slate-300/90 text-slate-700 hover:border-slate-400 hover:text-slate-900"
           }`}
         >
           <Command className="w-3 h-3" />
-          <span className="hidden md:inline">Search</span>
+          <span className="hidden xl:inline">Search</span>
           <kbd
-            className={`px-1 py-0.2 rounded text-[10px] font-mono ${
-              isDark ? "bg-white/[0.07] text-slate-300" : "bg-slate-100 text-slate-600"
+            className={`px-1 py-0.5 rounded text-[11px] font-mono leading-none ${
+              isDark ? "bg-white/[0.07] text-slate-300" : "bg-slate-100 text-slate-700"
             }`}
           >
-            ⌘K
+            {formatShortcut("K", { mod: true })}
           </kbd>
         </button>
 
@@ -367,9 +717,13 @@ export const TitleBar: React.FC = () => {
         {wsBridgeStatus === "connected" && (
           <span
             title="Connected to local CrackGene CLI / MCP live bridge"
-            className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/25"
+            className={`hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+              isDark
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                : "bg-emerald-50 text-emerald-800 border-emerald-300"
+            }`}
           >
-            <Radio className="w-2.5 h-2.5 animate-pulse" />
+            <Radio className="w-2.5 h-2.5" />
             Live
           </span>
         )}
@@ -378,29 +732,112 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setTerminalOpen(!terminalOpen)}
-          title="Bio Console & Shell (Ctrl+`)"
-          className={`cg-press p-1.5 rounded-md ${
+          aria-label="Toggle Bio Console & Shell"
+          aria-pressed={terminalOpen}
+          title={`Bio Console & Shell (${formatShortcut("`", { ctrl: true })})`}
+          className={`cg-press p-1.5 rounded-md cursor-pointer ${
             terminalOpen
               ? isDark
                 ? "bg-cyan-500/20 text-cyan-300"
                 : "bg-cyan-100 text-cyan-800"
               : isDark
                 ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
           }`}
         >
           <Terminal className="w-3.5 h-3.5" />
         </button>
 
+        {/* Help & Onboarding Menu (?) */}
+        <div ref={helpMenuRef} className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setExportMenuOpen(false);
+              setHelpMenuOpen((v) => !v);
+            }}
+            aria-label="Help, Quick-Start Tour & Keyboard Shortcuts"
+            aria-haspopup="menu"
+            aria-expanded={helpMenuOpen}
+            title={`Help & Shortcuts (? / ${formatShortcut("/", { mod: true })})`}
+            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+              helpMenuOpen
+                ? isDark
+                  ? "bg-white/[0.1] text-cyan-300"
+                  : "bg-slate-200 text-indigo-700"
+                : isDark
+                  ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-100"
+                  : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+            }`}
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+          </button>
+
+          {helpMenuOpen && (
+            <div
+              role="menu"
+              aria-label="Help menu"
+              className={`absolute right-0 top-full mt-1.5 z-50 w-56 rounded-xl border p-1 shadow-2xl backdrop-blur-xl cg-modal-in ${
+                isDark
+                  ? "bg-[#161A26]/98 border-white/15 text-slate-100"
+                  : "bg-white border-slate-200 text-slate-900"
+              }`}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  setQuickStartOpen(true);
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                  isDark
+                    ? "text-slate-200 hover:bg-indigo-500/20"
+                    : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-cyan-500" />
+                <span>Quick-Start Tour (4 steps)</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  setShortcutsOpen(true);
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                  isDark
+                    ? "text-slate-200 hover:bg-indigo-500/20"
+                    : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Keyboard className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Keyboard Shortcuts</span>
+                </span>
+                <kbd
+                  className={`font-mono text-[11px] ${
+                    isDark ? "text-slate-400" : "text-slate-500"
+                  }`}
+                >
+                  ?
+                </kbd>
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* Theme Toggle */}
         <button
           type="button"
           onClick={toggleTheme}
+          aria-label={`Switch to ${isDark ? "Light" : "Dark"} Mode`}
           title={`Switch to ${isDark ? "Light" : "Dark"} Mode`}
-          className={`cg-press p-1.5 rounded-md ${
+          className={`cg-press p-1.5 rounded-md cursor-pointer ${
             isDark
               ? "text-slate-400 hover:bg-white/[0.06] hover:text-amber-300"
-              : "text-slate-500 hover:bg-slate-200/70 hover:text-indigo-600"
+              : "text-slate-600 hover:bg-slate-200/70 hover:text-indigo-700"
           }`}
         >
           {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
@@ -410,11 +847,12 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
+          aria-label="Settings and AI Agent Setup"
           title="Settings & AI Agent Setup"
-          className={`p-1.5 rounded-md transition-colors ${
+          className={`p-1.5 rounded-md transition-colors cursor-pointer ${
             isDark
               ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-100"
-              : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-900"
+              : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
           }`}
         >
           <Settings className="w-3.5 h-3.5" />
@@ -424,20 +862,33 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setRightInspectorOpen(!rightInspectorOpen)}
-          title="Toggle Right Inspector"
-          className={`p-1.5 rounded-md transition-colors ${
+          aria-label="Toggle Right Inspector Panel"
+          aria-pressed={rightInspectorOpen}
+          title={`Toggle Right Inspector (${formatShortcut("B", { mod: true, shift: true })})`}
+          className={`p-1.5 rounded-md transition-colors cursor-pointer ${
             rightInspectorOpen
               ? isDark
                 ? "bg-white/[0.08] text-slate-100"
                 : "bg-slate-200/80 text-slate-900"
               : isDark
                 ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                : "text-slate-500 hover:bg-slate-200/70 hover:text-slate-800"
+                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
           }`}
         >
           <PanelRight className="w-3.5 h-3.5" />
         </button>
       </div>
+
+      {/* Right-Click Tab Context Menu */}
+      <ContextMenu
+        isOpen={Boolean(tabContextMenu)}
+        x={tabContextMenu?.x ?? 0}
+        y={tabContextMenu?.y ?? 0}
+        items={tabMenuItems}
+        isDark={isDark}
+        ariaLabel="Construct tab actions"
+        onClose={() => setTabContextMenu(null)}
+      />
     </header>
   );
 };

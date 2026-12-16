@@ -10,6 +10,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -20,6 +21,7 @@ import {
   parseFastq,
   parseTrace,
   reverseComplement,
+  trimByMottQuality,
   verifySangerTraces,
   verifyWholePlasmid,
   type Ab1TraceData,
@@ -30,20 +32,103 @@ import {
   type MixedPeakSummary,
   type NanoporeReadInput,
   type SangerVerificationReport,
+  type VerificationReport,
   type WholePlasmidVerificationReport,
 } from "@crackgene/bio-core";
 import {
   ChromatogramCanvas,
   type ChromatogramCanvasHandle,
+  type ChromatogramCanvasProps,
 } from "../../canvas";
 import type { InspectorPanelProps } from "./types";
-import { getFeatureSpan, getPanelPalette } from "./panelTheme";
+import { getFeatureSpan, getPanelPalette, isDnaConstruct } from "./panelTheme";
+import {
+  MetricHelpPopover,
+  NonDnaGuard,
+  SCIENTIFIC_HELP,
+} from "./MetricHelpPopover";
 
 type ActiveReport =
   | { kind: "sanger"; report: SangerVerificationReport }
   | { kind: "whole_plasmid"; report: WholePlasmidVerificationReport };
 
 const CHANNELS: BaseChannel[] = ["A", "C", "G", "T"];
+
+const COMPLEMENT_ALIGNED: Readonly<Record<string, string>> = {
+  A: "T",
+  T: "A",
+  C: "G",
+  G: "C",
+  R: "Y",
+  Y: "R",
+  S: "S",
+  W: "W",
+  K: "M",
+  M: "K",
+  B: "V",
+  V: "B",
+  D: "H",
+  H: "D",
+  N: "N",
+  "-": "-",
+};
+
+function reverseComplementAligned(seq: string): string {
+  let out = "";
+  for (let i = seq.length - 1; i >= 0; i--) {
+    const ch = seq[i].toUpperCase();
+    out += COMPLEMENT_ALIGNED[ch] ?? ch;
+  }
+  return out;
+}
+
+function isWholePlasmidReport(
+  report: VerificationReport
+): report is WholePlasmidVerificationReport {
+  return "verificationMode" in report && "meanDepth" in report;
+}
+
+function toActiveReport(
+  report: VerificationReport | null | undefined
+): ActiveReport | null {
+  if (!report) return null;
+  if (isWholePlasmidReport(report)) {
+    return { kind: "whole_plasmid", report };
+  }
+  return { kind: "sanger", report: report as SangerVerificationReport };
+}
+
+function hasGfpConstruct(construct: Construct): boolean {
+  return (
+    /(gfp|egfp)/i.test(construct.name) ||
+    construct.features.some(
+      (f) =>
+        (f.type === "reporter" || f.type === "CDS") && /(gfp|egfp)/i.test(f.name)
+    )
+  );
+}
+
+function resolveMottTrimBounds(trace: Ab1TraceData): {
+  trimStart: number;
+  trimEnd: number;
+} {
+  const seqLen = trace.sequence.length;
+  if (trace.qualities.length > 0) {
+    const mott = trimByMottQuality(trace.qualities, 0.05);
+    if (mott.trimmedLength >= 15) {
+      return {
+        trimStart: Math.min(mott.trimStart, seqLen),
+        trimEnd: Math.min(mott.trimEnd, seqLen),
+      };
+    }
+  }
+  const start = Math.max(0, Math.min(seqLen, trace.trimStart));
+  const end =
+    trace.trimEnd > start
+      ? Math.max(start, Math.min(seqLen, trace.trimEnd))
+      : seqLen;
+  return { trimStart: start, trimEnd: end };
+}
 
 /**
  * Synthesize a realistic 4-dye ABIF chromatogram trace directly from the active construct
@@ -54,6 +139,7 @@ const CHANNELS: BaseChannel[] = ["A", "C", "G", "T"];
 function buildDemoSangerTrace(construct: Construct): Ab1TraceData {
   const seq = construct.sequence.toUpperCase().replace(/[^ACGT]/g, "A");
   const len = seq.length;
+  const isGfp = hasGfpConstruct(construct);
 
   // Prefer exact eGFP / GFP feature for authentic Y66H chromophore mutation (T65-Y66-G67: ACCTACGGC -> ACCCACGGC)
   const gfpFeature =
@@ -81,8 +167,6 @@ function buildDemoSangerTrace(construct: Construct): Ab1TraceData {
   if (targetFeature) {
     const span = getFeatureSpan(targetFeature, len);
     const cdsSeq = seq.slice(span.start, span.end);
-    // Prefer exact GFP chromophore residue 66 (0-indexed codon 65 = offset 195: CTG ACC TAC GGC)
-    // before falling back to motif search (since eGFP also contains ACC TAC GGC at Tyr40)
     const canonicalY66Offset = 65 * 3;
     const chromophoreMotifIdx = cdsSeq.indexOf("CTGACCTACGGC");
     const y66Offset =
@@ -102,7 +186,6 @@ function buildDemoSangerTrace(construct: Construct): Ab1TraceData {
       mutBase = "C";
       windowStart = Math.max(0, mutPos - 150);
     } else {
-      // Search for any Tyr codon (TAC/TAT) inside the CDS for a clean Y->H missense demo
       let foundOffset = -1;
       for (let i = 9; i + 3 <= Math.min(cdsSeq.length, 450); i += 3) {
         const codon = cdsSeq.slice(i, i + 3);
@@ -157,26 +240,35 @@ function buildDemoSangerTrace(construct: Construct): Ab1TraceData {
     const q = isLead || isTail ? 6 + (i % 5) : 44 + ((i * 7) % 12);
     qualities.push(q);
 
-    const base = (fullSeq[i] as BaseChannel) in traces ? (fullSeq[i] as BaseChannel) : "A";
+    const base =
+      (fullSeq[i] as BaseChannel) in traces
+        ? (fullSeq[i] as BaseChannel)
+        : "A";
     const amp = isLead || isTail ? 420 : 1480 + ((i * 83) % 340);
     const sigma = isLead || isTail ? 3.4 : 2.35;
 
-    for (let s = Math.max(0, center - 10); s <= Math.min(totalSamples - 1, center + 10); s++) {
+    for (
+      let s = Math.max(0, center - 10);
+      s <= Math.min(totalSamples - 1, center + 10);
+      s++
+    ) {
       const dx = s - center;
       const g = Math.exp(-(dx * dx) / (2 * sigma * sigma));
       traces[base][s] = Math.round(traces[base][s] + amp * g);
-      // Small realistic baseline noise on non-called channels
       for (const ch of CHANNELS) {
         if (ch !== base) {
-          traces[ch][s] = Math.round(traces[ch][s] + (isLead || isTail ? 110 : 28) * g);
+          traces[ch][s] = Math.round(
+            traces[ch][s] + (isLead || isTail ? 110 : 28) * g
+          );
         }
       }
     }
   }
 
+  const tag = isGfp ? "Y66H" : "SNP";
   return {
-    fileName: `${construct.name}_Sanger_Y66H_demo.ab1`,
-    sampleName: `${construct.name}_Sanger_Y66H`,
+    fileName: `${construct.name}_Sanger_${tag}_demo.ab1`,
+    sampleName: `${construct.name}_Sanger_${tag}`,
     sequence: fullSeq,
     qualities,
     peakLocations,
@@ -198,7 +290,10 @@ function buildDemoNanoporeConsensus(construct: Construct): NanoporeReadInput[] {
     construct.topology === "circular"
       ? seq.slice(rot) + seq.slice(0, rot)
       : seq;
-  const oriented = construct.topology === "circular" ? reverseComplement(rotated, false) : rotated;
+  const oriented =
+    construct.topology === "circular"
+      ? reverseComplement(rotated, false)
+      : rotated;
   return [
     {
       id: `${construct.name}_Plasmidsaurus_ONT_consensus`,
@@ -207,7 +302,10 @@ function buildDemoNanoporeConsensus(construct: Construct): NanoporeReadInput[] {
   ];
 }
 
-function impactBadge(impact: AlignmentVariant["impact"], isDark: boolean): {
+function impactBadge(
+  impact: AlignmentVariant["impact"],
+  isDark: boolean
+): {
   label: string;
   className: string;
 } {
@@ -238,14 +336,14 @@ function impactBadge(impact: AlignmentVariant["impact"], isDark: boolean): {
         label: "In-frame Indel",
         className: isDark
           ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
-          : "bg-amber-50 text-amber-700 border border-amber-200",
+          : "bg-amber-50 text-amber-800 border border-amber-200",
       };
     case "silent":
       return {
         label: "Silent",
         className: isDark
           ? "bg-cyan-500/20 text-cyan-300 border border-cyan-500/35"
-          : "bg-cyan-50 text-cyan-700 border border-cyan-200",
+          : "bg-cyan-50 text-cyan-800 border border-cyan-200",
       };
     default:
       return {
@@ -260,30 +358,109 @@ function impactBadge(impact: AlignmentVariant["impact"], isDark: boolean): {
 export const VerificationPanel: React.FC<InspectorPanelProps> = ({
   construct,
   theme,
+  colorBlindSafe,
+  storedVerificationReport,
+  storedTraces,
   onSelectRange,
   onUpdateConstruct,
 }) => {
   const p = getPanelPalette(theme);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chromRef = useRef<ChromatogramCanvasHandle | null>(null);
+  const pendingScrollReadPosRef = useRef<number | null>(null);
+
+  const prevConstructIdRef = useRef<string>(construct.id);
+  const prevStoredReportRef = useRef<VerificationReport | null | undefined>(
+    storedVerificationReport
+  );
+  const prevStoredTracesRef = useRef<Ab1TraceData[] | undefined>(storedTraces);
 
   const [isDragging, setIsDragging] = useState(false);
-  const [traces, setTraces] = useState<Ab1TraceData[]>([]);
+  const [traces, setTraces] = useState<Ab1TraceData[]>(() => {
+    const matches =
+      !storedVerificationReport ||
+      storedVerificationReport.constructId === construct.id;
+    return storedTraces && storedTraces.length > 0 && matches
+      ? [...storedTraces]
+      : [];
+  });
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
-  const [activeReport, setActiveReport] = useState<ActiveReport | null>(null);
+  const [activeReport, setActiveReport] = useState<ActiveReport | null>(() =>
+    storedVerificationReport &&
+    storedVerificationReport.constructId === construct.id
+      ? toActiveReport(storedVerificationReport)
+      : null
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [attachedNotice, setAttachedNotice] = useState(false);
   const [showQualityBars, setShowQualityBars] = useState(true);
 
+  // Sync / hydrate from storedVerificationReport & storedTraces (e.g. window drag-drop)
+  // and cleanly reset session on construct.id switch.
   useEffect(() => {
-    setTraces([]);
-    setSelectedTraceIdx(0);
-    setActiveReport(null);
-    setErrorMsg(null);
-    setAttachedNotice(false);
-  }, [construct.id]);
+    const constructChanged = prevConstructIdRef.current !== construct.id;
+    const reportChanged =
+      prevStoredReportRef.current !== storedVerificationReport;
+    const tracesChanged = prevStoredTracesRef.current !== storedTraces;
+
+    const reportMatchesConstruct =
+      !!storedVerificationReport &&
+      storedVerificationReport.constructId === construct.id;
+    const nextStoredTraces =
+      storedTraces &&
+      storedTraces.length > 0 &&
+      (!storedVerificationReport || reportMatchesConstruct)
+        ? [...storedTraces]
+        : [];
+
+    if (constructChanged) {
+      pendingScrollReadPosRef.current = null;
+      setTraces(nextStoredTraces);
+      setSelectedTraceIdx(0);
+      setActiveReport(
+        reportMatchesConstruct ? toActiveReport(storedVerificationReport) : null
+      );
+      setErrorMsg(null);
+      setAttachedNotice(false);
+    } else {
+      if (tracesChanged && nextStoredTraces.length > 0) {
+        pendingScrollReadPosRef.current = null;
+        setTraces(nextStoredTraces);
+        setSelectedTraceIdx(0);
+        setErrorMsg(null);
+        setAttachedNotice(false);
+      }
+      if (reportChanged && reportMatchesConstruct && storedVerificationReport) {
+        setActiveReport(toActiveReport(storedVerificationReport));
+        if (
+          isWholePlasmidReport(storedVerificationReport) &&
+          nextStoredTraces.length === 0
+        ) {
+          setTraces([]);
+        }
+        setErrorMsg(null);
+        setAttachedNotice(false);
+      }
+    }
+
+    prevConstructIdRef.current = construct.id;
+    prevStoredReportRef.current = storedVerificationReport;
+    prevStoredTracesRef.current = storedTraces;
+  }, [construct.id, storedVerificationReport, storedTraces]);
 
   const activeTrace = traces[selectedTraceIdx] ?? null;
+  const isGfpConstruct = useMemo(() => hasGfpConstruct(construct), [construct]);
+
+  // Execute deferred chromatogram scroll after switching trace tabs in multi-trace jump
+  useEffect(() => {
+    const targetReadPos = pendingScrollReadPosRef.current;
+    if (targetReadPos === null || !activeTrace) return;
+    pendingScrollReadPosRef.current = null;
+    const raf = window.requestAnimationFrame(() => {
+      chromRef.current?.scrollToBase(targetReadPos);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [selectedTraceIdx, activeTrace]);
 
   // Mixed-Peak / Heterozygous trace detection for active Sanger trace
   const activeMixedPeaks = useMemo<MixedPeakSummary | null>(() => {
@@ -302,20 +479,136 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
     }
   }, [activeTrace, activeReport, selectedTraceIdx]);
 
-  // Pairwise alignment for ChromatogramCanvas reference comparison row
-  const activeTraceAlignment = useMemo<AlignmentResult | null>(() => {
-    if (!activeTrace || construct.sequence.length === 0) return null;
+  // Align ONLY the Mott-trimmed slice so low-quality 5'/3' junk never creates fake mismatches,
+  // offset read coordinates by trimStart, handle strand === -1 orientation for ChromatogramCanvas,
+  // and build exact rawReadPos -> reference coordinate lookup for click-to-jump.
+  const { activeTraceAlignment, readPosToRefPos } = useMemo<{
+    activeTraceAlignment: AlignmentResult | null;
+    readPosToRefPos: Map<number, number>;
+  }>(() => {
+    const coordMap = new Map<number, number>();
+    if (!activeTrace || construct.sequence.length === 0 || !isDnaConstruct(construct)) {
+      return { activeTraceAlignment: null, readPosToRefPos: coordMap };
+    }
     try {
-      return alignPairwise(construct.sequence, activeTrace.sequence, {
+      const { trimStart, trimEnd } = resolveMottTrimBounds(activeTrace);
+      const trimmedSeq = activeTrace.sequence.slice(trimStart, trimEnd);
+      if (trimmedSeq.length < 10) {
+        return { activeTraceAlignment: null, readPosToRefPos: coordMap };
+      }
+
+      const circular = construct.topology === "circular";
+      const refLen = construct.sequence.length;
+      const aln = alignPairwise(construct.sequence, trimmedSeq, {
         mode: "semi_global",
         autoOrient: true,
-        circularReference: construct.topology === "circular",
+        circularReference: circular,
         readName: activeTrace.sampleName || activeTrace.fileName,
       });
+
+      // Build exact raw trace readPos -> construct 0-based refPos map
+      let refCursor = aln.refStart;
+      let orientedReadCursor = aln.readStart;
+      for (let i = 0; i < aln.alignedRead.length; i++) {
+        const rb = aln.alignedRead[i];
+        const rf = aln.alignedRef[i];
+        if (rb !== "-") {
+          const rawReadPos =
+            aln.strand === 1
+              ? trimStart + orientedReadCursor
+              : trimEnd - 1 - orientedReadCursor;
+          const mappedRef =
+            refLen > 0
+              ? circular
+                ? ((refCursor % refLen) + refLen) % refLen
+                : Math.max(0, Math.min(refLen - 1, refCursor))
+              : 0;
+          coordMap.set(rawReadPos, mappedRef);
+          orientedReadCursor++;
+        }
+        if (rf !== "-") {
+          refCursor =
+            circular && refLen > 0 ? (refCursor + 1) % refLen : refCursor + 1;
+        }
+      }
+
+      // Normalize alignment into raw trace 5'->3' coordinates for ChromatogramCanvas
+      let canvasAlignment: AlignmentResult;
+      if (aln.strand === 1) {
+        canvasAlignment = {
+          ...aln,
+          readStart: trimStart + aln.readStart,
+          readEnd: trimStart + aln.readEnd,
+        };
+      } else {
+        const trimmedLen = trimmedSeq.length;
+        canvasAlignment = {
+          ...aln,
+          readStart: trimStart + (trimmedLen - aln.readEnd),
+          readEnd: trimStart + (trimmedLen - aln.readStart),
+          alignedRef: reverseComplementAligned(aln.alignedRef),
+          alignedRead: reverseComplementAligned(aln.alignedRead),
+          matchLine: aln.matchLine.split("").reverse().join(""),
+        };
+      }
+
+      return {
+        activeTraceAlignment: canvasAlignment,
+        readPosToRefPos: coordMap,
+      };
     } catch {
-      return null;
+      return { activeTraceAlignment: null, readPosToRefPos: coordMap };
     }
-  }, [activeTrace, construct.sequence, construct.topology]);
+  }, [activeTrace, construct]);
+
+  // Pass ONLY the active trace's variants to ChromatogramCanvas
+  const activeTraceVariants = useMemo<AlignmentVariant[]>(() => {
+    if (activeReport?.kind === "sanger") {
+      return activeReport.report.alignments[selectedTraceIdx]?.variants ?? [];
+    }
+    return [];
+  }, [activeReport, selectedTraceIdx]);
+
+  // Aggregated variants from saved construct.alignments when no active session report
+  const savedAlignmentsSummary = useMemo(() => {
+    const alns = construct.alignments;
+    if (alns.length === 0) return null;
+    const dedup = new Map<string, AlignmentVariant>();
+    for (const a of alns) {
+      for (const v of a.variants) {
+        const key = `${v.refPos}:${v.refEnd}:${v.type}:${v.refBase}:${v.readBase}`;
+        if (!dedup.has(key)) dedup.set(key, v);
+      }
+    }
+    const variants = Array.from(dedup.values()).sort(
+      (a, b) => a.refPos - b.refPos || a.id.localeCompare(b.id)
+    );
+    const passedCount = alns.filter((a) => a.passed).length;
+    const invStatus = construct.metadata.inventory?.sequenceVerified;
+    const status =
+      invStatus ??
+      (variants.length > 0
+        ? "mismatches"
+        : passedCount > 0
+          ? "verified"
+          : "unverified");
+    return {
+      alignments: alns,
+      variants,
+      passedCount,
+      status,
+    };
+  }, [construct.alignments, construct.metadata.inventory?.sequenceVerified]);
+
+  if (!isDnaConstruct(construct)) {
+    return (
+      <NonDnaGuard
+        construct={construct}
+        panelName="Verification"
+        theme={theme}
+      />
+    );
+  }
 
   const handleFiles = async (fileList: FileList | File[]) => {
     setErrorMsg(null);
@@ -365,7 +658,6 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
             loadedReads.push({ id: c.name, sequence: c.sequence });
           }
         } else {
-          // Try trace auto-detect first, then FASTA/FASTQ
           try {
             loadedTraces.push(parseTrace(bytes, file.name));
           } catch {
@@ -426,19 +718,51 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
           ? "mismatches"
           : "unverified";
 
-    onUpdateConstruct({
-      ...construct,
-      alignments: report.alignments,
-      metadata: {
-        ...construct.metadata,
-        updatedAt: new Date().toISOString(),
-        inventory: {
-          ...construct.metadata.inventory,
-          sequenceVerified: status,
+    onUpdateConstruct(
+      {
+        ...construct,
+        alignments: report.alignments,
+        metadata: {
+          ...construct.metadata,
+          updatedAt: new Date().toISOString(),
+          inventory: {
+            ...construct.metadata.inventory,
+            sequenceVerified: status,
+          },
         },
       },
-    });
+      `Attached ${report.alignments.length} sequencing alignment(s)`
+    );
     setAttachedNotice(true);
+  };
+
+  const handleClearAttached = () => {
+    onUpdateConstruct(
+      {
+        ...construct,
+        alignments: [],
+        metadata: {
+          ...construct.metadata,
+          updatedAt: new Date().toISOString(),
+          inventory: {
+            ...construct.metadata.inventory,
+            sequenceVerified: "unverified",
+          },
+        },
+      },
+      "Cleared attached sequencing alignments"
+    );
+  };
+
+  const handleJumpReadPos = (readPos: number) => {
+    chromRef.current?.scrollToBase(readPos);
+    const mappedRef = readPosToRefPos.get(readPos);
+    if (mappedRef !== undefined && mappedRef >= 0) {
+      onSelectRange(
+        mappedRef,
+        Math.min(construct.sequence.length, mappedRef + 1)
+      );
+    }
   };
 
   const handleJumpVariant = (variant: AlignmentVariant) => {
@@ -448,6 +772,43 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
       Math.max(start + 1, variant.refEnd)
     );
     onSelectRange(start, end);
+
+    if (activeReport?.kind === "sanger" && traces.length > 0) {
+      const alns = activeReport.report.alignments;
+      let ownerIdx = alns.findIndex((a) =>
+        a.variants.some((v) => v.id === variant.id)
+      );
+      if (ownerIdx < 0) {
+        ownerIdx = alns.findIndex((a) =>
+          a.variants.some(
+            (v) =>
+              v.refPos === variant.refPos &&
+              v.refBase === variant.refBase &&
+              v.readBase === variant.readBase
+          )
+        );
+      }
+
+      if (
+        ownerIdx >= 0 &&
+        ownerIdx < traces.length &&
+        ownerIdx !== selectedTraceIdx
+      ) {
+        const ownedVariant =
+          alns[ownerIdx].variants.find((v) => v.id === variant.id) ??
+          alns[ownerIdx].variants.find(
+            (v) =>
+              v.refPos === variant.refPos &&
+              v.refBase === variant.refBase &&
+              v.readBase === variant.readBase
+          ) ??
+          variant;
+        pendingScrollReadPosRef.current = ownedVariant.readPos;
+        setSelectedTraceIdx(ownerIdx);
+        return;
+      }
+    }
+
     if (chromRef.current && variant.readPos >= 0) {
       chromRef.current.scrollToBase(variant.readPos);
     }
@@ -461,23 +822,33 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
       {/* Header */}
       <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="text-xs font-semibold tracking-tight">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <ShieldCheck
+              className={`h-3.5 w-3.5 shrink-0 ${
+                p.isDark ? "text-emerald-400" : "text-emerald-700"
+              }`}
+            />
+            <span className="truncate text-xs font-semibold tracking-tight">
               Sequence Verification
             </span>
+            <MetricHelpPopover
+              title="Mott Trimming, Q20/Q30 & Mixed Peaks"
+              body={SCIENTIFIC_HELP.sanger}
+              theme={theme}
+            />
           </div>
           {existingAlignmentsCount > 0 && (
             <span
-              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+              className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[11px] ${
                 construct.metadata.inventory?.sequenceVerified === "verified"
                   ? p.isDark
                     ? "bg-emerald-500/20 text-emerald-300"
-                    : "bg-emerald-50 text-emerald-700"
-                  : construct.metadata.inventory?.sequenceVerified === "mismatches"
+                    : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                  : construct.metadata.inventory?.sequenceVerified ===
+                      "mismatches"
                     ? p.isDark
                       ? "bg-rose-500/20 text-rose-300"
-                      : "bg-rose-50 text-rose-700"
+                      : "bg-rose-50 text-rose-800 border border-rose-200"
                     : p.badgeNeutral
               }`}
             >
@@ -486,8 +857,23 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
           )}
         </div>
 
-        {/* Dropzone */}
-        <div
+        {/* Keyboard-accessible Dropzone */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".ab1,.abi,.fsa,.scf,.ztr,.fastq,.fq,.fastq.gz,.fq.gz,.fasta,.fa,.fna"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files?.length) {
+              void handleFiles(e.target.files);
+              e.target.value = "";
+            }
+          }}
+        />
+        <button
+          type="button"
+          aria-label="Upload Sanger (.ab1, .scf, .ztr) or Nanopore (.fastq, .fasta) sequencing files"
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragging(true);
@@ -501,7 +887,7 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
             }
           }}
           onClick={() => fileInputRef.current?.click()}
-          className={`cursor-pointer rounded-lg border border-dashed px-3 py-3 text-center transition-colors ${
+          className={`w-full cursor-pointer rounded-lg border border-dashed px-3 py-3 text-center transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500/50 ${
             isDragging
               ? "border-indigo-400 bg-indigo-500/10"
               : p.isDark
@@ -509,45 +895,42 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 : "border-slate-300 bg-slate-50 hover:border-indigo-400 hover:bg-indigo-50/40"
           }`}
         >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept=".ab1,.abi,.fsa,.scf,.ztr,.fastq,.fq,.fastq.gz,.fq.gz,.fasta,.fa,.fna"
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files?.length) {
-                void handleFiles(e.target.files);
-                e.target.value = "";
-              }
-            }}
-          />
           <FileUp className={`mx-auto h-4 w-4 ${p.textMuted}`} />
           <p className="mt-1 text-[11px] font-medium">
             Drop Sanger (.ab1, .scf, .ztr) or Nanopore (.fastq, .fasta)
           </p>
-          <p className={`text-[10px] ${p.textMuted}`}>
-            Mott quality-trimming · circular auto-orientation · CDS impact calling
+          <p className={`text-[11px] ${p.textMuted}`}>
+            Mott quality-trimming · circular auto-orientation · CDS impact
           </p>
-        </div>
+        </button>
 
         {/* Immediate Demo Buttons */}
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
             onClick={handleLoadDemoSanger}
-            className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10.5px] font-medium ${p.buttonSecondary}`}
+            className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium ${p.buttonSecondary}`}
           >
-            <Play className="h-3 w-3 text-amber-400" />
-            Demo Sanger (w/ Y66H)
+            <Play
+              className={`h-3 w-3 shrink-0 ${
+                p.isDark ? "text-amber-400" : "text-amber-700"
+              }`}
+            />
+            <span className="truncate">
+              {isGfpConstruct ? "Demo Sanger (w/ Y66H)" : "Demo Sanger (w/ SNP)"}
+            </span>
           </button>
           <button
             type="button"
             onClick={handleLoadDemoNanopore}
-            className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[10.5px] font-medium ${p.buttonSecondary}`}
+            className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium ${p.buttonSecondary}`}
           >
-            <Play className="h-3 w-3 text-emerald-400" />
-            Demo Plasmidsaurus ONT
+            <Play
+              className={`h-3 w-3 shrink-0 ${
+                p.isDark ? "text-emerald-400" : "text-emerald-700"
+              }`}
+            />
+            <span className="truncate">Demo Plasmidsaurus ONT</span>
           </button>
         </div>
       </div>
@@ -587,11 +970,23 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   {report.status === "verified" ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                    <CheckCircle2
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-emerald-400" : "text-emerald-700"
+                      }`}
+                    />
                   ) : report.status === "mismatches" ? (
-                    <ShieldAlert className="h-4 w-4 text-rose-400" />
+                    <ShieldAlert
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-rose-400" : "text-rose-700"
+                      }`}
+                    />
                   ) : (
-                    <AlertTriangle className="h-4 w-4 text-amber-400" />
+                    <AlertTriangle
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-amber-400" : "text-amber-700"
+                      }`}
+                    />
                   )}
                   <span
                     className={`text-xs font-bold tracking-wider uppercase ${
@@ -624,6 +1019,36 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 {report.summary}
               </p>
 
+              {/* Whole-Plasmid Nanopore Depth & Mode Readout */}
+              {activeReport?.kind === "whole_plasmid" && (
+                <div
+                  className={`grid grid-cols-3 gap-1.5 rounded-md border px-2 py-1.5 font-mono text-[11px] tabular-nums ${p.border} ${p.surface}`}
+                >
+                  <div>
+                    <div className={`text-[11px] ${p.textMuted}`}>Mode</div>
+                    <div className="font-semibold">
+                      {activeReport.report.verificationMode === "read_pile"
+                        ? "Read Pile"
+                        : "Consensus"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className={`text-[11px] ${p.textMuted}`}>Mean Depth</div>
+                    <div className="font-semibold">
+                      {activeReport.report.meanDepth.toFixed(1)}×
+                    </div>
+                  </div>
+                  <div>
+                    <div className={`text-[11px] ${p.textMuted}`}>
+                      Median Depth
+                    </div>
+                    <div className="font-semibold">
+                      {activeReport.report.medianDepth.toFixed(1)}×
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Coverage Bar */}
               <div
                 className={`h-1.5 w-full overflow-hidden rounded-full ${
@@ -633,18 +1058,18 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 <div
                   className={`h-full rounded-full transition-all ${
                     report.status === "verified"
-                      ? "bg-emerald-400"
+                      ? "bg-emerald-500"
                       : report.status === "mismatches"
-                        ? "bg-rose-400"
-                        : "bg-amber-400"
+                        ? "bg-rose-500"
+                        : "bg-amber-500"
                   }`}
                   style={{ width: `${Math.min(100, report.coveragePercent)}%` }}
                 />
               </div>
 
               {/* Attach to Construct Button */}
-              <div className="flex items-center justify-between pt-0.5">
-                <span className={`font-mono text-[10px] ${p.textMuted}`}>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+                <span className={`font-mono text-[11px] ${p.textMuted}`}>
                   {report.alignments.length} read
                   {report.alignments.length === 1 ? "" : "s"} ·{" "}
                   {report.variants.length} variant
@@ -653,14 +1078,14 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleAttachToConstruct}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-medium ${
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
                     attachedNotice ? p.buttonSecondary : p.buttonPrimary
                   }`}
                 >
                   <Link2 className="h-3 w-3" />
                   {attachedNotice
                     ? "Attached to Map Ring"
-                    : "Attach Verification to Construct"}
+                    : "Attach Verification"}
                 </button>
               </div>
             </div>
@@ -673,13 +1098,20 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 <span className="text-[11px] font-semibold">
                   Variant Impact Table
                 </span>
-                <span className={`font-mono text-[10px] tabular-nums ${p.textMuted}`}>
-                  {report.variants.length} call{report.variants.length === 1 ? "" : "s"}
+                <span
+                  className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                >
+                  {report.variants.length} call
+                  {report.variants.length === 1 ? "" : "s"}
                 </span>
               </div>
 
               {report.variants.length === 0 ? (
-                <div className="px-3 py-4 text-center text-[11px] text-emerald-400">
+                <div
+                  className={`px-3 py-4 text-center text-[11px] font-medium ${
+                    p.isDark ? "text-emerald-400" : "text-emerald-700"
+                  }`}
+                >
                   0 mismatches detected across covered sequence.
                 </div>
               ) : (
@@ -695,34 +1127,44 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                         title="Jump to exact bp on map, sequence & chromatogram"
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[9.5px] font-semibold ${badge.className}`}
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${badge.className}`}
                             >
                               {badge.label}
                             </span>
                             {v.aaChange && (
-                              <span className="font-mono text-xs font-bold text-rose-400">
+                              <span
+                                className={`font-mono text-xs font-bold ${
+                                  p.isDark ? "text-rose-400" : "text-rose-700"
+                                }`}
+                              >
                                 {v.aaChange}
                               </span>
                             )}
                             {v.featureName && (
-                              <span className={`truncate text-[10.5px] ${p.textMuted}`}>
+                              <span
+                                className={`truncate text-[11px] ${p.textMuted}`}
+                              >
                                 in {v.featureName}
                               </span>
                             )}
                           </div>
                           <div
-                            className={`mt-0.5 flex items-center gap-2 font-mono text-[10px] tabular-nums ${p.textMuted}`}
+                            className={`mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums ${p.textMuted}`}
                           >
                             <span>Pos {v.refPos + 1} bp</span>
                             <span className={p.textPrimary}>
                               {v.refBase || "—"} → {v.readBase || "—"}
                             </span>
-                            {v.quality !== undefined && <span>Q{v.quality}</span>}
+                            {v.quality !== undefined && (
+                              <span>Q{v.quality}</span>
+                            )}
                           </div>
                         </div>
-                        <ChevronRight className={`h-3.5 w-3.5 shrink-0 ${p.textMuted}`} />
+                        <ChevronRight
+                          className={`h-3.5 w-3.5 shrink-0 ${p.textMuted}`}
+                        />
                       </button>
                     );
                   })}
@@ -731,66 +1173,73 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             {/* Heterozygous / Mixed-Peak & Indel-Onset Alert Banner */}
-            {activeTrace && activeMixedPeaks && activeMixedPeaks.peaks.length > 0 && (
-              <div
-                className={`rounded-lg border px-2.5 py-2 space-y-1.5 ${
-                  p.isDark
-                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                    : "border-amber-200 bg-amber-50 text-amber-900"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
-                    <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                    Heterozygous / Mixed Peaks ({activeMixedPeaks.peaks.length})
-                  </span>
-                  <span className="font-mono text-[10px] tabular-nums opacity-80">
-                    {(activeMixedPeaks.mixedPeakRate * 100).toFixed(1)}% bases
-                  </span>
-                </div>
-
-                {activeMixedPeaks.indelOnsetPosition !== null && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      chromRef.current?.scrollToBase(activeMixedPeaks.indelOnsetPosition!)
-                    }
-                    className={`w-full rounded-md border px-2 py-1 text-left text-[10.5px] font-medium cursor-pointer ${
-                      p.isDark
-                        ? "border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
-                        : "border-rose-200 bg-rose-50 text-rose-800 hover:bg-rose-100"
-                    }`}
-                  >
-                    ⚠ Possible CRISPR indel / mixed-clone onset at base{" "}
-                    <strong>{activeMixedPeaks.indelOnsetPosition + 1}</strong> — click to inspect
-                  </button>
-                )}
-
-                <div className="flex flex-wrap gap-1">
-                  {activeMixedPeaks.peaks.slice(0, 10).map((mp) => (
-                    <button
-                      key={`mp-${mp.readPos}`}
-                      type="button"
-                      onClick={() => chromRef.current?.scrollToBase(mp.readPos)}
-                      className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] tabular-nums cursor-pointer ${
-                        p.isDark
-                          ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/35"
-                          : "bg-amber-100 text-amber-900 hover:bg-amber-200"
-                      }`}
-                      title={`Jump to mixed peak at read base ${mp.readPos + 1}`}
-                    >
-                      bp {mp.readPos + 1} · {mp.primaryBase}/{mp.secondaryBase} ({mp.iupacCode}{" "}
-                      {Math.round(mp.secondaryRatio * 100)}%)
-                    </button>
-                  ))}
-                  {activeMixedPeaks.peaks.length > 10 && (
-                    <span className="px-1 py-0.5 font-mono text-[9.5px] opacity-75">
-                      +{activeMixedPeaks.peaks.length - 10} more
+            {activeTrace &&
+              activeMixedPeaks &&
+              activeMixedPeaks.peaks.length > 0 && (
+                <div
+                  className={`rounded-lg border px-2.5 py-2 space-y-1.5 ${
+                    p.isDark
+                      ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                      : "border-amber-300 bg-amber-50 text-amber-900"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
+                      <AlertTriangle
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          p.isDark ? "text-amber-400" : "text-amber-700"
+                        }`}
+                      />
+                      Heterozygous / Mixed Peaks ({activeMixedPeaks.peaks.length})
                     </span>
+                    <span className="font-mono text-[11px] tabular-nums opacity-85">
+                      {(activeMixedPeaks.mixedPeakRate * 100).toFixed(1)}% bases
+                    </span>
+                  </div>
+
+                  {activeMixedPeaks.indelOnsetPosition !== null && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleJumpReadPos(activeMixedPeaks.indelOnsetPosition!)
+                      }
+                      className={`w-full rounded-md border px-2 py-1 text-left text-[11px] font-medium cursor-pointer ${
+                        p.isDark
+                          ? "border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                          : "border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                      }`}
+                    >
+                      ⚠ Possible CRISPR indel / mixed-clone onset at base{" "}
+                      <strong>{activeMixedPeaks.indelOnsetPosition + 1}</strong>{" "}
+                      — click to inspect
+                    </button>
                   )}
+
+                  <div className="flex flex-wrap gap-1">
+                    {activeMixedPeaks.peaks.slice(0, 10).map((mp) => (
+                      <button
+                        key={`mp-${mp.readPos}`}
+                        type="button"
+                        onClick={() => handleJumpReadPos(mp.readPos)}
+                        className={`rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums cursor-pointer ${
+                          p.isDark
+                            ? "bg-amber-500/20 text-amber-200 hover:bg-amber-500/35"
+                            : "bg-amber-100 text-amber-900 hover:bg-amber-200"
+                        }`}
+                        title={`Jump to mixed peak at read base ${mp.readPos + 1}`}
+                      >
+                        bp {mp.readPos + 1} · {mp.primaryBase}/{mp.secondaryBase}{" "}
+                        ({mp.iupacCode} {Math.round(mp.secondaryRatio * 100)}%)
+                      </button>
+                    ))}
+                    {activeMixedPeaks.peaks.length > 10 && (
+                      <span className="px-1 py-0.5 font-mono text-[11px] opacity-80">
+                        +{activeMixedPeaks.peaks.length - 10} more
+                      </span>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {/* Embedded ChromatogramCanvas for Sanger Traces */}
             {activeTrace && (
@@ -798,17 +1247,18 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 <div
                   className={`flex flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5 ${p.border} ${p.surface}`}
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <span className="text-[11px] font-semibold">
                       Chromatogram
                     </span>
                     {traces.length > 1 && (
                       <select
+                        aria-label="Select Sanger trace"
                         value={selectedTraceIdx}
                         onChange={(e) =>
                           setSelectedTraceIdx(Number(e.target.value))
                         }
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${p.input}`}
+                        className={`max-w-[140px] rounded px-1.5 py-0.5 text-[11px] ${p.input}`}
                       >
                         {traces.map((t, i) => (
                           <option key={i} value={i}>
@@ -823,11 +1273,16 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
+                      aria-label="Previous mismatch"
                       onClick={() => {
                         const hit = chromRef.current?.jumpToPrevMismatch();
-                        if (hit) onSelectRange(hit.refPos, Math.max(hit.refPos + 1, hit.refEnd));
+                        if (hit)
+                          onSelectRange(
+                            hit.refPos,
+                            Math.max(hit.refPos + 1, hit.refEnd)
+                          );
                       }}
-                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${p.buttonSecondary}`}
+                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium ${p.buttonSecondary}`}
                       title="Previous mismatch"
                     >
                       <ChevronLeft className="h-3 w-3" />
@@ -835,46 +1290,57 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                     </button>
                     <button
                       type="button"
+                      aria-label="Next mismatch"
                       onClick={() => {
                         const hit = chromRef.current?.jumpToNextMismatch();
-                        if (hit) onSelectRange(hit.refPos, Math.max(hit.refPos + 1, hit.refEnd));
+                        if (hit)
+                          onSelectRange(
+                            hit.refPos,
+                            Math.max(hit.refPos + 1, hit.refEnd)
+                          );
                       }}
-                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${p.buttonPrimary}`}
+                      className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium ${p.buttonPrimary}`}
                       title="Jump to next mismatch"
                     >
-                      Mismatch
+                      Next
                       <ChevronRight className="h-3 w-3" />
                     </button>
                     <button
                       type="button"
+                      aria-label="Zoom in"
                       onClick={() => chromRef.current?.zoomIn()}
                       className={`rounded p-1 ${p.buttonGhost}`}
                       title="Zoom in"
                     >
-                      <ZoomIn className="h-3 w-3" />
+                      <ZoomIn className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
+                      aria-label="Zoom out"
                       onClick={() => chromRef.current?.zoomOut()}
                       className={`rounded p-1 ${p.buttonGhost}`}
                       title="Zoom out"
                     >
-                      <ZoomOut className="h-3 w-3" />
+                      <ZoomOut className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
+                      aria-label="Reset chromatogram view"
                       onClick={() => chromRef.current?.resetView()}
                       className={`rounded p-1 ${p.buttonGhost}`}
                       title="Reset view"
                     >
-                      <RotateCcw className="h-3 w-3" />
+                      <RotateCcw className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
+                      aria-label="Toggle Phred quality bars"
+                      aria-pressed={showQualityBars}
                       onClick={() => setShowQualityBars((v) => !v)}
-                      className={`rounded px-1.5 py-0.5 font-mono text-[9.5px] ${
+                      className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${
                         showQualityBars ? p.chipActive : p.chipInactive
                       }`}
+                      title="Toggle Phred quality bars"
                     >
                       Q
                     </button>
@@ -886,7 +1352,7 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                     ref={chromRef}
                     trace={activeTrace}
                     alignment={activeTraceAlignment}
-                    variants={report.variants}
+                    variants={activeTraceVariants}
                     mixedPeaks={activeMixedPeaks?.peaks}
                     referenceSequence={construct.sequence}
                     theme={theme}
@@ -894,9 +1360,20 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                     showTrimRegions
                     showReferenceRow
                     className="h-full w-full"
-                    onBaseClick={(_baseIdx, refPos) => {
-                      if (refPos !== undefined && refPos >= 0) {
-                        onSelectRange(refPos, Math.min(construct.sequence.length, refPos + 1));
+                    {...({
+                      showOverlayControls: false,
+                      colorBlindSafe,
+                    } as unknown as Partial<ChromatogramCanvasProps>)}
+                    onBaseClick={(baseIdx, refPos) => {
+                      const targetRef =
+                        refPos !== undefined && refPos >= 0
+                          ? refPos
+                          : readPosToRefPos.get(baseIdx);
+                      if (targetRef !== undefined && targetRef >= 0) {
+                        onSelectRange(
+                          targetRef,
+                          Math.min(construct.sequence.length, targetRef + 1)
+                        );
                       }
                     }}
                     onVariantSelect={(v) => handleJumpVariant(v)}
@@ -905,14 +1382,244 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
               </div>
             )}
           </>
+        ) : savedAlignmentsSummary ? (
+          /* P1 Saved Verification Summary directly from construct.alignments */
+          <div className="space-y-3">
+            <div
+              className={`rounded-lg border p-2.5 space-y-2 ${
+                savedAlignmentsSummary.status === "verified"
+                  ? p.isDark
+                    ? "border-emerald-500/35 bg-emerald-500/10"
+                    : "border-emerald-200 bg-emerald-50"
+                  : savedAlignmentsSummary.status === "mismatches"
+                    ? p.isDark
+                      ? "border-rose-500/35 bg-rose-500/10"
+                      : "border-rose-200 bg-rose-50"
+                    : `${p.border} ${p.surface}`
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  {savedAlignmentsSummary.status === "verified" ? (
+                    <CheckCircle2
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-emerald-400" : "text-emerald-700"
+                      }`}
+                    />
+                  ) : savedAlignmentsSummary.status === "mismatches" ? (
+                    <ShieldAlert
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-rose-400" : "text-rose-700"
+                      }`}
+                    />
+                  ) : (
+                    <AlertTriangle
+                      className={`h-4 w-4 ${
+                        p.isDark ? "text-amber-400" : "text-amber-700"
+                      }`}
+                    />
+                  )}
+                  <span
+                    className={`text-xs font-bold tracking-wider uppercase ${
+                      savedAlignmentsSummary.status === "verified"
+                        ? p.isDark
+                          ? "text-emerald-300"
+                          : "text-emerald-800"
+                        : savedAlignmentsSummary.status === "mismatches"
+                          ? p.isDark
+                            ? "text-rose-300"
+                            : "text-rose-800"
+                          : p.textPrimary
+                    }`}
+                  >
+                    Saved Verification:{" "}
+                    {savedAlignmentsSummary.status === "verified"
+                      ? "Verified"
+                      : savedAlignmentsSummary.status === "mismatches"
+                        ? "Mismatches"
+                        : "Attached"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleClearAttached}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${p.buttonSecondary}`}
+                  title="Remove all attached alignments from construct"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Clear attached
+                </button>
+              </div>
+              <p className={`text-[11px] ${p.textSecondary}`}>
+                {savedAlignmentsSummary.alignments.length} attached read
+                {savedAlignmentsSummary.alignments.length === 1 ? "" : "s"} (
+                {savedAlignmentsSummary.passedCount} passed) ·{" "}
+                {savedAlignmentsSummary.variants.length} variant
+                {savedAlignmentsSummary.variants.length === 1 ? "" : "s"}. Drop
+                raw .ab1 traces to re-inspect electropherograms.
+              </p>
+            </div>
+
+            {/* Per-Read Coverage & Identity List */}
+            <div className={`rounded-lg border ${p.border} overflow-hidden`}>
+              <div
+                className={`flex items-center justify-between border-b px-2.5 py-1.5 ${p.border} ${p.surface}`}
+              >
+                <span className="text-[11px] font-semibold">
+                  Attached Sequencing Reads
+                </span>
+                <span
+                  className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                >
+                  {savedAlignmentsSummary.alignments.length}
+                </span>
+              </div>
+              <div className={`divide-y ${p.divider}`}>
+                {savedAlignmentsSummary.alignments.map((aln) => (
+                  <button
+                    key={aln.id}
+                    type="button"
+                    onClick={() =>
+                      onSelectRange(
+                        Math.max(0, aln.refStart),
+                        Math.min(
+                          construct.sequence.length,
+                          Math.max(aln.refStart + 1, aln.refEnd)
+                        )
+                      )
+                    }
+                    className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors ${p.surfaceHover}`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[11px] font-semibold">
+                          {aln.readName}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[11px] uppercase ${p.badgeNeutral}`}
+                        >
+                          {aln.readFormat}
+                        </span>
+                      </div>
+                      <div
+                        className={`mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                      >
+                        <span>
+                          {aln.refStart + 1}..{aln.refEnd} bp (
+                          {aln.strand === 1 ? "+" : "−"})
+                        </span>
+                        <span>{aln.identityPercent.toFixed(1)}% id</span>
+                        <span>{aln.alignedLength} bp</span>
+                        {aln.meanQuality !== undefined && (
+                          <span>Q{aln.meanQuality.toFixed(0)}</span>
+                        )}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                        aln.passed
+                          ? p.isDark
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                          : p.isDark
+                            ? "bg-rose-500/20 text-rose-300"
+                            : "bg-rose-50 text-rose-800 border border-rose-200"
+                      }`}
+                    >
+                      {aln.passed ? "Pass" : `${aln.variants.length} diff`}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Saved Variant Impact List */}
+            {savedAlignmentsSummary.variants.length > 0 && (
+              <div className={`rounded-lg border ${p.border} overflow-hidden`}>
+                <div
+                  className={`flex items-center justify-between border-b px-2.5 py-1.5 ${p.border} ${p.surface}`}
+                >
+                  <span className="text-[11px] font-semibold">
+                    Saved Variant Calls
+                  </span>
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                  >
+                    {savedAlignmentsSummary.variants.length}
+                  </span>
+                </div>
+                <div className={`divide-y ${p.divider}`}>
+                  {savedAlignmentsSummary.variants.map((v) => {
+                    const badge = impactBadge(v.impact, p.isDark);
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() =>
+                          onSelectRange(
+                            Math.max(0, v.refPos),
+                            Math.min(
+                              construct.sequence.length,
+                              Math.max(v.refPos + 1, v.refEnd)
+                            )
+                          )
+                        }
+                        className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors ${p.surfaceHover}`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${badge.className}`}
+                            >
+                              {badge.label}
+                            </span>
+                            {v.aaChange && (
+                              <span
+                                className={`font-mono text-xs font-bold ${
+                                  p.isDark ? "text-rose-400" : "text-rose-700"
+                                }`}
+                              >
+                                {v.aaChange}
+                              </span>
+                            )}
+                            {v.featureName && (
+                              <span
+                                className={`truncate text-[11px] ${p.textMuted}`}
+                              >
+                                in {v.featureName}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`mt-0.5 flex items-center gap-2 font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                          >
+                            <span>Pos {v.refPos + 1} bp</span>
+                            <span className={p.textPrimary}>
+                              {v.refBase || "—"} → {v.readBase || "—"}
+                            </span>
+                            {v.quality !== undefined && (
+                              <span>Q{v.quality}</span>
+                            )}
+                          </div>
+                        </div>
+                        <ChevronRight
+                          className={`h-3.5 w-3.5 shrink-0 ${p.textMuted}`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         ) : (
           <div className="py-6 text-center space-y-1">
             <p className={`text-xs font-medium ${p.textSecondary}`}>
               Ready to verify {construct.name}
             </p>
             <p className={`text-[11px] ${p.textMuted}`}>
-              Upload Sanger chromatograms or Plasmidsaurus Nanopore reads, or click a
-              demo button above.
+              Upload Sanger chromatograms or Plasmidsaurus Nanopore reads, or
+              click a demo button above.
             </p>
           </div>
         )}

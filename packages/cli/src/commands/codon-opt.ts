@@ -2,9 +2,14 @@ import type { Command } from "commander";
 import { type TargetOrganism, optimizeCodons } from "@crackgene/bio-core";
 import { ansi, printError, printJson } from "../formatters";
 import {
+  VALID_ORGANISMS,
+  assertDnaConstruct,
+  assertKnownEnzymes,
+  assertOneOf,
   findFeatureByName,
   loadConstructFromArg,
   parseEnzymeList,
+  parseStrictInt,
   writeConstructToFile,
 } from "../io-helpers";
 import { syncConstructUpdated } from "../sync-client";
@@ -41,8 +46,18 @@ export function registerCodonOptCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
-          let cdsStart = opts.start !== undefined ? Number.parseInt(opts.start, 10) : undefined;
-          let cdsEnd = opts.end !== undefined ? Number.parseInt(opts.end, 10) : undefined;
+          assertDnaConstruct(construct, "codon-opt");
+          const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
+          let cdsStart =
+            opts.start !== undefined ? parseStrictInt(opts.start, "--start", { min: 0 }) : undefined;
+          let cdsEnd =
+            opts.end !== undefined ? parseStrictInt(opts.end, "--end", { min: 0 }) : undefined;
+          const seed =
+            opts.seed !== undefined ? parseStrictInt(opts.seed, "--seed") : undefined;
+          const avoidEnzymes = opts.avoid ? parseEnzymeList(opts.avoid) : undefined;
+          if (avoidEnzymes && avoidEnzymes.length > 0) {
+            assertKnownEnzymes(avoidEnzymes);
+          }
 
           if ((cdsStart === undefined || cdsEnd === undefined) && opts.feature) {
             const feat = findFeatureByName(construct, opts.feature);
@@ -54,14 +69,14 @@ export function registerCodonOptCommand(program: Command): void {
           }
 
           const result = optimizeCodons(construct, {
-            organism: opts.organism,
-            avoidEnzymes: opts.avoid ? parseEnzymeList(opts.avoid) : undefined,
+            organism,
+            avoidEnzymes,
             avoidMotifs: opts.avoidMotifs
               ? opts.avoidMotifs.split(/[,\s]+/).filter(Boolean)
               : undefined,
             cdsStart,
             cdsEnd,
-            seed: opts.seed !== undefined ? Number.parseInt(opts.seed, 10) : undefined,
+            seed,
           });
 
           let outputPath: string | undefined;

@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  calculatePairTa,
   cloneGibsonAssembly,
   type CloningPart,
   type CloningResult,
@@ -11,10 +12,12 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
+  FileText,
   FlipHorizontal2,
   Layers,
   Plus,
   Sparkles,
+  Thermometer,
   Trash2,
 } from "lucide-react";
 import type { WizardPanelProps } from "./types";
@@ -22,17 +25,22 @@ import {
   CliFooterBar,
   ErrorBanner,
   ExportActionButtons,
+  NonDnaExcludedNote,
   POLYMERASE_OPTIONS,
   PrimerTable,
   WarningsBanner,
   cleanDnaInput,
+  filterDnaConstructs,
   formatBp,
+  formatCliPartSpec,
   getFeatureSpan,
   getWizardTheme,
+  isDnaConstruct,
   resolvePartDraft,
   safeFileSlug,
   type PartDraft,
 } from "./shared";
+import { MetricHelpPopover, SCIENTIFIC_HELP } from "../panels/MetricHelpPopover";
 
 function makeInitialGibsonParts(
   constructs: Construct[],
@@ -96,6 +104,7 @@ function makeInitialGibsonParts(
 export const GibsonWizard: React.FC<WizardPanelProps> = ({
   constructs,
   activeConstruct,
+  defaultPolymerase,
   theme,
   onClose,
   onConstructCreated,
@@ -103,21 +112,61 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
 }) => {
   const t = getWizardTheme(theme);
 
-  const [parts, setParts] = useState<PartDraft[]>(() =>
-    makeInitialGibsonParts(constructs, activeConstruct),
+  const { dnaConstructs, excludedCount } = useMemo(
+    () => filterDnaConstructs(constructs),
+    [constructs],
   );
-  const [autoOverlap, setAutoOverlap] = useState(false);
+  const activeDnaConstruct = useMemo(
+    () => (activeConstruct && isDnaConstruct(activeConstruct) ? activeConstruct : null),
+    [activeConstruct],
+  );
+
+  const [parts, setParts] = useState<PartDraft[]>(() =>
+    makeInitialGibsonParts(dnaConstructs, activeDnaConstruct),
+  );
+  const [autoOverlap, setAutoOverlap] = useState(true);
   const [overlapLength, setOverlapLength] = useState(25);
   const [targetOverlapTm, setTargetOverlapTm] = useState(52);
-  const [polymerase, setPolymerase] = useState<PolymeraseId>("q5");
+  const [polymerase, setPolymerase] = useState<PolymeraseId>(defaultPolymerase ?? "q5");
   const [topology, setTopology] = useState<"circular" | "linear">("circular");
   const [productName, setProductName] = useState(() => {
-    const base = activeConstruct?.name ?? constructs[0]?.name ?? "Assembly";
+    const base = activeDnaConstruct?.name ?? dnaConstructs[0]?.name ?? "Assembly";
     return `${base}_Gibson`;
   });
+  const [showProtocol, setShowProtocol] = useState(false);
+
+  // Sync defaultPolymerase prop if caller updates it
+  useEffect(() => {
+    if (defaultPolymerase) {
+      setPolymerase(defaultPolymerase);
+    }
+  }, [defaultPolymerase]);
+
+  // Reconcile deleted or non-DNA constructIds across parts when vault changes
+  useEffect(() => {
+    const byId = new Map(dnaConstructs.map((c) => [c.id, c]));
+    setParts((prev) => {
+      let changed = false;
+      const next = prev.map((part) => {
+        if (part.sourceType !== "construct") return part;
+        const matched = byId.get(part.constructId);
+        if (matched) {
+          if (part.featureId && !matched.features.some((f) => f.id === part.featureId)) {
+            changed = true;
+            return { ...part, featureId: "" };
+          }
+          return part;
+        }
+        changed = true;
+        const fallbackId = dnaConstructs[0]?.id ?? "";
+        return { ...part, constructId: fallbackId, featureId: "" };
+      });
+      return changed ? next : prev;
+    });
+  }, [dnaConstructs]);
 
   const addPart = () => {
-    const fallbackConstruct = constructs[parts.length % Math.max(1, constructs.length)];
+    const fallbackConstruct = dnaConstructs[parts.length % Math.max(1, dnaConstructs.length)];
     setParts((prev) => [
       ...prev,
       {
@@ -155,19 +204,19 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
     const valid: CloningPart[] = [];
     const errors: string[] = [];
     parts.forEach((draft, idx) => {
-      const resolved = resolvePartDraft(draft, constructs, `Part_${idx + 1}`);
+      const resolved = resolvePartDraft(draft, dnaConstructs, `Part_${idx + 1}`);
       if (!resolved) {
         errors.push(
           draft.sourceType === "custom"
             ? `Fragment #${idx + 1}: enter at least 15 bp of valid DNA (A/C/G/T).`
-            : `Fragment #${idx + 1}: select a valid construct.`,
+            : `Fragment #${idx + 1}: select a valid DNA construct.`,
         );
       } else {
         valid.push(resolved);
       }
     });
     return { valid, errors };
-  }, [parts, constructs]);
+  }, [parts, dnaConstructs]);
 
   const simulation = useMemo<{
     result: CloningResult | null;
@@ -205,19 +254,50 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
     productName,
   ]);
 
+  const fragmentTaSummaries = useMemo(() => {
+    if (!simulation.result) return [];
+    const primers = simulation.result.primers;
+    const summaries: Array<{
+      index: number;
+      label: string;
+      recommendedTa: number;
+      fwdTm: number;
+      revTm: number;
+    }> = [];
+    for (let i = 0; i + 1 < primers.length; i += 2) {
+      const fwd = primers[i];
+      const rev = primers[i + 1];
+      const fwdAnneal = fwd.sequence.slice(Math.max(0, fwd.tailLength ?? 0));
+      const revAnneal = rev.sequence.slice(Math.max(0, rev.tailLength ?? 0));
+      const pairTa = calculatePairTa(
+        fwdAnneal || fwd.sequence,
+        revAnneal || rev.sequence,
+        { polymerase },
+      );
+      const partIdx = i / 2;
+      const label =
+        resolvedParts.valid[partIdx]?.label ??
+        fwd.name.replace(/_Gib_F$/, "") ??
+        `Part_${partIdx + 1}`;
+      summaries.push({
+        index: partIdx,
+        label,
+        recommendedTa: pairTa.recommendedTa,
+        fwdTm: pairTa.forwardTm.tm,
+        revTm: pairTa.reverseTm.tm,
+      });
+    }
+    return summaries;
+  }, [simulation.result, polymerase, resolvedParts.valid]);
+
   const cliCommand = useMemo(() => {
-    const partFlags = resolvedParts.valid
-      .map((p) => {
-        const slug = safeFileSlug(p.label ?? p.construct.name);
-        const slice =
-          p.start !== undefined && p.end !== undefined
-            ? `:${p.start + 1}-${p.end}`
-            : "";
-        return `${slug}.cgene${slice}${p.reverseComplement ? ":rc" : ""}`;
-      })
-      .join(",");
-    const ovFlag = autoOverlap ? "--overlap auto" : `--overlap ${overlapLength}`;
-    return `crackgene clone gibson --parts ${partFlags || "part1.cgene,part2.cgene"} ${ovFlag} --target-tm ${targetOverlapTm} --polymerase ${polymerase} --topology ${topology} --output ${safeFileSlug(productName || "Gibson_Assembly")}.cgene --sync`;
+    const partSpecs = resolvedParts.valid.map(formatCliPartSpec).join(" ");
+    const ovFlag = autoOverlap
+      ? `--target-tm ${targetOverlapTm}`
+      : `--overlap ${overlapLength}`;
+    const linFlag = topology === "linear" ? " --linear" : "";
+    const safeName = safeFileSlug(productName || "Gibson_Assembly");
+    return `crackgene clone gibson ${partSpecs || "part1.cgene.json part2.cgene.json"} ${ovFlag}${linFlag} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.cgene.json`;
   }, [
     resolvedParts.valid,
     autoOverlap,
@@ -237,12 +317,14 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+        <NonDnaExcludedNote excludedCount={excludedCount} theme={theme} />
+
         {/* Top Row: Parameters & Product Summary */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className={`lg:col-span-8 rounded-xl border ${t.surface} p-4 space-y-3.5`}>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Layers className="w-4 h-4 text-indigo-400" />
+                <Layers className={`w-4 h-4 ${t.isDark ? "text-indigo-400" : "text-indigo-600"}`} />
                 <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
                   Assembly Parameters
                 </h3>
@@ -285,7 +367,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                     Overlap Length
                   </label>
                   <div className="flex items-center gap-2">
-                    <label className={`inline-flex items-center gap-1 text-[10px] ${t.textMuted} cursor-pointer`}>
+                    <label className={`inline-flex items-center gap-1 text-[11px] ${t.textSecondary} cursor-pointer`}>
                       <input
                         type="checkbox"
                         checked={autoOverlap}
@@ -294,7 +376,11 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                       />
                       Auto
                     </label>
-                    <span className="font-mono tabular-nums text-xs font-semibold text-indigo-400">
+                    <span
+                      className={`font-mono tabular-nums text-xs font-semibold ${
+                        t.isDark ? "text-indigo-300" : "text-indigo-700"
+                      }`}
+                    >
                       {autoOverlap ? "Auto" : `${overlapLength} bp`}
                     </span>
                   </div>
@@ -307,9 +393,9 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   disabled={autoOverlap}
                   value={overlapLength}
                   onChange={(e) => setOverlapLength(Number(e.target.value))}
-                  className="w-full accent-indigo-500 disabled:opacity-40 cursor-pointer"
+                  className="w-full accent-indigo-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                 />
-                <div className={`flex justify-between font-mono text-[10px] ${t.textMuted}`}>
+                <div className={`flex justify-between font-mono text-[11px] ${t.textMuted}`}>
                   <span>15 bp</span>
                   <span>25 bp</span>
                   <span>40 bp</span>
@@ -322,8 +408,16 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   <label className={`text-[11px] font-medium ${t.textMuted}`}>
                     Target Overlap Tm
                   </label>
-                  <span className="font-mono tabular-nums text-xs font-semibold text-cyan-400">
-                    {targetOverlapTm}°C
+                  <span
+                    className={`font-mono tabular-nums text-xs font-semibold ${
+                      autoOverlap
+                        ? t.isDark
+                          ? "text-cyan-300"
+                          : "text-cyan-700"
+                        : t.textMuted
+                    }`}
+                  >
+                    {autoOverlap ? `${targetOverlapTm}°C` : "Fixed bp"}
                   </span>
                 </div>
                 <input
@@ -331,15 +425,22 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   min={48}
                   max={60}
                   step={1}
+                  disabled={!autoOverlap}
                   value={targetOverlapTm}
                   onChange={(e) => setTargetOverlapTm(Number(e.target.value))}
-                  className="w-full accent-cyan-500 cursor-pointer"
+                  className="w-full accent-cyan-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                 />
-                <div className={`flex justify-between font-mono text-[10px] ${t.textMuted}`}>
-                  <span>48°C</span>
-                  <span>54°C</span>
-                  <span>60°C</span>
-                </div>
+                {autoOverlap ? (
+                  <div className={`flex justify-between font-mono text-[11px] ${t.textMuted}`}>
+                    <span>48°C</span>
+                    <span>54°C</span>
+                    <span>60°C</span>
+                  </div>
+                ) : (
+                  <p className={`text-[11px] leading-snug ${t.textMuted}`}>
+                    Enable Auto overlap length to tune by target Tm
+                  </p>
+                )}
               </div>
             </div>
 
@@ -358,7 +459,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   }`}
                 >
                   <span>{poly.shortLabel}</span>
-                  <span className="text-[10px] opacity-70 font-mono">{poly.note}</span>
+                  <span className="text-[11px] opacity-80 font-mono">{poly.note}</span>
                 </button>
               ))}
             </div>
@@ -372,7 +473,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
               </span>
               {simulation.result && (
                 <span
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                     t.isDark
                       ? "bg-emerald-500/15 text-emerald-300"
                       : "bg-emerald-100 text-emerald-800"
@@ -386,7 +487,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
 
             <div className="grid grid-cols-2 gap-2.5">
               <div className={`rounded-lg border ${t.surfaceSubtle} px-3 py-2`}>
-                <div className={`text-[10px] uppercase tracking-wider ${t.textMuted}`}>
+                <div className={`text-[11px] uppercase tracking-wider ${t.textMuted}`}>
                   Final Size
                 </div>
                 <div className={`font-mono tabular-nums text-base font-semibold ${t.textPrimary}`}>
@@ -396,7 +497,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                 </div>
               </div>
               <div className={`rounded-lg border ${t.surfaceSubtle} px-3 py-2`}>
-                <div className={`text-[10px] uppercase tracking-wider ${t.textMuted}`}>
+                <div className={`text-[11px] uppercase tracking-wider ${t.textMuted}`}>
                   Primers / Junctions
                 </div>
                 <div className={`font-mono tabular-nums text-base font-semibold ${t.textPrimary}`}>
@@ -445,7 +546,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
 
           <div className="space-y-2">
             {parts.map((part, idx) => {
-              const selectedConstruct = constructs.find((c) => c.id === part.constructId);
+              const selectedConstruct = dnaConstructs.find((c) => c.id === part.constructId);
               const selectedFeat = selectedConstruct?.features.find(
                 (f) => f.id === part.featureId,
               );
@@ -469,24 +570,36 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                         idx === 0
                           ? t.isDark
                             ? "bg-indigo-500/20 text-indigo-300"
-                            : "bg-indigo-100 text-indigo-700"
+                            : "bg-indigo-100 text-indigo-800"
                           : t.isDark
                             ? "bg-teal-500/20 text-teal-300"
-                            : "bg-teal-100 text-teal-700"
+                            : "bg-teal-100 text-teal-800"
                       }`}
                     >
                       {idx + 1}
                     </span>
 
-                    <div className="flex items-center rounded-md border overflow-hidden text-[11px] shrink-0">
+                    <div className={`flex items-center rounded-md border ${t.border} overflow-hidden text-[11px] shrink-0`}>
                       <button
                         type="button"
-                        onClick={() => updatePart(part.uid, { sourceType: "construct" })}
+                        onClick={() =>
+                          setParts((prev) =>
+                            prev.map((p) =>
+                              p.uid === part.uid
+                                ? {
+                                    ...p,
+                                    sourceType: "construct",
+                                    constructId: p.constructId || dnaConstructs[0]?.id || "",
+                                  }
+                                : p,
+                            ),
+                          )
+                        }
                         className={`px-2 py-1 cursor-pointer transition-colors ${
                           part.sourceType === "construct"
                             ? t.isDark
-                              ? "bg-indigo-500/25 text-indigo-200"
-                              : "bg-indigo-100 text-indigo-800"
+                              ? "bg-indigo-500/25 text-indigo-200 font-medium"
+                              : "bg-indigo-100 text-indigo-800 font-medium"
                             : t.textMuted
                         }`}
                       >
@@ -498,8 +611,8 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                         className={`px-2 py-1 cursor-pointer transition-colors ${
                           part.sourceType === "custom"
                             ? t.isDark
-                              ? "bg-indigo-500/25 text-indigo-200"
-                              : "bg-indigo-100 text-indigo-800"
+                              ? "bg-indigo-500/25 text-indigo-200 font-medium"
+                              : "bg-indigo-100 text-indigo-800 font-medium"
                             : t.textMuted
                         }`}
                       >
@@ -519,7 +632,10 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                           }
                           className={`flex-1 min-w-[160px] rounded-lg border px-2.5 py-1.5 text-xs outline-none ${t.select}`}
                         >
-                          {constructs.map((c) => (
+                          {dnaConstructs.length === 0 && (
+                            <option value="">No DNA constructs in vault</option>
+                          )}
+                          {dnaConstructs.map((c) => (
                             <option key={c.id} value={c.id}>
                               {c.name} ({c.sequence.length.toLocaleString()} bp)
                             </option>
@@ -602,7 +718,9 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                         type="button"
                         onClick={() => removePart(part.uid)}
                         disabled={parts.length <= 2}
-                        className={`p-1 rounded transition-colors cursor-pointer disabled:opacity-30 hover:text-rose-400 ${t.buttonGhost}`}
+                        className={`p-1 rounded transition-colors cursor-pointer disabled:opacity-30 ${
+                          t.isDark ? "hover:text-rose-400" : "hover:text-rose-600"
+                        } ${t.buttonGhost}`}
                         title="Remove fragment"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -654,18 +772,18 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <div className="flex items-center gap-1.5 font-medium truncate">
                       <span className={t.textPrimary}>{junc.leftPartName}</span>
-                      <ArrowRight className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <ArrowRight className={`w-3.5 h-3.5 shrink-0 ${t.isDark ? "text-indigo-400" : "text-indigo-600"}`} />
                       <span className={t.textPrimary}>{junc.rightPartName}</span>
                     </div>
                     <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 font-mono tabular-nums text-[10px] font-semibold ${
+                      className={`shrink-0 rounded-full px-2 py-0.5 font-mono tabular-nums text-[11px] font-semibold ${
                         (junc.metricValue ?? 0) >= 48 && (junc.metricValue ?? 0) <= 68
                           ? t.isDark
                             ? "bg-emerald-500/15 text-emerald-300"
                             : "bg-emerald-100 text-emerald-800"
                           : t.isDark
                             ? "bg-amber-500/15 text-amber-300"
-                            : "bg-amber-100 text-amber-800"
+                            : "bg-amber-100 text-amber-900"
                       }`}
                     >
                       {junc.junctionSequence.length} bp · {junc.metricValue?.toFixed(1) ?? "—"}°C
@@ -680,7 +798,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   >
                     5&apos;-{junc.junctionSequence}-3&apos;
                   </div>
-                  <div className={`text-[10px] font-mono ${t.textMuted}`}>
+                  <div className={`text-[11px] font-mono ${t.textMuted}`}>
                     Junction @ {junc.position + 1} bp
                   </div>
                 </div>
@@ -689,22 +807,100 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
           </div>
         )}
 
-        {/* Tailed PCR Primers Table */}
+        {/* Per-Fragment Recommended Ta & Tailed PCR Primers Table */}
         {simulation.result && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
-                Generated Tailed PCR Primers ({simulation.result.primers.length})
-              </h3>
-              <span className={`text-[11px] ${t.textMuted}`}>
-                <span className={t.isDark ? "text-cyan-300" : "text-cyan-700"}>Cyan</span> = 5&apos; Gibson overlap tail
-              </span>
+          <div className="space-y-3">
+            {fragmentTaSummaries.length > 0 && (
+              <div className={`rounded-xl border ${t.surface} p-3.5 space-y-2`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Thermometer
+                      className={`w-3.5 h-3.5 ${t.isDark ? "text-emerald-400" : "text-emerald-700"}`}
+                    />
+                    <h4 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
+                      Per-Fragment Recommended PCR Ta ({POLYMERASE_OPTIONS.find((p) => p.id === polymerase)?.shortLabel ?? polymerase})
+                    </h4>
+                    <MetricHelpPopover
+                      title="Primer Tm & Annealing Temp"
+                      body={SCIENTIFIC_HELP.owczarzy}
+                      theme={theme}
+                    />
+                  </div>
+                  <span className={`text-[11px] ${t.textMuted}`}>
+                    Computed on 3&apos; annealing core
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {fragmentTaSummaries.map((frag) => (
+                    <div
+                      key={frag.index}
+                      className={`rounded-lg border ${t.surfaceElevated} px-3 py-2 flex items-center justify-between gap-2`}
+                    >
+                      <div className="min-w-0">
+                        <div className={`text-xs font-medium truncate ${t.textPrimary}`}>
+                          #{frag.index + 1} {frag.label}
+                        </div>
+                        <div className={`font-mono tabular-nums text-[11px] ${t.textMuted}`}>
+                          F {frag.fwdTm.toFixed(1)}°C / R {frag.revTm.toFixed(1)}°C
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-md px-2 py-0.5 font-mono tabular-nums text-xs font-bold ${
+                          t.isDark
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                        }`}
+                      >
+                        Ta {frag.recommendedTa.toFixed(1)}°C
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
+                    Generated Tailed PCR Primers ({simulation.result.primers.length})
+                  </h3>
+                  <span className={`text-[11px] ${t.textMuted}`}>
+                    (<span className={t.isDark ? "text-cyan-300" : "text-cyan-700 font-medium"}>Cyan</span> = 5&apos; Gibson overlap tail)
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowProtocol((prev) => !prev)}
+                  className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer ${
+                    t.isDark
+                      ? "text-indigo-300 hover:text-indigo-200"
+                      : "text-indigo-700 hover:text-indigo-800"
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  {showProtocol ? "Hide Bench Protocol" : "Preview Bench Protocol"}
+                </button>
+              </div>
+              <PrimerTable
+                primers={simulation.result.primers}
+                polymerase={polymerase}
+                theme={theme}
+              />
             </div>
-            <PrimerTable
-              primers={simulation.result.primers}
-              polymerase={polymerase}
-              theme={theme}
-            />
+
+            {showProtocol && (
+              <div className={`rounded-xl border ${t.surface} p-4 space-y-2`}>
+                <h4 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
+                  Gibson / NEBuilder HiFi Bench Protocol
+                </h4>
+                <pre
+                  className={`rounded-lg border p-3 text-[11px] font-mono whitespace-pre-wrap overflow-x-auto max-h-60 overflow-y-auto ${t.surfaceSubtle} ${t.textSecondary}`}
+                >
+                  {simulation.result.protocolMarkdown}
+                </pre>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -8,9 +8,12 @@ import {
 import {
   ArrowRightLeft,
   Check,
+  Copy,
   Download,
   FileUp,
+  Pencil,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Trash2,
@@ -24,6 +27,11 @@ import {
   resolveVerificationStatus,
 } from "./types";
 import { getRailTheme } from "./themeClasses";
+import {
+  ContextMenu,
+  type ContextMenuItem,
+  VerificationStatusIcon,
+} from "../common";
 
 export const SUPPORTED_IMPORT_EXTENSIONS = [
   ".dna",
@@ -76,14 +84,14 @@ function TopologyIcon({
   const colorClass = isActive
     ? isDark
       ? "text-indigo-300"
-      : "text-indigo-600"
+      : "text-indigo-700"
     : topology === "circular"
       ? isDark
         ? "text-cyan-400/90"
-        : "text-cyan-600"
+        : "text-cyan-700"
       : isDark
         ? "text-amber-400/90"
-        : "text-amber-600";
+        : "text-amber-700";
 
   if (topology === "circular") {
     return (
@@ -91,7 +99,7 @@ function TopologyIcon({
         viewBox="0 0 16 16"
         className={`h-4 w-4 shrink-0 ${colorClass}`}
         fill="none"
-        aria-label="Circular plasmid"
+        aria-hidden="true"
       >
         <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.5" opacity="0.35" />
         <path
@@ -116,63 +124,13 @@ function TopologyIcon({
       viewBox="0 0 16 16"
       className={`h-4 w-4 shrink-0 ${colorClass}`}
       fill="none"
-      aria-label="Linear fragment"
+      aria-hidden="true"
     >
       <line x1="2" y1="6.5" x2="14" y2="6.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
       <line x1="2" y1="9.5" x2="14" y2="9.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" opacity="0.55" />
       <line x1="5" y1="4.5" x2="5" y2="11.5" stroke="currentColor" strokeWidth="1.2" opacity="0.4" />
       <line x1="11" y1="4.5" x2="11" y2="11.5" stroke="currentColor" strokeWidth="1.2" opacity="0.4" />
     </svg>
-  );
-}
-
-function VerificationBadge({
-  status,
-  isDark,
-}: {
-  status: VerificationStatus;
-  isDark: boolean;
-}) {
-  if (status === "verified") {
-    return (
-      <span
-        title="Sequence verified (0 mismatches)"
-        className="inline-flex items-center gap-1"
-      >
-        <span
-          className={`h-2 w-2 rounded-full ${
-            isDark
-              ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.75)]"
-              : "bg-emerald-500"
-          }`}
-        />
-      </span>
-    );
-  }
-  if (status === "mismatches") {
-    return (
-      <span
-        title="Sequencing mismatches detected"
-        className="inline-flex items-center gap-1"
-      >
-        <span
-          className={`h-2 w-2 rounded-full ${
-            isDark
-              ? "bg-rose-400 shadow-[0_0_6px_rgba(251,113,133,0.75)]"
-              : "bg-rose-500"
-          }`}
-        />
-      </span>
-    );
-  }
-  return (
-    <span title="Unverified" className="inline-flex items-center gap-1">
-      <span
-        className={`h-2 w-2 rounded-full ${
-          isDark ? "bg-slate-500/50" : "bg-slate-300"
-        }`}
-      />
-    </span>
   );
 }
 
@@ -204,14 +162,25 @@ function extractResistanceChips(construct: Construct): string[] {
   return chips.slice(0, 3);
 }
 
+interface DnaHitSummary {
+  count: number;
+  firstStart: number;
+  firstEnd: number;
+  wrapsOrigin?: boolean;
+}
+
 export const VaultExplorer: React.FC<VaultExplorerProps> = ({
   constructs,
   activeConstructId,
   theme,
   onSelectConstruct,
+  onSelectConstructRange,
   onImportFiles,
   onCreateConstruct,
   onDeleteConstruct,
+  onRenameConstruct,
+  onDuplicateConstruct,
+  onToggleTopology,
   onExportConstruct,
   onOpenMigrationWizard,
 }) => {
@@ -220,7 +189,14 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [openExportId, setOpenExportId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | VerificationStatus>("all");
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    construct: Construct;
+  } | null>(null);
 
   const dragDepthRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -258,22 +234,35 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
     }));
   }, [constructs]);
 
-  // Workspace-wide DNA motif search (>=8 bp) across all constructs in vault
+  // Workspace-wide DNA motif search (>=8 bp) across all constructs in vault, keeping first hit coordinates!
   const dnaHitsByConstruct = useMemo(() => {
-    const map = new Map<string, number>();
+    const map = new Map<string, DnaHitSummary>();
     const raw = query.trim();
     if (raw.length < 8) return map;
     const cleaned = cleanPastedDna(raw, true);
-    // Only treat as DNA motif search if >=8 valid bases and mostly DNA characters (not a normal English word)
     if (cleaned.sequence.length < 8) return map;
     const rawAlpha = raw.replace(/[^a-zA-Z]/g, "");
-    if (rawAlpha.length > 0 && cleaned.sequence.length / rawAlpha.length < 0.8 && !cleaned.hadFastaHeader) {
+    if (
+      rawAlpha.length > 0 &&
+      cleaned.sequence.length / rawAlpha.length < 0.8 &&
+      !cleaned.hadFastaHeader
+    ) {
       return map;
     }
     const hits = searchWorkspace(constructs, cleaned.sequence, 64);
     for (const h of hits) {
       if (h.kind === "sequence") {
-        map.set(h.constructId, (map.get(h.constructId) ?? 0) + 1);
+        const existing = map.get(h.constructId);
+        if (!existing) {
+          map.set(h.constructId, {
+            count: 1,
+            firstStart: h.start,
+            firstEnd: h.end,
+            wrapsOrigin: h.wrapsOrigin,
+          });
+        } else {
+          existing.count += 1;
+        }
       }
     }
     return map;
@@ -345,9 +334,99 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
     if (files && files.length > 0) {
       onImportFiles(files);
     }
-    // Reset so selecting the same file again re-triggers change
     e.target.value = "";
   };
+
+  const handleSelectCard = (construct: Construct) => {
+    const dnaHit = dnaHitsByConstruct.get(construct.id);
+    if (dnaHit && onSelectConstructRange) {
+      onSelectConstructRange(
+        construct.id,
+        dnaHit.firstStart,
+        dnaHit.firstEnd,
+        dnaHit.wrapsOrigin,
+      );
+    } else {
+      onSelectConstruct(construct.id);
+    }
+  };
+
+  const commitRename = () => {
+    if (renamingId && renameDraft.trim() && onRenameConstruct) {
+      onRenameConstruct(renamingId, renameDraft.trim());
+    }
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const contextMenuItems: ContextMenuItem[] = contextMenu
+    ? [
+        ...(onRenameConstruct
+          ? [
+              {
+                id: "rename",
+                label: "Rename Construct",
+                icon: <Pencil className="w-3.5 h-3.5" />,
+                onSelect: () => {
+                  setRenamingId(contextMenu.construct.id);
+                  setRenameDraft(contextMenu.construct.name);
+                },
+              },
+            ]
+          : []),
+        ...(onDuplicateConstruct
+          ? [
+              {
+                id: "duplicate",
+                label: "Duplicate Construct",
+                icon: <Copy className="w-3.5 h-3.5" />,
+                onSelect: () => onDuplicateConstruct(contextMenu.construct.id),
+              },
+            ]
+          : []),
+        ...(onToggleTopology
+          ? [
+              {
+                id: "topology",
+                label:
+                  contextMenu.construct.topology === "circular"
+                    ? "Convert to Linear"
+                    : "Convert to Circular",
+                icon: <RefreshCw className="w-3.5 h-3.5" />,
+                disabled: contextMenu.construct.moleculeType === "protein",
+                onSelect: () => onToggleTopology(contextMenu.construct.id),
+              },
+            ]
+          : []),
+        {
+          id: "export-dna",
+          label: "Export SnapGene (.dna)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          separatorBefore: true,
+          onSelect: () => onExportConstruct(contextMenu.construct, "dna"),
+        },
+        {
+          id: "export-gb",
+          label: "Export GenBank (.gb)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => onExportConstruct(contextMenu.construct, "gb"),
+        },
+        {
+          id: "export-svg",
+          label: "Export Vector SVG",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => onExportConstruct(contextMenu.construct, "svg"),
+        },
+        {
+          id: "delete",
+          label: "Delete Construct",
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          danger: true,
+          separatorBefore: true,
+          onSelect: () => onDeleteConstruct(contextMenu.construct.id),
+        },
+      ]
+    : [];
 
   return (
     <div
@@ -395,11 +474,11 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
           className={`group flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-[11px] font-medium transition-all cursor-pointer ${
             t.isDark
               ? "border-indigo-400/25 bg-gradient-to-r from-indigo-500/15 via-cyan-500/10 to-emerald-500/10 text-indigo-200 hover:border-indigo-400/45 hover:from-indigo-500/25 hover:via-cyan-500/15"
-              : "border-indigo-200 bg-gradient-to-r from-indigo-50 via-sky-50 to-emerald-50 text-indigo-700 hover:border-indigo-300 hover:from-indigo-100/70"
+              : "border-indigo-200 bg-gradient-to-r from-indigo-50 via-sky-50 to-emerald-50 text-indigo-800 hover:border-indigo-300 hover:from-indigo-100/70"
           }`}
         >
           <span className="flex min-w-0 items-center gap-1.5 truncate">
-            <ArrowRightLeft className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+            <ArrowRightLeft className={`h-3.5 w-3.5 shrink-0 ${t.isDark ? "text-cyan-400" : "text-cyan-700"}`} />
             <span className="truncate">Migrate from SnapGene / Benchling / ApE</span>
           </span>
           <Sparkles className="h-3 w-3 shrink-0 opacity-70 transition-transform group-hover:scale-110" />
@@ -427,7 +506,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
             placeholder="Filter constructs, tags, resistance..."
             title="Filter by construct name, feature, tag, resistance, or ≥8 bp DNA motif"
             aria-label="Filter constructs"
-            className={`w-full rounded-md border py-1.5 pr-7 pl-8 text-xs outline-none transition-colors ${t.inputBg}`}
+            className={`w-full rounded-md border py-1.5 pr-7 pl-8 text-xs transition-colors ${t.inputBg}`}
           />
           {query && (
             <button
@@ -443,7 +522,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
 
         {/* Compact Status Filter Bar */}
         {constructs.length > 0 && (
-          <div className="flex items-center justify-between gap-1 text-[10px]">
+          <div className="flex items-center justify-between gap-1 text-[11px]">
             <div className="flex items-center gap-1">
               {(
                 [
@@ -461,6 +540,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                   <button
                     key={pill.id}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setStatusFilter(pill.id)}
                     className={`rounded px-1.5 py-0.5 font-mono tabular-nums transition-colors cursor-pointer ${
                       active
@@ -469,7 +549,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                           : "bg-slate-200 text-slate-900"
                         : t.isDark
                           ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                          : "text-slate-500 hover:bg-slate-200/60 hover:text-slate-800"
+                          : "text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
                     }`}
                   >
                     {pill.label}
@@ -484,7 +564,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
         )}
       </div>
 
-      {/* Construct List */}
+      {/* Construct List (Valid ARIA list without nested interactive controls inside role="option") */}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {constructs.length === 0 ? (
           <div
@@ -517,39 +597,56 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
             </button>
           </div>
         ) : (
-          <ul className="space-y-1" role="listbox" aria-label="Vault constructs">
+          <ul className="space-y-1" aria-label="Vault constructs">
             {filtered.map(({ construct, status, resistance, tags }) => {
               const isActive = construct.id === activeConstructId;
               const isExportOpen = openExportId === construct.id;
               const isConfirmDelete = confirmDeleteId === construct.id;
-              const dnaHitCount = dnaHitsByConstruct.get(construct.id) ?? 0;
+              const isRenaming = renamingId === construct.id;
+              const dnaHit = dnaHitsByConstruct.get(construct.id);
+              const dnaHitCount = dnaHit?.count ?? 0;
 
               return (
                 <li
                   key={construct.id}
-                  role="option"
-                  aria-selected={isActive}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setContextMenu({ x: e.clientX, y: e.clientY, construct });
+                  }}
                   className={`group relative rounded-lg border px-2.5 py-2 transition-all ${
                     isActive
                       ? t.cardBgActive
                       : `${t.cardBg} ${t.cardBgHover}`
                   }`}
                 >
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectConstruct(construct.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onSelectConstruct(construct.id);
-                      }
-                    }}
-                    className="cursor-pointer outline-none"
-                  >
-                    {/* Top Row: Icon + Name + Verification + Actions */}
-                    <div className="flex items-start justify-between gap-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
+                  {/* Top Row: Selectable Construct Button + Sibling Action Buttons */}
+                  <div className="flex items-start justify-between gap-1.5">
+                    {isRenaming ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onBlur={commitRename}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            commitRename();
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            setRenamingId(null);
+                          }
+                        }}
+                        aria-label={`Rename ${construct.name}`}
+                        className={`flex-1 min-w-0 h-6 px-1.5 rounded border text-xs ${t.inputBg}`}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={() => handleSelectCard(construct)}
+                        className="flex flex-1 min-w-0 items-center gap-1.5 text-left rounded cursor-pointer"
+                      >
                         <TopologyIcon
                           topology={construct.topology}
                           isDark={t.isDark}
@@ -561,102 +658,140 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                         >
                           {construct.name}
                         </span>
-                      </div>
+                      </button>
+                    )}
 
-                      <div className="flex shrink-0 items-center gap-1">
-                        {/* Hover Quick Actions */}
-                        <div
-                          data-vault-popover
-                          onClick={(e) => e.stopPropagation()}
-                          className={`flex items-center gap-0.5 transition-opacity ${
-                            isExportOpen || isConfirmDelete
-                              ? "opacity-100"
-                              : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                          }`}
-                        >
+                    <div className="flex shrink-0 items-center gap-1">
+                      {/* Hover & Focus-Within Quick Actions */}
+                      <div
+                        data-vault-popover
+                        className={`flex items-center gap-0.5 transition-opacity ${
+                          isExportOpen || isConfirmDelete
+                            ? "opacity-100"
+                            : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                        }`}
+                      >
+                        {onRenameConstruct && !isConfirmDelete && (
                           <button
                             type="button"
-                            title="Quick export construct"
-                            aria-label={`Export ${construct.name}`}
-                            aria-expanded={isExportOpen}
+                            title={`Rename ${construct.name}`}
+                            aria-label={`Rename ${construct.name}`}
                             onClick={() => {
-                              setConfirmDeleteId(null);
-                              setOpenExportId(isExportOpen ? null : construct.id);
+                              setOpenExportId(null);
+                              setRenamingId(construct.id);
+                              setRenameDraft(construct.name);
                             }}
-                            className={`rounded p-1 transition-colors cursor-pointer ${
-                              isExportOpen
-                                ? t.isDark
-                                  ? "bg-indigo-500/25 text-indigo-200"
-                                  : "bg-indigo-100 text-indigo-700"
-                                : t.buttonGhost
-                            }`}
+                            className={`rounded p-1 transition-colors cursor-pointer ${t.buttonGhost}`}
                           >
-                            <Download className="h-3 w-3" />
+                            <Pencil className="h-3 w-3" />
                           </button>
+                        )}
+                        {onDuplicateConstruct && !isConfirmDelete && (
+                          <button
+                            type="button"
+                            title={`Duplicate ${construct.name}`}
+                            aria-label={`Duplicate ${construct.name}`}
+                            onClick={() => {
+                              setOpenExportId(null);
+                              onDuplicateConstruct(construct.id);
+                            }}
+                            className={`rounded p-1 transition-colors cursor-pointer ${t.buttonGhost}`}
+                          >
+                            <Copy className="h-3 w-3" />
+                          </button>
+                        )}
 
-                          {isConfirmDelete ? (
-                            <div className="flex items-center gap-0.5">
-                              <button
-                                type="button"
-                                title="Confirm delete"
-                                aria-label={`Confirm delete ${construct.name}`}
-                                onClick={() => {
-                                  setConfirmDeleteId(null);
-                                  onDeleteConstruct(construct.id);
-                                }}
-                                className="rounded bg-rose-500/90 p-1 text-white hover:bg-rose-500 cursor-pointer"
-                              >
-                                <Check className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                title="Cancel delete"
-                                aria-label="Cancel delete"
-                                onClick={() => setConfirmDeleteId(null)}
-                                className={`rounded p-1 cursor-pointer ${t.buttonGhost}`}
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </div>
-                          ) : (
+                        <button
+                          type="button"
+                          title="Quick export construct"
+                          aria-label={`Export ${construct.name}`}
+                          aria-expanded={isExportOpen}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            setOpenExportId(isExportOpen ? null : construct.id);
+                          }}
+                          className={`rounded p-1 transition-colors cursor-pointer ${
+                            isExportOpen
+                              ? t.isDark
+                                ? "bg-indigo-500/25 text-indigo-200"
+                                : "bg-indigo-100 text-indigo-800"
+                              : t.buttonGhost
+                          }`}
+                        >
+                          <Download className="h-3 w-3" />
+                        </button>
+
+                        {isConfirmDelete ? (
+                          <div className="flex items-center gap-0.5">
                             <button
                               type="button"
-                              title="Delete construct"
-                              aria-label={`Delete ${construct.name}`}
+                              title="Confirm delete"
+                              aria-label={`Confirm delete ${construct.name}`}
                               onClick={() => {
-                                setOpenExportId(null);
-                                setConfirmDeleteId(construct.id);
+                                setConfirmDeleteId(null);
+                                onDeleteConstruct(construct.id);
                               }}
-                              className={`rounded p-1 transition-colors cursor-pointer ${
-                                t.isDark
-                                  ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
-                                  : "text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                              }`}
+                              className="rounded bg-rose-600 p-1 text-white hover:bg-rose-500 cursor-pointer"
                             >
-                              <Trash2 className="h-3 w-3" />
+                              <Check className="h-3 w-3" />
                             </button>
-                          )}
-                        </div>
-
-                        <VerificationBadge status={status} isDark={t.isDark} />
+                            <button
+                              type="button"
+                              title="Cancel delete"
+                              aria-label="Cancel delete"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className={`rounded p-1 cursor-pointer ${t.buttonGhost}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            title="Delete construct"
+                            aria-label={`Delete ${construct.name}`}
+                            onClick={() => {
+                              setOpenExportId(null);
+                              setConfirmDeleteId(construct.id);
+                            }}
+                            className={`rounded p-1 transition-colors cursor-pointer ${
+                              t.isDark
+                                ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                                : "text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                            }`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
-                    </div>
 
-                    {/* Meta Row: Length + Feature Count + Topology */}
-                    <div className="mt-1 flex items-center gap-2 pl-5.5 text-[11px]">
+                      <VerificationStatusIcon status={status} isDark={t.isDark} size="xs" />
+                    </div>
+                  </div>
+
+                  {/* Clickable Meta + Tags Area */}
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => handleSelectCard(construct)}
+                    className="block w-full text-left cursor-pointer"
+                  >
+                    {/* Meta Row: Length + Feature Count + DNA Hit Badge */}
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-5.5 text-[11px]">
                       <span className={`font-mono tabular-nums ${t.textSecondary}`}>
                         {formatBpLength(construct)}
                       </span>
-                      <span className={`text-[10px] ${t.textMuted}`}>·</span>
-                      <span className={`font-mono tabular-nums text-[10px] ${t.textMuted}`}>
+                      <span className={t.textMuted}>·</span>
+                      <span className={`font-mono tabular-nums ${t.textMuted}`}>
                         {construct.features.length} feat
                       </span>
                       {dnaHitCount > 0 && (
                         <span
-                          className={`rounded px-1.5 py-0 text-[9.5px] font-mono font-semibold tabular-nums ${
+                          title={`Click to jump to DNA hit at bp ${(dnaHit?.firstStart ?? 0) + 1}`}
+                          className={`rounded px-1.5 py-0 text-[11px] font-mono font-semibold tabular-nums ${
                             t.isDark
                               ? "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/30"
-                              : "bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200"
+                              : "bg-cyan-50 text-cyan-800 ring-1 ring-cyan-300"
                           }`}
                         >
                           {dnaHitCount} DNA {dnaHitCount === 1 ? "hit" : "hits"}
@@ -664,10 +799,10 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                       )}
                       {construct.moleculeType !== "dsDNA" && (
                         <span
-                          className={`rounded px-1 py-0 text-[9px] font-mono uppercase ${
+                          className={`rounded px-1 py-0 text-[11px] font-mono uppercase ${
                             t.isDark
-                              ? "bg-purple-500/20 text-purple-300"
-                              : "bg-purple-100 text-purple-700"
+                              ? "bg-purple-500/20 text-purple-200"
+                              : "bg-purple-100 text-purple-800"
                           }`}
                         >
                           {construct.moleculeType}
@@ -681,10 +816,10 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                         {resistance.map((marker) => (
                           <span
                             key={`res-${marker}`}
-                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium leading-none ${
                               t.isDark
                                 ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-400/25"
-                                : "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200"
+                                : "bg-emerald-50 text-emerald-800 ring-1 ring-inset ring-emerald-300"
                             }`}
                           >
                             {marker}
@@ -693,23 +828,23 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                         {tags.slice(0, 3).map((tag) => (
                           <span
                             key={`tag-${tag}`}
-                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] leading-none ${
+                            className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] leading-none ${
                               t.isDark
                                 ? "bg-white/[0.06] text-slate-300"
-                                : "bg-slate-100 text-slate-600"
+                                : "bg-slate-100 text-slate-700"
                             }`}
                           >
                             #{tag}
                           </span>
                         ))}
                         {tags.length > 3 && (
-                          <span className={`text-[10px] font-mono ${t.textMuted}`}>
+                          <span className={`text-[11px] font-mono ${t.textMuted}`}>
                             +{tags.length - 3}
                           </span>
                         )}
                       </div>
                     )}
-                  </div>
+                  </button>
 
                   {/* Quick Export Popover Menu */}
                   {isExportOpen && (
@@ -720,7 +855,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                       className={`absolute top-9 right-2 z-30 w-48 rounded-lg p-1 ${t.popoverBg}`}
                     >
                       <div
-                        className={`px-2 py-1 text-[10px] font-semibold uppercase tracking-wider ${t.textMuted}`}
+                        className={`px-2 py-1 text-[11px] font-semibold uppercase tracking-wider ${t.textMuted}`}
                       >
                         Quick Export
                       </div>
@@ -737,11 +872,11 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                           className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                             t.isDark
                               ? "text-slate-200 hover:bg-indigo-500/20 hover:text-white"
-                              : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
+                              : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
                           }`}
                         >
                           <span>{opt.label}</span>
-                          <span className={`font-mono text-[10px] ${t.textMuted}`}>
+                          <span className={`font-mono text-[11px] ${t.textMuted}`}>
                             {opt.ext}
                           </span>
                         </button>
@@ -757,7 +892,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
 
       {/* Subtle Footer Drop Hint */}
       <div
-        className={`shrink-0 border-t px-3 py-1.5 text-[10px] flex items-center justify-between ${t.borderSubtle} ${t.textMuted}`}
+        className={`shrink-0 border-t px-3 py-1.5 text-[11px] flex items-center justify-between ${t.borderSubtle} ${t.textMuted}`}
       >
         <span>Drop .dna, .gb, .ape, .ab1, .zip</span>
         <span className="font-mono tabular-nums">16 formats</span>
@@ -776,23 +911,23 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
             className={`mb-2.5 flex h-11 w-11 items-center justify-center rounded-full ${
               t.isDark
                 ? "bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/40"
-                : "bg-indigo-100 text-indigo-600 ring-1 ring-indigo-300"
+                : "bg-indigo-100 text-indigo-700 ring-1 ring-indigo-300"
             }`}
           >
             <FileUp className="h-5 w-5" />
           </div>
           <p className="text-xs font-semibold">Drop files to import into Vault</p>
-          <p className={`mt-1 text-[10px] ${t.textMuted}`}>
+          <p className={`mt-1 text-[11px] ${t.textMuted}`}>
             Constructs, Sanger traces, FASTQ reads, or migration archives
           </p>
           <div className="mt-3 flex flex-wrap justify-center gap-1">
             {SUPPORTED_IMPORT_EXTENSIONS.map((ext) => (
               <span
                 key={ext}
-                className={`rounded px-1.5 py-0.5 font-mono text-[9px] ${
+                className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${
                   t.isDark
                     ? "bg-white/[0.08] text-indigo-200"
-                    : "bg-white text-indigo-700 ring-1 ring-indigo-200"
+                    : "bg-white text-indigo-800 ring-1 ring-indigo-200"
                 }`}
               >
                 {ext}
@@ -801,6 +936,17 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
           </div>
         </div>
       )}
+
+      {/* Right-Click Vault Card Context Menu */}
+      <ContextMenu
+        isOpen={Boolean(contextMenu)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        items={contextMenuItems}
+        isDark={t.isDark}
+        ariaLabel="Vault construct actions"
+        onClose={() => setContextMenu(null)}
+      />
     </div>
   );
 };

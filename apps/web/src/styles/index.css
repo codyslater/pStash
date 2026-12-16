@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 @import "@xterm/xterm/css/xterm.css";
 
 :root {
@@ -15,7 +16,7 @@
   --cg-border-strong: rgba(255, 255, 255, 0.14);
   --cg-text: #F1F5F9;
   --cg-text-secondary: #94A3B8;
-  --cg-text-muted: #64748B;
+  --cg-text-muted: #8B9BB2;
   --cg-accent: #6366F1;
   --cg-accent-cyan: #06B6D4;
   --cg-accent-emerald: #10B981;
@@ -44,7 +45,7 @@ html.light {
   --cg-border-strong: rgba(15, 23, 42, 0.16);
   --cg-text: #0F172A;
   --cg-text-secondary: #475569;
-  --cg-text-muted: #64748B;
+  --cg-text-muted: #526071;
   --cg-accent: #4F46E5;
   --cg-accent-cyan: #0891B2;
   --cg-accent-emerald: #059669;
@@ -77,6 +78,31 @@ html.light {
   .font-mono {
     font-family: var(--font-mono);
   }
+
+  ::selection {
+    background-color: rgba(99, 102, 241, 0.34);
+    color: #F1F5F9;
+  }
+
+  html.light ::selection {
+    background-color: #C7D2FE;
+    color: #1E1B4B;
+  }
+
+  :is(button, a, input, select, textarea, [tabindex], [role="button"], [role="tab"], [role="option"], [role="separator"]):focus-visible {
+    outline: 2px solid var(--cg-accent-cyan);
+    outline-offset: 2px;
+    transition: outline-offset 120ms var(--cg-ease-out-expo);
+  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* Crisp custom scrollbars */
@@ -229,7 +255,6 @@ html.light {
 
 .cg-modal-in {
   animation: cg-modal-in var(--cg-dur-med) var(--cg-ease-out-expo) both;
-  will-change: transform, opacity;
 }
 
 .cg-backdrop-in {
@@ -253,21 +278,31 @@ html.light {
 }
 
 .cg-press {
-  transition: transform 100ms var(--cg-ease-out-expo), background-color 140ms ease, border-color 140ms ease;
+  transition: transform 140ms var(--cg-ease-spring), background-color 140ms ease, border-color 140ms ease;
 }
 
 .cg-press:active {
-  transform: scale(0.97);
+  transform: scale(0.98);
+  transition-duration: 70ms;
 }
 
-/* Scoped smooth Dark <-> Light crossfade (applied for 220ms ONLY during theme switch) */
-html.cg-theme-transitioning,
-html.cg-theme-transitioning body,
-html.cg-theme-transitioning header,
-html.cg-theme-transitioning aside,
-html.cg-theme-transitioning footer,
-html.cg-theme-transitioning main {
-  transition: background-color 200ms ease, border-color 200ms ease, color 180ms ease !important;
+.cg-press-sm {
+  transition: transform 140ms var(--cg-ease-spring), background-color 140ms ease, border-color 140ms ease;
+}
+
+.cg-press-sm:active {
+  transform: scale(0.95);
+  transition-duration: 65ms;
+}
+
+/* Scoped smooth Dark <-> Light crossfade (applied ONLY during theme switch when motion is allowed) */
+@media (prefers-reduced-motion: no-preference) {
+  html.cg-theme-transitioning,
+  html.cg-theme-transitioning *:not(canvas),
+  html.cg-theme-transitioning *::before,
+  html.cg-theme-transitioning *::after {
+    transition: background-color 150ms ease, border-color 150ms ease, color 140ms ease !important;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -277,6 +312,7 @@ html.cg-theme-transitioning main {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

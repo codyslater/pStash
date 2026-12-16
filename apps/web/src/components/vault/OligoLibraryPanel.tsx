@@ -128,15 +128,32 @@ const EXPORT_OPTIONS: ReadonlyArray<{
   },
 ];
 
+const POLYMERASE_SHORT_LABEL: Record<string, string> = {
+  q5: "Q5",
+  phusion: "Phusion",
+  taq: "Taq",
+  basic: "Basic",
+};
+
+const POLYMERASE_FULL_LABEL: Record<string, string> = {
+  q5: "NEB Q5",
+  phusion: "Phusion HF",
+  taq: "Standard Taq",
+  basic: "Basic Salt",
+};
+
 export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
   oligos,
   constructs,
   theme,
+  defaultPolymerase = "q5",
   onAddOligo,
   onDeleteOligo,
   onOpenConstructByName,
 }) => {
   const t = getRailTheme(theme);
+  const polyShort = POLYMERASE_SHORT_LABEL[defaultPolymerase] ?? "Q5";
+  const polyFull = POLYMERASE_FULL_LABEL[defaultPolymerase] ?? "NEB Q5";
   const [query, setQuery] = useState("");
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState("");
@@ -144,6 +161,7 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
   const [newNotes, setNewNotes] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
@@ -198,13 +216,18 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
     });
   }, [constructs]);
 
-  // Compute live Q5 Tm, GC%, secondary structures, and matching constructs
+  // Compute live Polymerase Tm, GC%, secondary structures, and matching constructs
   const enrichedOligos = useMemo<ComputedOligoMetrics[]>(() => {
     return oligos.map((oligo) => {
       const cleanSeq = normalizeOligoSequence(oligo.sequence).replace(/[^ACGTURYSWKMBDHVN]/g, "");
       const hasValidSeq = cleanSeq.length >= 2;
-      const tmResult = hasValidSeq ? calculateTm(cleanSeq, { polymerase: "q5" }) : null;
-      const sec = cleanSeq.length >= 6 ? analyzeSecondaryStructure(cleanSeq, { polymerase: "q5" }) : null;
+      const tmResult = hasValidSeq
+        ? calculateTm(cleanSeq, { polymerase: defaultPolymerase })
+        : null;
+      const sec =
+        cleanSeq.length >= 6
+          ? analyzeSecondaryStructure(cleanSeq, { polymerase: defaultPolymerase })
+          : null;
       const hairpin = sec?.hairpin ?? null;
       const selfDimer = sec?.selfDimer ?? null;
       const worstSeverity = getWorstSeverity(hairpin, selfDimer);
@@ -244,7 +267,7 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
         matchingConstructs,
       };
     });
-  }, [oligos, searchableConstructs]);
+  }, [oligos, searchableConstructs, defaultPolymerase]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -263,10 +286,10 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
   const cleanNewSeq = cleanedNewResult.sequence;
   const newPreview = useMemo(() => {
     if (cleanNewSeq.length < 4) return null;
-    const tm = calculateTm(cleanNewSeq, { polymerase: "q5" });
+    const tm = calculateTm(cleanNewSeq, { polymerase: defaultPolymerase });
     const sec =
       cleanNewSeq.length >= 6
-        ? analyzeSecondaryStructure(cleanNewSeq, { polymerase: "q5" })
+        ? analyzeSecondaryStructure(cleanNewSeq, { polymerase: defaultPolymerase })
         : null;
     return {
       tm,
@@ -274,7 +297,7 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
       selfDimer: sec?.selfDimer ?? null,
       worstSeverity: getWorstSeverity(sec?.hairpin ?? null, sec?.selfDimer ?? null),
     };
-  }, [cleanNewSeq]);
+  }, [cleanNewSeq, defaultPolymerase]);
 
   const handleCopySequence = async (id: string, sequence: string) => {
     try {
@@ -292,7 +315,7 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
     e.preventDefault();
     const trimmedName = newName.trim() || cleanedNewResult.extractedName || "";
     if (!trimmedName || cleanNewSeq.length < 4) return;
-    const tm = calculateTm(cleanNewSeq, { polymerase: "q5" });
+    const tm = calculateTm(cleanNewSeq, { polymerase: defaultPolymerase });
     const primer: Primer = {
       id: createOligoId(trimmedName),
       name: trimmedName,
@@ -330,7 +353,10 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
       for (const row of rows) {
         const clean = normalizeOligoSequence(row.sequence).replace(/[^ACGTURYSWKMBDHVN]/g, "");
         if (!clean) continue;
-        const tm = clean.length >= 2 ? calculateTm(clean, { polymerase: "q5" }) : null;
+        const tm =
+          clean.length >= 2
+            ? calculateTm(clean, { polymerase: defaultPolymerase })
+            : null;
         const noteParts = [row.notes, row.boxLocation ? `Box: ${row.boxLocation}` : undefined].filter(
           Boolean,
         );
@@ -599,8 +625,8 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
-                  <span className={t.isDark ? "text-cyan-300" : "text-cyan-700"}>
-                    Q5 Tm {newPreview.tm.tm.toFixed(1)}°C
+                  <span className={t.isDark ? "text-cyan-300" : "text-cyan-800"}>
+                    {polyShort} Tm {newPreview.tm.tm.toFixed(1)}°C
                   </span>
                   <span className={t.textSecondary}>
                     GC {newPreview.tm.gcPercent.toFixed(0)}%
@@ -632,8 +658,8 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
                 </div>
               </div>
             ) : (
-              <p className={`text-[10px] ${t.textMuted}`}>
-                Enter ≥4 bases for live NEB Q5 Tm &amp; dimer analysis.
+              <p className={`text-[11px] ${t.textMuted}`}>
+                Enter ≥4 bases for live {polyFull} Tm &amp; dimer analysis.
               </p>
             )}
 
@@ -757,48 +783,74 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
                         >
                           {worstSeverity === "critical" ? (
                             <span
-                              className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold ${
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                                 t.isDark
                                   ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-400/35"
-                                  : "bg-rose-50 text-rose-700 ring-1 ring-rose-200"
+                                  : "bg-rose-50 text-rose-800 ring-1 ring-rose-300"
                               }`}
                             >
-                              <ShieldAlert className="h-2.5 w-2.5" />
+                              <ShieldAlert className="h-3 w-3" />
                               <span>{selfDimer?.involves3PrimeEnd ? "3' Dimer" : "Struct"}</span>
                             </span>
                           ) : worstSeverity === "warning" ? (
                             <span
-                              className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold ${
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-semibold ${
                                 t.isDark
                                   ? "bg-amber-500/20 text-amber-300 ring-1 ring-amber-400/35"
-                                  : "bg-amber-50 text-amber-700 ring-1 ring-amber-200"
+                                  : "bg-amber-50 text-amber-800 ring-1 ring-amber-300"
                               }`}
                             >
-                              <AlertTriangle className="h-2.5 w-2.5" />
+                              <AlertTriangle className="h-3 w-3" />
                               <span>Dimer</span>
                             </span>
                           ) : (
                             <ShieldCheck
                               className={`h-3.5 w-3.5 ${
-                                t.isDark ? "text-emerald-400/80" : "text-emerald-600"
+                                t.isDark ? "text-emerald-400/80" : "text-emerald-700"
                               }`}
                             />
                           )}
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={() => onDeleteOligo(oligo.id)}
-                          title={`Delete ${oligo.name}`}
-                          aria-label={`Delete ${oligo.name}`}
-                          className={`rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 cursor-pointer ${
-                            t.isDark
-                              ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
-                              : "text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          }`}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
+                        {confirmDeleteId === oligo.id ? (
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              title={`Confirm delete ${oligo.name}`}
+                              aria-label={`Confirm delete ${oligo.name}`}
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                onDeleteOligo(oligo.id);
+                              }}
+                              className="rounded bg-rose-600 p-0.5 text-white hover:bg-rose-500 cursor-pointer"
+                            >
+                              <Check className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Cancel delete"
+                              aria-label="Cancel delete oligo"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className={`rounded p-0.5 cursor-pointer ${t.buttonGhost}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(oligo.id)}
+                            title={`Delete ${oligo.name}`}
+                            aria-label={`Delete ${oligo.name}`}
+                            className={`rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 cursor-pointer ${
+                              t.isDark
+                                ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                                : "text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                            }`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -835,17 +887,17 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
                       </button>
                     </div>
 
-                    {/* Live Q5 Tm, GC%, Length Row */}
-                    <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums">
+                    {/* Live Polymerase Tm, GC%, Length Row */}
+                    <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
                       <span className={t.textMuted}>{cleanSeq.length} nt</span>
                       <div className="flex items-center gap-2">
                         <span
-                          title="NEB Q5 Melting Temperature (SantaLucia + Owczarzy)"
+                          title={`${polyFull} Melting Temperature (SantaLucia + Owczarzy)`}
                           className={
-                            t.isDark ? "text-cyan-300 font-medium" : "text-cyan-700 font-medium"
+                            t.isDark ? "text-cyan-300 font-medium" : "text-cyan-800 font-medium"
                           }
                         >
-                          Q5 {tmDisplay !== undefined ? `${tmDisplay.toFixed(1)}°C` : "—"}
+                          {polyShort} {tmDisplay !== undefined ? `${tmDisplay.toFixed(1)}°C` : "—"}
                         </span>
                         <span className={t.textSecondary}>
                           GC {gcDisplay !== undefined ? `${gcDisplay.toFixed(0)}%` : "—"}
@@ -941,9 +993,9 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
 
       {/* Footer Summary */}
       <div
-        className={`shrink-0 border-t px-3 py-1.5 text-[10px] flex items-center justify-between ${t.borderSubtle} ${t.textMuted}`}
+        className={`shrink-0 border-t px-3 py-1.5 text-[11px] flex items-center justify-between ${t.borderSubtle} ${t.textMuted}`}
       >
-        <span>NEB Q5 · SantaLucia/Owczarzy</span>
+        <span>{polyFull} · SantaLucia/Owczarzy</span>
         <span className="font-mono tabular-nums">
           {filtered.length}/{oligos.length} oligos
         </span>

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per file cap
+const MAX_TOTAL_BATCH_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB aggregate cap across a read batch
 const DEFAULT_MAX_FILES: usize = 500;
 
 const SUPPORTED_MIGRATION_EXTENSIONS: &[&str] = &[
@@ -456,10 +457,7 @@ fn build_candidate_probes(source_filter: &str) -> Vec<ProbedPathInfo> {
     out
 }
 
-/// Explicit-consent OS probe for SnapGene, ApE, and Geneious Prime local installations.
-/// Only reads filesystem metadata (`stat`) on verified application paths when triggered by the user.
-#[tauri::command]
-pub fn probe_local_setups(source: Option<String>) -> Result<DetectedSetupReport, String> {
+fn probe_local_setups_sync(source: Option<String>) -> Result<DetectedSetupReport, String> {
     let source_filter = source
         .unwrap_or_else(|| "auto".to_string())
         .trim()
@@ -481,10 +479,19 @@ pub fn probe_local_setups(source: Option<String>) -> Result<DetectedSetupReport,
     })
 }
 
+/// Explicit-consent OS probe for SnapGene, ApE, and Geneious Prime local installations.
+/// Runs off the UI thread via `spawn_blocking`.
+#[tauri::command]
+pub async fn probe_local_setups(source: Option<String>) -> Result<DetectedSetupReport, String> {
+    tokio::task::spawn_blocking(move || probe_local_setups_sync(source))
+        .await
+        .map_err(|e| format!("Local setup probe failed: {}", e))?
+}
+
 /// Alias matching `MigrationWizardModal.tsx`'s `tauri.invoke("probe_legacy_apps", { source })`.
 #[tauri::command]
-pub fn probe_legacy_apps(source: Option<String>) -> Result<DetectedSetupReport, String> {
-    probe_local_setups(source)
+pub async fn probe_legacy_apps(source: Option<String>) -> Result<DetectedSetupReport, String> {
+    probe_local_setups(source).await
 }
 
 fn is_supported_migration_file(path: &Path) -> bool {
@@ -495,9 +502,17 @@ fn is_supported_migration_file(path: &Path) -> bool {
     SUPPORTED_MIGRATION_EXTENSIONS.contains(&ext.as_str())
 }
 
-fn read_single_migration_file(path: &Path, relative_path: String) -> Option<MigrationFilePayload> {
+fn read_single_migration_file(
+    path: &Path,
+    relative_path: String,
+    total_bytes: &mut u64,
+    max_total_bytes: u64,
+) -> Option<MigrationFilePayload> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    if total_bytes.saturating_add(meta.len()) > max_total_bytes {
         return None;
     }
 
@@ -524,6 +539,11 @@ fn read_single_migration_file(path: &Path, relative_path: String) -> Option<Migr
     }
 
     let size_bytes = bytes.len() as u64;
+    if size_bytes > MAX_FILE_BYTES || total_bytes.saturating_add(size_bytes) > max_total_bytes {
+        return None;
+    }
+    *total_bytes = total_bytes.saturating_add(size_bytes);
+
     Some(MigrationFilePayload {
         relative_path,
         source_path: path.to_string_lossy().into_owned(),
@@ -538,9 +558,11 @@ fn collect_migration_files_from_dir(
     current: &Path,
     depth: usize,
     max_files: usize,
+    total_bytes: &mut u64,
+    max_total_bytes: u64,
     out: &mut Vec<MigrationFilePayload>,
 ) {
-    if depth > 6 || out.len() >= max_files {
+    if depth > 6 || out.len() >= max_files || *total_bytes >= max_total_bytes {
         return;
     }
     let rd = match fs::read_dir(current) {
@@ -548,7 +570,7 @@ fn collect_migration_files_from_dir(
         Err(_) => return,
     };
     for entry in rd.flatten() {
-        if out.len() >= max_files {
+        if out.len() >= max_files || *total_bytes >= max_total_bytes {
             break;
         }
         let path = entry.path();
@@ -561,31 +583,41 @@ fn collect_migration_files_from_dir(
             Err(_) => continue,
         };
         if meta.is_dir() {
-            collect_migration_files_from_dir(root, &path, depth + 1, max_files, out);
+            collect_migration_files_from_dir(
+                root,
+                &path,
+                depth + 1,
+                max_files,
+                total_bytes,
+                max_total_bytes,
+                out,
+            );
         } else if meta.is_file() && is_supported_migration_file(&path) {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if let Some(payload) = read_single_migration_file(&path, rel) {
+            if let Some(payload) =
+                read_single_migration_file(&path, rel, total_bytes, max_total_bytes)
+            {
                 out.push(payload);
             }
         }
     }
 }
 
-/// Reads user-confirmed migration file/folder paths and returns base64 payloads for `bio-core`'s `migrateFromFiles()`.
-#[tauri::command]
-pub fn read_migration_files(
+pub fn read_migration_files_with_budget(
     paths: Vec<String>,
     max_files: Option<usize>,
+    max_total_bytes: u64,
 ) -> Result<Vec<MigrationFilePayload>, String> {
     let limit = max_files.unwrap_or(DEFAULT_MAX_FILES).clamp(1, 2000);
     let mut payloads = Vec::new();
+    let mut total_bytes: u64 = 0;
 
     for raw in paths {
-        if payloads.len() >= limit {
+        if payloads.len() >= limit || total_bytes >= max_total_bytes {
             break;
         }
         let target = expand_home(&raw);
@@ -597,16 +629,39 @@ pub fn read_migration_files(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw.clone());
-            if let Some(payload) = read_single_migration_file(&target, rel) {
+            if let Some(payload) =
+                read_single_migration_file(&target, rel, &mut total_bytes, max_total_bytes)
+            {
                 payloads.push(payload);
             }
         } else if target.is_dir() {
             let root_prefix = target.parent().unwrap_or(&target);
-            collect_migration_files_from_dir(root_prefix, &target, 0, limit, &mut payloads);
+            collect_migration_files_from_dir(
+                root_prefix,
+                &target,
+                0,
+                limit,
+                &mut total_bytes,
+                max_total_bytes,
+                &mut payloads,
+            );
         }
     }
 
     Ok(payloads)
+}
+
+/// Reads user-confirmed migration file/folder paths off the UI thread with a 128 MiB aggregate byte budget.
+#[tauri::command]
+pub async fn read_migration_files(
+    paths: Vec<String>,
+    max_files: Option<usize>,
+) -> Result<Vec<MigrationFilePayload>, String> {
+    tokio::task::spawn_blocking(move || {
+        read_migration_files_with_budget(paths, max_files, MAX_TOTAL_BATCH_BYTES)
+    })
+    .await
+    .map_err(|e| format!("Migration file read failed: {}", e))?
 }
 
 #[cfg(test)]
@@ -615,13 +670,14 @@ mod tests {
 
     #[test]
     fn probes_known_os_paths_and_reads_files() {
-        let report = probe_local_setups(Some("auto".to_string())).expect("probe auto");
+        let report = probe_local_setups_sync(Some("auto".to_string())).expect("probe auto");
         assert!(!report.probed_paths.is_empty());
         assert!(report.probed_paths.iter().any(|p| p.source == "snapgene"));
         assert!(report.probed_paths.iter().any(|p| p.source == "ape"));
         assert!(report.probed_paths.iter().any(|p| p.source == "geneious"));
 
-        let legacy_alias = probe_legacy_apps(Some("snapgene".to_string())).expect("legacy alias");
+        let legacy_alias =
+            probe_local_setups_sync(Some("snapgene".to_string())).expect("legacy alias");
         assert!(legacy_alias
             .probed_paths
             .iter()
@@ -636,15 +692,46 @@ mod tests {
         let sample_ini = tmp_dir.join("SnapGene.ini");
         fs::write(&sample_ini, "[Enzymes]\nPreferredSuppliers=NEB\n").expect("write ini");
 
-        let files =
-            read_migration_files(vec![tmp_dir.to_string_lossy().into_owned()], Some(10))
-                .expect("read migration files");
+        let files = read_migration_files_with_budget(
+            vec![tmp_dir.to_string_lossy().into_owned()],
+            Some(10),
+            MAX_TOTAL_BATCH_BYTES,
+        )
+        .expect("read migration files");
         assert_eq!(files.len(), 1);
         assert!(files[0].relative_path.ends_with("SnapGene.ini"));
         let decoded = BASE64
             .decode(files[0].bytes_base64.as_bytes())
             .expect("decode b64");
         assert!(String::from_utf8(decoded).unwrap().contains("NEB"));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn enforces_aggregate_byte_budget_across_read_batches() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "crackgene_migration_budget_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        // Write 4 files of 100 bytes each (400 bytes total); cap budget at 250 bytes -> at most 2 files read!
+        let payload = "A".repeat(100);
+        for i in 0..4 {
+            fs::write(tmp_dir.join(format!("seq_{}.fa", i)), &payload).expect("write fa");
+        }
+
+        let files = read_migration_files_with_budget(
+            vec![tmp_dir.to_string_lossy().into_owned()],
+            Some(50),
+            250,
+        )
+        .expect("budgeted read");
+        assert_eq!(files.len(), 2);
+        let total: u64 = files.iter().map(|f| f.size_bytes).sum();
+        assert!(total <= 250);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

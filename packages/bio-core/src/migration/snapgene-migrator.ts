@@ -24,6 +24,7 @@ import {
   canonicalizeEnzymeList,
   parseIni,
   parseXmlPlist,
+  sanitizeZipEntryPath,
 } from "./archive-utils";
 import type {
   CustomEnzymeSet,
@@ -83,8 +84,8 @@ function parseIntOpt(raw: unknown): number | undefined {
 }
 
 function extractFolderFromPath(relativePath: string): string {
-  const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
-  const parts = normalized.split("/").filter(Boolean);
+  const safe = sanitizeZipEntryPath(relativePath);
+  const parts = safe.split("/").filter(Boolean);
   parts.pop(); // remove filename
   // Strip top-level SnapGene Collection standard bucket names when nested
   const cleaned = parts.filter(

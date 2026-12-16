@@ -5,9 +5,11 @@
  * strict `--json` schemas, and live CrackGene Desktop WebSocket sync.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
+import { printError } from "./formatters";
 import { registerAnnotateCommand } from "./commands/annotate";
 import { registerCloneCommand } from "./commands/clone";
 import { registerCodonOptCommand } from "./commands/codon-opt";
@@ -17,6 +19,7 @@ import { registerDiffCommand } from "./commands/diff";
 import { registerDigestCommand } from "./commands/digest";
 import { registerDomesticateCommand } from "./commands/domesticate";
 import { registerInspectCommand } from "./commands/inspect";
+import { registerInstallAgentCommand } from "./commands/install-agent";
 import { registerMigrateCommand } from "./commands/migrate";
 import { registerPrimersCommand } from "./commands/primers";
 import { registerVerifyCommand } from "./commands/verify";
@@ -43,14 +46,41 @@ export {
   syncMigrationCompleted,
   syncVerificationCompleted,
 } from "./sync-client";
-export { probeLocalInstallations } from "./migrate-paths";
+export { maybeConvertBinaryPlist, probeLocalInstallations } from "./migrate-paths";
+export {
+  INSTALL_AGENT_TARGETS,
+  mergeCodexTomlConfig,
+  mergeJsonMcpConfig,
+  resolveAgentConfigPath,
+  runInstallAgent,
+  type ConcreteInstallTarget,
+  type InstallAgentActionResult,
+  type InstallAgentOptions,
+  type InstallAgentTarget,
+} from "./commands/install-agent";
 
 export function createProgram(): Command {
   const program = new Command();
   program
     .name("crackgene")
     .description("Open-source molecular biology CLI & AI-agent toolkit")
-    .version(CLI_VERSION);
+    .version(CLI_VERSION)
+    .addHelpText(
+      "after",
+      [
+        "",
+        "Examples:",
+        "  $ crackgene inspect pUC19 --json",
+        "  $ crackgene digest pUC19 -e EcoRI,HindIII --gel",
+        "  $ crackgene clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna",
+        "  $ crackgene verify pET28a-eGFP clone1_fwd.ab1 --json",
+        "  $ crackgene migrate --from snapgene --auto-detect --vault ./vault --dry-run",
+        "  $ crackgene install-agent all --vault ./vault",
+        "  $ crackgene git-init --dir ./vault",
+        "",
+        "Bundled starters: pUC19, pET28a-eGFP (pass directly or slice via `pUC19:400-2200:rc`).",
+      ].join("\n"),
+    );
 
   registerInspectCommand(program);
   registerConvertCommand(program);
@@ -64,21 +94,67 @@ export function createProgram(): Command {
   registerCodonOptCommand(program);
   registerDiffCommand(program);
   registerMigrateCommand(program);
+  registerInstallAgentCommand(program);
   registerWorkspaceCommands(program);
 
   return program;
 }
 
+function applyJsonSafeOutput(cmd: Command, jsonMode: boolean): void {
+  cmd.exitOverride();
+  if (jsonMode) {
+    cmd.configureOutput({
+      writeErr: () => {
+        // Suppress plain-text Commander stderr errors when --json is passed;
+        // runCli emits strict `{ ok: false, error }` JSON to stdout instead.
+      },
+      outputError: () => {
+        // Handled by runCli catch block
+      },
+    });
+  }
+  for (const sub of cmd.commands) {
+    applyJsonSafeOutput(sub, jsonMode);
+  }
+}
+
 export async function runCli(argv: string[] = process.argv): Promise<void> {
+  const jsonMode = argv.includes("--json");
   const program = createProgram();
-  await program.parseAsync(argv);
+  applyJsonSafeOutput(program, jsonMode);
+
+  try {
+    await program.parseAsync(argv);
+  } catch (err) {
+    if (err instanceof CommanderError) {
+      if (err.exitCode === 0) {
+        return;
+      }
+      const cleanMessage = err.message.replace(/^error:\s*/i, "").trim();
+      if (jsonMode) {
+        printError(cleanMessage || err.code, true);
+      }
+      process.exitCode = err.exitCode || 1;
+      return;
+    }
+    printError(err instanceof Error ? err.message : String(err), jsonMode);
+    process.exitCode = 1;
+  }
+}
+
+function canonicalizeEntryPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
 }
 
 function isDirectEntrypoint(): boolean {
   if (!process.argv[1]) return false;
   try {
-    const thisFile = path.resolve(fileURLToPath(import.meta.url));
-    const entryFile = path.resolve(process.argv[1]);
+    const thisFile = canonicalizeEntryPath(fileURLToPath(import.meta.url));
+    const entryFile = canonicalizeEntryPath(process.argv[1]);
     return thisFile === entryFile;
   } catch {
     return false;
@@ -87,9 +163,8 @@ function isDirectEntrypoint(): boolean {
 
 if (isDirectEntrypoint()) {
   runCli(process.argv).catch((err) => {
-    process.stderr.write(
-      `crackgene error: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
+    const jsonMode = process.argv.includes("--json");
+    printError(err instanceof Error ? err.message : String(err), jsonMode);
     process.exit(1);
   });
 }

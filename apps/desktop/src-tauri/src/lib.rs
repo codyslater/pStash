@@ -1,8 +1,11 @@
+pub mod agent_setup;
 pub mod fs_vault;
 pub mod mcp_bridge;
 pub mod migration_probe;
 pub mod pty_terminal;
 
+use agent_setup::HttpMcpManager;
+use fs_vault::ApprovedVaultScope;
 use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
 use pty_terminal::PtyManager;
 use std::path::PathBuf;
@@ -198,6 +201,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .manage(PtyManager::new())
+        .manage(HttpMcpManager::new())
+        .manage(ApprovedVaultScope::new())
         .manage(bridge_state)
         .manage(PendingOpenFiles::default())
         .setup(move |app| {
@@ -237,12 +242,19 @@ pub fn run() {
             migration_probe::probe_local_setups,
             migration_probe::probe_legacy_apps,
             migration_probe::read_migration_files,
+            mcp_bridge::get_bridge_status,
             mcp_bridge::ws_bridge_status,
             mcp_bridge::ws_bridge_broadcast,
             pty_terminal::pty_spawn,
             pty_terminal::pty_write,
             pty_terminal::pty_resize,
             pty_terminal::pty_kill,
+            agent_setup::detect_agent_clients,
+            agent_setup::install_agent_mcp,
+            agent_setup::install_cli_in_path,
+            agent_setup::get_http_mcp_status,
+            agent_setup::start_http_mcp_server,
+            agent_setup::stop_http_mcp_server,
         ])
         .build(tauri::generate_context!())
         .expect("error while building CrackGene desktop application");
@@ -267,6 +279,7 @@ pub fn run() {
         }
         tauri::RunEvent::Exit => {
             app_handle.state::<PtyManager>().kill_all();
+            app_handle.state::<HttpMcpManager>().stop();
         }
         _ => {}
     });

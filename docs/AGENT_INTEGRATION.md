@@ -2,10 +2,10 @@
 
 CrackGene is built from the ground up as an **AI-agent-native molecular biology platform**. LLMs are great at experimental design and reasoning, but unreliable at counting base coordinates, reverse-complementing long DNA strings, computing nearest-neighbor $T_m$, or checking reading frames.
 
-CrackGene solves this by exposing its deterministic `@crackgene/bio-core` engine through **two complementary interfaces**:
+CrackGene solves this by exposing its deterministic `@crackgene/bio-core` engine through **three complementary interfaces**:
 
-1. **First-class `crackgene` CLI** (`--json`, `--sync`, `crackgene init-agent`, `crackgene git-init`) — fast, composable, zero-context-bloat shell pipelines.
-2. **27-Tool `crackgene-mcp` STDIO Server** (plus 3 Vault Resources and 2 Guided Prompts) — typed, Zod-validated Model Context Protocol tools for autonomous design & verification.
+1. **First-class `crackgene` CLI** (`--json`, `--sync`, `crackgene install-agent`, `crackgene init-agent`, `crackgene git-init`) — fast, composable, zero-context-bloat shell pipelines.
+2. **27-Tool `crackgene-mcp` STDIO & Streamable HTTP Server** (plus 3 Vault Resources, 2 Guided Prompts, `/health`, and OpenAPI 3.1.0 `/openapi.json`) — typed, Zod-validated Model Context Protocol tools for local agents and ChatGPT Work / Web Connectors.
 3. **Live Canvas WebSocket Bridge (`ws://127.0.0.1:47821`)** — non-blocking real-time sync so constructs created or verified by an agent appear immediately in CrackGene Desktop.
 
 ---
@@ -35,11 +35,88 @@ crackgene starters --json
 
 ---
 
-## 2. Copy-Paste Agent Setup Guides
+## 2. 1-Click CLI Installer (`crackgene install-agent`)
 
-### 2.1 Claude Code
+Instead of hand-editing JSON or TOML config files, run `crackgene install-agent` to safely register CrackGene across your AI coding and lab assistants:
 
-Add the CrackGene MCP server to your workspace or user scope:
+```bash
+# Configure a single agent pointing at your plasmid vault
+crackgene install-agent claude-code --vault ~/LabVault
+crackgene install-agent claude-desktop --vault ~/LabVault
+crackgene install-agent claude-cowork --vault ~/LabVault
+crackgene install-agent antigravity --vault ~/LabVault
+crackgene install-agent codex --vault ~/LabVault
+
+# Print ready-to-use Streamable HTTP + HTTPS tunnel steps for ChatGPT Work/Web
+crackgene install-agent chatgpt --vault ~/LabVault
+
+# Configure all local agents at once + print ChatGPT Work instructions
+crackgene install-agent all --vault ~/LabVault
+
+# Preview changes safely without modifying any files
+crackgene install-agent all --vault ~/LabVault --dry-run --json
+```
+
+**Safety guarantees:**
+- **Non-destructive merging:** Existing top-level settings and unrelated MCP servers in JSON (`mcpServers`) and Codex TOML (`[mcp_servers.*]`) are preserved untouched.
+- **Automatic `.bak` backups:** Before modifying any existing config file, CrackGene writes a `<config-file>.bak` backup copy.
+- **Idempotent:** Re-running `crackgene install-agent` updates only the `crackgene` entry without duplicating keys or TOML sections.
+
+| Target | Config File / Action |
+| :--- | :--- |
+| `claude-code` | Merges `mcpServers.crackgene` into `~/.claude.json` |
+| `claude-desktop` | Merges `mcpServers.crackgene` into `claude_desktop_config.json` (macOS/Windows/Linux) |
+| `claude-cowork` | Merges `mcpServers.crackgene` into `claude_desktop_config.json` (shared with Claude Desktop) |
+| `antigravity` | Merges `mcpServers.crackgene` into `~/.gemini/antigravity/mcp_config.json` |
+| `codex` | Merges `[mcp_servers.crackgene]` + `[mcp_servers.crackgene.env]` into `~/.codex/config.toml` |
+| `chatgpt` | Prints `crackgene mcp --http --port 47822` + HTTPS tunnel instructions for ChatGPT Work Connectors |
+| `all` | Configures all local targets above and prints ChatGPT Work setup instructions |
+
+---
+
+## 3. Manual & Platform-Specific Agent Setup Guides
+
+### 3.1 ChatGPT Work / Web Connectors (`crackgene mcp --http`)
+
+ChatGPT Work and Web Connectors connect to remote/local MCP servers over the official **Streamable HTTP MCP** transport (`POST/GET/DELETE /mcp`), while Custom GPT Actions can import CrackGene's **OpenAPI 3.1.0** schema (`/openapi.json`).
+
+1. **Start the Streamable HTTP MCP server** (use `--token` or `CRACKGENE_MCP_TOKEN` whenever exposing via a tunnel):
+
+```bash
+# Local-only open bind on 127.0.0.1:47822
+crackgene mcp --http --port 47822 --vault ~/LabVault
+
+# Token-protected server (recommended before tunneling to ChatGPT Work/Web)
+crackgene mcp --http --port 47822 --vault ~/LabVault --token "$CRACKGENE_MCP_TOKEN"
+
+# Equivalent direct crackgene-mcp binary invocation
+crackgene-mcp --http --port 47822 --host 127.0.0.1 --vault ~/LabVault --token "$CRACKGENE_MCP_TOKEN"
+```
+
+Endpoints exposed by the HTTP server:
+- `POST` / `GET` / `DELETE /mcp` — Official `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` with `Mcp-Session-Id` session management (30-min idle TTL, 64 concurrent session cap), strict localhost-only `Origin` / `Host` validation (no wildcard `*` CORS), and Bearer token authentication (`401` on unauthorized calls; auto-generated and required automatically when binding non-loopback or passing `--auth`).
+- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "crackgene-mcp", version: "0.1.0", transport: "streamable-http", tools: 27, mcpEndpoint: "/mcp" }`).
+- `GET /openapi.json` — OpenAPI 3.1.0 schema documenting CrackGene's cloning, inspection, digest, and verification capabilities.
+
+2. **Expose an HTTPS URL** for ChatGPT Work / Web Connectors:
+
+```bash
+# Option A: Cloudflare Quick Tunnel (zero signup)
+cloudflared tunnel --url http://127.0.0.1:47822
+
+# Option B: ngrok
+ngrok http 47822
+```
+
+3. **Register in ChatGPT**:
+   - **ChatGPT Work / Web MCP Connector:** Go to **Settings → Apps & Connectors → Create** (Developer Mode), set the MCP Server URL to `https://<your-tunnel-domain>/mcp`, and supply your Bearer token if `--token` is enabled.
+   - **ChatGPT Custom GPT Actions:** Import `https://<your-tunnel-domain>/openapi.json` in the GPT Action schema editor.
+
+---
+
+### 3.2 Claude Code
+
+Run `crackgene install-agent claude-code --vault /path/to/your/lab-vault`, or register manually via the Claude CLI:
 
 ```bash
 # Register STDIO MCP server pointing at your plasmid vault
@@ -67,54 +144,22 @@ Or commit a project-level `.mcp.json`:
 
 ---
 
-### 2.2 Claude Desktop
+### 3.3 Claude Desktop & Claude Cowork
 
-Add `crackgene` to your Claude Desktop config file:
-- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+Claude Desktop and **Claude Cowork** share the same `claude_desktop_config.json` MCP configuration.
 
-```json
-{
-  "mcpServers": {
-    "crackgene": {
-      "command": "crackgene-mcp",
-      "args": ["--vault", "/Users/you/LabVault"],
-      "env": {
-        "CRACKGENE_WS_URL": "ws://127.0.0.1:47821"
-      }
-    }
-  }
-}
-```
-
-Restart Claude Desktop. You will see all **27 CrackGene tools**, **3 vault resources**, and **2 cloning/verification prompts** registered under the `crackgene` server.
-
----
-
-### 2.3 OpenAI Codex
-
-1. Add the MCP server to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.crackgene]
-command = "crackgene"
-args = ["mcp", "--vault", "."]
-
-[mcp_servers.crackgene.env]
-CRACKGENE_WS_URL = "ws://127.0.0.1:47821"
-```
-
-2. Generate `AGENTS.md` in your cloning repository so Codex automatically uses `crackgene ... --json` for shell tasks and `crackgene-mcp` for vault operations:
+Run the 1-click installer:
 
 ```bash
-crackgene init-agent --dir .
+crackgene install-agent claude-desktop --vault /Users/you/LabVault
+# Equivalent alias for Claude Cowork:
+crackgene install-agent claude-cowork --vault /Users/you/LabVault
 ```
 
----
-
-### 2.4 Antigravity
-
-1. Add CrackGene to your Antigravity MCP configuration (`mcp_config.json`):
+Or manually add `crackgene` to your Claude Desktop / Cowork config file:
+- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
+- **Linux:** `~/.config/Claude/claude_desktop_config.json`
 
 ```json
 {
@@ -130,7 +175,24 @@ crackgene init-agent --dir .
 }
 ```
 
-2. Generate `SKILL.md` in your workspace (or global skills folder) so Antigravity discovers the full CLI + MCP reference automatically:
+Restart Claude Desktop / Cowork. You will see all **27 CrackGene tools**, **3 vault resources**, and **2 cloning/verification prompts** registered under the `crackgene` server.
+
+---
+
+### 3.4 OpenAI Codex
+
+Run `crackgene install-agent codex --vault /Users/you/LabVault`, or manually add the MCP server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.crackgene]
+command = "crackgene"
+args = ["mcp", "--vault", "."]
+
+[mcp_servers.crackgene.env]
+CRACKGENE_WS_URL = "ws://127.0.0.1:47821"
+```
+
+Generate `AGENTS.md` in your cloning repository so Codex automatically uses `crackgene ... --json` for shell tasks and `crackgene-mcp` for vault operations:
 
 ```bash
 crackgene init-agent --dir .
@@ -138,9 +200,35 @@ crackgene init-agent --dir .
 
 ---
 
-## 3. First-Class `crackgene` CLI Reference
+### 3.5 Antigravity
 
-Every command supports `--json` for deterministic machine-readable output and `--sync` (where applicable) to push live updates into CrackGene Desktop.
+Run `crackgene install-agent antigravity --vault /Users/you/LabVault`, or manually add CrackGene to `~/.gemini/antigravity/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "crackgene": {
+      "command": "crackgene",
+      "args": ["mcp", "--vault", "/Users/you/LabVault"],
+      "env": {
+        "CRACKGENE_WS_URL": "ws://127.0.0.1:47821"
+      }
+    }
+  }
+}
+```
+
+Generate `SKILL.md` in your workspace (or global skills folder) so Antigravity discovers the full CLI + MCP reference automatically:
+
+```bash
+crackgene init-agent --dir .
+```
+
+---
+
+## 4. First-Class `crackgene` CLI Reference
+
+All analysis, cloning, verification, migration, and setup commands support `--json` for deterministic machine-readable output (including structured `{ ok: false, error }` payloads on parse/validation errors) and `--sync` (where applicable) to push live updates into CrackGene Desktop. (`textconv` outputs plain text for Git diff drivers, and `mcp` runs the STDIO/HTTP server transport.)
 
 ### Core Commands
 
@@ -208,7 +296,7 @@ From then on, `git diff` and `git log -p` show clean, human- and agent-readable 
 
 ---
 
-## 4. Complete 27-Tool `crackgene-mcp` Reference
+## 5. Complete 27-Tool `crackgene-mcp` Reference
 
 All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
 
@@ -237,7 +325,7 @@ All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | :--- | :--- |
 | `clone_restriction_ligation` | Directional or single-enzyme restriction cloning with compatible overhang validation & history DAG. |
 | `clone_gibson_assembly` | Multi-part seamless Gibson / NEBuilder HiFi assembly with overlap $T_m$ optimization and tailed primers. |
-| `clone_golden_gate` | Multi-part Type IIS Golden Gate (`BsaI`/`BsmBI`/`BbsI`/`SapI`/`PaqCI`) with Potapov fidelity scoring & auto-domestication. |
+| `clone_golden_gate` | Multi-part Type IIS Golden Gate (`BsaI`/`BsmBI`/`BbsI`/`Esp3I`/`SapI`/`PaqCI`) with Potapov fidelity scoring & auto-domestication. |
 | `sequence_domesticate` | Codon-aware silent elimination of internal restriction sites with 100% protein identity assertion. |
 | `pcr_design_primers` | Q5/Phusion/Taq calibrated primer design with GC clamp, hairpin, and dimer screening. |
 | `pcr_amplify` | Circular-aware in-silico PCR simulator supporting non-annealing 5' tails. |
@@ -266,20 +354,22 @@ All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 
 ---
 
-## 5. Live Canvas WebSocket Bridge (`ws://127.0.0.1:47821`)
+## 6. Live Canvas WebSocket Bridge (`ws://127.0.0.1:47821`)
 
 When CrackGene Desktop is open, it runs a local-only WebSocket server on `ws://127.0.0.1:47821`. Both `crackgene-mcp` and `crackgene ... --sync` emit non-blocking JSON sync events so scientists can watch AI-designed plasmids appear live on the circular plasmid map:
 
 | Event Type | Trigger |
 | :--- | :--- |
-| `construct.created` | `construct_create`, `clone_*`, `mutagenesis_design`, `codon_optimize` |
-| `construct.updated` | `construct_edit_sequence`, `construct_auto_annotate`, `sequence_domesticate` |
+| `construct.created` | `construct_create`, `clone_*`, `mutagenesis_design`, `sequence_domesticate` |
+| `construct.updated` | `construct_edit_sequence`, `construct_auto_annotate`, `codon_optimize` |
 | `construct.opened` | `crackgene open <file>` (focuses/opens the file in Desktop) |
 | `verification.completed` | `verify_sanger_ab1`, `verify_whole_plasmid`, `crackgene verify --sync` |
 | `migration.completed` | `vault_migrate_import`, `crackgene migrate --sync` |
 
-### Environment Variables
-- `CRACKGENE_VAULT`: Default vault directory for `crackgene-mcp` when `--vault` is omitted.
+### Vault Containment & Environment Variables
+- **Strict vault containment (default):** By default, `crackgene-mcp` restricts all reads, exports, traces, sequencing reads, and migrations to `--vault` (blocking path traversal and symlink escapes). Pass `--allow-external-paths` only if you explicitly want MCP tools to access files outside the vault.
+- `CRACKGENE_VAULT`: Default vault directory for `crackgene-mcp` and `crackgene install-agent` when `--vault` is omitted.
+- `CRACKGENE_MCP_TOKEN`: Bearer token for Streamable HTTP MCP (`crackgene mcp --http` / `crackgene-mcp --http`).
 - `CRACKGENE_WS_URL`: Override desktop bridge address (default: `ws://127.0.0.1:47821`).
 - `CRACKGENE_DISABLE_SYNC=1`: Disable WebSocket emission completely (e.g., in headless CI pipelines).
 

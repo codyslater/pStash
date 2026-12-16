@@ -3,23 +3,33 @@ import path from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 
 const DOCS_SCREENSHOT_DIR = path.resolve(process.cwd(), "docs/screenshots");
-const ARTIFACT_SCREENSHOT_DIR =
-  process.env.CRACKGENE_ARTIFACT_DIR ||
-  "/Users/hyojaelee/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/4e368100-a605-4d2d-a27a-d47fada0b84e";
+const UPDATE_SCREENSHOTS = process.env.UPDATE_SCREENSHOTS === "1";
+const ARTIFACT_SCREENSHOT_DIR = process.env.ARTIFACT_SCREENSHOT_DIR?.trim() || "";
 
 function ensureDir(dir: string) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
 async function saveScreenshot(page: Page, filename: string) {
-  ensureDir(DOCS_SCREENSHOT_DIR);
-  const docsPath = path.join(DOCS_SCREENSHOT_DIR, filename);
-  await page.screenshot({ path: docsPath, fullPage: false });
+  if (!UPDATE_SCREENSHOTS && !ARTIFACT_SCREENSHOT_DIR) return;
 
-  if (ARTIFACT_SCREENSHOT_DIR && fs.existsSync(path.dirname(ARTIFACT_SCREENSHOT_DIR))) {
-    ensureDir(ARTIFACT_SCREENSHOT_DIR);
-    fs.copyFileSync(docsPath, path.join(ARTIFACT_SCREENSHOT_DIR, filename));
+  if (UPDATE_SCREENSHOTS) {
+    ensureDir(DOCS_SCREENSHOT_DIR);
+    const docsPath = path.join(DOCS_SCREENSHOT_DIR, filename);
+    await page.screenshot({ path: docsPath, fullPage: false });
+
+    if (ARTIFACT_SCREENSHOT_DIR) {
+      ensureDir(ARTIFACT_SCREENSHOT_DIR);
+      fs.copyFileSync(docsPath, path.join(ARTIFACT_SCREENSHOT_DIR, filename));
+    }
+    return;
   }
+
+  ensureDir(ARTIFACT_SCREENSHOT_DIR);
+  await page.screenshot({
+    path: path.join(ARTIFACT_SCREENSHOT_DIR, filename),
+    fullPage: false,
+  });
 }
 
 async function waitForCanvasReady(page: Page) {
@@ -30,6 +40,15 @@ async function waitForCanvasReady(page: Page) {
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       ),
   );
+}
+
+async function dismissQuickStartIfOpen(page: Page) {
+  const dismissBtn = page.getByRole("button", { name: "Dismiss Quick-Start Tour" });
+  if (await dismissBtn.isVisible().catch(() => false)) {
+    await dismissBtn.click();
+    await expect(dismissBtn).toBeHidden();
+    await waitForCanvasReady(page);
+  }
 }
 
 test.describe("CrackGene Workbench E2E & Visual Verification", () => {
@@ -52,6 +71,7 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     // Clear persisted state so every test starts cleanly in Dark Mode on pET28a-eGFP
     await page.addInitScript(() => {
       window.localStorage.removeItem("crackgene.workbench.v1");
+      window.localStorage.removeItem("crackgene.prefs.v1");
     });
 
     await page.goto("/", { waitUntil: "networkidle" });
@@ -66,8 +86,10 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
   test("1. Startup Dark Mode, Split View, Construct Switching, Light Mode & View Modes", async ({
     page,
   }) => {
+    await dismissQuickStartIfOpen(page);
+
     // Verify Dark Mode startup showing pET28a-eGFP in synchronized Split View
-    await expect(page.getByText("CrackGene", { exact: true }).first()).toBeVisible();
+    await expect(page.getByRole("tablist", { name: "Open constructs" })).toBeVisible();
     await expect(page.getByRole("tab", { name: /pET28a-eGFP/ })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -105,7 +127,7 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await saveScreenshot(page, "workbench-dark.png");
 
     // Toggle Light Mode and capture Screenshot 2: workbench-light.png
-    await page.getByTitle("Switch to Light Mode").click();
+    await page.getByRole("button", { name: "Switch to Light Mode" }).click();
     await waitForCanvasReady(page);
     const lightBg = await page
       .locator("#root > div")
@@ -115,7 +137,7 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await saveScreenshot(page, "workbench-light.png");
 
     // Toggle back to Dark Mode
-    await page.getByTitle("Switch to Dark Mode").click();
+    await page.getByRole("button", { name: "Switch to Dark Mode" }).click();
     await waitForCanvasReady(page);
     const darkAgainBg = await page
       .locator("#root > div")
@@ -146,22 +168,23 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     );
 
     // Toggle Map / Split / Sequence & Circular / Linear views
-    await page.getByTitle("Map View").click();
+    const viewGroup = page.getByRole("group", { name: "Workbench layout view" });
+    await viewGroup.getByRole("button", { name: "Map", exact: true }).click();
     await waitForCanvasReady(page);
     await expect(page.locator("main canvas")).toHaveCount(1);
 
-    await page.getByTitle("Linear Map").click();
+    await page.getByRole("button", { name: "Linear Map" }).click();
     await waitForCanvasReady(page);
     await expect(page.locator("main canvas")).toHaveCount(1);
 
-    await page.getByTitle("Circular Map").click();
+    await page.getByRole("button", { name: "Circular Map" }).click();
     await waitForCanvasReady(page);
 
-    await page.getByTitle("Sequence View").click();
+    await viewGroup.getByRole("button", { name: "Sequence", exact: true }).click();
     await waitForCanvasReady(page);
     await expect(page.locator("main canvas")).toHaveCount(1);
 
-    await page.getByTitle("Split View").click();
+    await viewGroup.getByRole("button", { name: "Split", exact: true }).click();
     await waitForCanvasReady(page);
     await expect(page.locator("main canvas")).toHaveCount(2);
   });
@@ -169,18 +192,18 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
   test("2. Selection & Live Selection HUD (bp range, GC%, Q5 Tm, AA readout)", async ({
     page,
   }) => {
+    await dismissQuickStartIfOpen(page);
+
     // Open Bio REPL briefly to select an exact 24 bp primer-sized coding region for Q5 Tm + AA readout
-    await page.getByTitle("Bio Console & Shell (Ctrl+`)").click();
-    const replInput = page.getByPlaceholder(
-      "Type command (Tab autocompletes enzymes & features)…",
-    );
+    await page.getByRole("button", { name: "Toggle Bio Console & Shell" }).click();
+    const replInput = page.getByRole("textbox", { name: "Bio REPL command input" });
     await expect(replInput).toBeVisible();
     await replInput.fill("select 5131..5154");
     await replInput.press("Enter");
     await waitForCanvasReady(page);
 
     // Close REPL so HUD is clearly checked
-    await page.getByTitle("Close Console (Ctrl+`)").click();
+    await page.getByRole("button", { name: "Close Bio Console" }).click();
 
     const hud = page.locator("main footer");
     await expect(hud).toContainText("24 bp");
@@ -192,17 +215,19 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await expect(hud).toContainText("(Frame +1)");
 
     // Clear selection via X button and verify idle status bar returns
-    await page.getByTitle("Clear Selection (Esc)").click();
+    await page.getByRole("button", { name: "Clear selection" }).click();
     await expect(hud).toContainText("pET28a-eGFP");
     await expect(hud).toContainText("6,052 bp");
   });
 
-  test("3. Cloning Wizards: Golden Gate (Potapov Heatmap + Domestication + CLI), PCR/SDM (Y66H), Batch Combinatorial", async ({
+  test("3. Cloning Wizards: Golden Gate (Potapov + Overhang Backspace + Assemble + Undo/Redo), PCR/SDM (Y66H), Batch Combinatorial", async ({
     page,
   }) => {
+    await dismissQuickStartIfOpen(page);
+
     // Open Cloning Studio (defaults to Golden Gate)
     await page.getByRole("button", { name: "Clone", exact: true }).click();
-    const dialog = page.getByRole("dialog", { name: "CrackGene Cloning Studio" });
+    const dialog = page.getByRole("dialog", { name: /In-Silico Cloning & Assembly Studio/ });
     await expect(dialog).toBeVisible();
 
     // Verify Golden Gate tab is active with Potapov fidelity score & heatmap + domestication + Copy CLI bar
@@ -219,6 +244,28 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await waitForCanvasReady(page);
     await saveScreenshot(page, "golden-gate-wizard.png");
 
+    // Verify Golden Gate overhang Backspace editing doesn't snap back!
+    const oh1Input = dialog.getByLabel(/Junction 1 overhang/);
+    await expect(oh1Input).toBeVisible();
+    const initialOh = await oh1Input.inputValue();
+    expect(initialOh.length).toBe(4);
+
+    await oh1Input.click();
+    await oh1Input.evaluate((el: HTMLInputElement) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+    await oh1Input.press("Backspace");
+    await oh1Input.press("Backspace");
+    await expect(oh1Input).toHaveValue(initialOh.slice(0, 2));
+    await expect(dialog.getByText(/Incomplete overhang/)).toBeVisible();
+    const assembleBtn = dialog.getByRole("button", { name: /Assemble & Open Construct/ });
+    await expect(assembleBtn).toBeDisabled();
+
+    // Type replacement bases cleanly and verify it stays 4 bp
+    await oh1Input.pressSequentially(initialOh.slice(2, 4));
+    await expect(oh1Input).toHaveValue(initialOh);
+    await expect(assembleBtn).toBeEnabled();
+
     // Click Optimize Overhangs button to verify interactive Potapov solver
     await dialog.getByRole("button", { name: /Optimize Overhangs/ }).click();
     await waitForCanvasReady(page);
@@ -228,7 +275,6 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await dialog.getByRole("button", { name: /Site-Directed Mutagenesis/ }).click();
     await waitForCanvasReady(page);
 
-    // Verify Y66H is pre-populated or enter Y66H on eGFP
     const aaInput = dialog.locator('input[placeholder*="Y66H"], input[value="Y66H"]').first();
     if (await aaInput.isVisible()) {
       await aaInput.fill("Y66H");
@@ -242,14 +288,50 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await expect(dialog).toContainText(/96-Well|Plate|Combinatorial|Constructs/i);
     await expect(dialog.getByRole("button", { name: /Copy CLI/ })).toBeVisible();
 
-    // Close modal
-    await dialog.getByRole("button", { name: "Close cloning wizard" }).click();
+    // Switch back to Golden Gate and commit assembly to create a new construct tab!
+    await dialog.getByRole("tab", { name: /Golden Gate/ }).click();
+    await waitForCanvasReady(page);
+    const tabsBefore = await page
+      .getByRole("tablist", { name: "Open constructs" })
+      .getByRole("tab")
+      .count();
+    await dialog.getByRole("button", { name: /Assemble & Open Construct/ }).click();
     await expect(dialog).toBeHidden();
+    await waitForCanvasReady(page);
+
+    const openTabs = page.getByRole("tablist", { name: "Open constructs" }).getByRole("tab");
+    await expect(openTabs).toHaveCount(tabsBefore + 1);
+    const assembledTab = openTabs.last();
+    await expect(assembledTab).toHaveAttribute("aria-selected", "true");
+
+    // Verify Undo / Redo on construct edit (Set Origin on pET28a-eGFP)
+    await page.getByRole("tab", { name: /^pET28a-eGFP(\s|$)/ }).click();
+    await waitForCanvasReady(page);
+    await page.locator("aside").last().getByText("eGFP", { exact: true }).first().click();
+    await waitForCanvasReady(page);
+
+    const undoBtn = page.locator("header button[aria-label^='Undo']");
+    const redoBtn = page.locator("header button[aria-label^='Redo']");
+    await expect(undoBtn).toBeDisabled();
+
+    await page.locator("main footer").getByRole("button", { name: "Set Origin" }).click();
+    await waitForCanvasReady(page);
+    await expect(undoBtn).toBeEnabled();
+
+    await undoBtn.click();
+    await waitForCanvasReady(page);
+    await expect(redoBtn).toBeEnabled();
+
+    await redoBtn.click();
+    await waitForCanvasReady(page);
+    await expect(undoBtn).toBeEnabled();
   });
 
-  test("4. Right Inspector Panels: Features, Enzymes, Verification (Y66H Sanger), CRISPR, Codon Opt, Agarose Gel, History DAG", async ({
+  test("4. Right Inspector Panels: Features, Enzymes, Verification (Y66H Sanger), CRISPR, Codon Opt, Agarose Gel, History", async ({
     page,
   }) => {
+    await dismissQuickStartIfOpen(page);
+
     const inspectorTabs = page.getByRole("tablist", { name: "Inspector panels" });
     const rightAside = page.locator("aside").last();
 
@@ -261,8 +343,8 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     // 4b. Enzymes methylation toggles (Dam / Dcm / CpG)
     await inspectorTabs.getByRole("tab", { name: /Enz/ }).click();
     await expect(rightAside.getByText("Restriction Enzymes")).toBeVisible();
-    const damCheckbox = rightAside.getByLabel("Dam");
-    const cpgCheckbox = rightAside.getByLabel("CpG");
+    const damCheckbox = rightAside.getByRole("checkbox", { name: "Dam" });
+    const cpgCheckbox = rightAside.getByRole("checkbox", { name: "CpG" });
     await expect(damCheckbox).toBeVisible();
     const initialDam = await damCheckbox.isChecked();
     await damCheckbox.click();
@@ -287,7 +369,7 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await expect(chromCanvas).toHaveCount(1);
 
     // Attach verification to construct and jump to chromophore mismatch so Map ring, Sequence & Chromatogram all highlight it!
-    await rightAside.getByRole("button", { name: /Attach Verification to Construct/ }).click();
+    await rightAside.getByRole("button", { name: /Attach Verification/ }).click();
     await chromophoreRow.click();
     await waitForCanvasReady(page);
 
@@ -308,12 +390,12 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
 
     // 4f. Agarose Gel (AgaroseGelCanvas)
     await inspectorTabs.getByRole("tab", { name: /Gel/ }).click();
-    await expect(rightAside.getByText("Agarose Gel Simulator")).toBeVisible();
-    await expect(rightAside.locator("canvas")).toHaveCount(1);
+    await expect(rightAside.getByText("Agarose Gel", { exact: true })).toBeVisible();
+    await expect(rightAside.locator("canvas:visible")).toHaveCount(1);
     await waitForCanvasReady(page);
 
-    // 4g. History DAG
-    await inspectorTabs.getByRole("tab", { name: /DAG/ }).click();
+    // 4g. History DAG (tab renamed to History)
+    await inspectorTabs.getByRole("tab", { name: /History/ }).click();
     await expect(rightAside.getByText("Cloning History & Provenance")).toBeVisible();
     await expect(rightAside.locator("svg").first()).toBeVisible();
   });
@@ -321,11 +403,13 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
   test("5. Cmd+K Palette, PyMOL Bio REPL, Mini-ELN Lab Notes Pill, Settings MCP Modal & 3-Step Migration Wizard", async ({
     page,
   }) => {
+    await dismissQuickStartIfOpen(page);
+
     // 5a. Cmd+K Command Palette
     await page.keyboard.press("ControlOrMeta+k");
-    const paletteInput = page.getByPlaceholder(
-      /Jump to construct, feature, enzyme/,
-    );
+    const paletteInput = page.getByRole("combobox", {
+      name: /Search commands, constructs, features, DNA motifs/,
+    });
     await expect(paletteInput).toBeVisible();
     await paletteInput.fill("goto 1420");
     await expect(page.getByText(/1,420/)).toBeVisible();
@@ -333,10 +417,8 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await expect(paletteInput).toBeHidden();
 
     // 5b. PyMOL Bio REPL Drawer: run `inspect` and `digest EcoRI HindIII`
-    await page.getByTitle("Bio Console & Shell (Ctrl+`)").click();
-    const replInput = page.getByPlaceholder(
-      "Type command (Tab autocompletes enzymes & features)…",
-    );
+    await page.getByRole("button", { name: "Toggle Bio Console & Shell" }).click();
+    const replInput = page.getByRole("textbox", { name: "Bio REPL command input" });
     await expect(replInput).toBeVisible();
 
     await replInput.fill("inspect");
@@ -350,7 +432,7 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await waitForCanvasReady(page);
 
     // Close REPL before opening notes & modals
-    await page.getByTitle("Close Console (Ctrl+`)").click();
+    await page.getByRole("button", { name: "Close Bio Console" }).click();
 
     // 5c. Mini-ELN Lab Notes: click [[@pUC19]] plasmid pill!
     const leftAside = page.locator("aside[aria-label='Workspace sidebar']");
@@ -369,12 +451,13 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     // Switch back to pET28a-eGFP
     await page.getByRole("tab", { name: /pET28a-eGFP/ }).click();
 
-    // 5d. Settings / Agent MCP Setup Modal
-    await page.getByTitle("Settings & AI Agent Setup").click();
+    // 5d. Settings / Agent MCP Setup Modal (including ChatGPT Work HTTP MCP card)
+    await page.getByRole("button", { name: "Settings and AI Agent Setup" }).click();
     await expect(page.getByText("Workbench Settings & Agent Setup")).toBeVisible();
-    await page.getByRole("button", { name: /CLI & AI Agents/ }).click();
+    await page.getByRole("tab", { name: /CLI & AI Agents/ }).click();
     await expect(page.getByRole("button", { name: "Claude Code" })).toBeVisible();
     await expect(page.getByText("claude mcp add crackgene")).toBeVisible();
+    await expect(page.getByText("ChatGPT Work / Web").first()).toBeVisible();
 
     // Open 3-Step Migration Wizard directly from Settings
     await page.getByRole("button", { name: /Migrate Library/ }).click();
@@ -395,7 +478,11 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await page.keyboard.press("Escape");
   });
 
-  test("6. Wave 6 Scientist Pain Points & 120fps Motion Upgrades", async ({ page }) => {
+  test("6. Scientist Workflows: Freezer Primers, Double-Digest, Inline Edit Frameshift, Origin/Flip, Search, Publication SVG & Gel", async ({
+    page,
+  }) => {
+    await dismissQuickStartIfOpen(page);
+
     const inspectorTabs = page.getByRole("tablist", { name: "Inspector panels" });
     const rightAside = page.locator("aside").last();
 
@@ -422,20 +509,20 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await page.locator("main footer form").getByRole("button", { name: "Cancel" }).click();
 
     // 6d. 1-Click Set Origin & Bio REPL flip
-    await page.locator("main footer").getByRole("button", { name: /Set Origin/ }).click();
+    await page.locator("main footer").getByRole("button", { name: "Set Origin" }).click();
     await waitForCanvasReady(page);
-    await page.getByTitle("Bio Console & Shell (Ctrl+`)").click();
-    const replInput = page.getByPlaceholder(
-      "Type command (Tab autocompletes enzymes & features)…",
-    );
+    await page.getByRole("button", { name: "Toggle Bio Console & Shell" }).click();
+    const replInput = page.getByRole("textbox", { name: "Bio REPL command input" });
     await replInput.fill("flip");
     await replInput.press("Enter");
     await expect(page.locator("main section")).toContainText(/Flipped|reverse-complement/i);
-    await page.getByTitle("Close Console (Ctrl+`)").click();
+    await page.getByRole("button", { name: "Close Bio Console" }).click();
 
     // 6e. Workspace-Wide Search across Vault constructs (Cmd+K)
     await page.keyboard.press("ControlOrMeta+k");
-    const paletteInput = page.getByPlaceholder(/Jump to construct, feature, enzyme/);
+    const paletteInput = page.getByRole("combobox", {
+      name: /Search commands, constructs, features, DNA motifs/,
+    });
     await expect(paletteInput).toBeVisible();
     await paletteInput.fill("SpCas9");
     await expect(page.getByText(/pX330-Cas9/).first()).toBeVisible();
@@ -454,5 +541,157 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     await expect(runGelBtn).toBeVisible();
     await runGelBtn.click();
     await waitForCanvasReady(page);
+  });
+
+  test("7. Cmd+F Find-in-Construct Bar (DNA GAATTC, Match Cycling & Feature eGFP)", async ({
+    page,
+  }) => {
+    await dismissQuickStartIfOpen(page);
+
+    // Open Cmd+F Find bar
+    await page.keyboard.press("ControlOrMeta+f");
+    const findBar = page.getByRole("search", { name: "Find in active construct" });
+    await expect(findBar).toBeVisible();
+
+    const findInput = findBar.getByLabel("Search sequence, peptide, feature, or enzyme");
+    await expect(findInput).toBeFocused();
+
+    // Search EcoRI motif GAATTC
+    await findInput.fill("GAATTC");
+    await waitForCanvasReady(page);
+    await expect(findBar).toContainText(/1\/\d+/);
+    await expect(page.locator("main footer")).toContainText("6 bp");
+
+    // Search multi-hit DNA motif ATG and cycle matches forward & backward
+    await findInput.fill("ATG");
+    await waitForCanvasReady(page);
+    const countText = await findBar.locator("span.font-mono").first().textContent();
+    expect(countText).toMatch(/^1\/\d+$/);
+    const totalMatches = Number(countText?.split("/")[1] ?? "0");
+    expect(totalMatches).toBeGreaterThan(2);
+
+    await findBar.getByRole("button", { name: "Next match" }).click();
+    await expect(findBar).toContainText(`2/${totalMatches}`);
+    await findBar.getByRole("button", { name: "Previous match" }).click();
+    await expect(findBar).toContainText(`1/${totalMatches}`);
+
+    // Switch to Feat / Enz mode and search eGFP
+    await findBar.getByRole("button", { name: "Feat / Enz" }).click();
+    await findInput.fill("eGFP");
+    await waitForCanvasReady(page);
+    await expect(findBar).toContainText(/1\/\d+/);
+    await expect(page.locator("main footer")).toContainText(/\d+ bp/);
+    await expect(page.locator("main footer")).toContainText(/aa \(Frame \+1\)/);
+
+    // Close find bar with Escape
+    await page.keyboard.press("Escape");
+    await expect(findBar).toBeHidden();
+  });
+
+  test("8. New Construct Modal (Paste FASTA DNA -> Auto-Extract Name -> Create & Open)", async ({
+    page,
+  }) => {
+    await dismissQuickStartIfOpen(page);
+
+    await page.getByRole("button", { name: "New Construct" }).click();
+    const modal = page.getByRole("dialog", { name: "New DNA Construct" });
+    await expect(modal).toBeVisible();
+
+    const fasta =
+      ">TestInsert\nATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGAC";
+    await modal.locator("textarea").fill(fasta);
+
+    // FASTA header should auto-fill the construct name and show 60 bp
+    await expect(modal.getByLabel("Construct Name")).toHaveValue("TestInsert");
+    await expect(modal).toContainText("60 bp");
+
+    await modal.getByRole("button", { name: "Create Construct" }).click();
+    await expect(modal).toBeHidden();
+    await waitForCanvasReady(page);
+
+    // Verify TestInsert tab is created, selected, and rendered in the workbench
+    await expect(page.getByRole("tab", { name: /TestInsert/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.locator("main footer")).toContainText("TestInsert");
+    await expect(page.locator("main footer")).toContainText("60 bp");
+  });
+
+  test("9. MacBook Air 1280×800 Responsive Viewport (Non-Clipped SelectionHud & More Menu)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await dismissQuickStartIfOpen(page);
+    await waitForCanvasReady(page);
+
+    // Select eGFP so SelectionHud is active with full action strip + More menu
+    await page.locator("aside").last().getByText("eGFP", { exact: true }).first().click();
+    await waitForCanvasReady(page);
+
+    const footer = page.locator("main footer");
+    await expect(footer).toBeVisible();
+    const footerBox = await footer.boundingBox();
+    expect(footerBox).not.toBeNull();
+    expect(footerBox!.x).toBeGreaterThanOrEqual(0);
+    expect(footerBox!.x + footerBox!.width).toBeLessThanOrEqual(1280 + 1);
+    expect(footerBox!.y + footerBox!.height).toBeLessThanOrEqual(800 + 1);
+
+    const moreBtn = footer.getByRole("button", { name: "More selection actions" });
+    await expect(moreBtn).toBeVisible();
+    const moreBtnBox = await moreBtn.boundingBox();
+    expect(moreBtnBox).not.toBeNull();
+    expect(moreBtnBox!.x + moreBtnBox!.width).toBeLessThanOrEqual(1280 + 1);
+
+    // Open More overflow menu and verify items are visible and inside the viewport
+    await moreBtn.click();
+    const moreMenu = footer.getByRole("menu", { name: "Additional selection actions" });
+    await expect(moreMenu).toBeVisible();
+    await expect(moreMenu.getByRole("menuitem", { name: /Copy Translation/ })).toBeVisible();
+    await expect(moreMenu.getByRole("menuitem", { name: /Design Primers/ })).toBeVisible();
+    await expect(moreMenu.getByRole("menuitem", { name: /Design CRISPR gRNA/ })).toBeVisible();
+    const menuBox = await moreMenu.boundingBox();
+    expect(menuBox).not.toBeNull();
+    expect(menuBox!.x).toBeGreaterThanOrEqual(0);
+    expect(menuBox!.y).toBeGreaterThanOrEqual(0);
+    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(1280 + 1);
+    expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(800 + 1);
+  });
+
+  test("10. Quick-Start Onboarding Tour & '?' Keyboard Shortcuts Modal", async ({ page }) => {
+    // Fresh load should display Quick-Start Tour automatically
+    const tourDialog = page.getByRole("dialog", {
+      name: "Welcome to CrackGene — Quick-Start Tour",
+    });
+    await expect(tourDialog).toBeVisible();
+    await expect(tourDialog).toContainText("Step 1 of 4");
+
+    // Step forward and dismiss
+    await tourDialog.getByRole("button", { name: "Go to step 2" }).click();
+    await expect(tourDialog).toContainText("Step 2 of 4");
+    await tourDialog.getByRole("button", { name: "Dismiss Quick-Start Tour" }).click();
+    await expect(tourDialog).toBeHidden();
+
+    // Press '?' to open Keyboard Shortcuts modal
+    await page.keyboard.press("?");
+    const shortcutsDialog = page.getByRole("dialog", {
+      name: "Keyboard Shortcuts & Canvas Gestures",
+    });
+    await expect(shortcutsDialog).toBeVisible();
+    await expect(shortcutsDialog).toContainText("Navigation & Search");
+    await expect(shortcutsDialog).toContainText("Canvas Gestures & ELN");
+
+    // Close shortcuts modal with Escape
+    await page.keyboard.press("Escape");
+    await expect(shortcutsDialog).toBeHidden();
+
+    // Re-open Quick-Start Tour from Help (?) menu in Title Bar
+    await page
+      .getByRole("button", { name: "Help, Quick-Start Tour & Keyboard Shortcuts" })
+      .click();
+    await page.getByRole("menuitem", { name: /Quick-Start Tour/ }).click();
+    await expect(tourDialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(tourDialog).toBeHidden();
   });
 });

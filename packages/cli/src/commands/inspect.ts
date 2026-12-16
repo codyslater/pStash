@@ -5,7 +5,7 @@ import {
   gcContent,
 } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { loadConstructFromArg } from "../io-helpers";
+import { loadConstructFromArg, parseStrictInt } from "../io-helpers";
 
 export function registerInspectCommand(program: Command): void {
   program
@@ -18,9 +18,8 @@ export function registerInspectCommand(program: Command): void {
         const { construct, filePath } = loadConstructFromArg(file);
         const isNucleic = construct.moleculeType !== "protein";
         const gc = isNucleic ? Number(gcContent(construct.sequence).toFixed(2)) : null;
-        const orfs = isNucleic
-          ? findOrfs(construct, { minAaLength: Number.parseInt(opts.minOrf, 10) || 75 })
-          : [];
+        const minAaLength = parseStrictInt(opts.minOrf, "--min-orf", { min: 1 });
+        const orfs = isNucleic ? findOrfs(construct, { minAaLength }) : [];
         const uniqueSites = isNucleic
           ? findRestrictionSites(construct, { uniqueOnly: true, includeBlocked: false })
           : [];

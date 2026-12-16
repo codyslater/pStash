@@ -49,10 +49,9 @@ import {
 const SNAPGENE_MAGIC = "SnapGene";
 const ECOKI_TAG = "methylation:ecoKI";
 
-// Packet IDs that CrackGene regenerates on write
+// Packet IDs that CrackGene regenerates on write (note: 0x01 Compressed DNA is NOT regenerated so unknown 0x01 payloads are preserved verbatim)
 const REGENERATED_PACKETS = new Set<number>([
   0x00, // DNA sequence
-  0x01, // Compressed DNA sequence
   0x05, // Primers XML
   0x06, // Notes XML
   0x07, // History Tree XML
@@ -558,13 +557,14 @@ export function parseSnapGeneDetailed(
 
   const preservedPackets: Array<{ packetType: number; payloadBase64: string }> = [];
   const packetTypesSeen: number[] = [0x09];
+  let hasSequencePacket = false;
 
   let pos = 19;
   while (pos + 5 <= bytes.length) {
     const packetType = bytes[pos];
     const payloadLen = view.getUint32(pos + 1, false);
     pos += 5;
-    if (pos + payloadLen > bytes.length) {
+    if (payloadLen > bytes.length - pos) {
       throw new Error(
         `Truncated SnapGene packet 0x${packetType.toString(16)}: expected ${payloadLen} bytes, remaining ${bytes.length - pos}`
       );
@@ -576,6 +576,7 @@ export function parseSnapGeneDetailed(
     switch (packetType) {
       case 0x00: {
         // DNA (or legacy RNA) sequence: [flags: u8][ASCII sequence]
+        hasSequencePacket = true;
         if (payload.length >= 1) {
           const prop = payload[0];
           flags.circular = (prop & 0x01) !== 0;
@@ -593,8 +594,18 @@ export function parseSnapGeneDetailed(
         }
         break;
       }
+      case 0x01: {
+        // Compressed DNA packet: preserve verbatim if undecoded so no bytes are silently dropped
+        hasSequencePacket = true;
+        preservedPackets.push({
+          packetType,
+          payloadBase64: bytesToBase64(payload),
+        });
+        break;
+      }
       case 0x20: {
         // RNA sequence packet
+        hasSequencePacket = true;
         if (payload.length >= 1) {
           const prop = payload[0];
           flags.circular = (prop & 0x01) !== 0;
@@ -607,6 +618,7 @@ export function parseSnapGeneDetailed(
       }
       case 0x15: {
         // Protein sequence packet
+        hasSequencePacket = true;
         if (payload.length >= 1) {
           const prop = payload[0];
           flags.circular = (prop & 0x01) !== 0;
@@ -660,6 +672,12 @@ export function parseSnapGeneDetailed(
         break;
       }
     }
+  }
+
+  if (!hasSequencePacket) {
+    throw new Error(
+      "Invalid SnapGene file: missing required sequence packet (0x00, 0x01, 0x20, or 0x15)"
+    );
   }
 
   const notes = notesXml ? decodeNotesXml(notesXml) : { tags: [] as string[] };
@@ -895,6 +913,20 @@ export function writeSnapGene(
       : construct.moleculeType === "RNA"
         ? "rna"
         : "dna");
+
+  if (
+    construct.moleculeType === "protein" &&
+    (inferredFormat === "dna" || inferredFormat === "rna")
+  ) {
+    throw new Error(
+      `Cannot write protein construct "${construct.name}" as SnapGene .${inferredFormat} format; use format "prot" (.prot) instead.`
+    );
+  }
+  if (construct.moleculeType !== "protein" && inferredFormat === "prot") {
+    throw new Error(
+      `Cannot write ${construct.moleculeType} construct "${construct.name}" as SnapGene .prot format.`
+    );
+  }
 
   const seqType =
     inferredFormat === "prot" ? 2 : inferredFormat === "rna" ? 3 : 1;

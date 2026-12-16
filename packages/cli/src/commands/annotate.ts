@@ -1,15 +1,23 @@
+import path from "node:path";
 import type { Command } from "commander";
 import { autoAnnotateConstruct } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { loadConstructFromArg, writeConstructToFile } from "../io-helpers";
+import {
+  assertNucleicConstruct,
+  loadConstructFromArg,
+  loadVaultCustomFeatures,
+  parseStrictFloat,
+  writeConstructToFile,
+} from "../io-helpers";
 import { syncConstructUpdated } from "../sync-client";
 
 export function registerAnnotateCommand(program: Command): void {
   program
     .command("annotate <file>")
-    .description("Auto-annotate a sequence construct against the curated CrackGene common-features DB")
+    .description("Auto-annotate a sequence construct against the curated CrackGene common-features DB and vault custom features")
     .option("--save", "Save annotated construct back to input file")
     .option("-o, --output <out>", "Save annotated construct to a new output path")
+    .option("--vault <dir>", "Vault directory containing .crackgene/custom-features.json")
     .option("--min-identity <n>", "Minimum match identity (0.5 - 1.0)", "0.95")
     .option("--min-coverage <n>", "Minimum template coverage (0.5 - 1.0)", "0.85")
     .option("--replace-existing", "Replace existing annotations instead of preserving them")
@@ -21,6 +29,7 @@ export function registerAnnotateCommand(program: Command): void {
         opts: {
           save?: boolean;
           output?: string;
+          vault?: string;
           minIdentity: string;
           minCoverage: string;
           replaceExisting?: boolean;
@@ -30,9 +39,43 @@ export function registerAnnotateCommand(program: Command): void {
       ) => {
         try {
           const { construct, filePath } = loadConstructFromArg(file);
+          assertNucleicConstruct(construct, "annotate");
+
+          if (opts.save && !opts.output && !filePath) {
+            throw new Error(
+              `Cannot use --save with virtual starter plasmid "${file}". Pass -o <output-file> to write a new file.`,
+            );
+          }
+
+          const minIdentity = parseStrictFloat(opts.minIdentity, "--min-identity", {
+            min: 0.5,
+            max: 1.0,
+          });
+          const minCoverage = parseStrictFloat(opts.minCoverage, "--min-coverage", {
+            min: 0.5,
+            max: 1.0,
+          });
+
+          const loadedCustom = loadVaultCustomFeatures(
+            opts.vault,
+            filePath ? path.dirname(filePath) : process.cwd(),
+          );
+          const customFeatures = loadedCustom.features
+            .filter((f) => f.moleculeType !== "protein")
+            .map((f) => ({
+              id: f.id,
+              name: f.name,
+              type: f.type,
+              sequence: f.sequence,
+              color: f.color,
+              description: f.notes,
+              strand: f.strand,
+            }));
+
           const result = autoAnnotateConstruct(construct, {
-            minIdentity: Number.parseFloat(opts.minIdentity) || 0.95,
-            minCoverage: Number.parseFloat(opts.minCoverage) || 0.85,
+            customFeatures: customFeatures.length > 0 ? customFeatures : undefined,
+            minIdentity,
+            minCoverage,
             preserveExisting: !opts.replaceExisting,
           });
 

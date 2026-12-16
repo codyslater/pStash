@@ -1,7 +1,12 @@
 import type { Command } from "commander";
 import { type CasEnzymeType, designCrisprGuides } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { loadConstructFromArg } from "../io-helpers";
+import {
+  assertDnaConstruct,
+  assertOneOf,
+  loadConstructFromArg,
+  parseStrictInt,
+} from "../io-helpers";
 
 function normalizeCasName(raw: string): CasEnzymeType {
   switch (raw.toLowerCase()) {
@@ -50,14 +55,25 @@ export function registerCrisprCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
+          assertDnaConstruct(construct, "crispr");
           const casEnzyme = normalizeCasName(opts.cas);
+          const cloningVector = assertOneOf(
+            opts.vector,
+            ["pX330_BbsI", "lentiCRISPRv2_BsmBI", "none"] as const,
+            "--vector",
+          );
+          const targetStart =
+            opts.start !== undefined ? parseStrictInt(opts.start, "--start", { min: 0 }) : undefined;
+          const targetEnd =
+            opts.end !== undefined ? parseStrictInt(opts.end, "--end", { min: 0 }) : undefined;
+          const maxGuides = parseStrictInt(opts.top, "--top", { min: 1, max: 200 });
           const result = designCrisprGuides(construct, {
             casEnzyme,
             targetFeatureName: opts.feature,
-            targetStart: opts.start !== undefined ? Number.parseInt(opts.start, 10) : undefined,
-            targetEnd: opts.end !== undefined ? Number.parseInt(opts.end, 10) : undefined,
-            maxGuides: Number.parseInt(opts.top, 10) || 10,
-            cloningVector: opts.vector,
+            targetStart,
+            targetEnd,
+            maxGuides,
+            cloningVector,
             excludePolyT: !opts.allowPolyt,
             includeBaseEditing: true,
           });

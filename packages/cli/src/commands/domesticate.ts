@@ -1,7 +1,15 @@
 import type { Command } from "commander";
 import { type TargetOrganism, domesticateSequence } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { loadConstructFromArg, parseEnzymeList, writeConstructToFile } from "../io-helpers";
+import {
+  VALID_ORGANISMS,
+  assertDnaConstruct,
+  assertKnownEnzymes,
+  assertOneOf,
+  loadConstructFromArg,
+  parseEnzymeList,
+  writeConstructToFile,
+} from "../io-helpers";
 import { syncConstructCreated } from "../sync-client";
 
 export function registerDomesticateCommand(program: Command): void {
@@ -26,11 +34,17 @@ export function registerDomesticateCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
+          assertDnaConstruct(construct, "domesticate");
           const enzymes = parseEnzymeList(opts.enzyme);
+          if (enzymes.length === 0) {
+            throw new Error("Specify at least one enzyme via -e / --enzyme.");
+          }
+          assertKnownEnzymes(enzymes);
+          const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
           const result = domesticateSequence(construct, {
             enzyme: enzymes[0],
             enzymes: enzymes.length > 1 ? enzymes : undefined,
-            organism: opts.organism,
+            organism,
           });
 
           let outputPath: string | undefined;

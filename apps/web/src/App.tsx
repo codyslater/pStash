@@ -1,11 +1,15 @@
-import React, { useEffect, useMemo } from "react";
-import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, CheckCircle2, Download, Info, RefreshCw, X } from "lucide-react";
 import {
   type SyncEvent,
   reverseComplement,
   sliceCircular,
 } from "@crackgene/bio-core";
-import { useWorkbenchStore } from "./store/workbench-store";
+import {
+  DEFAULT_LEFT_SIDEBAR_WIDTH,
+  DEFAULT_RIGHT_INSPECTOR_WIDTH,
+  useWorkbenchStore,
+} from "./store/workbench-store";
 import { useConstructCutSites } from "./workers/useBioWorker";
 import { SelectionHud, SplitWorkbench, TitleBar } from "./components/layout";
 import { CommandPalette } from "./components/command";
@@ -14,8 +18,16 @@ import { MigrationWizardModal, SettingsModal } from "./components/settings";
 import { LeftSidebarRail } from "./components/vault";
 import { RightInspectorPanel } from "./components/panels";
 import { CloningWizardModal } from "./components/wizards";
+import {
+  ErrorBoundary,
+  NewConstructModal,
+  QuickStartModal,
+  ShortcutsModal,
+  getTauriInvoke,
+  isTauriEnvironment,
+} from "./components/common";
 
-const WS_BRIDGE_URL = "ws://127.0.0.1:47821";
+const DEFAULT_WS_BRIDGE_URL = "ws://127.0.0.1:47821";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -28,32 +40,60 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const binary = window.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export function App() {
   const constructs = useWorkbenchStore((s) => s.constructs);
+  const constructRevisions = useWorkbenchStore((s) => s.constructRevisions);
   const activeConstructId = useWorkbenchStore((s) => s.activeConstructId);
   const selection = useWorkbenchStore((s) => s.selection);
   const theme = useWorkbenchStore((s) => s.theme);
+  const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
+  const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
   const activeEnzymes = useWorkbenchStore((s) => s.activeEnzymes);
   const customFeatures = useWorkbenchStore((s) => s.customFeatures);
   const customEnzymeSets = useWorkbenchStore((s) => s.customEnzymeSets);
   const oligos = useWorkbenchStore((s) => s.oligos);
   const notes = useWorkbenchStore((s) => s.notes);
   const activeNoteId = useWorkbenchStore((s) => s.activeNoteId);
+  const loadedTracesByConstruct = useWorkbenchStore((s) => s.loadedTracesByConstruct);
+  const verificationReports = useWorkbenchStore((s) => s.verificationReports);
 
   const leftSidebarOpen = useWorkbenchStore((s) => s.leftSidebarOpen);
   const rightInspectorOpen = useWorkbenchStore((s) => s.rightInspectorOpen);
+  const leftSidebarWidth = useWorkbenchStore((s) => s.leftSidebarWidth);
+  const rightInspectorWidth = useWorkbenchStore((s) => s.rightInspectorWidth);
   const rightInspectorTab = useWorkbenchStore((s) => s.rightInspectorTab);
   const sidebarTab = useWorkbenchStore((s) => s.sidebarTab);
   const wizardState = useWorkbenchStore((s) => s.wizardState);
+  const newConstructOpen = useWorkbenchStore((s) => s.newConstructOpen);
+  const quickStartOpen = useWorkbenchStore((s) => s.quickStartOpen);
+  const shortcutsOpen = useWorkbenchStore((s) => s.shortcutsOpen);
+  const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
+  const persistenceError = useWorkbenchStore((s) => s.persistenceError);
+  const corruptedStorageRecovered = useWorkbenchStore((s) => s.corruptedStorageRecovered);
   const toasts = useWorkbenchStore((s) => s.toasts);
 
   const selectConstruct = useWorkbenchStore((s) => s.selectConstruct);
+  const closeTab = useWorkbenchStore((s) => s.closeTab);
   const openConstructByName = useWorkbenchStore((s) => s.openConstructByName);
   const selectRange = useWorkbenchStore((s) => s.selectRange);
   const setActiveEnzymes = useWorkbenchStore((s) => s.setActiveEnzymes);
   const setRightInspectorTab = useWorkbenchStore((s) => s.setRightInspectorTab);
   const setSidebarTab = useWorkbenchStore((s) => s.setSidebarTab);
+  const setLeftSidebarWidth = useWorkbenchStore((s) => s.setLeftSidebarWidth);
+  const setRightInspectorWidth = useWorkbenchStore((s) => s.setRightInspectorWidth);
   const updateConstruct = useWorkbenchStore((s) => s.updateConstruct);
+  const renameConstruct = useWorkbenchStore((s) => s.renameConstruct);
+  const duplicateConstruct = useWorkbenchStore((s) => s.duplicateConstruct);
+  const toggleTopology = useWorkbenchStore((s) => s.toggleTopology);
   const addConstruct = useWorkbenchStore((s) => s.addConstruct);
   const addConstructsBatch = useWorkbenchStore((s) => s.addConstructsBatch);
   const createNewConstruct = useWorkbenchStore((s) => s.createNewConstruct);
@@ -67,101 +107,378 @@ export function App() {
   const deleteNote = useWorkbenchStore((s) => s.deleteNote);
   const importFiles = useWorkbenchStore((s) => s.importFiles);
   const exportConstruct = useWorkbenchStore((s) => s.exportConstruct);
+  const exportWorkspaceJson = useWorkbenchStore((s) => s.exportWorkspaceJson);
+  const retryPersist = useWorkbenchStore((s) => s.retryPersist);
   const setMigrationWizardOpen = useWorkbenchStore((s) => s.setMigrationWizardOpen);
+  const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
+  const dismissQuickStart = useWorkbenchStore((s) => s.dismissQuickStart);
+  const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
+  const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
+  const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
+  const openWizard = useWorkbenchStore((s) => s.openWizard);
   const closeWizard = useWorkbenchStore((s) => s.closeWizard);
   const dismissToast = useWorkbenchStore((s) => s.dismissToast);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const addToast = useWorkbenchStore((s) => s.addToast);
   const rotateActiveOrigin = useWorkbenchStore((s) => s.rotateActiveOrigin);
 
+  const [dismissedCorruptBanner, setDismissedCorruptBanner] = useState(false);
+  const [resizingPane, setResizingPane] = useState<"left" | "right" | null>(null);
+  const hiddenOpenFileRef = useRef<HTMLInputElement>(null);
+  const openedPathsRef = useRef<Set<string>>(new Set());
+
   const activeConstruct = useMemo(
     () => constructs.find((c) => c.id === activeConstructId) ?? null,
     [constructs, activeConstructId],
   );
 
-  // Off-thread restriction site scanning via Bio Web Worker (graceful fallback)
-  const { cutSites } = useConstructCutSites(activeConstruct, activeEnzymes);
+  const activeEvidence = useMemo(() => {
+    if (!activeConstruct) return null;
+    const rev = constructRevisions[activeConstruct.id] ?? 1;
+    const ev = loadedTracesByConstruct[activeConstruct.id];
+    if (ev && ev.revision === rev) return ev;
+    return null;
+  }, [activeConstruct, constructRevisions, loadedTracesByConstruct]);
 
-  // Global keyboard shortcuts
+  const activeVerificationReport = useMemo(() => {
+    if (!activeConstruct) return null;
+    return activeEvidence?.report ?? verificationReports[activeConstruct.id] ?? null;
+  }, [activeConstruct, activeEvidence, verificationReports]);
+
+  // Off-thread restriction site scanning via Bio Web Worker (clears stale results on construct switch)
+  const { cutSites, isScanning } = useConstructCutSites(activeConstruct, activeEnzymes);
+
+  // Responsive auto-collapse below 1280px so the center workbench never gets crushed
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let prevNarrow = window.innerWidth < 1280;
+    let prevVeryNarrow = window.innerWidth < 1024;
+
+    if (prevNarrow) {
+      const store = useWorkbenchStore.getState();
+      if (store.leftSidebarOpen && store.rightInspectorOpen) {
+        useWorkbenchStore.setState({ rightInspectorOpen: false });
+      }
+    }
+    if (prevVeryNarrow) {
+      useWorkbenchStore.setState({ leftSidebarOpen: false, rightInspectorOpen: false });
+    }
+
+    const onResize = () => {
+      const w = window.innerWidth;
+      const isNarrow = w < 1280;
+      const isVeryNarrow = w < 1024;
+      if (isVeryNarrow && !prevVeryNarrow) {
+        useWorkbenchStore.setState({ leftSidebarOpen: false, rightInspectorOpen: false });
+      } else if (isNarrow && !prevNarrow) {
+        const s = useWorkbenchStore.getState();
+        if (s.leftSidebarOpen && s.rightInspectorOpen) {
+          useWorkbenchStore.setState({ rightInspectorOpen: false });
+        }
+      }
+      prevNarrow = isNarrow;
+      prevVeryNarrow = isVeryNarrow;
+    };
+
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Sidebar pointer-resize handler with pointer capture & cancel cleanup
+  const startSidebarResize = useCallback(
+    (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const targetEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        targetEl.setPointerCapture(pointerId);
+      } catch {
+        // ignore if unsupported in test env
+      }
+      setResizingPane(side);
+
+      const onMove = (ev: PointerEvent) => {
+        if (side === "left") {
+          setLeftSidebarWidth(ev.clientX);
+        } else {
+          setRightInspectorWidth(window.innerWidth - ev.clientX);
+        }
+      };
+
+      const cleanup = () => {
+        setResizingPane(null);
+        try {
+          if (targetEl.hasPointerCapture(pointerId)) {
+            targetEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // ignore
+        }
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [setLeftSidebarWidth, setRightInspectorWidth],
+  );
+
+  // Import native file paths delivered by Tauri OS file associations or CLI argv
+  const importNativePaths = useCallback(async (paths: string[]) => {
+    const invoke = getTauriInvoke();
+    if (!invoke || paths.length === 0) return;
+
+    const fresh = paths.filter((p) => {
+      if (!p || openedPathsRef.current.has(p)) return false;
+      openedPathsRef.current.add(p);
+      return true;
+    });
+    if (fresh.length === 0) return;
+
+    try {
+      const readEntries = await invoke<
+        Array<{ relativePath: string; base64: string; modifiedAt?: string }>
+      >("read_migration_files", { paths: fresh });
+
+      const files: File[] = readEntries.map((entry) => {
+        const bytes = decodeBase64ToBytes(entry.base64);
+        const name = entry.relativePath.split(/[/\\]/).pop() || entry.relativePath;
+        const copyBuf = new ArrayBuffer(bytes.byteLength);
+        new Uint8Array(copyBuf).set(bytes);
+        return new File([copyBuf], name);
+      });
+      if (files.length > 0) {
+        await useWorkbenchStore.getState().importFiles(files);
+      }
+    } catch (err) {
+      useWorkbenchStore.getState().addToast({
+        kind: "error",
+        title: "Failed opening native file(s)",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  // Wire Tauri native listeners (`crackgene://open-files`, startup drain, `crackgene://menu`)
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+
+    let unlistenOpen: (() => void) | null = null;
+    let unlistenMenu: (() => void) | null = null;
+    let cancelled = false;
+
+    // Drain any files queued at app launch
+    void invoke<string[]>("get_pending_open_files")
+      .then((paths) => {
+        if (!cancelled && Array.isArray(paths) && paths.length > 0) {
+          void importNativePaths(paths);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
+    void (async () => {
+      try {
+        const win = window as unknown as {
+          __TAURI__?: {
+            event?: {
+              listen?: <T>(
+                event: string,
+                cb: (evt: { payload: T }) => void,
+              ) => Promise<() => void>;
+            };
+          };
+        };
+        const listen = win.__TAURI__?.event?.listen;
+        if (!listen || cancelled) return;
+
+        unlistenOpen = await listen<string[]>("crackgene://open-files", (evt) => {
+          if (Array.isArray(evt.payload)) {
+            void importNativePaths(evt.payload);
+          }
+        });
+
+        unlistenMenu = await listen<string>("crackgene://menu", (evt) => {
+          const id = evt.payload;
+          const store = useWorkbenchStore.getState();
+          switch (id) {
+            case "file.new":
+              store.setNewConstructOpen(true);
+              break;
+            case "file.open":
+              hiddenOpenFileRef.current?.click();
+              break;
+            case "file.open_vault":
+              void invoke<string | null>("vault_pick_folder")
+                .then((folder) => {
+                  if (folder) {
+                    store.addToast({
+                      kind: "success",
+                      title: "Vault folder selected",
+                      description: folder,
+                    });
+                  }
+                })
+                .catch(() => {});
+              break;
+            case "file.migrate":
+              store.setMigrationWizardOpen(true);
+              break;
+            case "view.command_palette":
+              store.setCommandPaletteOpen(!store.commandPaletteOpen);
+              break;
+            case "view.split":
+              store.toggleSplitView();
+              break;
+            case "view.terminal":
+              store.setTerminalOpen(!store.terminalOpen);
+              break;
+            case "view.sidebar":
+              store.setLeftSidebarOpen(!store.leftSidebarOpen);
+              break;
+          }
+        });
+      } catch {
+        // ignore if event API unavailable
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unlistenOpen?.();
+      unlistenMenu?.();
+    };
+  }, [importNativePaths]);
+
+  // Global keyboard shortcuts (WCAG 2.1.4 compliant + modal-guarded)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const store = useWorkbenchStore.getState();
+      const anyModalOpen =
+        store.commandPaletteOpen ||
+        store.settingsOpen ||
+        store.migrationWizardOpen ||
+        store.wizardState.isOpen ||
+        store.newConstructOpen ||
+        store.quickStartOpen ||
+        store.shortcutsOpen;
 
-      // Cmd+K / Ctrl+K -> Command Palette
-      if (mod && e.key.toLowerCase() === "k") {
+      // Cmd+K / Ctrl+K -> Command Palette (only when no other modal is open)
+      if (mod && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
+        if (!anyModalOpen || store.commandPaletteOpen) {
+          e.preventDefault();
+          store.setCommandPaletteOpen(!store.commandPaletteOpen);
+        }
+        return;
+      }
+
+      // Cmd+/ or Ctrl+/ -> Keyboard Shortcuts Modal
+      if (mod && e.key === "/") {
+        if (!anyModalOpen || store.shortcutsOpen) {
+          e.preventDefault();
+          store.setShortcutsOpen(!store.shortcutsOpen);
+        }
+        return;
+      }
+
+      // Guard remaining workbench shortcuts while a modal is open
+      if (anyModalOpen) return;
+
+      // `?` (Shift+/) when not typing -> Keyboard Shortcuts Modal
+      if (e.key === "?" && !mod && !e.altKey && !isEditableElement(e.target)) {
         e.preventDefault();
-        store.setCommandPaletteOpen(!store.commandPaletteOpen);
+        store.setShortcutsOpen(true);
+        return;
+      }
+
+      // Cmd+F / Ctrl+F -> Inline Sequence Find Bar
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        store.setFindBarOpen(true);
         return;
       }
 
       // Ctrl+` -> Terminal / Bio Console Drawer
-      if (e.ctrlKey && (e.key === "`" || e.code === "Backquote")) {
+      if (e.ctrlKey && !e.metaKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         store.setTerminalOpen(!store.terminalOpen);
         return;
       }
 
-      // Cmd+E -> Split View Toggle
-      if (mod && e.key.toLowerCase() === "e" && !isEditableElement(e.target)) {
+      // Cmd+\ / Ctrl+\ -> Split View Toggle (VS Code convention)
+      if (mod && !e.shiftKey && !e.altKey && (e.key === "\\" || e.code === "Backslash")) {
         e.preventDefault();
         store.toggleSplitView();
         return;
       }
 
-      // Cmd+1 / Cmd+2 / Cmd+3 -> View Modes (Map / Split / Sequence)
-      if (mod && !e.shiftKey && !e.altKey && !isEditableElement(e.target)) {
-        if (e.key === "1") {
-          e.preventDefault();
-          store.setViewMode("map");
-          return;
-        }
-        if (e.key === "2") {
-          e.preventDefault();
-          store.setViewMode("split");
-          return;
-        }
-        if (e.key === "3") {
-          e.preventDefault();
-          store.setViewMode("sequence");
-          return;
-        }
-      }
-
-      // Cmd+Shift+C -> Copy Reverse Complement of active selection
-      if (
-        mod &&
-        e.shiftKey &&
-        e.key.toLowerCase() === "c" &&
-        !isEditableElement(e.target)
-      ) {
-        const active = store.constructs.find(
-          (c) => c.id === store.activeConstructId,
-        );
-        if (active && store.selection) {
-          e.preventDefault();
-          const wraps =
-            store.selection.wrapsOrigin ??
-            store.selection.start > store.selection.end;
-          const seq = wraps
-            ? sliceCircular(
-                active.sequence,
-                store.selection.start,
-                store.selection.end,
-              )
-            : active.sequence.slice(store.selection.start, store.selection.end);
-          if (seq) {
-            store.copyToClipboard(
-              reverseComplement(seq),
-              `${seq.length} bp RevComp`,
-            );
-          }
+      // Cmd+B / Ctrl+B -> Toggle Left Sidebar; Cmd+Shift+B -> Toggle Right Inspector
+      if (mod && !e.altKey && e.key.toLowerCase() === "b" && !isEditableElement(e.target)) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          store.setRightInspectorOpen(!store.rightInspectorOpen);
+        } else {
+          store.setLeftSidebarOpen(!store.leftSidebarOpen);
         }
         return;
       }
 
-      // Cmd+Z / Cmd+Shift+Z -> Undo / Redo (when not typing in a text field)
-      if (mod && e.key.toLowerCase() === "z" && !isEditableElement(e.target)) {
+      // Alt+Shift+1 / 2 / 3 (using e.code so macOS Option symbols don't break it!) -> Map / Split / Sequence
+      if (e.altKey && e.shiftKey && !mod && !isEditableElement(e.target)) {
+        if (e.code === "Digit1") {
+          e.preventDefault();
+          store.setViewMode("map");
+          return;
+        }
+        if (e.code === "Digit2") {
+          e.preventDefault();
+          store.setViewMode("split");
+          return;
+        }
+        if (e.code === "Digit3") {
+          e.preventDefault();
+          store.setViewMode("sequence");
+          return;
+        }
+        // Alt+Shift+C -> Copy Reverse Complement of active selection
+        if (e.code === "KeyC") {
+          const active = store.constructs.find(
+            (c) => c.id === store.activeConstructId,
+          );
+          if (active && store.selection) {
+            e.preventDefault();
+            const wraps =
+              store.selection.wrapsOrigin ??
+              store.selection.start > store.selection.end;
+            const seq = wraps
+              ? sliceCircular(
+                  active.sequence,
+                  store.selection.start,
+                  store.selection.end,
+                )
+              : active.sequence.slice(store.selection.start, store.selection.end);
+            if (seq) {
+              void store.copyToClipboard(
+                reverseComplement(seq),
+                `${seq.length} bp RevComp`,
+              );
+            }
+          }
+          return;
+        }
+      }
+
+      // Cmd+Z / Cmd+Shift+Z / Ctrl+Y -> Undo / Redo (when not typing in a text field)
+      if (mod && !e.altKey && e.key.toLowerCase() === "z" && !isEditableElement(e.target)) {
         e.preventDefault();
         if (e.shiftKey) {
           store.redo();
@@ -171,16 +488,16 @@ export function App() {
         return;
       }
 
-      // Escape -> Close modals or clear selection
+      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "y" && !isEditableElement(e.target)) {
+        e.preventDefault();
+        store.redo();
+        return;
+      }
+
+      // Escape -> Close Find Bar or clear selection
       if (e.key === "Escape") {
-        if (store.commandPaletteOpen) {
-          store.setCommandPaletteOpen(false);
-        } else if (store.settingsOpen) {
-          store.setSettingsOpen(false);
-        } else if (store.migrationWizardOpen) {
-          store.setMigrationWizardOpen(false);
-        } else if (store.wizardState.isOpen) {
-          store.closeWizard();
+        if (store.findBarOpen) {
+          store.setFindBarOpen(false);
         } else if (store.selection && !isEditableElement(e.target)) {
           store.setSelection(null);
         }
@@ -191,12 +508,10 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Live WebSocket bridge listener (ws://127.0.0.1:47821) for Wave 4 Desktop / CLI / MCP live sync
-  // Connects automatically inside CrackGene Desktop (Tauri) or when explicitly enabled via ?live=1 / localStorage,
-  // avoiding spurious ERR_CONNECTION_REFUSED console errors in standalone browser sessions.
+  // Live WebSocket bridge listener (dynamic port lookup in Tauri via get_bridge_status / ws_bridge_status)
   useEffect(() => {
     if (typeof WebSocket === "undefined" || typeof window === "undefined") return;
-    const isTauri = "__TAURI_INTERNALS__" in window;
+    const isTauri = isTauriEnvironment();
     const params = new URLSearchParams(window.location.search);
     const liveParam = params.get("live");
     const wsOverride = params.get("ws");
@@ -209,13 +524,31 @@ export function App() {
 
     if (!liveOptIn) return;
 
-    const targetUrl = wsOverride || WS_BRIDGE_URL;
     let ws: WebSocket | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByCleanup = false;
     let backoffMs = 3000;
 
-    const connect = () => {
+    const resolveBridgeUrl = async (): Promise<string> => {
+      if (wsOverride) return wsOverride;
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        for (const cmd of ["get_bridge_status", "ws_bridge_status"]) {
+          try {
+            const status = await invoke<{ url?: string; port?: number }>(cmd);
+            if (status?.url) return status.url;
+            if (status?.port) return `ws://127.0.0.1:${status.port}`;
+          } catch {
+            // try next command name
+          }
+        }
+      }
+      return DEFAULT_WS_BRIDGE_URL;
+    };
+
+    const connect = async () => {
+      if (closedByCleanup) return;
+      const targetUrl = await resolveBridgeUrl();
       if (closedByCleanup) return;
       try {
         ws = new WebSocket(targetUrl);
@@ -242,7 +575,7 @@ export function App() {
       ws.onclose = () => {
         useWorkbenchStore.getState().setWsBridgeStatus("disconnected");
         if (!closedByCleanup) {
-          retryTimer = setTimeout(connect, backoffMs);
+          retryTimer = setTimeout(() => void connect(), backoffMs);
           backoffMs = Math.min(30000, Math.round(backoffMs * 1.6));
         }
       };
@@ -252,8 +585,7 @@ export function App() {
       };
     };
 
-    // Delay initial connection slightly so startup render is instant
-    const bootTimer = setTimeout(connect, 1200);
+    const bootTimer = setTimeout(() => void connect(), 1200);
 
     return () => {
       closedByCleanup = true;
@@ -268,8 +600,8 @@ export function App() {
   return (
     <div
       className={`h-screen w-screen flex flex-col overflow-hidden transition-colors ${
-        isDark ? "bg-[#0B0D12] text-slate-100" : "bg-[#FFFFFF] text-slate-900"
-      }`}
+        resizingPane ? "select-none cursor-col-resize" : ""
+      } ${isDark ? "bg-[#0B0D12] text-slate-100" : "bg-[#FFFFFF] text-slate-900"}`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
           e.preventDefault();
@@ -277,91 +609,315 @@ export function App() {
       }}
       onDrop={(e) => {
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          // Let dedicated dropzones (VaultExplorer / VerificationPanel / MigrationWizard) handle their own drops
           if (e.defaultPrevented) return;
           e.preventDefault();
           void importFiles(e.dataTransfer.files);
         }
       }}
     >
+      {/* Hidden input triggered by Desktop File → Open Sequence File menu */}
+      <input
+        ref={hiddenOpenFileRef}
+        type="file"
+        multiple
+        className="hidden"
+        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.cgene.json,.ab1,.fastq,.zip"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void importFiles(e.target.files);
+          }
+          e.target.value = "";
+        }}
+      />
+
+      {/* Persistent Storage Persistence Failure Warning Banner */}
+      {persistenceStatus === "failed" && (
+        <div
+          role="alert"
+          className={`shrink-0 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+            isDark
+              ? "bg-rose-950/90 border-rose-500/40 text-rose-100"
+              : "bg-rose-50 border-rose-300 text-rose-900"
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
+            <span className="font-semibold">Workspace failed to save locally:</span>
+            <span className="truncate">
+              {persistenceError ?? "Browser storage quota exceeded."} Export a JSON backup so your edits are not lost on reload.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => retryPersist()}
+              className={`h-7 px-2.5 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer ${
+                isDark
+                  ? "border-rose-400/40 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
+                  : "border-rose-300 bg-white text-rose-800 hover:bg-rose-100"
+              }`}
+            >
+              <RefreshCw className="w-3 h-3" />
+              Retry Save
+            </button>
+            <button
+              type="button"
+              onClick={exportWorkspaceJson}
+              className="h-7 px-2.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" />
+              Export Workspace JSON
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Corrupted Storage Recovery Notice */}
+      {corruptedStorageRecovered && !dismissedCorruptBanner && (
+        <div
+          role="status"
+          className={`shrink-0 px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2 text-xs ${
+            isDark
+              ? "bg-amber-950/80 border-amber-500/35 text-amber-100"
+              : "bg-amber-50 border-amber-300 text-amber-900"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+            <span>
+              Recovered from corrupted saved workspace data. Your previous raw snapshot was preserved under local backup.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={exportWorkspaceJson}
+              className={`h-6 px-2 rounded border text-[11px] font-medium cursor-pointer ${
+                isDark
+                  ? "border-amber-400/40 bg-amber-500/20 text-amber-100"
+                  : "border-amber-300 bg-white text-amber-900"
+              }`}
+            >
+              Export Backup
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss recovery notice"
+              onClick={() => setDismissedCorruptBanner(true)}
+              className="p-1 rounded hover:bg-black/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Top Unified macOS Overlay TitleBar */}
       <TitleBar />
 
       {/* Main 3-Pane IDE Workbench */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Collapsible Rail: Vault / Oligos / Mini-ELN Lab Notes */}
+        {/* Left Collapsible & Resizable Rail (no duplicate <aside>; LeftSidebarRail owns its <aside>) */}
         {leftSidebarOpen && (
-          <aside
-            className={`w-[276px] shrink-0 h-full border-r overflow-hidden flex flex-col ${
-              isDark
-                ? "bg-[#12151E] border-white/[0.07]"
-                : "bg-[#F8FAFC] border-slate-200"
-            }`}
-          >
-            <LeftSidebarRail
-              activeTab={sidebarTab}
-              onTabChange={setSidebarTab}
-              constructs={constructs}
-              activeConstructId={activeConstructId}
-              oligos={oligos}
-              notes={notes}
-              activeNoteId={activeNoteId}
-              theme={theme}
-              onSelectConstruct={selectConstruct}
-              onImportFiles={(files) => void importFiles(files)}
-              onCreateConstruct={() => {
-                createNewConstruct();
+          <>
+            <div
+              style={{ width: `${leftSidebarWidth}px` }}
+              className="shrink-0 h-full overflow-hidden flex flex-col transition-[opacity] duration-150"
+            >
+              <ErrorBoundary
+                variant="panel"
+                paneName="Left Sidebar"
+                isDark={isDark}
+                resetKey={sidebarTab}
+              >
+                <LeftSidebarRail
+                  activeTab={sidebarTab}
+                  onTabChange={setSidebarTab}
+                  constructs={constructs}
+                  activeConstructId={activeConstructId}
+                  oligos={oligos}
+                  notes={notes}
+                  activeNoteId={activeNoteId}
+                  theme={theme}
+                  defaultPolymerase={defaultPolymerase}
+                  onSelectConstruct={selectConstruct}
+                  onSelectConstructRange={(id, start, end, wrapsOrigin) => {
+                    selectConstruct(id);
+                    selectRange(start, end, wrapsOrigin, true);
+                  }}
+                  onImportFiles={(files) => void importFiles(files)}
+                  onCreateConstruct={() => setNewConstructOpen(true)}
+                  onDeleteConstruct={deleteConstruct}
+                  onRenameConstruct={renameConstruct}
+                  onDuplicateConstruct={duplicateConstruct}
+                  onToggleTopology={toggleTopology}
+                  onExportConstruct={exportConstruct}
+                  onOpenMigrationWizard={() => setMigrationWizardOpen(true)}
+                  onAddOligo={addOligo}
+                  onDeleteOligo={deleteOligo}
+                  onSelectNote={selectNote}
+                  onCreateNote={createNote}
+                  onUpdateNote={updateNote}
+                  onDeleteNote={deleteNote}
+                  onOpenConstructByName={openConstructByName}
+                />
+              </ErrorBoundary>
+            </div>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize left sidebar"
+              aria-valuenow={leftSidebarWidth}
+              aria-valuemin={220}
+              aria-valuemax={440}
+              tabIndex={0}
+              onPointerDown={(e) => startSidebarResize("left", e)}
+              onDoubleClick={() => setLeftSidebarWidth(DEFAULT_LEFT_SIDEBAR_WIDTH)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setLeftSidebarWidth(leftSidebarWidth - 16);
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setLeftSidebarWidth(leftSidebarWidth + 16);
+                }
               }}
-              onDeleteConstruct={deleteConstruct}
-              onExportConstruct={exportConstruct}
-              onOpenMigrationWizard={() => setMigrationWizardOpen(true)}
-              onAddOligo={addOligo}
-              onDeleteOligo={deleteOligo}
-              onSelectNote={selectNote}
-              onCreateNote={createNote}
-              onUpdateNote={updateNote}
-              onDeleteNote={deleteNote}
-              onOpenConstructByName={openConstructByName}
-            />
-          </aside>
+              title="Drag to resize left sidebar · Double-click to reset"
+              className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+                resizingPane === "left"
+                  ? "bg-indigo-500/60"
+                  : isDark
+                    ? "bg-transparent hover:bg-indigo-500/35"
+                    : "bg-transparent hover:bg-indigo-500/30"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-7 rounded-full transition-colors ${
+                  resizingPane === "left"
+                    ? "bg-indigo-400"
+                    : isDark
+                      ? "bg-white/15 group-hover:bg-indigo-400"
+                      : "bg-slate-300 group-hover:bg-indigo-500"
+                }`}
+              />
+            </div>
+          </>
         )}
 
         {/* Center Workbench: Synchronized Map + Sequence + Slide-Up Bio Console + Selection HUD */}
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-          <SplitWorkbench construct={activeConstruct} cutSites={cutSites} />
+        <main className="@container flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <ErrorBoundary
+            variant="panel"
+            paneName="Sequence & Map Workbench"
+            isDark={isDark}
+            resetKey={activeConstructId}
+            onRecoverCloseTab={
+              activeConstructId ? () => closeTab(activeConstructId) : undefined
+            }
+          >
+            <SplitWorkbench
+              construct={activeConstruct}
+              cutSites={cutSites}
+              isScanningCutSites={isScanning}
+            />
+          </ErrorBoundary>
           <TerminalDrawer activeConstruct={activeConstruct} />
           <SelectionHud construct={activeConstruct} />
         </main>
 
-        {/* Right Contextual Inspector Panel (8 Bio Analysis Tabs) */}
+        {/* Right Contextual Inspector Panel (Resizable; RightInspectorPanel owns its <aside>) */}
         {rightInspectorOpen && activeConstruct && (
-          <aside
-            className={`w-[344px] shrink-0 h-full border-l overflow-hidden flex flex-col ${
-              isDark
-                ? "bg-[#12151E] border-white/[0.07]"
-                : "bg-[#F8FAFC] border-slate-200"
-            }`}
-          >
-            <RightInspectorPanel
-              activeTab={rightInspectorTab}
-              onTabChange={setRightInspectorTab}
-              construct={activeConstruct}
-              allConstructs={constructs}
-              oligos={oligos}
-              selection={selection}
-              theme={theme}
-              activeEnzymes={activeEnzymes}
-              customFeatures={customFeatures}
-              customEnzymeSets={customEnzymeSets}
-              onSelectRange={(start, end) => selectRange(start, end, start > end, true)}
-              onUpdateConstruct={(updated) => updateConstruct(updated, "Inspector update")}
-              onSelectEnzymes={setActiveEnzymes}
-              onAddPrimer={addPrimerToActive}
-              onOpenConstruct={selectConstruct}
-              onCopyCli={(cmd) => copyToClipboard(cmd, "CLI command")}
-              onRotateOrigin={rotateActiveOrigin}
-            />
-          </aside>
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize right inspector"
+              aria-valuenow={rightInspectorWidth}
+              aria-valuemin={280}
+              aria-valuemax={560}
+              tabIndex={0}
+              onPointerDown={(e) => startSidebarResize("right", e)}
+              onDoubleClick={() => setRightInspectorWidth(DEFAULT_RIGHT_INSPECTOR_WIDTH)}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowLeft") {
+                  e.preventDefault();
+                  setRightInspectorWidth(rightInspectorWidth + 16);
+                } else if (e.key === "ArrowRight") {
+                  e.preventDefault();
+                  setRightInspectorWidth(rightInspectorWidth - 16);
+                }
+              }}
+              title="Drag to resize inspector · Double-click to reset"
+              className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+                resizingPane === "right"
+                  ? "bg-indigo-500/60"
+                  : isDark
+                    ? "bg-transparent hover:bg-indigo-500/35"
+                    : "bg-transparent hover:bg-indigo-500/30"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1 h-7 rounded-full transition-colors ${
+                  resizingPane === "right"
+                    ? "bg-indigo-400"
+                    : isDark
+                      ? "bg-white/15 group-hover:bg-indigo-400"
+                      : "bg-slate-300 group-hover:bg-indigo-500"
+                }`}
+              />
+            </div>
+            <div
+              style={{ width: `${rightInspectorWidth}px` }}
+              className="shrink-0 h-full overflow-hidden flex flex-col transition-[opacity] duration-150"
+            >
+              <ErrorBoundary
+                variant="panel"
+                paneName="Right Inspector"
+                isDark={isDark}
+                resetKey={`${activeConstruct.id}:${rightInspectorTab}`}
+                onRecoverCloseTab={() => closeTab(activeConstruct.id)}
+              >
+                <RightInspectorPanel
+                  activeTab={rightInspectorTab}
+                  onTabChange={setRightInspectorTab}
+                  construct={activeConstruct}
+                  allConstructs={constructs}
+                  oligos={oligos}
+                  selection={selection}
+                  theme={theme}
+                  defaultPolymerase={defaultPolymerase}
+                  colorBlindSafe={colorBlindSafe}
+                  storedVerificationReport={activeVerificationReport}
+                  storedTraces={activeEvidence?.traces}
+                  activeEnzymes={activeEnzymes}
+                  customFeatures={customFeatures}
+                  customEnzymeSets={customEnzymeSets}
+                  onSelectRange={(start, end) =>
+                    selectRange(start, end, start > end, true)
+                  }
+                  onUpdateConstruct={(updated, summary) =>
+                    updateConstruct(updated, summary ?? "Inspector update")
+                  }
+                  onSelectEnzymes={setActiveEnzymes}
+                  onAddPrimer={addPrimerToActive}
+                  onOpenConstruct={selectConstruct}
+                  onCreateConstruct={(c) => {
+                    addConstruct(c, true);
+                    addToast({
+                      kind: "success",
+                      title: `Created ${c.name}`,
+                      description: `${c.sequence.length.toLocaleString()} bp`,
+                    });
+                  }}
+                  onLaunchCloningWizard={(tab) => openWizard(tab)}
+                  onCopyCli={(cmd) => void copyToClipboard(cmd, "CLI command")}
+                  onRotateOrigin={rotateActiveOrigin}
+                />
+              </ErrorBoundary>
+            </div>
+          </>
         )}
       </div>
 
@@ -371,6 +927,10 @@ export function App() {
       <CloningWizardModal
         isOpen={wizardState.isOpen}
         initialTab={wizardState.tab}
+        initialSubMode={wizardState.initialSubMode}
+        selection={selection}
+        defaultPolymerase={defaultPolymerase}
+        colorBlindSafe={colorBlindSafe}
         constructs={constructs}
         activeConstruct={activeConstruct}
         theme={theme}
@@ -398,54 +958,121 @@ export function App() {
           });
           closeWizard();
         }}
-        onCopyCli={(cmd) => copyToClipboard(cmd, "CLI command")}
+        onCopyCli={(cmd) => void copyToClipboard(cmd, "CLI command")}
+      />
+
+      <NewConstructModal
+        isOpen={newConstructOpen}
+        isDark={isDark}
+        defaultCount={constructs.length + 1}
+        onClose={() => setNewConstructOpen(false)}
+        onCreate={(opts) => createNewConstruct(opts)}
+        onImportFiles={(files) => void importFiles(files)}
+        onOpenFetchPalette={() => setCommandPaletteOpen(true)}
+      />
+
+      <QuickStartModal
+        isOpen={quickStartOpen}
+        isDark={isDark}
+        onClose={() => dismissQuickStart()}
+        onTryCloningWizard={() => openWizard("golden_gate")}
+        onTryMigrationWizard={() => setMigrationWizardOpen(true)}
+        onTryCommandPalette={() => setCommandPaletteOpen(true)}
+        onTryBioConsole={() => setTerminalOpen(true)}
+      />
+
+      <ShortcutsModal
+        isOpen={shortcutsOpen}
+        isDark={isDark}
+        onClose={() => setShortcutsOpen(false)}
       />
 
       <SettingsModal />
       <MigrationWizardModal />
 
-      {/* Floating Toast Stack */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-12 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`pointer-events-auto px-3 py-2 rounded-xl border shadow-xl backdrop-blur-md flex items-start gap-2.5 text-xs cg-toast-in ${
+      {/* Accessible Floating Toast Stack */}
+      <div
+        aria-live="polite"
+        role="status"
+        className="fixed bottom-12 right-4 z-[60] flex flex-col gap-2 pointer-events-none max-w-sm"
+      >
+        {toasts.map((toast) => (
+          <div
+            key={toast.id}
+            className={`pointer-events-auto px-3 py-2 rounded-xl border shadow-xl backdrop-blur-md flex items-start gap-2.5 text-xs cg-toast-in ${
+              isDark
+                ? "bg-[#1A1E2B]/95 border-white/[0.12] text-slate-100"
+                : "bg-white/95 border-slate-200 text-slate-900"
+            }`}
+          >
+            {toast.kind === "success" ? (
+              <CheckCircle2
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  isDark ? "text-emerald-400" : "text-emerald-700"
+                }`}
+              />
+            ) : toast.kind === "error" || toast.kind === "warning" ? (
+              <AlertCircle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  toast.kind === "error"
+                    ? isDark
+                      ? "text-rose-400"
+                      : "text-rose-700"
+                    : isDark
+                      ? "text-amber-400"
+                      : "text-amber-700"
+                }`}
+              />
+            ) : (
+              <Info
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  isDark ? "text-cyan-400" : "text-cyan-700"
+                }`}
+              />
+            )}
+            <div className="flex-1 min-w-0">
+              <div className="font-medium leading-snug">{toast.title}</div>
+              {toast.description && (
+                <div
+                  className={`text-[11px] truncate mt-0.5 ${
+                    isDark ? "text-slate-300" : "text-slate-600"
+                  }`}
+                >
+                  {toast.description}
+                </div>
+              )}
+              {toast.action && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    toast.action?.onClick();
+                    dismissToast(toast.id);
+                  }}
+                  className={`mt-1.5 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
+                    isDark
+                      ? "bg-indigo-500/25 text-indigo-200 hover:bg-indigo-500/35"
+                      : "bg-indigo-100 text-indigo-800 hover:bg-indigo-200"
+                  }`}
+                >
+                  {toast.action.label}
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => dismissToast(toast.id)}
+              className={`p-0.5 rounded shrink-0 cursor-pointer ${
                 isDark
-                  ? "bg-[#1A1E2B]/95 border-white/[0.12] text-slate-100"
-                  : "bg-white/95 border-slate-200 text-slate-900"
+                  ? "text-slate-400 hover:text-slate-100"
+                  : "text-slate-500 hover:text-slate-900"
               }`}
             >
-              {toast.kind === "success" ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              ) : toast.kind === "error" || toast.kind === "warning" ? (
-                <AlertCircle
-                  className={`w-4 h-4 shrink-0 mt-0.5 ${
-                    toast.kind === "error" ? "text-rose-400" : "text-amber-400"
-                  }`}
-                />
-              ) : (
-                <Info className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
-              )}
-              <div className="flex-1 min-w-0">
-                <div className="font-medium leading-snug">{toast.title}</div>
-                {toast.description && (
-                  <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                    {toast.description}
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => dismissToast(toast.id)}
-                className="p-0.5 text-slate-400 hover:text-slate-200 shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

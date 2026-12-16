@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -8,6 +8,7 @@ import {
   Copy,
   Crosshair,
   FlaskConical,
+  MoreHorizontal,
   Pencil,
   Plus,
   Radio,
@@ -29,6 +30,7 @@ import {
   translateDna,
 } from "@crackgene/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
+import { formatShortcut } from "../common";
 
 export interface SelectionHudProps {
   construct: Construct | null;
@@ -58,6 +60,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const theme = useWorkbenchStore((s) => s.theme);
   const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
   const wsBridgeStatus = useWorkbenchStore((s) => s.wsBridgeStatus);
+  const terminalOpen = useWorkbenchStore((s) => s.terminalOpen);
 
   const setSelection = useWorkbenchStore((s) => s.setSelection);
   const updateConstruct = useWorkbenchStore((s) => s.updateConstruct);
@@ -65,6 +68,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const setRightInspectorTab = useWorkbenchStore((s) => s.setRightInspectorTab);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
+  const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const addToast = useWorkbenchStore((s) => s.addToast);
   const rotateActiveOrigin = useWorkbenchStore((s) => s.rotateActiveOrigin);
@@ -73,11 +77,37 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const [addingFeature, setAddingFeature] = useState(false);
   const [featureName, setFeatureName] = useState("");
   const [featureType, setFeatureType] = useState<FeatureType>("misc_feature");
+  const [featureStrand, setFeatureStrand] = useState<1 | -1>(1);
 
   // Inline Base Edit popover state
   const [editingBases, setEditingBases] = useState(false);
   const [editMode, setEditMode] = useState<"replace" | "insert" | "delete">("replace");
   const [editSeqInput, setEditSeqInput] = useState("");
+
+  // More overflow menu
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMoreOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
 
   const isDark = theme === "dark";
 
@@ -134,6 +164,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const openEditBases = () => {
     if (!metrics) return;
     setAddingFeature(false);
+    setMoreOpen(false);
     setEditMode("replace");
     setEditSeqInput(metrics.bpLen <= 120 ? metrics.selectedSeq : "");
     setEditingBases((v) => !v);
@@ -202,7 +233,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       name: featureName.trim(),
       type: featureType,
       segments,
-      strand: 1 as const,
+      strand: featureStrand,
       color: FEATURE_COLOR_BY_TYPE[featureType] ?? "#6366F1",
     };
 
@@ -211,10 +242,11 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       `Add feature ${newFeat.name}`,
     );
     setFeatureName("");
+    setFeatureStrand(1);
     setAddingFeature(false);
     addToast({
       kind: "success",
-      title: `Annotated ${newFeat.name}`,
+      title: `Annotated ${newFeat.name} (${featureStrand === 1 ? "+1" : "−1"})`,
       description: `${metrics?.displayStart.toLocaleString()}..${metrics?.displayEnd.toLocaleString()}`,
     });
   };
@@ -227,7 +259,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
     return (
       <footer
-        className={`relative h-10 shrink-0 px-3 border-t flex items-center justify-between gap-2 text-xs backdrop-blur-md cg-hud-rise transition-colors ${
+        className={`relative min-h-10 h-auto py-1 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-xs backdrop-blur-md cg-hud-rise transition-colors ${
           isDark
             ? "bg-[#12151E]/95 border-indigo-500/30 text-slate-100"
             : "bg-indigo-50/95 border-indigo-200 text-slate-900"
@@ -236,8 +268,17 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
         {/* Inline Base Edit + Live CDS Frameshift Warning Popover */}
         {editingBases && (
           <form
+            role="dialog"
+            aria-label="Edit Sequence Bases"
             onSubmit={handleConfirmBaseEdit}
-            className={`absolute bottom-11 right-3 z-30 w-[340px] max-w-[92vw] space-y-2 p-3 rounded-xl border shadow-2xl cg-modal-in ${
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setEditingBases(false);
+              }
+            }}
+            className={`absolute bottom-11 right-3 z-30 w-[348px] max-w-[92vw] space-y-2 p-3 rounded-xl border shadow-2xl cg-modal-in ${
               isDark
                 ? "bg-[#1A1E2B] border-white/15 text-slate-100"
                 : "bg-white border-slate-300 text-slate-900"
@@ -245,16 +286,19 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
-                <Pencil className="w-3.5 h-3.5 text-cyan-400" />
+                <Pencil className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
                 <span className="text-xs font-semibold">Edit Sequence Bases</span>
-                <span className="font-mono text-[10px] text-slate-400">
+                <span className={`font-mono text-[11px] ${isDark ? "text-slate-400" : "text-slate-600"}`}>
                   {metrics.displayStart}..{metrics.displayEnd}
                 </span>
               </div>
               <button
                 type="button"
+                aria-label="Close base editor"
                 onClick={() => setEditingBases(false)}
-                className="p-0.5 text-slate-400 hover:text-slate-200"
+                className={`p-0.5 rounded cursor-pointer ${
+                  isDark ? "text-slate-400 hover:text-slate-100" : "text-slate-500 hover:text-slate-900"
+                }`}
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -272,12 +316,15 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 <button
                   key={m}
                   type="button"
+                  aria-pressed={editMode === m}
                   onClick={() => setEditMode(m)}
                   className={`py-1 rounded-md font-medium transition-colors cursor-pointer ${
                     editMode === m
                       ? m === "delete"
-                        ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
-                        : "bg-indigo-500 text-white"
+                        ? isDark
+                          ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                          : "bg-rose-100 text-rose-800 border border-rose-300"
+                        : "bg-indigo-600 text-white"
                       : isDark
                         ? "bg-white/[0.06] text-slate-300 hover:bg-white/10"
                         : "bg-slate-100 text-slate-700 hover:bg-slate-200"
@@ -290,9 +337,9 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
             {editMode !== "delete" && (
               <div className="space-y-1">
-                <div className="flex items-center justify-between text-[10px] text-slate-400">
-                  <span>DNA Sequence (FASTA / GenBank / 5'-3' auto-cleaned)</span>
-                  <span className="font-mono tabular-nums text-cyan-400">
+                <div className={`flex items-center justify-between text-[11px] ${isDark ? "text-slate-400" : "text-slate-600"}`}>
+                  <span>DNA Sequence (auto-cleaned)</span>
+                  <span className={`font-mono tabular-nums ${isDark ? "text-cyan-400" : "text-cyan-700"}`}>
                     {cleanedEdit.sequence.length} bp
                   </span>
                 </div>
@@ -302,15 +349,16 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                   value={editSeqInput}
                   onChange={(e) => setEditSeqInput(e.target.value)}
                   placeholder="Paste or type ACGT bases..."
+                  aria-label="Replacement DNA sequence"
                   spellCheck={false}
-                  className={`w-full rounded-md border px-2 py-1.5 font-mono text-xs outline-none ${
+                  className={`w-full rounded-md border px-2 py-1.5 font-mono text-xs ${
                     isDark
                       ? "bg-[#0B0D12] border-white/10 text-slate-100 focus:border-cyan-400"
                       : "bg-slate-50 border-slate-300 text-slate-900 focus:border-indigo-500"
                   }`}
                 />
                 {cleanedEdit.strippedCount > 0 && (
-                  <div className="text-[10px] text-cyan-400">
+                  <div className={`text-[11px] ${isDark ? "text-cyan-300" : "text-cyan-700"}`}>
                     Cleaned {cleanedEdit.strippedCount} non-DNA char(s)
                     {cleanedEdit.hadFastaHeader ? " (FASTA header stripped)" : ""}
                     {cleanedEdit.convertedRnaU ? " · U→T" : ""}
@@ -321,7 +369,13 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
             {/* Live CDS Frame-Safety Banner */}
             {wraps ? (
-              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                  isDark
+                    ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                    : "border-amber-300 bg-amber-50 text-amber-900"
+                }`}
+              >
                 Origin-wrapping range selected — rotate origin first to edit across bp 1.
               </div>
             ) : editImpact ? (
@@ -330,14 +384,14 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                   hasDanger
                     ? isDark
                       ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
-                      : "border-rose-300 bg-rose-50 text-rose-800"
+                      : "border-rose-300 bg-rose-50 text-rose-900"
                     : hasWarning
                       ? isDark
                         ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-                        : "border-amber-300 bg-amber-50 text-amber-800"
+                        : "border-amber-300 bg-amber-50 text-amber-900"
                       : isDark
                         ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
-                        : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-emerald-300 bg-emerald-50 text-emerald-900"
                 }`}
               >
                 {editImpact.affectedFeatures.length === 0 ? (
@@ -349,11 +403,11 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                   editImpact.affectedFeatures.map((af) => (
                     <div key={af.featureId} className="flex items-start gap-1.5">
                       {af.frameshift || af.introducesPrematureStop ? (
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-400" />
+                        <AlertTriangle className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${isDark ? "text-rose-400" : "text-rose-700"}`} />
                       ) : af.impact === "in_frame_indel" || af.impact === "missense" ? (
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                        <AlertTriangle className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
                       ) : (
-                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-400" />
+                        <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />
                       )}
                       <div className="leading-snug">
                         <span className="font-bold uppercase tracking-wide mr-1">
@@ -393,7 +447,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 className={`cg-press h-7 px-3 rounded-md text-[11px] font-semibold text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   hasDanger
                     ? "bg-rose-600 hover:bg-rose-500"
-                    : "bg-indigo-500 hover:bg-indigo-400"
+                    : "bg-indigo-600 hover:bg-indigo-500"
                 }`}
               >
                 {hasDanger
@@ -406,11 +460,20 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           </form>
         )}
 
-        {/* Inline Quick-Add Feature Popover */}
+        {/* Inline Quick-Add Feature Popover (with +1/-1 strand toggle & Escape close) */}
         {addingFeature && (
           <form
+            role="dialog"
+            aria-label="Add Feature Annotation"
             onSubmit={handleConfirmAddFeature}
-            className={`absolute bottom-11 left-3 z-30 flex items-center gap-1.5 p-2 rounded-xl border shadow-xl cg-modal-in ${
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setAddingFeature(false);
+              }
+            }}
+            className={`absolute bottom-11 left-3 z-30 flex flex-wrap items-center gap-1.5 p-2 rounded-xl border shadow-xl cg-modal-in max-w-[92vw] ${
               isDark
                 ? "bg-[#1A1E2B] border-white/15 text-slate-100"
                 : "bg-white border-slate-300 text-slate-900"
@@ -422,7 +485,8 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               value={featureName}
               onChange={(e) => setFeatureName(e.target.value)}
               placeholder="Feature name (e.g. Linker)"
-              className={`h-7 px-2 rounded-md border text-xs outline-none w-44 ${
+              aria-label="Feature name"
+              className={`h-7 px-2 rounded-md border text-xs w-40 ${
                 isDark
                   ? "bg-[#0B0D12] border-white/10 text-slate-100 focus:border-indigo-400"
                   : "bg-slate-50 border-slate-300 text-slate-900 focus:border-indigo-500"
@@ -430,8 +494,9 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             />
             <select
               value={featureType}
+              aria-label="Feature type"
               onChange={(e) => setFeatureType(e.target.value as FeatureType)}
-              className={`h-7 px-1.5 rounded-md border text-xs outline-none ${
+              className={`h-7 px-1.5 rounded-md border text-xs ${
                 isDark
                   ? "bg-[#0B0D12] border-white/10 text-slate-200"
                   : "bg-slate-50 border-slate-300 text-slate-800"
@@ -446,17 +511,59 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               <option value="resistance">resistance</option>
               <option value="rep_origin">rep_origin</option>
             </select>
+            <div
+              role="group"
+              aria-label="Feature strand"
+              className={`inline-flex rounded-md border overflow-hidden text-[11px] font-mono ${
+                isDark ? "border-white/15" : "border-slate-300"
+              }`}
+            >
+              <button
+                type="button"
+                aria-pressed={featureStrand === 1}
+                onClick={() => setFeatureStrand(1)}
+                title="Forward strand (+1)"
+                className={`h-7 px-2 font-semibold cursor-pointer ${
+                  featureStrand === 1
+                    ? "bg-indigo-600 text-white"
+                    : isDark
+                      ? "bg-[#0B0D12] text-slate-300"
+                      : "bg-slate-50 text-slate-700"
+                }`}
+              >
+                +1
+              </button>
+              <button
+                type="button"
+                aria-pressed={featureStrand === -1}
+                onClick={() => setFeatureStrand(-1)}
+                title="Reverse strand (-1)"
+                className={`h-7 px-2 font-semibold cursor-pointer ${
+                  featureStrand === -1
+                    ? "bg-indigo-600 text-white"
+                    : isDark
+                      ? "bg-[#0B0D12] text-slate-300"
+                      : "bg-slate-50 text-slate-700"
+                }`}
+              >
+                −1
+              </button>
+            </div>
             <button
               type="submit"
-              className="h-7 px-2.5 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
+              disabled={!featureName.trim()}
+              className="h-7 px-2.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium flex items-center gap-1 cursor-pointer"
             >
               <Check className="w-3 h-3" />
               Add
             </button>
             <button
               type="button"
+              aria-label="Cancel add feature"
               onClick={() => setAddingFeature(false)}
-              className="p-1 text-slate-400 hover:text-slate-200"
+              className={`p-1 rounded cursor-pointer ${
+                isDark ? "text-slate-400 hover:text-slate-100" : "text-slate-500 hover:text-slate-900"
+              }`}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -464,12 +571,12 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
         )}
 
         {/* Left: ApE-Style Real-Time Selection Telemetry */}
-        <div className="flex items-center gap-1.5 shrink-0 cg-mono-num">
+        <div className="flex items-center gap-1.5 flex-wrap cg-mono-num">
           <span
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold shrink-0 ${
               isDark
                 ? "bg-indigo-500/20 text-indigo-300"
-                : "bg-indigo-600/12 text-indigo-700"
+                : "bg-indigo-600/15 text-indigo-800"
             }`}
           >
             {metrics.bpLen.toLocaleString()} bp
@@ -480,7 +587,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           </span>
           <span className={isDark ? "text-slate-500" : "text-slate-400"}>·</span>
           <span className="shrink-0">
-            <span className={isDark ? "text-slate-400" : "text-slate-500"}>GC </span>
+            <span className={isDark ? "text-slate-400" : "text-slate-600"}>GC </span>
             <span
               className={`font-semibold ${
                 isDark ? "text-cyan-400" : "text-cyan-700"
@@ -493,7 +600,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             <>
               <span className={isDark ? "text-slate-500" : "text-slate-400"}>·</span>
               <span className="shrink-0">
-                <span className={isDark ? "text-slate-400" : "text-slate-500"}>
+                <span className={isDark ? "text-slate-400" : "text-slate-600"}>
                   {POLYMERASE_LABEL[defaultPolymerase]} Tm{" "}
                 </span>
                 <span
@@ -516,22 +623,21 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 }`}
               >
                 {metrics.aaCount} aa{" "}
-                <span className={`hidden 2xl:inline ${isDark ? "text-slate-500" : "text-slate-500"}`}>(Frame +1)</span>
+                <span className={`hidden 2xl:inline ${isDark ? "text-slate-400" : "text-slate-600"}`}>(Frame +1)</span>
               </span>
             </>
           )}
         </div>
 
-        {/* Right: 1-Click Action Chips */}
-        <div className="flex items-center gap-1 min-w-0">
-          <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+        {/* Right: 1-Click Action Chips + Always-Reachable More Overflow Menu */}
+        <div className="flex items-center gap-1 flex-wrap">
           <button
             type="button"
-            onClick={() => copyToClipboard(metrics.selectedSeq, `${metrics.bpLen} bp DNA`)}
+            onClick={() => void copyToClipboard(metrics.selectedSeq, `${metrics.bpLen} bp DNA`)}
             className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
-                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-200"
+                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
             }`}
           >
             <Copy className="w-3 h-3" />
@@ -541,16 +647,16 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           <button
             type="button"
             onClick={() =>
-              copyToClipboard(
+              void copyToClipboard(
                 reverseComplement(metrics.selectedSeq),
                 `${metrics.bpLen} bp RevComp`,
               )
             }
-            title="Copy Reverse Complement (Cmd+Shift+C)"
+            title={`Copy Reverse Complement (${formatShortcut("C", { alt: true, shift: true })})`}
             className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
-                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-200"
+                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
             }`}
           >
             <ArrowLeftRight className="w-3 h-3" />
@@ -559,42 +665,15 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
           <button
             type="button"
-            onClick={() =>
-              copyToClipboard(metrics.aa, `${metrics.aaCount} aa translation`)
-            }
-            className={`hidden 2xl:flex h-6 px-2 rounded-md text-[11px] font-medium items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
-                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-200"
-            }`}
-          >
-            <Sparkles className="w-3 h-3 text-amber-400" />
-            Translate
-          </button>
-
-          <button
-            type="button"
-            onClick={handleQuickAddPrimer}
-            className={`hidden 2xl:flex h-6 px-2 rounded-md text-[11px] font-medium items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-teal-500/15 hover:bg-teal-500/25 text-teal-300 border border-teal-500/25"
-                : "bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200"
-            }`}
-          >
-            <Plus className="w-3 h-3" />
-            Primer
-          </button>
-
-          <button
-            type="button"
             onClick={openEditBases}
+            aria-pressed={editingBases}
             title="Edit selected bases with live CDS frameshift & stop-codon check"
             className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
               editingBases
-                ? "bg-cyan-500 text-white"
+                ? "bg-cyan-700 text-white"
                 : isDark
                   ? "bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/25"
-                  : "bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border border-cyan-200"
+                  : "bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-300"
             }`}
           >
             <Pencil className="w-3 h-3" />
@@ -610,10 +689,10 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
                 isDark
                   ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
-                  : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-200"
+                  : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
               }`}
             >
-              <RotateCw className="w-3 h-3 text-cyan-400" />
+              <RotateCw className={`w-3 h-3 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
               Origin
             </button>
           )}
@@ -622,12 +701,14 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             type="button"
             onClick={() => {
               setEditingBases(false);
+              setMoreOpen(false);
               setAddingFeature((v) => !v);
             }}
+            aria-pressed={addingFeature}
             className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
               isDark
                 ? "bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/25"
-                : "bg-indigo-100/70 hover:bg-indigo-100 text-indigo-700 border border-indigo-200"
+                : "bg-indigo-100 hover:bg-indigo-200/80 text-indigo-800 border border-indigo-300"
             }`}
           >
             <BookmarkPlus className="w-3 h-3" />
@@ -636,55 +717,132 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
           <button
             type="button"
-            onClick={() => openWizard("pcr_sdm")}
+            onClick={() => openWizard("pcr_sdm", "sdm")}
             title="Site-Directed Mutagenesis (SDM)"
-            className={`hidden sm:flex h-6 px-2 rounded-md text-[11px] font-medium items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+            className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/25"
-                : "bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200"
+                : "bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300"
             }`}
           >
             <FlaskConical className="w-3 h-3" />
             SDM
           </button>
 
-          <button
-            type="button"
-            onClick={() => setRightInspectorTab("primers")}
-            title="Design Primers"
-            className={`hidden 2xl:flex h-6 px-2 rounded-md text-[11px] font-medium items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/25"
-                : "bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border border-cyan-200"
-            }`}
-          >
-            <Scissors className="w-3 h-3" />
-            Design Primers
-          </button>
+          {/* More ▾ Overflow Menu (keeps Translate, + Primer, Design Primers, CRISPR, Bio Console ALWAYS reachable) */}
+          <div ref={moreRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              aria-label="More selection actions"
+              className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                moreOpen
+                  ? "bg-indigo-600 text-white"
+                  : isDark
+                    ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
+                    : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
+              }`}
+            >
+              <MoreHorizontal className="w-3.5 h-3.5" />
+              <span>More</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setRightInspectorTab("crispr")}
-            title="CRISPR gRNA Designer"
-            className={`hidden 2xl:flex h-6 px-2 rounded-md text-[11px] font-medium items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25"
-                : "bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200"
-            }`}
-          >
-            <Crosshair className="w-3 h-3" />
-            CRISPR
-          </button>
+            {moreOpen && (
+              <div
+                role="menu"
+                aria-label="Additional selection actions"
+                className={`absolute bottom-full right-0 mb-1.5 z-40 w-48 rounded-xl border p-1 shadow-2xl backdrop-blur-xl cg-modal-in ${
+                  isDark
+                    ? "bg-[#161A26]/98 border-white/15 text-slate-100"
+                    : "bg-white border-slate-200 text-slate-900"
+                }`}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void copyToClipboard(metrics.aa, `${metrics.aaCount} aa translation`);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  <Sparkles className={`w-3.5 h-3.5 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
+                  <span>Copy Translation (AA)</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    handleQuickAddPrimer();
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  <Plus className={`w-3.5 h-3.5 ${isDark ? "text-teal-400" : "text-teal-700"}`} />
+                  <span>+ Add as Primer</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setRightInspectorTab("primers");
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  <Scissors className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+                  <span>Design Primers</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setRightInspectorTab("crispr");
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  <Crosshair className={`w-3.5 h-3.5 ${isDark ? "text-rose-400" : "text-rose-700"}`} />
+                  <span>Design CRISPR gRNA</span>
+                </button>
+                <div className={`my-1 h-px ${isDark ? "bg-white/10" : "bg-slate-200"}`} />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setTerminalOpen(!terminalOpen);
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                  }`}
+                >
+                  <Terminal className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+                  <span>Bio Console ({formatShortcut("`", { ctrl: true })})</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <button
             type="button"
             onClick={() => setSelection(null)}
+            aria-label="Clear selection"
             title="Clear Selection (Esc)"
-            className={`p-1 rounded shrink-0 ml-0.5 ${
+            className={`p-1 rounded shrink-0 ml-0.5 cursor-pointer ${
               isDark
                 ? "hover:bg-white/10 text-slate-400 hover:text-slate-200"
-                : "hover:bg-slate-200/80 text-slate-500 hover:text-slate-800"
+                : "hover:bg-slate-200/80 text-slate-600 hover:text-slate-900"
             }`}
           >
             <X className="w-3.5 h-3.5" />
@@ -697,13 +855,13 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   // Idle Subtle Status Bar
   return (
     <footer
-      className={`h-7 shrink-0 px-3 border-t flex items-center justify-between gap-3 text-[11px] select-none transition-colors ${
+      className={`min-h-7 h-auto py-0.5 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-[11px] select-none transition-colors ${
         isDark
           ? "bg-[#10131C] border-white/[0.07] text-slate-400"
-          : "bg-[#F8FAFC] border-slate-200 text-slate-500"
+          : "bg-[#F8FAFC] border-slate-200 text-slate-600"
       }`}
     >
-      <div className="flex items-center gap-2.5 min-w-0 cg-mono-num">
+      <div className="flex items-center gap-2 min-w-0 cg-mono-num">
         {construct ? (
           <>
             <span
@@ -727,7 +885,11 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             {(construct.metadata.methylation.dam ||
               construct.metadata.methylation.dcm ||
               construct.metadata.methylation.cpg) && (
-              <span className="hidden lg:inline-flex items-center gap-1 text-[10px] text-amber-400/90">
+              <span
+                className={`hidden lg:inline-flex items-center gap-1 text-[11px] ${
+                  isDark ? "text-amber-300" : "text-amber-800"
+                }`}
+              >
                 {[
                   construct.metadata.methylation.dam ? "Dam+" : null,
                   construct.metadata.methylation.dcm ? "Dcm+" : null,
@@ -745,29 +907,46 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
       <div className="flex items-center gap-3 shrink-0 cg-mono-num">
         {hoverBp !== null && (
-          <span className="text-cyan-400">
+          <span className={isDark ? "text-cyan-400" : "text-cyan-700 font-medium"}>
             bp {(hoverBp + 1).toLocaleString()}
           </span>
         )}
 
         <button
           type="button"
-          onClick={() => setTerminalOpen(true)}
-          className="inline-flex items-center gap-1 hover:text-cyan-400 transition-colors cursor-pointer"
+          onClick={() => setTerminalOpen(!terminalOpen)}
+          className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
+            isDark ? "hover:text-cyan-300" : "hover:text-indigo-700"
+          }`}
         >
           <Terminal className="w-3 h-3" />
           <span className="font-sans">Bio Console</span>
-          <kbd className="text-[10px] opacity-60">⌃`</kbd>
+          <kbd className="text-[11px] opacity-75">
+            {formatShortcut("`", { ctrl: true })}
+          </kbd>
         </button>
 
-        <span
-          className={`inline-flex items-center gap-1 font-sans ${
-            wsBridgeStatus === "connected" ? "text-emerald-400" : "opacity-60"
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          title={
+            wsBridgeStatus === "connected"
+              ? "Connected to local Desktop / CLI Live Bridge · Click to configure"
+              : "Saved locally in browser · Click to set up Desktop / CLI / AI Agent Live Bridge"
+          }
+          className={`inline-flex items-center gap-1 font-sans transition-colors cursor-pointer ${
+            wsBridgeStatus === "connected"
+              ? isDark
+                ? "text-emerald-400 hover:text-emerald-300"
+                : "text-emerald-700 hover:text-emerald-800"
+              : isDark
+                ? "text-slate-400 hover:text-slate-200"
+                : "text-slate-600 hover:text-slate-900"
           }`}
         >
           <Radio className="w-3 h-3" />
           <span>{wsBridgeStatus === "connected" ? "CLI Live" : "Local"}</span>
-        </span>
+        </button>
       </div>
     </footer>
   );

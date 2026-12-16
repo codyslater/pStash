@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useId } from "react";
 import { BookOpen, Dna, FlaskConical } from "lucide-react";
 import type { LeftSidebarRailProps, SidebarTab } from "./types";
 import { getRailTheme } from "./themeClasses";
@@ -15,10 +15,15 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
   notes,
   activeNoteId,
   theme,
+  defaultPolymerase,
   onSelectConstruct,
+  onSelectConstructRange,
   onImportFiles,
   onCreateConstruct,
   onDeleteConstruct,
+  onRenameConstruct,
+  onDuplicateConstruct,
+  onToggleTopology,
   onExportConstruct,
   onOpenMigrationWizard,
   onAddOligo,
@@ -30,6 +35,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
   onOpenConstructByName,
 }) => {
   const t = getRailTheme(theme);
+  const idPrefix = useId();
 
   const tabs: ReadonlyArray<{
     id: SidebarTab;
@@ -54,15 +60,29 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
           aria-label="Sidebar sections"
           className={`grid grid-cols-3 gap-0.5 rounded-lg p-0.5 ${t.segmentedTrack}`}
         >
-          {tabs.map(({ id, label, count, Icon }) => {
+          {tabs.map(({ id, label, count, Icon }, idx) => {
             const isActive = activeTab === id;
+            const tabId = `${idPrefix}-tab-${id}`;
+            const panelId = `${idPrefix}-panel-${id}`;
             return (
               <button
                 key={id}
+                id={tabId}
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                aria-controls={panelId}
+                tabIndex={isActive ? 0 : -1}
                 onClick={() => onTabChange(id)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowRight") {
+                    e.preventDefault();
+                    onTabChange(tabs[(idx + 1) % tabs.length].id);
+                  } else if (e.key === "ArrowLeft") {
+                    e.preventDefault();
+                    onTabChange(tabs[(idx - 1 + tabs.length) % tabs.length].id);
+                  }
+                }}
                 className={`flex items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
                   isActive ? t.segmentedActive : t.segmentedInactive
                 }`}
@@ -70,7 +90,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
                 <Icon className="h-3 w-3 shrink-0" />
                 <span>{label}</span>
                 <span
-                  className={`rounded-full px-1 py-0 font-mono text-[9px] leading-4 tabular-nums transition-colors ${
+                  className={`rounded-full px-1.5 py-0 font-mono text-[11px] leading-4 tabular-nums transition-colors ${
                     isActive ? t.countBadgeActive : t.countBadge
                   }`}
                 >
@@ -83,16 +103,25 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
       </div>
 
       {/* Active Panel Content */}
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div
+        role="tabpanel"
+        id={`${idPrefix}-panel-${activeTab}`}
+        aria-labelledby={`${idPrefix}-tab-${activeTab}`}
+        className="min-h-0 flex-1 overflow-hidden"
+      >
         {activeTab === "vault" && (
           <VaultExplorer
             constructs={constructs}
             activeConstructId={activeConstructId}
             theme={theme}
             onSelectConstruct={onSelectConstruct}
+            onSelectConstructRange={onSelectConstructRange}
             onImportFiles={onImportFiles}
             onCreateConstruct={onCreateConstruct}
             onDeleteConstruct={onDeleteConstruct}
+            onRenameConstruct={onRenameConstruct}
+            onDuplicateConstruct={onDuplicateConstruct}
+            onToggleTopology={onToggleTopology}
             onExportConstruct={onExportConstruct}
             onOpenMigrationWizard={onOpenMigrationWizard}
           />
@@ -103,6 +132,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
             oligos={oligos}
             constructs={constructs}
             theme={theme}
+            defaultPolymerase={defaultPolymerase}
             onAddOligo={onAddOligo}
             onDeleteOligo={onDeleteOligo}
             onOpenConstructByName={onOpenConstructByName}

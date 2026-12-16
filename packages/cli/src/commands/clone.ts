@@ -17,9 +17,17 @@ import {
 } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
+  VALID_GOLDEN_GATE_ENZYMES,
+  VALID_ORGANISMS,
+  VALID_POLYMERASES,
+  assertDnaConstruct,
+  assertKnownEnzymes,
+  assertOneOf,
   loadConstructFromArg,
   parseEnzymeList,
   parsePartSpec,
+  parseStrictFloat,
+  parseStrictInt,
   writeConstructToFile,
 } from "../io-helpers";
 import { syncConstructCreated } from "../sync-client";
@@ -120,7 +128,19 @@ async function finalizeCloningResult(
 export function registerCloneCommand(program: Command): void {
   const clone = program
     .command("clone")
-    .description("In-silico cloning: gibson, goldengate, restriction, pcr, sdm, batch");
+    .description("In-silico cloning: gibson, goldengate, restriction, pcr, sdm, batch")
+    .addHelpText(
+      "after",
+      [
+        "",
+        "Examples:",
+        "  $ crackgene clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna --json",
+        "  $ crackgene clone gibson pUC19:0-1800 insert.fa:rc --overlap 25 -o gibson.cgene.json",
+        "  $ crackgene clone restriction pUC19 insert.gb -e EcoRI,HindIII -o ligated.dna",
+        "  $ crackgene clone sdm pET28a-eGFP --feature eGFP --mutation Y66H -o pET28a-eBFP.dna",
+        "  $ crackgene clone batch pUC19:400-2200 --slot gene=gfp.gb,rfp.gb -o ./out --primers-csv plate.csv",
+      ].join("\n"),
+    );
 
   // 1. clone gibson
   clone
@@ -157,12 +177,18 @@ export function registerCloneCommand(program: Command): void {
             throw new Error("Gibson assembly requires at least 2 parts.");
           }
           const parts = partSpecs.map(parsePartSpec);
+          for (const part of parts) {
+            assertDnaConstruct(part.construct, "clone gibson");
+          }
+          const overlapLength = parseStrictInt(opts.overlap, "--overlap", { min: 15, max: 60 });
+          const targetOverlapTm = parseStrictFloat(opts.targetTm, "--target-tm", { min: 30, max: 85 });
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
           const result = cloneGibsonAssembly({
             parts,
-            overlapLength: Number.parseInt(opts.overlap, 10) || 25,
-            targetOverlapTm: Number.parseFloat(opts.targetTm) || 52,
+            overlapLength,
+            targetOverlapTm,
             outputTopology: opts.linear ? "linear" : "circular",
-            thermo: { polymerase: opts.polymerase },
+            thermo: { polymerase },
             productName: opts.name,
           });
           await finalizeCloningResult(result, opts);
@@ -177,7 +203,7 @@ export function registerCloneCommand(program: Command): void {
   clone
     .command("goldengate <backbone> <inserts...>")
     .description("Type IIS Golden Gate assembly with Potapov fidelity scoring & optional domestication")
-    .option("-e, --enzyme <enz>", "Type IIS enzyme: BsaI|BsmBI|BbsI|SapI|PaqCI", "BsaI")
+    .option("-e, --enzyme <enz>", "Type IIS enzyme: BsaI|BsmBI|BbsI|Esp3I|SapI|PaqCI", "BsaI")
     .option("--overhangs <list>", "Comma-separated explicit 4-bp (or 3-bp) overhangs")
     .option("--no-domesticate", "Disable automatic silent domestication of internal sites")
     .option("--organism <host>", "Host organism for domestication", "ecoli")
@@ -208,18 +234,29 @@ export function registerCloneCommand(program: Command): void {
       ) => {
         try {
           const backbone = parsePartSpec(backboneSpec);
+          assertDnaConstruct(backbone.construct, "clone goldengate");
           const inserts = insertSpecs.map(parsePartSpec);
+          for (const ins of inserts) {
+            assertDnaConstruct(ins.construct, "clone goldengate");
+          }
+          const enzyme = assertOneOf(
+            opts.enzyme,
+            VALID_GOLDEN_GATE_ENZYMES,
+            "--enzyme",
+          ) as GoldenGateEnzyme;
+          const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
           const overhangs = opts.overhangs
             ? opts.overhangs.split(/[,\s]+/).filter(Boolean)
             : undefined;
           const result = cloneGoldenGate({
             backbone,
             inserts,
-            enzyme: opts.enzyme,
+            enzyme,
             overhangs,
             autoDomesticate: opts.domesticate,
-            organism: opts.organism,
-            thermo: { polymerase: opts.polymerase },
+            organism,
+            thermo: { polymerase },
             productName: opts.name,
           });
           await finalizeCloningResult(result, opts);
@@ -259,11 +296,22 @@ export function registerCloneCommand(program: Command): void {
       ) => {
         try {
           const vector = loadConstructFromArg(vectorSpec).construct;
+          assertDnaConstruct(vector, "clone restriction");
           const inserts = insertSpecs.map(parsePartSpec);
+          for (const ins of inserts) {
+            assertDnaConstruct(ins.construct, "clone restriction");
+          }
           const vectorEnzymes = parseEnzymeList(opts.enzymes);
+          if (vectorEnzymes.length === 0) {
+            throw new Error("Specify at least one vector restriction enzyme via -e / --enzymes.");
+          }
+          assertKnownEnzymes(vectorEnzymes);
           const insertEnzymes = opts.insertEnzymes
             ? parseEnzymeList(opts.insertEnzymes)
             : undefined;
+          if (insertEnzymes && insertEnzymes.length > 0) {
+            assertKnownEnzymes(insertEnzymes);
+          }
           const result = cloneRestrictionLigation({
             vector,
             inserts,
@@ -310,8 +358,10 @@ export function registerCloneCommand(program: Command): void {
       ) => {
         try {
           const template = loadConstructFromArg(templateFile).construct;
+          assertDnaConstruct(template, "clone pcr");
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
           const result = simulatePcr(template, opts.fwd, opts.rev, {
-            thermo: { polymerase: opts.polymerase },
+            thermo: { polymerase },
             productName: opts.name,
           });
           await finalizeCloningResult(result, opts, {
@@ -369,17 +419,41 @@ export function registerCloneCommand(program: Command): void {
       ) => {
         try {
           const template = loadConstructFromArg(templateFile).construct;
-          const mode = opts.mode ?? (opts.mutation ? "codon_change" : "substitution");
+          assertDnaConstruct(template, "clone sdm");
+          const mode = opts.mode
+            ? assertOneOf(
+                opts.mode,
+                ["substitution", "insertion", "deletion", "codon_change"] as const,
+                "--mode",
+              )
+            : opts.mutation
+              ? "codon_change"
+              : "substitution";
+          const strategy = assertOneOf(
+            opts.strategy,
+            ["q5_back_to_back", "quikchange_overlapping"] as const,
+            "--strategy",
+          );
+          const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
+          const position =
+            opts.position !== undefined
+              ? parseStrictInt(opts.position, "--position", { min: 0 })
+              : undefined;
+          const length =
+            opts.length !== undefined
+              ? parseStrictInt(opts.length, "--length", { min: 1 })
+              : undefined;
           const result = designMutagenesis(template, {
             mode,
             cdsFeatureName: opts.feature,
             aaMutation: opts.mutation,
-            position: opts.position !== undefined ? Number.parseInt(opts.position, 10) : undefined,
-            length: opts.length !== undefined ? Number.parseInt(opts.length, 10) : undefined,
+            position,
+            length,
             newSequence: opts.seq,
-            strategy: opts.strategy,
-            organism: opts.organism,
-            thermo: { polymerase: opts.polymerase },
+            strategy,
+            organism,
+            thermo: { polymerase },
             productName: opts.name,
           });
           await finalizeCloningResult(result, opts, {
@@ -439,22 +513,35 @@ export function registerCloneCommand(program: Command): void {
           if (opts.slot.length === 0) {
             throw new Error("Provide at least one --slot `name=part1,part2` specification.");
           }
+          const method = assertOneOf(opts.method, ["golden_gate", "gibson"] as const, "--method");
+          const enzyme = assertOneOf(
+            opts.enzyme,
+            VALID_GOLDEN_GATE_ENZYMES,
+            "--enzyme",
+          ) as GoldenGateEnzyme;
+          const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
+          const overlapLength = parseStrictInt(opts.overlap, "--overlap", { min: 15, max: 60 });
           const backbone = parsePartSpec(backboneSpec);
+          assertDnaConstruct(backbone.construct, "clone batch");
           const slots: BatchSlot[] = opts.slot.map((raw, idx) => {
             const eqIdx = raw.indexOf("=");
             const slotName = eqIdx > 0 ? raw.slice(0, eqIdx).trim() : `slot${idx + 1}`;
             const partListRaw = eqIdx > 0 ? raw.slice(eqIdx + 1) : raw;
             const partSpecs = partListRaw.split(",").map((s) => s.trim()).filter(Boolean);
-            return { slotName, parts: partSpecs.map(parsePartSpec) };
+            const parts = partSpecs.map(parsePartSpec);
+            for (const part of parts) {
+              assertDnaConstruct(part.construct, "clone batch");
+            }
+            return { slotName, parts };
           });
 
           const result = runCombinatorialBatch({
-            method: opts.method,
+            method,
             backbone,
             slots,
-            goldenGateEnzyme: opts.enzyme,
-            overlapLength: Number.parseInt(opts.overlap, 10) || 25,
-            organism: opts.organism,
+            goldenGateEnzyme: enzyme,
+            overlapLength,
+            organism,
             namePrefix: opts.prefix,
           });
 

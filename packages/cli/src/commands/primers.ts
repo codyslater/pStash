@@ -14,7 +14,28 @@ import {
   parseOligoTable,
 } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { findFeatureByName, loadConstructFromArg } from "../io-helpers";
+import {
+  VALID_POLYMERASES,
+  VALID_PRIMER_ORDER_FORMATS,
+  assertDnaConstruct,
+  assertOneOf,
+  findFeatureByName,
+  loadConstructFromArg,
+  parseStrictFloat,
+  parseStrictInt,
+} from "../io-helpers";
+
+const VALID_OLIGO_RE = /^[ACGTRYKMSWBDHVN]+$/i;
+
+function assertValidOligoSequence(seq: string, label: string): string {
+  const cleaned = seq.replace(/\s+/g, "").toUpperCase();
+  if (cleaned.length < 5 || !VALID_OLIGO_RE.test(cleaned)) {
+    throw new Error(
+      `Invalid ${label} "${seq}". Expected an IUPAC nucleotide sequence of at least 5 bases (A/C/G/T/R/Y/K/M/S/W/B/D/H/V/N).`,
+    );
+  }
+  return cleaned;
+}
 
 export function registerPrimersCommand(program: Command): void {
   const primers = program
@@ -50,8 +71,12 @@ export function registerPrimersCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
-          let start = opts.start !== undefined ? Number.parseInt(opts.start, 10) : undefined;
-          let end = opts.end !== undefined ? Number.parseInt(opts.end, 10) : undefined;
+          assertDnaConstruct(construct, "primers design");
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
+          let start =
+            opts.start !== undefined ? parseStrictInt(opts.start, "--start", { min: 0 }) : undefined;
+          let end =
+            opts.end !== undefined ? parseStrictInt(opts.end, "--end", { min: 0 }) : undefined;
           if ((start === undefined || end === undefined) && opts.feature) {
             const feat = findFeatureByName(construct, opts.feature);
             if (!feat || feat.segments.length === 0) {
@@ -65,12 +90,18 @@ export function registerPrimersCommand(program: Command): void {
             end = Math.min(construct.sequence.length, 500);
           }
 
+          const targetTm =
+            opts.targetTm !== undefined
+              ? parseStrictFloat(opts.targetTm, "--target-tm", { min: 20, max: 95 })
+              : undefined;
+          const maxPairs = parseStrictInt(opts.top, "--top", { min: 1, max: 50 });
+
           const pairs = designPcrPrimers(construct, start, end, {
-            targetTm: opts.targetTm ? Number.parseFloat(opts.targetTm) : undefined,
+            targetTm,
             forwardTail: opts.fwdTail,
             reverseTail: opts.revTail,
-            thermo: { polymerase: opts.polymerase },
-            maxPairs: Number.parseInt(opts.top, 10) || 5,
+            thermo: { polymerase },
+            maxPairs,
           });
 
           const payload = {
@@ -78,7 +109,7 @@ export function registerPrimersCommand(program: Command): void {
             constructName: construct.name,
             targetStart: start,
             targetEnd: end,
-            polymerase: opts.polymerase,
+            polymerase,
             pairCount: pairs.length,
             pairs,
           };
@@ -125,19 +156,22 @@ export function registerPrimersCommand(program: Command): void {
     .option("--json", "Output strict JSON")
     .action((seq: string, pairSeq: string | undefined, opts: { polymerase: PolymeraseId; json?: boolean }) => {
       try {
-        const thermo = { polymerase: opts.polymerase };
-        const tm = calculateTm(seq, thermo);
-        const secondary = analyzeSecondaryStructure(seq, thermo);
-        const pair = pairSeq
+        const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
+        const cleanSeq = assertValidOligoSequence(seq, "primer sequence");
+        const cleanPair = pairSeq !== undefined ? assertValidOligoSequence(pairSeq, "pair sequence") : undefined;
+        const thermo = { polymerase };
+        const tm = calculateTm(cleanSeq, thermo);
+        const secondary = analyzeSecondaryStructure(cleanSeq, thermo);
+        const pair = cleanPair
           ? {
-              tm: calculateTm(pairSeq, thermo),
-              secondary: analyzeSecondaryStructure(pairSeq, thermo),
-              pairTa: calculatePairTa(seq, pairSeq, thermo),
-              heteroDimer: analyzeHeteroDimer(seq, pairSeq, thermo),
+              tm: calculateTm(cleanPair, thermo),
+              secondary: analyzeSecondaryStructure(cleanPair, thermo),
+              pairTa: calculatePairTa(cleanSeq, cleanPair, thermo),
+              heteroDimer: analyzeHeteroDimer(cleanSeq, cleanPair, thermo),
             }
           : undefined;
 
-        const payload = { ok: true, polymerase: opts.polymerase, tm, secondary, pair };
+        const payload = { ok: true, polymerase, tm, secondary, pair };
         if (opts.json) {
           printJson(payload);
           return;
@@ -180,6 +214,12 @@ export function registerPrimersCommand(program: Command): void {
         opts: { format: PrimerOrderFormat; output?: string; polymerase: PolymeraseId; json?: boolean },
       ) => {
         try {
+          const orderFormat = assertOneOf(
+            opts.format,
+            VALID_PRIMER_ORDER_FORMATS,
+            "--format",
+          ) as PrimerOrderFormat;
+          const polymerase = assertOneOf(opts.polymerase, VALID_POLYMERASES, "--polymerase") as PolymeraseId;
           const abs = path.resolve(input);
           const entries: PrimerOrderEntry[] = [];
           const lower = abs.toLowerCase();
@@ -187,7 +227,7 @@ export function registerPrimersCommand(program: Command): void {
           if (lower.endsWith(".csv") || lower.endsWith(".tsv") || lower.endsWith(".txt")) {
             const rows = parseOligoTable(new Uint8Array(fs.readFileSync(abs)));
             for (const row of rows) {
-              const tm = calculateTm(row.sequence, { polymerase: opts.polymerase });
+              const tm = calculateTm(row.sequence, { polymerase });
               entries.push({
                 name: row.name,
                 sequence: tm.sequence,
@@ -202,7 +242,7 @@ export function registerPrimersCommand(program: Command): void {
           } else {
             const { construct } = loadConstructFromArg(input);
             for (const p of construct.primers) {
-              const tm = calculateTm(p.sequence, { polymerase: opts.polymerase });
+              const tm = calculateTm(p.sequence, { polymerase });
               entries.push({
                 name: p.name,
                 sequence: tm.sequence,
@@ -216,7 +256,7 @@ export function registerPrimersCommand(program: Command): void {
             }
           }
 
-          const content = exportPrimerOrder(entries, opts.format);
+          const content = exportPrimerOrder(entries, orderFormat);
           let outputPath: string | undefined;
           if (opts.output) {
             outputPath = path.resolve(opts.output);
@@ -226,7 +266,7 @@ export function registerPrimersCommand(program: Command): void {
 
           const payload = {
             ok: true,
-            format: opts.format,
+            format: orderFormat,
             count: entries.length,
             outputPath,
             content,

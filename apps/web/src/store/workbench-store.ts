@@ -4,14 +4,26 @@
  * Manages constructs, open tabs, bidirectional selection, view/map/theme settings,
  * undo/redo history stack, oligos, Mini-ELN lab notes, custom features & enzyme sets,
  * multi-format file import/export, migration bundles, toasts, and live WS sync events.
+ *
+ * Durability architecture:
+ * - Durable workspace documents live under `crackgene.workbench.v1`.
+ * - Transient UI preferences (theme, colorBlindSafe, panel widths, polymerase, etc.)
+ *   live under `crackgene.prefs.v1` so toggling theme in one tab NEVER overwrites
+ *   another tab's document edits.
+ * - Persistence failures (e.g. QuotaExceededError) surface explicit `persistenceStatus: "failed"`
+ *   so the UI renders a persistent recovery banner instead of failing silently.
+ * - Cross-window `storage` events reconcile edits cleanly, and pending writes flush on
+ *   `beforeunload` / `pagehide`.
  */
 
 import { create } from "zustand";
 import {
+  type Ab1TraceData,
   type Construct,
   type CustomEnzymeSet,
   type CustomFeatureEntry,
   type ExistingVaultState,
+  type Feature,
   type MigrationBundle,
   type MigrationConflictStrategy,
   type MigrationFileEntry,
@@ -67,8 +79,10 @@ export type WizardTab =
   | "restriction"
   | "pcr_sdm"
   | "batch";
+export type WizardSubMode = "pcr" | "sdm";
 export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "cgene" | "svg";
 export type WsBridgeStatus = "disconnected" | "connected";
+export type PersistenceStatus = "saved" | "saving" | "failed";
 
 export interface BaseSelection {
   start: number;
@@ -85,26 +99,51 @@ export interface LabNote {
   linkedConstructNames?: string[];
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: string;
   kind: "info" | "success" | "warning" | "error";
   title: string;
   description?: string;
+  action?: ToastAction;
+  durationMs?: number;
 }
 
 export interface WizardState {
   isOpen: boolean;
   tab: WizardTab;
+  initialSubMode?: WizardSubMode;
+}
+
+export interface StoredVerificationEvidence {
+  constructId: string;
+  revision: number;
+  report: VerificationReport;
+  traces: Ab1TraceData[];
 }
 
 interface UndoEntry {
   constructId: string;
   previous: Construct;
   summary: string;
+  approxBytes: number;
 }
 
-const STORAGE_KEY = "crackgene.workbench.v1";
+export const STORAGE_KEY = "crackgene.workbench.v1";
+export const PREFS_KEY = "crackgene.prefs.v1";
+export const CORRUPTED_BACKUP_KEY = "crackgene.corrupted_backup";
+export const PRERESET_BACKUP_KEY = "crackgene.prereset_backup";
+
 const MAX_HISTORY = 50;
+const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB memory budget for undo/redo snapshots
+
+export const DEFAULT_LEFT_SIDEBAR_WIDTH = 276;
+export const DEFAULT_RIGHT_INSPECTOR_WIDTH = 344;
+export const DEFAULT_TERMINAL_HEIGHT = 220;
 
 export const DEFAULT_ACTIVE_ENZYMES: string[] = [
   "EcoRI",
@@ -127,6 +166,153 @@ export const DEFAULT_ACTIVE_ENZYMES: string[] = [
 
 function cloneConstruct(c: Construct): Construct {
   return JSON.parse(JSON.stringify(c)) as Construct;
+}
+
+function estimateBytes(c: Construct): number {
+  try {
+    return JSON.stringify(c).length * 2;
+  } catch {
+    return (c.sequence?.length ?? 0) * 4 + 2048;
+  }
+}
+
+function trimHistoryToBudget(entries: UndoEntry[]): UndoEntry[] {
+  const capped = entries.slice(-MAX_HISTORY);
+  let total = 0;
+  const kept: UndoEntry[] = [];
+  for (let i = capped.length - 1; i >= 0; i--) {
+    const item = capped[i];
+    if (kept.length > 0 && total + item.approxBytes > MAX_HISTORY_BYTES) break;
+    kept.push(item);
+    total += item.approxBytes;
+  }
+  kept.reverse();
+  return kept;
+}
+
+function allocateUniqueId(baseId: string, usedIds: Set<string>): string {
+  const cleanBase = (baseId || `construct-${Date.now()}`).trim() || `construct-${Date.now()}`;
+  if (!usedIds.has(cleanBase)) {
+    usedIds.add(cleanBase);
+    return cleanBase;
+  }
+  let suffix = 2;
+  while (usedIds.has(`${cleanBase}-${suffix}`)) {
+    suffix++;
+  }
+  const unique = `${cleanBase}-${suffix}`;
+  usedIds.add(unique);
+  return unique;
+}
+
+/**
+ * Validate and sanitize a Construct object (from localStorage, file import, migration,
+ * or live WebSocket sync) so malformed legacy records can NEVER crash Canvas or CommandPalette.
+ */
+export function sanitizeConstruct(raw: unknown): Construct | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.sequence !== "string") return null;
+  const seqLen = obj.sequence.length;
+  const id =
+    typeof obj.id === "string" && obj.id.trim().length > 0
+      ? obj.id.trim()
+      : `construct-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const name =
+    typeof obj.name === "string" && obj.name.trim().length > 0
+      ? obj.name.trim()
+      : "Untitled Construct";
+  const topology: Construct["topology"] =
+    obj.topology === "linear" ? "linear" : "circular";
+  const moleculeType: Construct["moleculeType"] =
+    obj.moleculeType === "ssDNA" ||
+    obj.moleculeType === "RNA" ||
+    obj.moleculeType === "protein"
+      ? obj.moleculeType
+      : "dsDNA";
+
+  const rawFeatures = Array.isArray(obj.features) ? obj.features : [];
+  const features: Feature[] = [];
+  for (let i = 0; i < rawFeatures.length; i++) {
+    const f = rawFeatures[i] as Record<string, unknown> | null;
+    if (!f || typeof f !== "object") continue;
+    const rawSegs = Array.isArray(f.segments) ? f.segments : [];
+    const segments: Array<{ start: number; end: number }> = [];
+    for (const s of rawSegs) {
+      if (!s || typeof s !== "object") continue;
+      const segObj = s as Record<string, unknown>;
+      const start = Number(segObj.start);
+      const end = Number(segObj.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      const clampedStart = Math.max(0, Math.min(seqLen, Math.floor(start)));
+      const clampedEnd = Math.max(0, Math.min(seqLen, Math.floor(end)));
+      segments.push({ start: clampedStart, end: clampedEnd });
+    }
+    if (segments.length === 0) continue;
+    features.push({
+      ...(f as unknown as Feature),
+      id:
+        typeof f.id === "string" && f.id.trim().length > 0
+          ? f.id
+          : `feat-${id}-${i}`,
+      name:
+        typeof f.name === "string" && f.name.trim().length > 0
+          ? f.name
+          : "Feature",
+      type: (typeof f.type === "string" && f.type ? f.type : "misc_feature") as Feature["type"],
+      segments,
+      strand: f.strand === -1 ? -1 : 1,
+      color: typeof f.color === "string" && f.color ? f.color : "#6366F1",
+    });
+  }
+
+  const primers: Primer[] = Array.isArray(obj.primers)
+    ? (obj.primers as unknown[]).filter(
+        (p): p is Primer =>
+          Boolean(p) &&
+          typeof p === "object" &&
+          typeof (p as Primer).sequence === "string" &&
+          typeof (p as Primer).name === "string",
+      )
+    : [];
+
+  const alignments = Array.isArray(obj.alignments) ? obj.alignments : [];
+  const crisprGuides = Array.isArray(obj.crisprGuides) ? obj.crisprGuides : undefined;
+  const rawMeta =
+    obj.metadata && typeof obj.metadata === "object"
+      ? (obj.metadata as Record<string, unknown>)
+      : {};
+  const rawMeth =
+    rawMeta.methylation && typeof rawMeta.methylation === "object"
+      ? (rawMeta.methylation as Record<string, unknown>)
+      : {};
+  const now = new Date().toISOString();
+
+  return {
+    ...(obj as unknown as Construct),
+    id,
+    name,
+    sequence: obj.sequence,
+    topology,
+    moleculeType,
+    features,
+    primers,
+    alignments: alignments as Construct["alignments"],
+    ...(crisprGuides ? { crisprGuides: crisprGuides as Construct["crisprGuides"] } : {}),
+    metadata: {
+      ...(rawMeta as unknown as Construct["metadata"]),
+      createdAt: typeof rawMeta.createdAt === "string" ? rawMeta.createdAt : now,
+      updatedAt: typeof rawMeta.updatedAt === "string" ? rawMeta.updatedAt : now,
+      tags: Array.isArray(rawMeta.tags)
+        ? rawMeta.tags.filter((t): t is string => typeof t === "string")
+        : [],
+      methylation: {
+        dam: Boolean(rawMeth.dam),
+        dcm: Boolean(rawMeth.dcm),
+        cpg: Boolean(rawMeth.cpg),
+      },
+    },
+  };
 }
 
 function buildStarterOligos(): Primer[] {
@@ -209,9 +395,9 @@ Verify our starter bacterial expression vector [[@pET28a-eGFP]] and prepare a si
 - Mammalian CRISPR vector for follow-up KO screens: [[@pX330-Cas9]] (dual BbsI gRNA cassette)
 
 ## Next Bench Steps
-1. Run **PCR / SDM Wizard** (\`Cmd+K\` → *PCR / Mutagenesis*) on \`eGFP\` with \`Y66H\`.
-2. Verify miniprep clones by dragging Sanger \`.ab1\` traces onto the **Verify** inspector tab.
-3. Check NdeI/BamHI diagnostic digest in the **Gel** tab (expected ~720 bp insert + 5.3 kb backbone).
+- [ ] Run **PCR / SDM Wizard** (\`Cmd+K\` → *PCR / Mutagenesis*) on \`eGFP\` with \`Y66H\`.
+- [ ] Verify miniprep clones by dragging Sanger \`.ab1\` traces onto the **Verify** inspector tab.
+- [ ] Check NdeI/BamHI diagnostic digest in the **Gel** tab (expected ~720 bp insert + 5.3 kb backbone).
 `,
     },
     {
@@ -222,9 +408,9 @@ Verify our starter bacterial expression vector [[@pET28a-eGFP]] and prepare a si
       linkedConstructNames: ["pUC19", "pX330-Cas9"],
       content: `# Type IIS Assembly Checklist
 
-- Always check internal **BsaI** (\`GGTCTC\`) and **BbsI** (\`GAAGAC\`) sites before ordering primers.
-- Use CrackGene's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
-- Target Potapov fidelity **≥ 98%** across all 4-bp overhang sets.
+- [x] Always check internal **BsaI** (\`GGTCTC\`) and **BbsI** (\`GAAGAC\`) sites before ordering primers.
+- [ ] Use CrackGene's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
+- [ ] Target Potapov fidelity **≥ 98%** across all 4-bp overhang sets.
 - Reference vectors in vault: [[@pUC19]] and [[@pX330-Cas9]].
 `,
     },
@@ -250,77 +436,235 @@ function extractWikilinks(markdown: string): string[] {
   return Array.from(matches);
 }
 
-interface PersistedSnapshot {
+interface PersistedDocumentsSnapshot {
   constructs?: Construct[];
   openTabIds?: string[];
   activeConstructId?: string | null;
-  viewMode?: ViewMode;
-  mapMode?: MapMode;
-  theme?: ThemeMode;
-  defaultPolymerase?: PolymeraseId;
   activeEnzymes?: string[];
   customFeatures?: CustomFeatureEntry[];
   customEnzymeSets?: CustomEnzymeSet[];
   oligos?: Primer[];
   notes?: LabNote[];
   activeNoteId?: string | null;
+  savedAt?: string;
+  // Legacy keys (migrated automatically if crackgene.prefs.v1 is absent)
+  viewMode?: ViewMode;
+  mapMode?: MapMode;
+  theme?: ThemeMode;
+  defaultPolymerase?: PolymeraseId;
   leftSidebarOpen?: boolean;
   rightInspectorOpen?: boolean;
   rightInspectorTab?: InspectorTab;
   sidebarTab?: SidebarTab;
 }
 
-function loadPersistedState(): PersistedSnapshot | null {
-  if (typeof window === "undefined") return null;
+interface PersistedPrefsSnapshot {
+  theme?: ThemeMode;
+  colorBlindSafe?: boolean;
+  defaultPolymerase?: PolymeraseId;
+  viewMode?: ViewMode;
+  mapMode?: MapMode;
+  leftSidebarOpen?: boolean;
+  rightInspectorOpen?: boolean;
+  rightInspectorTab?: InspectorTab;
+  sidebarTab?: SidebarTab;
+  leftSidebarWidth?: number;
+  rightInspectorWidth?: number;
+  terminalHeight?: number;
+  quickStartDismissed?: boolean;
+}
+
+function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function loadPersistedDocs(): {
+  snapshot: PersistedDocumentsSnapshot | null;
+  corrupted: boolean;
+} {
+  if (typeof window === "undefined") return { snapshot: null, corrupted: false };
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PersistedSnapshot;
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed;
+    if (!raw) return { snapshot: null, corrupted: false };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      try {
+        window.localStorage.setItem(CORRUPTED_BACKUP_KEY, raw);
+      } catch {
+        // ignore
+      }
+      return { snapshot: null, corrupted: true };
+    }
+    return { snapshot: parsed as PersistedDocumentsSnapshot, corrupted: false };
   } catch {
-    return null;
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) window.localStorage.setItem(CORRUPTED_BACKUP_KEY, raw);
+    } catch {
+      // ignore
+    }
+    return { snapshot: null, corrupted: true };
   }
 }
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-function schedulePersist(state: WorkbenchState): void {
+function loadPersistedPrefs(
+  legacyDocs: PersistedDocumentsSnapshot | null,
+): PersistedPrefsSnapshot {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as PersistedPrefsSnapshot;
+      }
+    }
+  } catch {
+    // ignore malformed prefs
+  }
+  // Fall back to legacy prefs stored inside crackgene.workbench.v1
+  if (!legacyDocs) return {};
+  return {
+    theme: legacyDocs.theme,
+    defaultPolymerase: legacyDocs.defaultPolymerase,
+    viewMode: legacyDocs.viewMode,
+    mapMode: legacyDocs.mapMode,
+    leftSidebarOpen: legacyDocs.leftSidebarOpen,
+    rightInspectorOpen: legacyDocs.rightInspectorOpen,
+    rightInspectorTab: legacyDocs.rightInspectorTab,
+    sidebarTab: legacyDocs.sidebarTab,
+  };
+}
+
+function hydrateConstructList(rawList: unknown): Construct[] {
+  if (!Array.isArray(rawList)) return [];
+  const usedIds = new Set<string>();
+  const out: Construct[] = [];
+  for (const item of rawList) {
+    const clean = sanitizeConstruct(item);
+    if (!clean) continue;
+    clean.id = allocateUniqueId(clean.id, usedIds);
+    out.push(clean);
+  }
+  return out;
+}
+
+function buildRevisionsMap(constructs: Construct[]): Record<string, number> {
+  const rev: Record<string, number> = {};
+  for (const c of constructs) {
+    rev[c.id] = 1;
+  }
+  return rev;
+}
+
+let docSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDocWrite = false;
+let importGenerationCounter = 0;
+
+function writeDocsNow(state: WorkbenchState): { ok: boolean; error: string | null } {
+  if (typeof window === "undefined") return { ok: true, error: null };
+  try {
+    const snapshot: PersistedDocumentsSnapshot = {
+      constructs: state.constructs,
+      openTabIds: state.openTabIds,
+      activeConstructId: state.activeConstructId,
+      activeEnzymes: state.activeEnzymes,
+      customFeatures: state.customFeatures,
+      customEnzymeSets: state.customEnzymeSets,
+      oligos: state.oligos,
+      notes: state.notes,
+      activeNoteId: state.activeNoteId,
+      savedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    pendingDocWrite = false;
+    return { ok: true, error: null };
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : "Browser storage quota exceeded or storage unavailable";
+    return { ok: false, error: msg };
+  }
+}
+
+function writePrefsNow(state: WorkbenchState): void {
   if (typeof window === "undefined") return;
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try {
-      const snapshot: PersistedSnapshot = {
-        constructs: state.constructs,
-        openTabIds: state.openTabIds,
-        activeConstructId: state.activeConstructId,
-        viewMode: state.viewMode,
-        mapMode: state.mapMode,
-        theme: state.theme,
-        defaultPolymerase: state.defaultPolymerase,
-        activeEnzymes: state.activeEnzymes,
-        customFeatures: state.customFeatures,
-        customEnzymeSets: state.customEnzymeSets,
-        oligos: state.oligos,
-        notes: state.notes,
-        activeNoteId: state.activeNoteId,
-        leftSidebarOpen: state.leftSidebarOpen,
-        rightInspectorOpen: state.rightInspectorOpen,
-        rightInspectorTab: state.rightInspectorTab,
-        sidebarTab: state.sidebarTab,
-      };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-    } catch {
-      // Ignore storage quota errors gracefully
+  try {
+    const prefs: PersistedPrefsSnapshot = {
+      theme: state.theme,
+      colorBlindSafe: state.colorBlindSafe,
+      defaultPolymerase: state.defaultPolymerase,
+      viewMode: state.viewMode,
+      mapMode: state.mapMode,
+      leftSidebarOpen: state.leftSidebarOpen,
+      rightInspectorOpen: state.rightInspectorOpen,
+      rightInspectorTab: state.rightInspectorTab,
+      sidebarTab: state.sidebarTab,
+      leftSidebarWidth: state.leftSidebarWidth,
+      rightInspectorWidth: state.rightInspectorWidth,
+      terminalHeight: state.terminalHeight,
+      quickStartDismissed: state.quickStartDismissed,
+    };
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Prefs are small (~300 B); ignore quota errors here since doc save tracks status
+  }
+}
+
+function cancelScheduledDocSave(): void {
+  if (docSaveTimer) {
+    clearTimeout(docSaveTimer);
+    docSaveTimer = null;
+  }
+  pendingDocWrite = false;
+}
+
+function schedulePersistDocs(
+  getState: () => WorkbenchState,
+  setState: (partial: Partial<WorkbenchState>) => void,
+): void {
+  if (typeof window === "undefined") return;
+  if (docSaveTimer) clearTimeout(docSaveTimer);
+  pendingDocWrite = true;
+  setState({ persistenceStatus: "saving", persistenceError: null });
+  docSaveTimer = setTimeout(() => {
+    docSaveTimer = null;
+    const res = writeDocsNow(getState());
+    if (res.ok) {
+      setState({
+        persistenceStatus: "saved",
+        persistenceError: null,
+        dirtyConstructIds: [],
+      });
+    } else {
+      setState({
+        persistenceStatus: "failed",
+        persistenceError: res.error,
+      });
     }
   }, 250);
 }
 
 let themeTransitionTimer: ReturnType<typeof setTimeout> | null = null;
 
+function systemPrefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  try {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+
 function applyThemeClass(theme: ThemeMode, animate = false): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  if (animate) {
+  if (animate && !systemPrefersReducedMotion()) {
     root.classList.add("cg-theme-transitioning");
     if (themeTransitionTimer) clearTimeout(themeTransitionTimer);
     themeTransitionTimer = setTimeout(() => {
@@ -342,6 +686,7 @@ function sanitizeFileName(name: string): string {
 }
 
 function triggerDownload(data: string | Uint8Array, filename: string, mimeType: string): void {
+  if (typeof document === "undefined") return;
   let blobPart: BlobPart;
   if (typeof data === "string") {
     blobPart = data;
@@ -363,6 +708,7 @@ function triggerDownload(data: string | Uint8Array, filename: string, mimeType: 
 
 export interface WorkbenchState {
   constructs: Construct[];
+  constructRevisions: Record<string, number>;
   openTabIds: string[];
   activeConstructId: string | null;
   selection: BaseSelection | null;
@@ -373,6 +719,7 @@ export interface WorkbenchState {
   viewMode: ViewMode;
   mapMode: MapMode;
   theme: ThemeMode;
+  colorBlindSafe: boolean;
   publicationMode: boolean;
   lastSyncPulseAt: number;
   defaultPolymerase: PolymeraseId;
@@ -385,16 +732,29 @@ export interface WorkbenchState {
   notes: LabNote[];
   activeNoteId: string | null;
   verificationReports: Record<string, VerificationReport>;
+  loadedTracesByConstruct: Record<string, StoredVerificationEvidence>;
 
   leftSidebarOpen: boolean;
   rightInspectorOpen: boolean;
+  leftSidebarWidth: number;
+  rightInspectorWidth: number;
+  terminalHeight: number;
   rightInspectorTab: InspectorTab;
   sidebarTab: SidebarTab;
   terminalOpen: boolean;
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   migrationWizardOpen: boolean;
+  findBarOpen: boolean;
+  newConstructOpen: boolean;
+  quickStartOpen: boolean;
+  quickStartDismissed: boolean;
+  shortcutsOpen: boolean;
   wizardState: WizardState;
+
+  persistenceStatus: PersistenceStatus;
+  persistenceError: string | null;
+  corruptedStorageRecovered: boolean;
 
   toasts: ToastItem[];
   wsBridgeStatus: WsBridgeStatus;
@@ -418,6 +778,7 @@ export interface WorkbenchState {
   setMapMode: (mode: MapMode) => void;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setColorBlindSafe: (enabled: boolean) => void;
   togglePublicationMode: () => void;
   setDefaultPolymerase: (pol: PolymeraseId) => void;
   setActiveEnzymes: (enzymes: string[]) => void;
@@ -425,16 +786,32 @@ export interface WorkbenchState {
 
   setLeftSidebarOpen: (open: boolean) => void;
   setRightInspectorOpen: (open: boolean) => void;
+  setLeftSidebarWidth: (width: number) => void;
+  setRightInspectorWidth: (width: number) => void;
+  setTerminalHeight: (height: number) => void;
   setRightInspectorTab: (tab: InspectorTab) => void;
   setSidebarTab: (tab: SidebarTab) => void;
   setTerminalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setMigrationWizardOpen: (open: boolean) => void;
-  openWizard: (tab?: WizardTab) => void;
+  setFindBarOpen: (open: boolean) => void;
+  setNewConstructOpen: (open: boolean) => void;
+  setQuickStartOpen: (open: boolean) => void;
+  dismissQuickStart: () => void;
+  setShortcutsOpen: (open: boolean) => void;
+  openWizard: (tab?: WizardTab, subMode?: WizardSubMode) => void;
   closeWizard: () => void;
 
   updateConstruct: (updated: Construct, summary?: string) => void;
+  updateConstructIfRevision: (
+    updated: Construct,
+    expectedRevision: number,
+    summary?: string,
+  ) => boolean;
+  renameConstruct: (id: string, newName: string) => void;
+  duplicateConstruct: (id: string) => Construct | null;
+  toggleTopology: (id: string) => void;
   addConstruct: (construct: Construct, openTab?: boolean) => void;
   addConstructsBatch: (constructs: Construct[], primers?: Primer[]) => void;
   createNewConstruct: (partial?: {
@@ -470,6 +847,9 @@ export interface WorkbenchState {
 
   importFiles: (files: FileList | File[]) => Promise<void>;
   exportConstruct: (construct: Construct, format: ExportFileFormat) => void;
+  exportWorkspaceJson: () => void;
+  retryPersist: () => boolean;
+  flushPersistence: () => void;
   applyMigrationBundle: (
     bundle: MigrationBundle,
     conflictStrategy: MigrationConflictStrategy,
@@ -480,35 +860,84 @@ export interface WorkbenchState {
   dismissToast: (id: string) => void;
   setWsBridgeStatus: (status: WsBridgeStatus) => void;
   handleSyncEvent: (event: SyncEvent) => void;
-  copyToClipboard: (text: string, label?: string) => void;
+  copyToClipboard: (text: string, label?: string) => Promise<boolean>;
   resetStarterVault: () => void;
 }
 
-const persisted = loadPersistedState();
-const initialConstructs =
-  persisted?.constructs && persisted.constructs.length > 0
-    ? persisted.constructs
-    : createStarterConstructs();
-const initialOpenTabIds =
-  persisted?.openTabIds && persisted.openTabIds.length > 0
-    ? persisted.openTabIds.filter((id) =>
-        initialConstructs.some((c) => c.id === id),
-      )
-    : initialConstructs.slice(0, 3).map((c) => c.id);
+const { snapshot: persistedDocs, corrupted: corruptedStorageRecovered } =
+  loadPersistedDocs();
+const persistedPrefs = loadPersistedPrefs(persistedDocs);
+
+// Distinguish absent keys from deliberate empty arrays!
+const hasPersistedConstructs =
+  persistedDocs !== null &&
+  "constructs" in persistedDocs &&
+  Array.isArray(persistedDocs.constructs);
+const initialConstructs = hasPersistedConstructs
+  ? hydrateConstructList(persistedDocs.constructs)
+  : createStarterConstructs();
+
+const hasPersistedOpenTabs =
+  persistedDocs !== null &&
+  "openTabIds" in persistedDocs &&
+  Array.isArray(persistedDocs.openTabIds);
+const initialOpenTabIds = hasPersistedOpenTabs
+  ? persistedDocs.openTabIds!
+      .filter((id): id is string => typeof id === "string")
+      .filter((id, i, arr) => arr.indexOf(id) === i)
+      .filter((id) => initialConstructs.some((c) => c.id === id))
+  : initialConstructs.slice(0, 3).map((c) => c.id);
+
 const initialActiveId =
-  persisted?.activeConstructId &&
-  initialConstructs.some((c) => c.id === persisted.activeConstructId)
-    ? persisted.activeConstructId
+  persistedDocs?.activeConstructId &&
+  typeof persistedDocs.activeConstructId === "string" &&
+  initialConstructs.some((c) => c.id === persistedDocs.activeConstructId)
+    ? persistedDocs.activeConstructId
     : (initialOpenTabIds[0] ?? initialConstructs[0]?.id ?? null);
-const initialNotes =
-  persisted?.notes && persisted.notes.length > 0
-    ? persisted.notes
-    : buildStarterNotes();
-const initialTheme: ThemeMode = persisted?.theme === "light" ? "light" : "dark";
+
+const hasPersistedNotes =
+  persistedDocs !== null &&
+  "notes" in persistedDocs &&
+  Array.isArray(persistedDocs.notes);
+const initialNotes: LabNote[] = hasPersistedNotes
+  ? persistedDocs.notes!.filter(
+      (n): n is LabNote =>
+        Boolean(n) &&
+        typeof n === "object" &&
+        typeof n.id === "string" &&
+        typeof n.content === "string",
+    )
+  : buildStarterNotes();
+
+const hasPersistedOligos =
+  persistedDocs !== null &&
+  "oligos" in persistedDocs &&
+  Array.isArray(persistedDocs.oligos);
+const initialOligos: Primer[] = hasPersistedOligos
+  ? persistedDocs.oligos!.filter(
+      (o): o is Primer =>
+        Boolean(o) &&
+        typeof o === "object" &&
+        typeof o.id === "string" &&
+        typeof o.sequence === "string",
+    )
+  : buildStarterOligos();
+
+const hasPersistedEnzymes =
+  persistedDocs !== null &&
+  "activeEnzymes" in persistedDocs &&
+  Array.isArray(persistedDocs.activeEnzymes);
+const initialActiveEnzymes: string[] = hasPersistedEnzymes
+  ? persistedDocs.activeEnzymes!.filter((e): e is string => typeof e === "string")
+  : DEFAULT_ACTIVE_ENZYMES;
+
+const initialTheme: ThemeMode = persistedPrefs.theme === "light" ? "light" : "dark";
+const initialQuickStartDismissed = Boolean(persistedPrefs.quickStartDismissed);
 applyThemeClass(initialTheme);
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   constructs: initialConstructs,
+  constructRevisions: buildRevisionsMap(initialConstructs),
   openTabIds:
     initialOpenTabIds.length > 0
       ? initialOpenTabIds
@@ -521,37 +950,79 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   hoverBp: null,
   pendingScrollBp: null,
 
-  viewMode: persisted?.viewMode ?? "split",
-  mapMode: persisted?.mapMode ?? "circular",
+  viewMode:
+    persistedPrefs.viewMode === "map" ||
+    persistedPrefs.viewMode === "sequence" ||
+    persistedPrefs.viewMode === "split"
+      ? persistedPrefs.viewMode
+      : "split",
+  mapMode: persistedPrefs.mapMode === "linear" ? "linear" : "circular",
   theme: initialTheme,
+  colorBlindSafe: Boolean(persistedPrefs.colorBlindSafe),
   publicationMode: false,
   lastSyncPulseAt: 0,
-  defaultPolymerase: persisted?.defaultPolymerase ?? "q5",
-  activeEnzymes:
-    persisted?.activeEnzymes && persisted.activeEnzymes.length > 0
-      ? persisted.activeEnzymes
-      : DEFAULT_ACTIVE_ENZYMES,
+  defaultPolymerase:
+    persistedPrefs.defaultPolymerase === "phusion" ||
+    persistedPrefs.defaultPolymerase === "taq" ||
+    persistedPrefs.defaultPolymerase === "basic" ||
+    persistedPrefs.defaultPolymerase === "q5"
+      ? persistedPrefs.defaultPolymerase
+      : "q5",
+  activeEnzymes: initialActiveEnzymes,
   sequenceTracks: { ...DEFAULT_SEQUENCE_TRACKS },
 
-  customFeatures: persisted?.customFeatures ?? [],
-  customEnzymeSets: persisted?.customEnzymeSets ?? [],
-  oligos:
-    persisted?.oligos && persisted.oligos.length > 0
-      ? persisted.oligos
-      : buildStarterOligos(),
+  customFeatures: Array.isArray(persistedDocs?.customFeatures)
+    ? persistedDocs.customFeatures
+    : [],
+  customEnzymeSets: Array.isArray(persistedDocs?.customEnzymeSets)
+    ? persistedDocs.customEnzymeSets
+    : [],
+  oligos: initialOligos,
   notes: initialNotes,
-  activeNoteId: persisted?.activeNoteId ?? initialNotes[0]?.id ?? null,
+  activeNoteId:
+    typeof persistedDocs?.activeNoteId === "string" &&
+    initialNotes.some((n) => n.id === persistedDocs.activeNoteId)
+      ? persistedDocs.activeNoteId
+      : (initialNotes[0]?.id ?? null),
   verificationReports: {},
+  loadedTracesByConstruct: {},
 
-  leftSidebarOpen: persisted?.leftSidebarOpen ?? true,
-  rightInspectorOpen: persisted?.rightInspectorOpen ?? true,
-  rightInspectorTab: persisted?.rightInspectorTab ?? "features",
-  sidebarTab: persisted?.sidebarTab ?? "vault",
+  leftSidebarOpen: persistedPrefs.leftSidebarOpen ?? true,
+  rightInspectorOpen: persistedPrefs.rightInspectorOpen ?? true,
+  leftSidebarWidth: clampNumber(
+    persistedPrefs.leftSidebarWidth,
+    220,
+    440,
+    DEFAULT_LEFT_SIDEBAR_WIDTH,
+  ),
+  rightInspectorWidth: clampNumber(
+    persistedPrefs.rightInspectorWidth,
+    280,
+    560,
+    DEFAULT_RIGHT_INSPECTOR_WIDTH,
+  ),
+  terminalHeight: clampNumber(
+    persistedPrefs.terminalHeight,
+    140,
+    520,
+    DEFAULT_TERMINAL_HEIGHT,
+  ),
+  rightInspectorTab: persistedPrefs.rightInspectorTab ?? "features",
+  sidebarTab: persistedPrefs.sidebarTab ?? "vault",
   terminalOpen: false,
   commandPaletteOpen: false,
   settingsOpen: false,
   migrationWizardOpen: false,
+  findBarOpen: false,
+  newConstructOpen: false,
+  quickStartOpen: !initialQuickStartDismissed && persistedDocs === null,
+  quickStartDismissed: initialQuickStartDismissed,
+  shortcutsOpen: false,
   wizardState: { isOpen: false, tab: "golden_gate" },
+
+  persistenceStatus: "saved",
+  persistenceError: null,
+  corruptedStorageRecovered,
 
   toasts: [],
   wsBridgeStatus: "disconnected",
@@ -566,16 +1037,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const openTabIds = state.openTabIds.includes(id)
         ? state.openTabIds
         : [...state.openTabIds, id];
-      const next: Partial<WorkbenchState> = {
+      // Preserve user's preferred mapMode when viewing a linear construct
+      return {
         activeConstructId: id,
         openTabIds,
         selection: null,
         selectedFeatureId: null,
-        mapMode: target.topology === "linear" ? "linear" : state.mapMode,
       };
-      return next;
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   openConstructByName: (name) => {
@@ -618,7 +1088,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         selectedFeatureId: null,
       };
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   setSelection: (selection) => set({ selection }),
@@ -645,32 +1115,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setViewMode: (viewMode) => {
     set({ viewMode });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
 
   toggleSplitView: () => {
     const cur = get().viewMode;
     const next: ViewMode = cur === "split" ? "map" : "split";
     set({ viewMode: next });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
 
   setMapMode: (mapMode) => {
     set({ mapMode });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
 
   setTheme: (theme) => {
     applyThemeClass(theme, true);
     set({ theme });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
 
   toggleTheme: () => {
     const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
     applyThemeClass(next, true);
     set({ theme: next });
-    schedulePersist(get());
+    writePrefsNow(get());
+  },
+
+  setColorBlindSafe: (colorBlindSafe) => {
+    set({ colorBlindSafe });
+    writePrefsNow(get());
   },
 
   togglePublicationMode: () => {
@@ -687,12 +1162,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setDefaultPolymerase: (defaultPolymerase) => {
     set({ defaultPolymerase });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
 
   setActiveEnzymes: (activeEnzymes) => {
     set({ activeEnzymes });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   updateSequenceTracks: (patch) =>
@@ -702,104 +1177,257 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setLeftSidebarOpen: (leftSidebarOpen) => {
     set({ leftSidebarOpen });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
   setRightInspectorOpen: (rightInspectorOpen) => {
     set({ rightInspectorOpen });
-    schedulePersist(get());
+    writePrefsNow(get());
+  },
+  setLeftSidebarWidth: (width) => {
+    const clamped = clampNumber(width, 220, 440, DEFAULT_LEFT_SIDEBAR_WIDTH);
+    set({ leftSidebarWidth: clamped });
+    writePrefsNow(get());
+  },
+  setRightInspectorWidth: (width) => {
+    const clamped = clampNumber(width, 280, 560, DEFAULT_RIGHT_INSPECTOR_WIDTH);
+    set({ rightInspectorWidth: clamped });
+    writePrefsNow(get());
+  },
+  setTerminalHeight: (height) => {
+    const clamped = clampNumber(height, 140, 520, DEFAULT_TERMINAL_HEIGHT);
+    set({ terminalHeight: clamped });
+    writePrefsNow(get());
   },
   setRightInspectorTab: (rightInspectorTab) => {
     set({ rightInspectorTab, rightInspectorOpen: true });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
   setSidebarTab: (sidebarTab) => {
     set({ sidebarTab, leftSidebarOpen: true });
-    schedulePersist(get());
+    writePrefsNow(get());
   },
   setTerminalOpen: (terminalOpen) => set({ terminalOpen }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setMigrationWizardOpen: (migrationWizardOpen) => set({ migrationWizardOpen }),
-  openWizard: (tab) =>
+  setFindBarOpen: (findBarOpen) => set({ findBarOpen }),
+  setNewConstructOpen: (newConstructOpen) => set({ newConstructOpen }),
+  setQuickStartOpen: (quickStartOpen) => set({ quickStartOpen }),
+  dismissQuickStart: () => {
+    set({ quickStartOpen: false, quickStartDismissed: true });
+    writePrefsNow(get());
+  },
+  setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  openWizard: (tab, subMode) =>
     set((state) => ({
       wizardState: {
         isOpen: true,
         tab: tab ?? state.wizardState.tab,
+        initialSubMode: subMode,
       },
     })),
   closeWizard: () =>
     set((state) => ({
-      wizardState: { ...state.wizardState, isOpen: false },
+      wizardState: { ...state.wizardState, isOpen: false, initialSubMode: undefined },
     })),
 
   updateConstruct: (updated, summary = "Edit construct") => {
+    const clean = sanitizeConstruct(updated);
+    if (!clean) return;
     set((state) => {
-      const prev = state.constructs.find((c) => c.id === updated.id);
+      const prev = state.constructs.find((c) => c.id === clean.id);
       if (!prev) return state;
-      const stamped: Construct = {
-        ...updated,
-        metadata: {
-          ...updated.metadata,
-          updatedAt: new Date().toISOString(),
-        },
+
+      // Detect substantive sequence/topology changes so stale "verified" badges are invalidated!
+      const seqChanged =
+        prev.sequence.toUpperCase() !== clean.sequence.toUpperCase() ||
+        prev.topology !== clean.topology;
+
+      let nextMeta = {
+        ...clean.metadata,
+        updatedAt: new Date().toISOString(),
       };
-      const nextUndo = [
-        ...state.undoStack.slice(-(MAX_HISTORY - 1)),
-        { constructId: prev.id, previous: cloneConstruct(prev), summary },
-      ];
-      const dirtyConstructIds = state.dirtyConstructIds.includes(updated.id)
+      if (seqChanged && nextMeta.inventory?.sequenceVerified && nextMeta.inventory.sequenceVerified !== "unverified") {
+        nextMeta = {
+          ...nextMeta,
+          inventory: {
+            ...nextMeta.inventory,
+            sequenceVerified: "unverified",
+          },
+        };
+      }
+
+      const stamped: Construct = {
+        ...clean,
+        metadata: nextMeta,
+      };
+      const nextRev = (state.constructRevisions[prev.id] ?? 1) + 1;
+      const clonedPrev = cloneConstruct(prev);
+      const nextUndo = trimHistoryToBudget([
+        ...state.undoStack,
+        {
+          constructId: prev.id,
+          previous: clonedPrev,
+          summary,
+          approxBytes: estimateBytes(clonedPrev),
+        },
+      ]);
+      const dirtyConstructIds = state.dirtyConstructIds.includes(clean.id)
         ? state.dirtyConstructIds
-        : [...state.dirtyConstructIds, updated.id];
+        : [...state.dirtyConstructIds, clean.id];
+
+      // Invalidate bound verification reports & traces on substantive edits
+      let nextReports = state.verificationReports;
+      let nextTraces = state.loadedTracesByConstruct;
+      if (seqChanged) {
+        if (prev.id in state.verificationReports) {
+          const { [prev.id]: _removedRep, ...restRep } = state.verificationReports;
+          nextReports = restRep;
+        }
+        if (prev.id in state.loadedTracesByConstruct) {
+          const { [prev.id]: _removedTr, ...restTr } = state.loadedTracesByConstruct;
+          nextTraces = restTr;
+        }
+      }
 
       return {
         constructs: state.constructs.map((c) =>
-          c.id === updated.id ? stamped : c,
+          c.id === clean.id ? stamped : c,
         ),
+        constructRevisions: {
+          ...state.constructRevisions,
+          [prev.id]: nextRev,
+        },
+        verificationReports: nextReports,
+        loadedTracesByConstruct: nextTraces,
         undoStack: nextUndo,
         redoStack: [],
         dirtyConstructIds,
       };
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
+  },
+
+  updateConstructIfRevision: (updated, expectedRevision, summary = "Edit construct") => {
+    const state = get();
+    const currentRev = state.constructRevisions[updated.id] ?? 1;
+    if (currentRev !== expectedRevision) {
+      state.addToast({
+        kind: "warning",
+        title: `Skipped stale update for ${updated.name}`,
+        description: "The construct was edited while the background task was running.",
+      });
+      return false;
+    }
+    state.updateConstruct(updated, summary);
+    return true;
+  },
+
+  renameConstruct: (id, newName) => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const target = get().constructs.find((c) => c.id === id);
+    if (!target || target.name === trimmed) return;
+    get().updateConstruct({ ...target, name: trimmed }, `Rename to ${trimmed}`);
+    get().addToast({
+      kind: "success",
+      title: `Renamed to ${trimmed}`,
+    });
+  },
+
+  duplicateConstruct: (id) => {
+    const state = get();
+    const target = state.constructs.find((c) => c.id === id);
+    if (!target) return null;
+    const usedIds = new Set(state.constructs.map((c) => c.id));
+    const copy = cloneConstruct(target);
+    copy.id = allocateUniqueId(`${target.id}-copy`, usedIds);
+    copy.name = `${target.name} (Copy)`;
+    const now = new Date().toISOString();
+    copy.metadata = {
+      ...copy.metadata,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.addConstruct(copy, true);
+    state.addToast({
+      kind: "success",
+      title: `Duplicated ${target.name}`,
+      description: `Opened ${copy.name}`,
+    });
+    return copy;
+  },
+
+  toggleTopology: (id) => {
+    const target = get().constructs.find((c) => c.id === id);
+    if (!target) return;
+    if (target.moleculeType === "protein") return;
+    const nextTopology: Construct["topology"] =
+      target.topology === "circular" ? "linear" : "circular";
+    get().updateConstruct(
+      { ...target, topology: nextTopology },
+      `Convert ${target.name} to ${nextTopology}`,
+    );
+    get().addToast({
+      kind: "info",
+      title: `Converted ${target.name} to ${nextTopology}`,
+    });
   },
 
   addConstruct: (construct, openTab = true) => {
+    const clean = sanitizeConstruct(construct);
+    if (!clean) return;
     set((state) => {
       const existingIdx = state.constructs.findIndex(
-        (c) => c.id === construct.id,
+        (c) => c.id === clean.id,
       );
       const constructs =
         existingIdx >= 0
-          ? state.constructs.map((c, i) => (i === existingIdx ? construct : c))
-          : [construct, ...state.constructs];
+          ? state.constructs.map((c, i) => (i === existingIdx ? clean : c))
+          : [clean, ...state.constructs];
       const openTabIds =
-        openTab && !state.openTabIds.includes(construct.id)
-          ? [...state.openTabIds, construct.id]
+        openTab && !state.openTabIds.includes(clean.id)
+          ? [...state.openTabIds, clean.id]
           : state.openTabIds;
+      const nextRev = (state.constructRevisions[clean.id] ?? 0) + 1;
       return {
         constructs,
+        constructRevisions: {
+          ...state.constructRevisions,
+          [clean.id]: nextRev,
+        },
         openTabIds,
         ...(openTab
           ? {
-              activeConstructId: construct.id,
+              activeConstructId: clean.id,
               selection: null,
               selectedFeatureId: null,
             }
           : {}),
       };
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   addConstructsBatch: (newConstructs, primers = []) => {
     if (newConstructs.length === 0) return;
     set((state) => {
-      const existingIds = new Set(state.constructs.map((c) => c.id));
-      const uniqueNew = newConstructs.map((c, idx) =>
-        existingIds.has(c.id)
-          ? { ...c, id: `${c.id}-${Date.now()}-${idx}` }
-          : c,
-      );
+      // Reserve IDs incrementally across the ENTIRE batch so two incoming constructs
+      // with identical IDs NEVER collide or overwrite each other!
+      const usedIds = new Set(state.constructs.map((c) => c.id));
+      const uniqueNew: Construct[] = [];
+      const nextRevs = { ...state.constructRevisions };
+
+      for (const rawC of newConstructs) {
+        const clean = sanitizeConstruct(rawC);
+        if (!clean) continue;
+        clean.id = allocateUniqueId(clean.id, usedIds);
+        uniqueNew.push(clean);
+        nextRevs[clean.id] = 1;
+      }
+
+      if (uniqueNew.length === 0) return state;
+
       const first = uniqueNew[0];
       const openTabIds = state.openTabIds.includes(first.id)
         ? state.openTabIds
@@ -820,12 +1448,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
       return {
         constructs: [...uniqueNew, ...state.constructs],
+        constructRevisions: nextRevs,
         openTabIds,
         activeConstructId: first.id,
         oligos: [...addedOligos, ...state.oligos],
       };
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   createNewConstruct: (partial) => {
@@ -840,7 +1469,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         cleaned?.extractedName ||
         `Untitled Construct ${count}`,
       sequence: seq,
-      topology: partial?.topology ?? "linear",
+      topology: partial?.topology ?? "circular",
       moleculeType: "dsDNA",
       description: "Created in CrackGene workbench",
       tags: ["custom"],
@@ -855,8 +1484,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   deleteConstruct: (id) => {
-    const target = get().constructs.find((c) => c.id === id);
+    const stateBefore = get();
+    const target = stateBefore.constructs.find((c) => c.id === id);
     if (!target) return;
+    const targetSnapshot = cloneConstruct(target);
+    const wasInTabs = stateBefore.openTabIds.includes(id);
+
     set((state) => {
       const constructs = state.constructs.filter((c) => c.id !== id);
       const openTabIds = state.openTabIds.filter((tid) => tid !== id);
@@ -867,19 +1500,46 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           openTabIds.push(activeConstructId);
         }
       }
+      // Prune orphaned history & verification entries so Undo is never blocked by deleted constructs!
+      const undoStack = state.undoStack.filter((e) => e.constructId !== id);
+      const redoStack = state.redoStack.filter((e) => e.constructId !== id);
+      const dirtyConstructIds = state.dirtyConstructIds.filter((d) => d !== id);
+      const { [id]: _removedRep, ...verificationReports } = state.verificationReports;
+      const { [id]: _removedTr, ...loadedTracesByConstruct } =
+        state.loadedTracesByConstruct;
+      const { [id]: _removedRev, ...constructRevisions } = state.constructRevisions;
+
       return {
         constructs,
+        constructRevisions,
         openTabIds,
         activeConstructId,
+        undoStack,
+        redoStack,
+        dirtyConstructIds,
+        verificationReports,
+        loadedTracesByConstruct,
         selection: null,
         selectedFeatureId: null,
       };
     });
+
     get().addToast({
       kind: "info",
       title: `Deleted ${target.name}`,
+      durationMs: 6500,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          get().addConstruct(targetSnapshot, wasInTabs);
+          get().addToast({
+            kind: "success",
+            title: `Restored ${targetSnapshot.name}`,
+          });
+        },
+      },
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   rotateActiveOrigin: (newOrigin0) => {
@@ -959,58 +1619,117 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     state.addToast({
       kind: "success",
       title: summary,
-      description: `${updated.sequence.length.toLocaleString()} bp total (Cmd+Z to undo)`,
+      description: `${updated.sequence.length.toLocaleString()} bp total`,
     });
   },
 
   undo: () => {
     const state = get();
-    const last = state.undoStack[state.undoStack.length - 1];
-    if (!last) return;
-    const current = state.constructs.find((c) => c.id === last.constructId);
-    if (!current) return;
+    const stack = [...state.undoStack];
+    let entry: UndoEntry | undefined;
+    let current: Construct | undefined;
+
+    // Pop any orphaned entries cleanly so Undo is never obstructed
+    while (stack.length > 0) {
+      const candidate = stack.pop()!;
+      const found = state.constructs.find((c) => c.id === candidate.constructId);
+      if (found) {
+        entry = candidate;
+        current = found;
+        break;
+      }
+    }
+
+    if (!entry || !current) {
+      if (stack.length !== state.undoStack.length) {
+        set({ undoStack: stack });
+      }
+      return;
+    }
+
+    const clonedCurrent = cloneConstruct(current);
+    const nextRev = (state.constructRevisions[current.id] ?? 1) + 1;
+    const openTabIds = state.openTabIds.includes(current.id)
+      ? state.openTabIds
+      : [...state.openTabIds, current.id];
 
     set({
       constructs: state.constructs.map((c) =>
-        c.id === last.constructId ? last.previous : c,
+        c.id === entry!.constructId ? entry!.previous : c,
       ),
-      undoStack: state.undoStack.slice(0, -1),
-      redoStack: [
-        ...state.redoStack.slice(-(MAX_HISTORY - 1)),
+      constructRevisions: {
+        ...state.constructRevisions,
+        [current.id]: nextRev,
+      },
+      activeConstructId: current.id,
+      openTabIds,
+      undoStack: stack,
+      redoStack: trimHistoryToBudget([
+        ...state.redoStack,
         {
           constructId: current.id,
-          previous: cloneConstruct(current),
-          summary: last.summary,
+          previous: clonedCurrent,
+          summary: entry.summary,
+          approxBytes: estimateBytes(clonedCurrent),
         },
-      ],
+      ]),
     });
-    get().addToast({ kind: "info", title: `Undid: ${last.summary}` });
-    schedulePersist(get());
+    get().addToast({ kind: "info", title: `Undid: ${entry.summary}` });
+    schedulePersistDocs(get, set);
   },
 
   redo: () => {
     const state = get();
-    const last = state.redoStack[state.redoStack.length - 1];
-    if (!last) return;
-    const current = state.constructs.find((c) => c.id === last.constructId);
-    if (!current) return;
+    const stack = [...state.redoStack];
+    let entry: UndoEntry | undefined;
+    let current: Construct | undefined;
+
+    while (stack.length > 0) {
+      const candidate = stack.pop()!;
+      const found = state.constructs.find((c) => c.id === candidate.constructId);
+      if (found) {
+        entry = candidate;
+        current = found;
+        break;
+      }
+    }
+
+    if (!entry || !current) {
+      if (stack.length !== state.redoStack.length) {
+        set({ redoStack: stack });
+      }
+      return;
+    }
+
+    const clonedCurrent = cloneConstruct(current);
+    const nextRev = (state.constructRevisions[current.id] ?? 1) + 1;
+    const openTabIds = state.openTabIds.includes(current.id)
+      ? state.openTabIds
+      : [...state.openTabIds, current.id];
 
     set({
       constructs: state.constructs.map((c) =>
-        c.id === last.constructId ? last.previous : c,
+        c.id === entry!.constructId ? entry!.previous : c,
       ),
-      redoStack: state.redoStack.slice(0, -1),
-      undoStack: [
-        ...state.undoStack.slice(-(MAX_HISTORY - 1)),
+      constructRevisions: {
+        ...state.constructRevisions,
+        [current.id]: nextRev,
+      },
+      activeConstructId: current.id,
+      openTabIds,
+      redoStack: stack,
+      undoStack: trimHistoryToBudget([
+        ...state.undoStack,
         {
           constructId: current.id,
-          previous: cloneConstruct(current),
-          summary: last.summary,
+          previous: clonedCurrent,
+          summary: entry.summary,
+          approxBytes: estimateBytes(clonedCurrent),
         },
-      ],
+      ]),
     });
-    get().addToast({ kind: "info", title: `Redid: ${last.summary}` });
-    schedulePersist(get());
+    get().addToast({ kind: "info", title: `Redid: ${entry.summary}` });
+    schedulePersistDocs(get, set);
   },
 
   addPrimerToActive: (primer) => {
@@ -1041,47 +1760,83 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       return { oligos: [oligo, ...state.oligos] };
     });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   deleteOligo: (id) => {
+    const deleted = get().oligos.find((o) => o.id === id);
+    if (!deleted) return;
     set((state) => ({
       oligos: state.oligos.filter((o) => o.id !== id),
     }));
-    schedulePersist(get());
+    get().addToast({
+      kind: "info",
+      title: `Deleted oligo ${deleted.name}`,
+      durationMs: 6500,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          get().addOligo(deleted);
+          get().addToast({ kind: "success", title: `Restored ${deleted.name}` });
+        },
+      },
+    });
+    schedulePersistDocs(get, set);
   },
 
   addCustomFeature: (feature) => {
     set((state) => ({
       customFeatures: [feature, ...state.customFeatures],
     }));
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   deleteCustomFeature: (id) => {
+    const deleted = get().customFeatures.find((f) => f.id === id);
+    if (!deleted) return;
     set((state) => ({
       customFeatures: state.customFeatures.filter((f) => f.id !== id),
     }));
-    schedulePersist(get());
+    get().addToast({
+      kind: "info",
+      title: `Removed custom feature ${deleted.name}`,
+      durationMs: 6500,
+      action: {
+        label: "Undo",
+        onClick: () => get().addCustomFeature(deleted),
+      },
+    });
+    schedulePersistDocs(get, set);
   },
 
   addCustomEnzymeSet: (enzSet) => {
     set((state) => ({
       customEnzymeSets: [enzSet, ...state.customEnzymeSets],
     }));
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   deleteCustomEnzymeSet: (id) => {
+    const deleted = get().customEnzymeSets.find((s) => s.id === id);
+    if (!deleted) return;
     set((state) => ({
       customEnzymeSets: state.customEnzymeSets.filter((s) => s.id !== id),
     }));
-    schedulePersist(get());
+    get().addToast({
+      kind: "info",
+      title: `Removed enzyme set ${deleted.name}`,
+      durationMs: 6500,
+      action: {
+        label: "Undo",
+        onClick: () => get().addCustomEnzymeSet(deleted),
+      },
+    });
+    schedulePersistDocs(get, set);
   },
 
   selectNote: (id) => {
     set({ activeNoteId: id });
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   createNote: () => {
@@ -1093,7 +1848,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       id,
       title: active ? `${active.name} Experiment Notes` : "New Lab Note",
       content: active
-        ? `# ${active.name} Notes\n\nWorking with [[@${active.name}]] (${active.sequence.length.toLocaleString()} bp).\n\n## Observations\n- \n`
+        ? `# ${active.name} Notes\n\nWorking with [[@${active.name}]] (${active.sequence.length.toLocaleString()} bp).\n\n## Observations\n- [ ] \n`
         : "# Experiment Log\n\nLink constructs with `[[@ConstructName]]`.\n",
       tags: active ? [active.name] : ["notes"],
       updatedAt: new Date().toISOString(),
@@ -1105,7 +1860,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       sidebarTab: "notes",
       leftSidebarOpen: true,
     }));
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   updateNote: (updated) => {
@@ -1117,30 +1872,71 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({
       notes: state.notes.map((n) => (n.id === enriched.id ? enriched : n)),
     }));
-    schedulePersist(get());
+    schedulePersistDocs(get, set);
   },
 
   deleteNote: (id) => {
+    const deleted = get().notes.find((n) => n.id === id);
+    if (!deleted) return;
     set((state) => {
       const notes = state.notes.filter((n) => n.id !== id);
       const activeNoteId =
         state.activeNoteId === id ? (notes[0]?.id ?? null) : state.activeNoteId;
       return { notes, activeNoteId };
     });
-    schedulePersist(get());
+    get().addToast({
+      kind: "info",
+      title: `Deleted note "${deleted.title || "Untitled"}"`,
+      durationMs: 6500,
+      action: {
+        label: "Undo",
+        onClick: () => {
+          set((state) => ({
+            notes: [deleted, ...state.notes],
+            activeNoteId: deleted.id,
+          }));
+          schedulePersistDocs(get, set);
+        },
+      },
+    });
+    schedulePersistDocs(get, set);
   },
 
   importFiles: async (fileList) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
+    // Snapshot generation + target construct & revision BEFORE async reads!
+    const myGen = importGenerationCounter;
+    const initialState = get();
+    const targetConstructId = initialState.activeConstructId;
+    const targetRevision = targetConstructId
+      ? (initialState.constructRevisions[targetConstructId] ?? 1)
+      : 0;
+
     const importedConstructs: Construct[] = [];
     const traceFiles: Array<{ name: string; bytes: Uint8Array }> = [];
     const migrationEntries: MigrationFileEntry[] = [];
 
+    // Read & parse each file independently so 1 unreadable file NEVER aborts the batch
     for (const file of files) {
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
+      let bytes: Uint8Array;
+      try {
+        const buf = await file.arrayBuffer();
+        bytes = new Uint8Array(buf);
+      } catch (err) {
+        if (myGen !== importGenerationCounter) return;
+        get().addToast({
+          kind: "error",
+          title: `Failed to read ${file.name}`,
+          description:
+            err instanceof Error ? err.message : "File could not be read",
+        });
+        continue;
+      }
+
+      if (myGen !== importGenerationCounter) return;
+
       const lower = file.name.toLowerCase();
 
       if (
@@ -1182,7 +1978,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           continue;
         }
         const parsed = parseMultipleConstructs(bytes, file.name);
-        importedConstructs.push(...parsed);
+        for (const item of parsed) {
+          const clean = sanitizeConstruct(item);
+          if (clean) importedConstructs.push(clean);
+        }
       } catch (err) {
         get().addToast({
           kind: "error",
@@ -1192,6 +1991,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         });
       }
     }
+
+    // Abort if resetStarterVault() invalidated this import while reading
+    if (myGen !== importGenerationCounter) return;
 
     if (migrationEntries.length > 0) {
       try {
@@ -1230,29 +2032,56 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
 
     if (traceFiles.length > 0) {
-      const active = get().constructs.find(
-        (c) => c.id === get().activeConstructId,
-      );
-      if (!active) {
+      const currentState = get();
+      const target = targetConstructId
+        ? currentState.constructs.find((c) => c.id === targetConstructId)
+        : null;
+      if (!target) {
         get().addToast({
           kind: "warning",
           title: "Open a plasmid before verifying Sanger traces",
         });
         return;
       }
+      const currentRev = currentState.constructRevisions[target.id] ?? 1;
+      if (currentRev !== targetRevision) {
+        get().addToast({
+          kind: "warning",
+          title: `Sanger import cancelled for ${target.name}`,
+          description:
+            "The plasmid was modified while trace files were loading. Drop the traces again to verify the updated sequence.",
+        });
+        return;
+      }
+      if (target.moleculeType === "protein") {
+        get().addToast({
+          kind: "warning",
+          title: "Sanger trace verification requires a DNA construct",
+        });
+        return;
+      }
+
       try {
         const parsedTraces = traceFiles.map((tf) =>
           parseTrace(tf.bytes, tf.name),
         );
-        const report = verifySangerTraces(active, parsedTraces);
+        const report = verifySangerTraces(target, parsedTraces);
+        // Honor exact verification status (distinguish insufficient coverage vs mismatches!)
+        const nextVerifyStatus: "verified" | "mismatches" | "unverified" =
+          report.passed
+            ? "verified"
+            : report.variants.length > 0
+              ? "mismatches"
+              : "unverified";
+
         const updated: Construct = {
-          ...active,
-          alignments: [...active.alignments, ...report.alignments],
+          ...target,
+          alignments: [...target.alignments, ...report.alignments],
           metadata: {
-            ...active.metadata,
+            ...target.metadata,
             inventory: {
-              ...active.metadata.inventory,
-              sequenceVerified: report.passed ? "verified" : "mismatches",
+              ...target.metadata.inventory,
+              sequenceVerified: nextVerifyStatus,
             },
           },
         };
@@ -1260,10 +2089,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           updated,
           `Verify with ${traceFiles.length} Sanger trace(s)`,
         );
+        const postRev = get().constructRevisions[target.id] ?? currentRev + 1;
         set((state) => ({
+          activeConstructId: target.id,
           verificationReports: {
             ...state.verificationReports,
-            [active.id]: report,
+            [target.id]: report,
+          },
+          loadedTracesByConstruct: {
+            ...state.loadedTracesByConstruct,
+            [target.id]: {
+              constructId: target.id,
+              revision: postRev,
+              report,
+              traces: parsedTraces,
+            },
           },
           rightInspectorTab: "verify",
           rightInspectorOpen: true,
@@ -1272,7 +2112,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           kind: report.passed ? "success" : "warning",
           title: report.passed
             ? `Sanger Verified (${report.coveragePercent.toFixed(1)}% cov)`
-            : `Sanger Mismatches Detected (${report.variants.length})`,
+            : report.variants.length > 0
+              ? `Sanger Mismatches Detected (${report.variants.length})`
+              : `Insufficient Coverage (${report.coveragePercent.toFixed(1)}%)`,
           description: `${traceFiles.map((t) => t.name).join(", ")}`,
         });
       } catch (err) {
@@ -1342,6 +2184,70 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  exportWorkspaceJson: () => {
+    const state = get();
+    const payload = {
+      format: "crackgene-workspace-backup",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      constructs: state.constructs,
+      openTabIds: state.openTabIds,
+      activeConstructId: state.activeConstructId,
+      activeEnzymes: state.activeEnzymes,
+      customFeatures: state.customFeatures,
+      customEnzymeSets: state.customEnzymeSets,
+      oligos: state.oligos,
+      notes: state.notes,
+      activeNoteId: state.activeNoteId,
+    };
+    triggerDownload(
+      JSON.stringify(payload, null, 2),
+      `crackgene-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      "application/json;charset=utf-8",
+    );
+    state.addToast({
+      kind: "success",
+      title: "Exported Workspace JSON Backup",
+      description: `${state.constructs.length} constructs · ${state.oligos.length} oligos · ${state.notes.length} notes`,
+    });
+  },
+
+  retryPersist: () => {
+    cancelScheduledDocSave();
+    const res = writeDocsNow(get());
+    if (res.ok) {
+      set({
+        persistenceStatus: "saved",
+        persistenceError: null,
+        dirtyConstructIds: [],
+      });
+      get().addToast({ kind: "success", title: "Workspace saved to local storage" });
+      return true;
+    }
+    set({ persistenceStatus: "failed", persistenceError: res.error });
+    get().addToast({
+      kind: "error",
+      title: "Save failed again",
+      description: res.error ?? "Use Export Workspace JSON to back up your data.",
+    });
+    return false;
+  },
+
+  flushPersistence: () => {
+    if (!pendingDocWrite && !docSaveTimer) return;
+    cancelScheduledDocSave();
+    const res = writeDocsNow(get());
+    if (res.ok) {
+      set({
+        persistenceStatus: "saved",
+        persistenceError: null,
+        dirtyConstructIds: [],
+      });
+    } else {
+      set({ persistenceStatus: "failed", persistenceError: res.error });
+    }
+  },
+
   applyMigrationBundle: (bundle, conflictStrategy, dryRun = false) => {
     const state = get();
     const existingState: ExistingVaultState = {
@@ -1374,10 +2280,29 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     });
 
     if (!dryRun) {
-      const mergedConstructs = result.mergedState.constructs;
+      // Sanitize and ensure unique IDs on merged constructs
+      const usedIds = new Set<string>();
+      const mergedConstructs: Construct[] = [];
+      for (const rawC of result.mergedState.constructs) {
+        const clean = sanitizeConstruct(rawC);
+        if (!clean) continue;
+        clean.id = allocateUniqueId(clean.id, usedIds);
+        mergedConstructs.push(clean);
+      }
+
+      // Honor exact merged oligos (including overwritten sequences!)
       const mergedOligos: Primer[] = result.mergedState.oligos.map((o) => {
         const existing = state.oligos.find((p) => p.id === o.id);
-        if (existing) return existing;
+        const seqUnchanged =
+          existing &&
+          existing.sequence.toUpperCase() === o.sequence.toUpperCase() &&
+          existing.name === o.name;
+        if (seqUnchanged && existing) {
+          return {
+            ...existing,
+            notes: o.notes ?? existing.notes,
+          };
+        }
         const tmRes = calculateTm(o.sequence, {
           polymerase: state.defaultPolymerase,
         });
@@ -1385,15 +2310,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           id: o.id,
           name: o.name,
           sequence: o.sequence,
-          start: 0,
+          start: existing?.start ?? 0,
           end: o.sequence.length,
-          strand: 1,
+          strand: existing?.strand ?? 1,
           tm: Number(tmRes.tm.toFixed(1)),
+          tmFull: Number(tmRes.tm.toFixed(1)),
           gcPercent: Number(tmRes.gcPercent.toFixed(1)),
           notes: o.notes,
-          color: "#14B8A6",
+          color: existing?.color ?? "#14B8A6",
         };
       });
+
       const mergedNotes: LabNote[] = result.mergedState.labNotes.map((n) => {
         const existing = state.notes.find((ln) => ln.id === n.id);
         return {
@@ -1406,31 +2333,83 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         };
       });
 
-      const firstNewConstruct = bundle.constructs[0]?.construct;
-      const openConstruct = firstNewConstruct
-        ? mergedConstructs.find(
-            (c) =>
-              c.id === firstNewConstruct.id ||
-              c.name === firstNewConstruct.name,
-          )
-        : undefined;
+      // Find the exact construct to open (honoring renames & overwrites without selecting the old doc!)
+      const firstIncoming = bundle.constructs[0]?.construct;
+      let openConstruct: Construct | undefined;
+      if (firstIncoming) {
+        const renamedEntry = result.summary.renamedItems.find(
+          (r) =>
+            r.category === "constructs" &&
+            r.originalName.toLowerCase() === firstIncoming.name.toLowerCase(),
+        );
+        if (renamedEntry) {
+          openConstruct = mergedConstructs.find(
+            (c) => c.name === renamedEntry.newName,
+          );
+        }
+        if (!openConstruct) {
+          openConstruct =
+            mergedConstructs.find((c) => c.id === firstIncoming.id) ??
+            mergedConstructs.find(
+              (c) => c.name.toLowerCase() === firstIncoming.name.toLowerCase(),
+            );
+        }
+      }
 
-      set((prev) => ({
-        constructs: mergedConstructs,
-        customFeatures: result.mergedState.customFeatures,
-        customEnzymeSets: result.mergedState.enzymeSets,
-        oligos: mergedOligos,
-        notes: mergedNotes,
-        ...(openConstruct
-          ? {
-              activeConstructId: openConstruct.id,
-              openTabIds: prev.openTabIds.includes(openConstruct.id)
-                ? prev.openTabIds
-                : [...prev.openTabIds, openConstruct.id],
+      set((prev) => {
+        const validIdSet = new Set(mergedConstructs.map((c) => c.id));
+        // Reconcile open tabs: replace overwritten old IDs by name match and strip dangling IDs
+        const reconciledTabs: string[] = [];
+        for (const tabId of prev.openTabIds) {
+          if (validIdSet.has(tabId)) {
+            if (!reconciledTabs.includes(tabId)) reconciledTabs.push(tabId);
+          } else {
+            const oldDoc = prev.constructs.find((c) => c.id === tabId);
+            const replacement = oldDoc
+              ? mergedConstructs.find(
+                  (c) => c.name.toLowerCase() === oldDoc.name.toLowerCase(),
+                )
+              : undefined;
+            if (replacement && !reconciledTabs.includes(replacement.id)) {
+              reconciledTabs.push(replacement.id);
             }
-          : {}),
-      }));
-      schedulePersist(get());
+          }
+        }
+        if (openConstruct && !reconciledTabs.includes(openConstruct.id)) {
+          reconciledTabs.push(openConstruct.id);
+        }
+
+        const nextActiveId =
+          openConstruct?.id ??
+          (prev.activeConstructId && validIdSet.has(prev.activeConstructId)
+            ? prev.activeConstructId
+            : (reconciledTabs[0] ?? mergedConstructs[0]?.id ?? null));
+
+        const nextRevs: Record<string, number> = {};
+        for (const c of mergedConstructs) {
+          nextRevs[c.id] = (prev.constructRevisions[c.id] ?? 0) + 1;
+        }
+
+        const nextActiveNoteId =
+          prev.activeNoteId && mergedNotes.some((n) => n.id === prev.activeNoteId)
+            ? prev.activeNoteId
+            : (mergedNotes[0]?.id ?? null);
+
+        return {
+          constructs: mergedConstructs,
+          constructRevisions: nextRevs,
+          openTabIds: reconciledTabs,
+          activeConstructId: nextActiveId,
+          customFeatures: result.mergedState.customFeatures,
+          customEnzymeSets: result.mergedState.enzymeSets,
+          oligos: mergedOligos,
+          notes: mergedNotes,
+          activeNoteId: nextActiveNoteId,
+          selection: null,
+          selectedFeatureId: null,
+        };
+      });
+      schedulePersistDocs(get, set);
     }
 
     return result;
@@ -1438,12 +2417,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   addToast: (toast) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const duration = toast.durationMs ?? (toast.action ? 6500 : 3800);
     set((state) => ({
       toasts: [...state.toasts.slice(-4), { ...toast, id }],
     }));
     setTimeout(() => {
       get().dismissToast(id);
-    }, 3800);
+    }, duration);
   },
 
   dismissToast: (id) =>
@@ -1457,27 +2437,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     switch (event.type) {
       case "construct.created": {
         const { construct, openInTab = true } = event.payload;
-        get().addConstruct(construct, openInTab);
+        const clean = sanitizeConstruct(construct);
+        if (!clean) break;
+        get().addConstruct(clean, openInTab);
         set({ lastSyncPulseAt: Date.now() });
         get().addToast({
           kind: "success",
-          title: `Live Sync: Created ${construct.name}`,
+          title: `Live Sync: Created ${clean.name}`,
           description: `From ${event.source.toUpperCase()}`,
         });
         break;
       }
       case "construct.updated": {
         const { construct, summary } = event.payload;
-        const exists = get().constructs.some((c) => c.id === construct.id);
+        const clean = sanitizeConstruct(construct);
+        if (!clean) break;
+        const exists = get().constructs.some((c) => c.id === clean.id);
         if (exists) {
-          get().updateConstruct(construct, summary ?? `Synced from ${event.source}`);
+          get().updateConstruct(clean, summary ?? `Synced from ${event.source}`);
         } else {
-          get().addConstruct(construct, true);
+          get().addConstruct(clean, true);
         }
         set({ lastSyncPulseAt: Date.now() });
         get().addToast({
           kind: "info",
-          title: `Live Sync: Updated ${construct.name}`,
+          title: `Live Sync: Updated ${clean.name}`,
           description: summary ?? `From ${event.source.toUpperCase()}`,
         });
         break;
@@ -1514,10 +2498,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       case "verification.completed": {
         const { report } = event.payload;
+        const rev = get().constructRevisions[report.constructId] ?? 1;
         set((state) => ({
           verificationReports: {
             ...state.verificationReports,
             [report.constructId]: report,
+          },
+          loadedTracesByConstruct: {
+            ...state.loadedTracesByConstruct,
+            [report.constructId]: {
+              constructId: report.constructId,
+              revision: rev,
+              report,
+              traces: state.loadedTracesByConstruct[report.constructId]?.traces ?? [],
+            },
           },
           rightInspectorTab: "verify",
           rightInspectorOpen: true,
@@ -1531,25 +2525,71 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  copyToClipboard: (text, label) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(text).catch(() => {
-        // fallback ignored
+  copyToClipboard: async (text, label) => {
+    let ok = false;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok && typeof document !== "undefined") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+
+    if (ok) {
+      get().addToast({
+        kind: "success",
+        title: label ? `Copied ${label}` : "Copied to clipboard",
+        description: text.length > 68 ? `${text.slice(0, 68)}…` : text,
+      });
+    } else {
+      get().addToast({
+        kind: "warning",
+        title: "Clipboard permission denied",
+        description: "Browser blocked clipboard access — select and copy text manually.",
       });
     }
-    get().addToast({
-      kind: "success",
-      title: label ? `Copied ${label}` : "Copied to clipboard",
-      description: text.length > 68 ? `${text.slice(0, 68)}…` : text,
-    });
+    return ok;
   },
 
   resetStarterVault: () => {
+    // 1. Cancel any queued save timer & invalidate in-flight file imports
+    cancelScheduledDocSave();
+    importGenerationCounter += 1;
+
+    // 2. Preserve a pre-reset recovery snapshot in localStorage (best-effort)
+    if (typeof window !== "undefined") {
+      try {
+        const prevRaw = window.localStorage.getItem(STORAGE_KEY);
+        if (prevRaw) {
+          window.localStorage.setItem(PRERESET_BACKUP_KEY, prevRaw);
+        }
+      } catch {
+        // ignore if quota full
+      }
+    }
+
     const starters = createStarterConstructs();
     const notes = buildStarterNotes();
     const oligos = buildStarterOligos();
+
     set({
       constructs: starters,
+      constructRevisions: buildRevisionsMap(starters),
       openTabIds: starters.map((c) => c.id),
       activeConstructId: starters[0].id,
       selection: null,
@@ -1558,16 +2598,99 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       notes,
       activeNoteId: notes[0].id,
       activeEnzymes: DEFAULT_ACTIVE_ENZYMES,
+      customFeatures: [],
+      customEnzymeSets: [],
+      verificationReports: {},
+      loadedTracesByConstruct: {},
       undoStack: [],
       redoStack: [],
       dirtyConstructIds: [],
+      persistenceStatus: "saved",
+      persistenceError: null,
     });
+
     if (typeof window !== "undefined") {
-      window.localStorage.removeItem(STORAGE_KEY);
+      try {
+        window.localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // ignore
+      }
     }
+
     get().addToast({
       kind: "info",
       title: "Reset workspace to starter plasmids",
+      description: "Previous snapshot backed up locally for recovery.",
     });
   },
 }));
+
+// Lifecycle hooks: flush pending saves on unload/pagehide & sync across browser tabs
+if (typeof window !== "undefined") {
+  const flushOnExit = () => {
+    useWorkbenchStore.getState().flushPersistence();
+  };
+  window.addEventListener("beforeunload", flushOnExit);
+  window.addEventListener("pagehide", flushOnExit);
+
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (e.key === PREFS_KEY && e.newValue) {
+      try {
+        const prefs = JSON.parse(e.newValue) as PersistedPrefsSnapshot;
+        if (prefs.theme === "dark" || prefs.theme === "light") {
+          applyThemeClass(prefs.theme, false);
+        }
+        useWorkbenchStore.setState((prev) => ({
+          theme: prefs.theme === "light" ? "light" : prefs.theme === "dark" ? "dark" : prev.theme,
+          colorBlindSafe:
+            typeof prefs.colorBlindSafe === "boolean"
+              ? prefs.colorBlindSafe
+              : prev.colorBlindSafe,
+          defaultPolymerase: prefs.defaultPolymerase ?? prev.defaultPolymerase,
+          viewMode: prefs.viewMode ?? prev.viewMode,
+          mapMode: prefs.mapMode ?? prev.mapMode,
+        }));
+      } catch {
+        // ignore
+      }
+    } else if (e.key === STORAGE_KEY && e.newValue) {
+      try {
+        const docs = JSON.parse(e.newValue) as PersistedDocumentsSnapshot;
+        if (!docs || typeof docs !== "object") return;
+        const constructs = Array.isArray(docs.constructs)
+          ? hydrateConstructList(docs.constructs)
+          : useWorkbenchStore.getState().constructs;
+        const validIds = new Set(constructs.map((c) => c.id));
+        const openTabIds = Array.isArray(docs.openTabIds)
+          ? docs.openTabIds.filter((id): id is string => typeof id === "string" && validIds.has(id))
+          : useWorkbenchStore.getState().openTabIds.filter((id) => validIds.has(id));
+        const activeConstructId =
+          typeof docs.activeConstructId === "string" && validIds.has(docs.activeConstructId)
+            ? docs.activeConstructId
+            : (openTabIds[0] ?? constructs[0]?.id ?? null);
+
+        useWorkbenchStore.setState({
+          constructs,
+          constructRevisions: buildRevisionsMap(constructs),
+          openTabIds,
+          activeConstructId,
+          oligos: Array.isArray(docs.oligos) ? docs.oligos : useWorkbenchStore.getState().oligos,
+          notes: Array.isArray(docs.notes) ? docs.notes : useWorkbenchStore.getState().notes,
+          customFeatures: Array.isArray(docs.customFeatures)
+            ? docs.customFeatures
+            : useWorkbenchStore.getState().customFeatures,
+          customEnzymeSets: Array.isArray(docs.customEnzymeSets)
+            ? docs.customEnzymeSets
+            : useWorkbenchStore.getState().customEnzymeSets,
+          activeEnzymes: Array.isArray(docs.activeEnzymes)
+            ? docs.activeEnzymes
+            : useWorkbenchStore.getState().activeEnzymes,
+          persistenceStatus: "saved",
+          persistenceError: null,
+        });
+      } catch {
+        // ignore malformed cross-window payload
+      }
+    }
+  });
+}

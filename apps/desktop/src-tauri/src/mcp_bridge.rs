@@ -1,13 +1,67 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_WS_BRIDGE_PORT: u16 = 47821;
+
+/// Returns `true` only for loopback browser origins (`localhost`, `127.0.0.1`, `[::1]`)
+/// and Tauri WebView origins (`tauri://localhost`, `https://tauri.localhost`).
+pub fn is_allowed_ws_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    if lower == "tauri://localhost"
+        || lower == "https://tauri.localhost"
+        || lower == "http://tauri.localhost"
+    {
+        return true;
+    }
+
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+
+    // Origin must not contain path/query/userinfo
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+
+    let host = if rest.starts_with('[') {
+        match rest.find(']') {
+            Some(end) => {
+                let tail = &rest[end + 1..];
+                if !tail.is_empty() && !tail.starts_with(':') {
+                    return false;
+                }
+                if let Some(port_str) = tail.strip_prefix(':') {
+                    if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+                        return false;
+                    }
+                }
+                &rest[..=end]
+            }
+            None => return false,
+        }
+    } else if let Some((h, port_str)) = rest.split_once(':') {
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        rest
+    };
+
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
 
 #[derive(Debug, Clone)]
 struct BroadcastEnvelope {
@@ -18,6 +72,7 @@ struct BroadcastEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
+    pub port: u16,
     pub url: String,
     pub listening: bool,
     pub connected_clients: usize,
@@ -26,6 +81,7 @@ pub struct BridgeStatus {
 
 pub struct BridgeState {
     pub port: u16,
+    bound_port: Arc<AtomicU16>,
     listening: Arc<AtomicBool>,
     connected_clients: Arc<AtomicUsize>,
     events_relayed: Arc<AtomicU64>,
@@ -37,6 +93,7 @@ impl BridgeState {
         let (tx, _) = broadcast::channel(256);
         Self {
             port,
+            bound_port: Arc::new(AtomicU16::new(port)),
             listening: Arc::new(AtomicBool::new(false)),
             connected_clients: Arc::new(AtomicUsize::new(0)),
             events_relayed: Arc::new(AtomicU64::new(0)),
@@ -44,9 +101,15 @@ impl BridgeState {
         }
     }
 
+    pub fn set_bound_port(&self, port: u16) {
+        self.bound_port.store(port, Ordering::Relaxed);
+    }
+
     pub fn status(&self) -> BridgeStatus {
+        let actual_port = self.bound_port.load(Ordering::Relaxed);
         BridgeStatus {
-            url: format!("ws://127.0.0.1:{}", self.port),
+            port: actual_port,
+            url: format!("ws://127.0.0.1:{}", actual_port),
             listening: self.listening.load(Ordering::Relaxed),
             connected_clients: self.connected_clients.load(Ordering::Relaxed),
             events_relayed: self.events_relayed.load(Ordering::Relaxed),
@@ -73,6 +136,9 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
         let addr = format!("127.0.0.1:{}", port);
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => {
+                if let Ok(local_addr) = l.local_addr() {
+                    state.set_bound_port(local_addr.port());
+                }
                 state.listening.store(true, Ordering::Relaxed);
                 l
             }
@@ -104,13 +170,35 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
     });
 }
 
+async fn accept_checked_ws(
+    stream: TcpStream,
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
+    tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
+        if let Some(origin_val) = req.headers().get("origin") {
+            let allowed = origin_val
+                .to_str()
+                .map(is_allowed_ws_origin)
+                .unwrap_or(false);
+            if !allowed {
+                let mut err_resp = ErrorResponse::new(Some(
+                    "Forbidden: non-localhost WebSocket Origin rejected".to_string(),
+                ));
+                *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                return Err(err_resp);
+            }
+        }
+        Ok(resp)
+    })
+    .await
+}
+
 async fn handle_client_connection(
     stream: TcpStream,
     client_id: u64,
     app: AppHandle,
     state: Arc<BridgeState>,
 ) {
-    let ws_stream = match tokio_tungstenite::accept_async(stream).await {
+    let ws_stream = match accept_checked_ws(stream).await {
         Ok(ws) => ws,
         Err(_) => return,
     };
@@ -187,7 +275,13 @@ async fn handle_client_connection(
     state.connected_clients.fetch_sub(1, Ordering::Relaxed);
 }
 
-/// Returns live status of the local `ws://127.0.0.1:47821` sync hub.
+/// Returns live status (actual bound port, URL, and counters) of the local WebSocket sync hub.
+#[tauri::command]
+pub fn get_bridge_status(state: State<'_, Arc<BridgeState>>) -> BridgeStatus {
+    state.status()
+}
+
+/// Backward-compatible alias for `get_bridge_status`.
 #[tauri::command]
 pub fn ws_bridge_status(state: State<'_, Arc<BridgeState>>) -> BridgeStatus {
     state.status()
@@ -205,4 +299,60 @@ pub fn ws_bridge_broadcast(
     let delivered = state.broadcast_internal(serialized);
     let _ = app.emit("crackgene://sync", &event);
     Ok(delivered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn validates_localhost_and_tauri_origins_only() {
+        assert!(is_allowed_ws_origin("http://localhost:5173"));
+        assert!(is_allowed_ws_origin("http://127.0.0.1:47821"));
+        assert!(is_allowed_ws_origin("http://[::1]:5173"));
+        assert!(is_allowed_ws_origin("tauri://localhost"));
+        assert!(is_allowed_ws_origin("https://tauri.localhost"));
+
+        assert!(!is_allowed_ws_origin("https://evil.example"));
+        assert!(!is_allowed_ws_origin("http://localhost.evil.example"));
+        assert!(!is_allowed_ws_origin("http://127.0.0.1.evil.example:5173"));
+        assert!(!is_allowed_ws_origin("http://localhost@evil.example"));
+        assert!(!is_allowed_ws_origin("null"));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_localhost_origin_on_ws_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            accept_checked_ws(stream).await.is_ok()
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://evil.attacker.example\r\n\r\n",
+            addr.port()
+        );
+        client.write_all(req.as_bytes()).await.expect("write");
+
+        let mut resp_buf = [0u8; 512];
+        let n = client.read(&mut resp_buf).await.expect("read");
+        let resp = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(resp.contains("403"), "Expected 403 Forbidden, got: {}", resp);
+
+        let accepted = server.await.expect("server join");
+        assert!(!accepted, "Non-localhost WS upgrade must be rejected");
+    }
+
+    #[test]
+    fn bridge_state_reports_actual_bound_port() {
+        let state = BridgeState::new(0);
+        state.set_bound_port(49123);
+        let status = state.status();
+        assert_eq!(status.port, 49123);
+        assert_eq!(status.url, "ws://127.0.0.1:49123");
+    }
 }

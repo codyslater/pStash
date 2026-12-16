@@ -15,6 +15,8 @@ export {
   inflateZlib,
   isZipBytes,
   readZipEntries,
+  sanitizeZipEntryPath,
+  type ReadZipOptions,
   type ZipEntry,
 } from "../parsers/zip";
 
@@ -96,18 +98,27 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
   const body = plistMatch ? plistMatch[1] : cleaned;
 
   let pos = 0;
+  const MAX_PLIST_DEPTH = 64;
 
   function skipWs(): void {
     while (pos < body.length && /\s/.test(body[pos])) pos++;
   }
 
-  function parseValue(): unknown {
+  function parseValue(depth = 0): unknown {
+    if (depth > MAX_PLIST_DEPTH) {
+      throw new Error("Malformed XML plist: maximum nesting depth exceeded");
+    }
     skipWs();
     if (pos >= body.length || body[pos] !== "<") return undefined;
 
     const tagEnd = body.indexOf(">", pos);
-    if (tagEnd === -1) return undefined;
+    if (tagEnd === -1) {
+      throw new Error(`Malformed XML plist: unclosed tag at offset ${pos}`);
+    }
     const rawTag = body.slice(pos + 1, tagEnd).trim();
+    if (!rawTag || rawTag.startsWith("/")) {
+      throw new Error(`Malformed XML plist: unexpected tag <${rawTag}> at offset ${pos}`);
+    }
     pos = tagEnd + 1;
 
     if (rawTag === "true/" || rawTag === "true /") return true;
@@ -126,16 +137,28 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
       const obj: Record<string, unknown> = {};
       for (;;) {
         skipWs();
-        if (pos >= body.length) break;
+        if (pos >= body.length) {
+          throw new Error("Malformed XML plist: unclosed <dict> element");
+        }
         if (body.slice(pos, pos + 7).toLowerCase() === "</dict>") {
           pos += 7;
           break;
         }
-        const keyVal = parseValue();
-        const val = parseValue();
-        if (typeof keyVal === "string") {
-          obj[keyVal] = val;
+        const prevPos = pos;
+        const keyVal = parseValue(depth + 1);
+        if (pos <= prevPos || typeof keyVal !== "string") {
+          throw new Error(
+            `Malformed XML plist: expected <key> inside <dict> at offset ${prevPos}`
+          );
         }
+        const valPos = pos;
+        const val = parseValue(depth + 1);
+        if (pos <= valPos) {
+          throw new Error(
+            `Malformed XML plist: expected value for key "${keyVal}" inside <dict> at offset ${valPos}`
+          );
+        }
+        obj[keyVal] = val;
       }
       return obj;
     }
@@ -144,12 +167,20 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
       const arr: unknown[] = [];
       for (;;) {
         skipWs();
-        if (pos >= body.length) break;
+        if (pos >= body.length) {
+          throw new Error("Malformed XML plist: unclosed <array> element");
+        }
         if (body.slice(pos, pos + 8).toLowerCase() === "</array>") {
           pos += 8;
           break;
         }
-        const item = parseValue();
+        const prevPos = pos;
+        const item = parseValue(depth + 1);
+        if (pos <= prevPos) {
+          throw new Error(
+            `Malformed XML plist: unexpected token inside <array> at offset ${prevPos}`
+          );
+        }
         if (item !== undefined) arr.push(item);
       }
       return arr;
@@ -157,7 +188,9 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
 
     const closeToken = `</${tagName}>`;
     const closeIdx = body.toLowerCase().indexOf(closeToken, pos);
-    if (closeIdx === -1) return undefined;
+    if (closeIdx === -1) {
+      throw new Error(`Malformed XML plist: unclosed <${tagName}> element`);
+    }
     const inner = body.slice(pos, closeIdx);
     pos = closeIdx + closeToken.length;
 
@@ -177,7 +210,7 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
     }
   }
 
-  const root = parseValue();
+  const root = parseValue(0);
   if (root && typeof root === "object" && !Array.isArray(root)) {
     return root as Record<string, unknown>;
   }

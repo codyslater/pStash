@@ -18,6 +18,8 @@ import {
 import {
   ALL_TOOL_NAMES,
   type CrackGeneMcpServerInstance,
+  SyncBridge,
+  VaultManager,
   createCrackGeneMcpServer,
   getServerInfo,
 } from "./index";
@@ -194,6 +196,7 @@ describe("@crackgene/mcp-server E2E", () => {
 
     mcpInstance = createCrackGeneMcpServer({
       vaultDir,
+      allowExternalPaths: true,
       wsUrl: `ws://127.0.0.1:${port}`,
       enableSync: true,
     });
@@ -638,5 +641,225 @@ describe("@crackgene/mcp-server E2E", () => {
     expect(eventTypes.has("construct.created")).toBe(true);
     expect(eventTypes.has("verification.completed")).toBe(true);
     expect(eventTypes.has("migration.completed")).toBe(true);
+  });
+});
+
+describe("@crackgene/mcp-server Security & Hardening Regression Suite", () => {
+  let tmpDir: string;
+  let vaultDir: string;
+  let outsideDir: string;
+  let secureInstance: CrackGeneMcpServerInstance;
+  let secureClient: Client;
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "crackgene-mcp-sec-"));
+    vaultDir = path.join(tmpDir, "vault");
+    outsideDir = path.join(tmpDir, "outside");
+    fs.mkdirSync(path.join(vaultDir, "Vectors"), { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(vaultDir, "Vectors", "Existing.dna"),
+      writeSnapGene({ ...PUC19_CONSTRUCT, id: "existing-vec-1", name: "Existing" }, { format: "dna" }),
+    );
+    fs.writeFileSync(
+      path.join(vaultDir, "EGFP.prot"),
+      writeSnapGene(
+        {
+          ...PUC19_CONSTRUCT,
+          id: "prot-egfp",
+          name: "EGFP_Protein",
+          topology: "linear",
+          moleculeType: "protein",
+          sequence: "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK",
+          features: [],
+          primers: [],
+          history: [],
+          alignments: [],
+        },
+        { format: "prot" },
+      ),
+    );
+    fs.writeFileSync(
+      path.join(outsideDir, "secret.cgene.json"),
+      writeCgene({ ...PUC19_CONSTRUCT, id: "secret-out", name: "SecretOutside" }),
+      "utf8",
+    );
+
+    // Default allowExternalPaths = false
+    secureInstance = createCrackGeneMcpServer({
+      vaultDir,
+      enableSync: false,
+    });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    secureClient = new Client({ name: "sec-client", version: "0.1.0" });
+    await Promise.all([secureInstance.server.connect(st), secureClient.connect(ct)]);
+  });
+
+  afterAll(async () => {
+    await secureClient.close();
+    await secureInstance.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("blocks external reads, writes, migrations, and symlink escapes by default", async () => {
+    const outsideSecret = path.join(outsideDir, "secret.cgene.json");
+    const outsideWrite = path.join(outsideDir, "pwned.gb");
+
+    // 1. External construct read rejected
+    const readRes = await secureClient.callTool({
+      name: "construct_get",
+      arguments: { construct: outsideSecret },
+    });
+    expect(readRes.isError).toBe(true);
+
+    // 2. External export write rejected
+    const exportRes = await secureClient.callTool({
+      name: "construct_export",
+      arguments: { construct: "Existing", format: "gb", outputPath: outsideWrite },
+    });
+    expect(exportRes.isError).toBe(true);
+    expect(fs.existsSync(outsideWrite)).toBe(false);
+
+    // 3. External migration scan rejected
+    const migRes = await secureClient.callTool({
+      name: "vault_migrate_import",
+      arguments: { paths: [outsideDir], source: "auto" },
+    });
+    expect(migRes.isError).toBe(true);
+
+    // 4. Symlink escape inside vault blocked by realpathSync
+    const symlinkFile = path.join(vaultDir, "escape.cgene.json");
+    const symlinkDir = path.join(vaultDir, "escape_dir");
+    fs.symlinkSync(outsideSecret, symlinkFile);
+    fs.symlinkSync(outsideDir, symlinkDir);
+
+    const symlinkRead = await secureClient.callTool({
+      name: "construct_get",
+      arguments: { construct: "escape.cgene.json" },
+    });
+    expect(symlinkRead.isError).toBe(true);
+
+    const symlinkWrite = await secureClient.callTool({
+      name: "construct_export",
+      arguments: {
+        construct: "Existing",
+        format: "gb",
+        outputPath: "escape_dir/escaped_export.gb",
+      },
+    });
+    expect(symlinkWrite.isError).toBe(true);
+    expect(fs.existsSync(path.join(outsideDir, "escaped_export.gb"))).toBe(false);
+
+    // Clean up symlinks for subsequent tests
+    fs.unlinkSync(symlinkFile);
+    fs.unlinkSync(symlinkDir);
+  });
+
+  it("blocks ZIP-slip traversal in VaultManager.writeNote()", () => {
+    const vault = new VaultManager(vaultDir);
+    expect(() =>
+      vault.writeNote({
+        id: "evil-note",
+        title: "PwnedNote",
+        folder: "../..",
+        markdown: "# escaped",
+        linkedConstructNames: [],
+        attachments: [],
+        sourceFile: "../../PwnedNote.html",
+      }),
+    ).toThrow(/ZIP-slip|traversal|outside/i);
+    expect(fs.existsSync(path.join(tmpDir, "PwnedNote.md"))).toBe(false);
+  });
+
+  it("preserves existing subfolder constructs without duplicating into root during migration", async () => {
+    const uniqueSeq = `ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA${PUC19_CONSTRUCT.sequence.slice(0, 300)}`;
+    const zipInsideVault = path.join(vaultDir, "incoming.zip");
+    fs.writeFileSync(
+      zipInsideVault,
+      createZipArchive([
+        {
+          path: "ProjectB/FreshPlasmid.gb",
+          data: encodeUtf8(
+            writeGenBank({
+              ...PUC19_CONSTRUCT,
+              id: "fresh-1",
+              name: "FreshPlasmid",
+              sequence: uniqueSeq,
+              features: [],
+            }),
+          ),
+        },
+      ]),
+    );
+
+    const mig = await callJsonTool<{
+      ok: boolean;
+      writtenConstructs: string[];
+    }>(secureClient, "vault_migrate_import", {
+      paths: ["incoming.zip"],
+      source: "benchling",
+      conflictStrategy: "skip",
+    });
+    expect(mig.ok).toBe(true);
+    expect(mig.writtenConstructs).toEqual(["ProjectB/FreshPlasmid.cgene.json"]);
+    // Existing construct in Vectors/Existing.dna MUST NOT be duplicated at vault root!
+    expect(fs.existsSync(path.join(vaultDir, "Existing.cgene.json"))).toBe(false);
+    expect(fs.existsSync(path.join(vaultDir, "Vectors", "Existing.dna"))).toBe(true);
+  });
+
+  it("surfaces explicit ambiguity error on duplicate construct names across folders", async () => {
+    fs.mkdirSync(path.join(vaultDir, "FolderA"), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, "FolderB"), { recursive: true });
+    fs.writeFileSync(
+      path.join(vaultDir, "FolderA", "DupPlasmid.cgene.json"),
+      writeCgene({ ...PUC19_CONSTRUCT, id: "dup-a", name: "DupPlasmid" }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(vaultDir, "FolderB", "DupPlasmid.cgene.json"),
+      writeCgene({ ...PUC19_CONSTRUCT, id: "dup-b", name: "DupPlasmid" }),
+      "utf8",
+    );
+
+    const res = await secureClient.callTool({
+      name: "construct_get",
+      arguments: { construct: "DupPlasmid" },
+    });
+    expect(res.isError).toBe(true);
+    const txt = (res.content as Array<{ text?: string }>)[0]?.text ?? "";
+    expect(txt).toMatch(/Ambiguous/i);
+  });
+
+  it("rejects protein constructs in DNA-only tools, accepts Esp3I in Golden Gate, and avoids SyncBridge double-recording", async () => {
+    const digestProt = await secureClient.callTool({
+      name: "construct_simulate_digest",
+      arguments: { construct: "EGFP_Protein", enzymes: ["EcoRI"] },
+    });
+    expect(digestProt.isError).toBe(true);
+
+    const pcrProt = await secureClient.callTool({
+      name: "pcr_design_primers",
+      arguments: { construct: "EGFP_Protein", targetStart: 0, targetEnd: 100 },
+    });
+    expect(pcrProt.isError).toBe(true);
+
+    const exportProtAsDna = await secureClient.callTool({
+      name: "construct_export",
+      arguments: { construct: "EGFP_Protein", format: "dna" },
+    });
+    expect(exportProtAsDna.isError).toBe(true);
+
+    // Esp3I is accepted in prompt & Golden Gate schema
+    const esp3iPrompt = await secureClient.getPrompt({
+      name: "design_golden_gate_cloning",
+      arguments: { backbone: "Vectors/Existing.dna", inserts: "ProjectB/FreshPlasmid.cgene.json", enzyme: "Esp3I" },
+    });
+    expect(esp3iPrompt.messages.length).toBeGreaterThan(0);
+
+    // SyncBridge.emitNonBlocking records each event exactly ONCE
+    const bridge = new SyncBridge({ enabled: true, wsUrl: "ws://127.0.0.1:1", connectTimeoutMs: 50 });
+    bridge.emitConstructOpened("/tmp/test.dna", "test-id", false);
+    expect(bridge.getRecentEvents()).toHaveLength(1);
   });
 });

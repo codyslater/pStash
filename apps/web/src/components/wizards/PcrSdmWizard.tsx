@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   designMutagenesis,
   designPcrPrimers,
@@ -11,6 +11,7 @@ import {
   type TargetOrganism,
 } from "@crackgene/bio-core";
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Dna,
@@ -24,16 +25,20 @@ import {
   CliFooterBar,
   ErrorBanner,
   ExportActionButtons,
+  NonDnaExcludedNote,
   ORGANISM_OPTIONS,
   POLYMERASE_OPTIONS,
   PrimerTable,
   WarningsBanner,
   cleanDnaInput,
+  filterDnaConstructs,
   formatBp,
   getFeatureSpan,
   getWizardTheme,
+  isDnaConstruct,
   safeFileSlug,
 } from "./shared";
+import { MetricHelpPopover, SCIENTIFIC_HELP } from "../panels/MetricHelpPopover";
 
 const AA_THREE: Record<string, string> = {
   A: "Ala", R: "Arg", N: "Asn", D: "Asp", C: "Cys",
@@ -43,6 +48,8 @@ const AA_THREE: Record<string, string> = {
   "*": "Stop",
 };
 
+const LINEAR_SDM_MIN_FLANK_BP = 20;
+
 function findBestCdsFeature(construct: Construct | undefined) {
   if (!construct) return undefined;
   return (
@@ -51,9 +58,74 @@ function findBestCdsFeature(construct: Construct | undefined) {
   );
 }
 
+function getValidSelectionRange(
+  selection: WizardPanelProps["selection"],
+  construct: Construct | null | undefined,
+): { start1: number; end1: number; length: number } | null {
+  if (!selection || !construct || construct.sequence.length === 0) return null;
+  const seqLen = construct.sequence.length;
+  const start0 = Math.trunc(selection.start);
+  const rawEnd0 = Math.trunc(selection.end);
+  if (start0 < 0 || start0 >= seqLen || rawEnd0 < 0 || rawEnd0 > seqLen) return null;
+  if (start0 === rawEnd0 && !selection.wrapsOrigin) return null;
+  const end1 = rawEnd0 === 0 ? seqLen : rawEnd0;
+  const length =
+    construct.topology === "circular" && start0 >= end1
+      ? seqLen - start0 + end1
+      : end1 - start0;
+  if (length <= 0) return null;
+  return { start1: start0 + 1, end1, length };
+}
+
+function getCodonForwardBounds(
+  template: Construct,
+  featureName: string | undefined,
+  aaMutation: string,
+): { minPos: number; maxPos: number } | null {
+  const match = aaMutation.trim().match(/^([A-Z*])?(\d+)([A-Z*])$/i);
+  if (!match) return null;
+  const residueNum = Number.parseInt(match[2], 10);
+  if (!Number.isFinite(residueNum) || residueNum < 1) return null;
+
+  const lower = featureName?.trim().toLowerCase();
+  const feature = lower
+    ? template.features.find(
+        (f) => f.name.toLowerCase() === lower || f.label?.toLowerCase() === lower,
+      ) ?? template.features.find((f) => f.name.toLowerCase().includes(lower))
+    : template.features.find((f) => f.type === "CDS" || f.type === "reporter");
+  if (!feature) return null;
+
+  const fwdCoords: number[] = [];
+  const tplLen = template.sequence.length;
+  for (const seg of feature.segments) {
+    if (seg.start <= seg.end) {
+      for (let i = seg.start; i < seg.end; i++) fwdCoords.push(i);
+    } else if (template.topology === "circular") {
+      for (let i = seg.start; i < tplLen; i++) fwdCoords.push(i);
+      for (let i = 0; i < seg.end; i++) fwdCoords.push(i);
+    }
+  }
+  if (feature.strand === -1) fwdCoords.reverse();
+
+  const codonIdx = residueNum - 1;
+  if (codonIdx * 3 + 2 >= fwdCoords.length) return null;
+  const positions = [
+    fwdCoords[codonIdx * 3],
+    fwdCoords[codonIdx * 3 + 1],
+    fwdCoords[codonIdx * 3 + 2],
+  ];
+  return {
+    minPos: Math.min(...positions),
+    maxPos: Math.max(...positions),
+  };
+}
+
 export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
   constructs,
   activeConstruct,
+  initialSubMode,
+  selection,
+  defaultPolymerase,
   theme,
   onClose,
   onConstructCreated,
@@ -61,21 +133,59 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
 }) => {
   const t = getWizardTheme(theme);
 
-  const initialTemplate = useMemo(() => {
-    if (activeConstruct) return activeConstruct;
-    return (
-      constructs.find((c) => c.features.some((f) => /gfp/i.test(f.name))) ??
-      constructs[0]
-    );
-  }, [activeConstruct, constructs]);
+  const { dnaConstructs, excludedCount } = useMemo(
+    () => filterDnaConstructs(constructs),
+    [constructs],
+  );
+  const activeDnaConstruct = useMemo(
+    () => (activeConstruct && isDnaConstruct(activeConstruct) ? activeConstruct : null),
+    [activeConstruct],
+  );
 
-  const [wizardMode, setWizardMode] = useState<"pcr" | "sdm">("pcr");
+  const initialTemplate = useMemo(() => {
+    if (activeDnaConstruct) return activeDnaConstruct;
+    return (
+      dnaConstructs.find((c) => c.features.some((f) => /gfp/i.test(f.name))) ??
+      dnaConstructs[0]
+    );
+  }, [activeDnaConstruct, dnaConstructs]);
+
+  const initialSelection = useMemo(
+    () => getValidSelectionRange(selection, activeDnaConstruct ?? initialTemplate),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const [wizardMode, setWizardMode] = useState<"pcr" | "sdm">(initialSubMode ?? "pcr");
   const [templateId, setTemplateId] = useState<string>(initialTemplate?.id ?? "");
-  const [polymerase, setPolymerase] = useState<PolymeraseId>("q5");
+  const [polymerase, setPolymerase] = useState<PolymeraseId>(defaultPolymerase ?? "q5");
+
+  // Sync initialSubMode prop when changed by parent
+  useEffect(() => {
+    if (initialSubMode) {
+      setWizardMode(initialSubMode);
+    }
+  }, [initialSubMode]);
+
+  // Sync defaultPolymerase prop when changed by parent
+  useEffect(() => {
+    if (defaultPolymerase) {
+      setPolymerase(defaultPolymerase);
+    }
+  }, [defaultPolymerase]);
+
+  // Reconcile templateId if selected construct is deleted or non-DNA
+  useEffect(() => {
+    if (dnaConstructs.length === 0) return;
+    if (!dnaConstructs.some((c) => c.id === templateId)) {
+      const next = activeDnaConstruct ?? dnaConstructs[0];
+      setTemplateId(next.id);
+    }
+  }, [dnaConstructs, templateId, activeDnaConstruct]);
 
   const template = useMemo(
-    () => constructs.find((c) => c.id === templateId) ?? constructs[0],
-    [constructs, templateId],
+    () => dnaConstructs.find((c) => c.id === templateId) ?? dnaConstructs[0],
+    [dnaConstructs, templateId],
   );
 
   // ---------------- PCR STATE ----------------
@@ -86,9 +196,15 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
       ? getFeatureSpan(initialPcrFeat, initialTemplate.sequence.length)
       : { start: 0, end: Math.min(800, initialTemplate?.sequence.length ?? 800) };
 
-  const [pcrFeatureId, setPcrFeatureId] = useState<string>(initialPcrFeat?.id ?? "");
-  const [targetStart1, setTargetStart1] = useState<number>(initialPcrSpan.start + 1);
-  const [targetEnd1, setTargetEnd1] = useState<number>(initialPcrSpan.end);
+  const [pcrFeatureId, setPcrFeatureId] = useState<string>(
+    initialSelection ? "" : (initialPcrFeat?.id ?? ""),
+  );
+  const [targetStart1, setTargetStart1] = useState<number>(
+    initialSelection ? initialSelection.start1 : initialPcrSpan.start + 1,
+  );
+  const [targetEnd1, setTargetEnd1] = useState<number>(
+    initialSelection ? initialSelection.end1 : initialPcrSpan.end,
+  );
   const [forwardTail, setForwardTail] = useState("");
   const [reverseTail, setReverseTail] = useState("");
   const [selectedPairIdx, setSelectedPairIdx] = useState(0);
@@ -117,8 +233,16 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
     const feat = findBestCdsFeature(initialTemplate);
     return feat && /gfp/i.test(feat.name) ? "Y66H" : "2A";
   });
-  const [sdmPosition1, setSdmPosition1] = useState<number>(100);
-  const [sdmLength, setSdmLength] = useState<number>(3);
+  const [sdmPosition1, setSdmPosition1] = useState<number>(() => {
+    if (initialSelection) return initialSelection.start1;
+    const len = initialTemplate?.sequence.length ?? 100;
+    return Math.max(1, Math.min(len, 100));
+  });
+  const [sdmLength, setSdmLength] = useState<number>(() =>
+    initialSelection && initialSelection.length >= 1 && initialSelection.length <= 500
+      ? initialSelection.length
+      : 3,
+  );
   const [sdmNewSequence, setSdmNewSequence] = useState<string>("GGTACC");
   const [sdmStrategy, setSdmStrategy] = useState<
     "q5_back_to_back" | "quikchange_overlapping"
@@ -129,9 +253,34 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
   );
   const [showProtocol, setShowProtocol] = useState(false);
 
+  // Apply external selection updates when valid for active DNA template
+  useEffect(() => {
+    const validSel = getValidSelectionRange(selection, activeDnaConstruct);
+    if (!validSel || !activeDnaConstruct) return;
+    setTemplateId(activeDnaConstruct.id);
+    setPcrFeatureId("");
+    setTargetStart1(validSel.start1);
+    setTargetEnd1(validSel.end1);
+    setSdmPosition1(validSel.start1);
+    if (validSel.length >= 1 && validSel.length <= 500) {
+      setSdmLength(validSel.length);
+    }
+    setSelectedPairIdx(0);
+  }, [selection, activeDnaConstruct]);
+
+  // Clamp sdmPosition1 whenever template changes length
+  useEffect(() => {
+    if (!template || template.sequence.length === 0) return;
+    const maxPos = template.sequence.length;
+    setSdmPosition1((prev) => {
+      if (!Number.isFinite(prev) || prev < 1) return 1;
+      return prev > maxPos ? maxPos : prev;
+    });
+  }, [template]);
+
   const handleTemplateChange = (nextId: string) => {
     setTemplateId(nextId);
-    const nextTpl = constructs.find((c) => c.id === nextId);
+    const nextTpl = dnaConstructs.find((c) => c.id === nextId);
     if (!nextTpl) return;
     const feat = findBestCdsFeature(nextTpl);
     if (feat) {
@@ -147,6 +296,8 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
       setTargetEnd1(Math.min(800, nextTpl.sequence.length));
       setSdmFeatureName("");
     }
+    const maxPos = Math.max(1, nextTpl.sequence.length);
+    setSdmPosition1((prev) => Math.max(1, Math.min(maxPos, prev)));
     setSelectedPairIdx(0);
     setPcrProductName(`${nextTpl.name}_amplicon`);
     setSdmProductName(`${nextTpl.name}_mutant`);
@@ -165,6 +316,19 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
     }
   };
 
+  // Compute circular origin-wrap metadata for UI clarity
+  const pcrRangeInfo = useMemo(() => {
+    if (!template || template.sequence.length === 0) {
+      return { wrapsOrigin: false, spanLen: 0 };
+    }
+    const seqLen = template.sequence.length;
+    const start0 = Math.trunc(targetStart1) - 1;
+    const end0 = Math.trunc(targetEnd1);
+    const wrapsOrigin = template.topology === "circular" && start0 >= end0;
+    const spanLen = wrapsOrigin ? seqLen - start0 + end0 : end0 - start0;
+    return { wrapsOrigin, spanLen };
+  }, [template, targetStart1, targetEnd1]);
+
   // ---------------- LIVE PCR CANDIDATES & SIMULATION ----------------
   const pcrCandidatePairs = useMemo<{
     pairs: PrimerPairResult[];
@@ -173,14 +337,48 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
     if (wizardMode !== "pcr" || pcrInputMode !== "auto" || !template) {
       return { pairs: [], error: null };
     }
-    const start0 = Math.max(0, Math.min(template.sequence.length - 1, targetStart1 - 1));
-    const end0 = Math.max(start0 + 30, Math.min(template.sequence.length, targetEnd1));
-    if (end0 - start0 < 30) {
+    const seqLen = template.sequence.length;
+    if (!Number.isFinite(targetStart1) || !Number.isFinite(targetEnd1)) {
       return {
         pairs: [],
-        error: "Target PCR region must be at least 30 bp long.",
+        error: "Enter valid numeric start and end coordinates.",
       };
     }
+
+    const start0 = Math.trunc(targetStart1) - 1;
+    const end0 = Math.trunc(targetEnd1);
+
+    if (start0 < 0 || start0 >= seqLen) {
+      return {
+        pairs: [],
+        error: `Start position (${targetStart1}) must be between 1 and ${seqLen.toLocaleString()} bp.`,
+      };
+    }
+    if (end0 < 1 || end0 > seqLen) {
+      return {
+        pairs: [],
+        error: `End position (${targetEnd1}) must be between 1 and ${seqLen.toLocaleString()} bp.`,
+      };
+    }
+    if (template.topology === "linear" && end0 <= start0) {
+      return {
+        pairs: [],
+        error: `On a linear template, End (${targetEnd1}) must be greater than Start (${targetStart1}).`,
+      };
+    }
+
+    const spanLen =
+      template.topology === "circular" && start0 >= end0
+        ? seqLen - start0 + end0
+        : end0 - start0;
+
+    if (spanLen < 30) {
+      return {
+        pairs: [],
+        error: `Target PCR region (${spanLen} bp) must be at least 30 bp long.`,
+      };
+    }
+
     try {
       const pairs = designPcrPrimers(template, start0, end0, {
         forwardTail: cleanDnaInput(forwardTail) || undefined,
@@ -212,6 +410,20 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
     polymerase,
   ]);
 
+  // Clamp selectedPairIdx whenever candidate pair list shrinks/changes
+  useEffect(() => {
+    if (pcrCandidatePairs.pairs.length === 0) {
+      if (selectedPairIdx !== 0) setSelectedPairIdx(0);
+    } else if (selectedPairIdx >= pcrCandidatePairs.pairs.length) {
+      setSelectedPairIdx(0);
+    }
+  }, [pcrCandidatePairs.pairs.length, selectedPairIdx]);
+
+  const effectivePairIdx =
+    pcrCandidatePairs.pairs.length > 0
+      ? Math.min(selectedPairIdx, pcrCandidatePairs.pairs.length - 1)
+      : 0;
+
   const pcrSimulation = useMemo<{
     result: PcrSimulationResult | null;
     error: string | null;
@@ -223,7 +435,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         return { result: null, error: pcrCandidatePairs.error };
       }
       const pair =
-        pcrCandidatePairs.pairs[selectedPairIdx] ?? pcrCandidatePairs.pairs[0];
+        pcrCandidatePairs.pairs[effectivePairIdx] ?? pcrCandidatePairs.pairs[0];
       if (!pair) return { result: null, error: "No candidate primer pair available." };
 
       try {
@@ -268,7 +480,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
     template,
     pcrInputMode,
     pcrCandidatePairs,
-    selectedPairIdx,
+    effectivePairIdx,
     polymerase,
     pcrProductName,
     customFwd,
@@ -282,9 +494,47 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
   }>(() => {
     if (wizardMode !== "sdm" || !template) return { result: null, error: null };
 
+    const seqLen = template.sequence.length;
+    const isLinear = template.topology === "linear";
+    const activeFeatureName = sdmFeatureName || codingFeatures[0]?.name || undefined;
+
+    if (sdmMode !== "codon_change") {
+      if (!Number.isFinite(sdmPosition1)) {
+        return { result: null, error: "Enter a valid numeric edit start position." };
+      }
+      const pos0 = Math.trunc(sdmPosition1) - 1;
+      const editLen = sdmMode === "insertion" ? 0 : Math.max(1, Math.trunc(sdmLength));
+      const editEnd0 = pos0 + editLen;
+
+      if (pos0 < 0 || pos0 > seqLen || editEnd0 > seqLen) {
+        return {
+          result: null,
+          error: `Edit range (${pos0 + 1}..${editEnd0}) is out of bounds for "${template.name}" (${seqLen.toLocaleString()} bp).`,
+        };
+      }
+      if (isLinear && (pos0 < LINEAR_SDM_MIN_FLANK_BP || seqLen - editEnd0 < LINEAR_SDM_MIN_FLANK_BP)) {
+        const minAllowed = LINEAR_SDM_MIN_FLANK_BP + 1;
+        const maxAllowed = Math.max(minAllowed, seqLen - LINEAR_SDM_MIN_FLANK_BP);
+        return {
+          result: null,
+          error: `Linear-template SDM edits cannot be within ${LINEAR_SDM_MIN_FLANK_BP} bp of either template end (allowed window: ${minAllowed}..${maxAllowed} bp) because flanking primer annealing arms are required.`,
+        };
+      }
+    } else if (isLinear) {
+      const codonBounds = getCodonForwardBounds(template, activeFeatureName, aaMutation);
+      if (
+        codonBounds &&
+        (codonBounds.minPos < LINEAR_SDM_MIN_FLANK_BP ||
+          seqLen - (codonBounds.maxPos + 1) < LINEAR_SDM_MIN_FLANK_BP)
+      ) {
+        return {
+          result: null,
+          error: `Target codon (${codonBounds.minPos + 1}..${codonBounds.maxPos + 1} bp) is within ${LINEAR_SDM_MIN_FLANK_BP} bp of a linear template end; at least ${LINEAR_SDM_MIN_FLANK_BP} bp of flanking sequence on both sides is required for SDM primer annealing.`,
+        };
+      }
+    }
+
     try {
-      const activeFeatureName =
-        sdmFeatureName || codingFeatures[0]?.name || undefined;
       const effectiveName =
         sdmProductName.trim() ||
         (sdmMode === "codon_change" && aaMutation.trim()
@@ -296,10 +546,10 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         mode: sdmMode,
         cdsFeatureName: sdmMode === "codon_change" ? activeFeatureName : undefined,
         aaMutation: sdmMode === "codon_change" ? aaMutation.trim() : undefined,
-        position: sdmMode !== "codon_change" ? Math.max(0, sdmPosition1 - 1) : undefined,
+        position: sdmMode !== "codon_change" ? Math.max(0, Math.trunc(sdmPosition1) - 1) : undefined,
         length:
           sdmMode === "substitution" || sdmMode === "deletion"
-            ? Math.max(1, sdmLength)
+            ? Math.max(1, Math.trunc(sdmLength))
             : undefined,
         newSequence:
           sdmMode === "substitution" || sdmMode === "insertion"
@@ -310,6 +560,29 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         thermo: { polymerase },
         productName: effectiveName,
       });
+
+      // Reject no-op codon changes (e.g., A2A where refAa === altAa or refCodon === altCodon)
+      if (
+        sdmMode === "codon_change" &&
+        res.codonChange &&
+        (res.codonChange.refAa === res.codonChange.altAa ||
+          res.codonChange.refCodon === res.codonChange.altCodon)
+      ) {
+        const aaLabel = AA_THREE[res.codonChange.refAa] ?? res.codonChange.refAa;
+        return {
+          result: null,
+          error: `Residue ${res.codonChange.residueNumber} is already ${aaLabel} (${res.codonChange.refCodon}) — specify a different target amino acid.`,
+        };
+      }
+
+      // Secondary safeguard against clipped primers on linear templates (e.g. offset-resolved GFP codon near end)
+      if (isLinear && res.primers.some((p) => p.sequence.length < 15)) {
+        return {
+          result: null,
+          error: `Edit is too close to the end of linear template "${template.name}" to design full-length SDM primers (>=15 nt).`,
+        };
+      }
+
       return { result: res, error: null };
     } catch (err) {
       return {
@@ -339,30 +612,53 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
   const cliCommand = useMemo(() => {
     const tplSlug = safeFileSlug(template?.name ?? "template");
     if (wizardMode === "pcr") {
-      if (pcrInputMode === "custom") {
-        return `crackgene clone pcr --template ${tplSlug}.cgene --fwd ${cleanDnaInput(customFwd) || "FWD_SEQ"} --rev ${cleanDnaInput(customRev) || "REV_SEQ"} --polymerase ${polymerase} --output ${safeFileSlug(pcrProductName || "amplicon")}.cgene --sync`;
-      }
-      const tailFlags = `${cleanDnaInput(forwardTail) ? ` --fwd-tail ${cleanDnaInput(forwardTail)}` : ""}${cleanDnaInput(reverseTail) ? ` --rev-tail ${cleanDnaInput(reverseTail)}` : ""}`;
-      return `crackgene clone pcr --template ${tplSlug}.cgene --start ${targetStart1} --end ${targetEnd1}${tailFlags} --polymerase ${polymerase} --output ${safeFileSlug(pcrProductName || "amplicon")}.cgene --sync`;
+      const activePair =
+        pcrCandidatePairs.pairs[effectivePairIdx] ?? pcrCandidatePairs.pairs[0];
+      const fwdSeq =
+        pcrInputMode === "custom"
+          ? cleanDnaInput(customFwd) || "FWD_SEQ"
+          : pcrSimulation.result?.primers[0]?.sequence ??
+            activePair?.forward.sequence ??
+            "FWD_SEQ";
+      const revSeq =
+        pcrInputMode === "custom"
+          ? cleanDnaInput(customRev) || "REV_SEQ"
+          : pcrSimulation.result?.primers[1]?.sequence ??
+            activePair?.reverse.sequence ??
+            "REV_SEQ";
+      const safeName = safeFileSlug(pcrProductName || `${tplSlug}_amplicon`);
+      return `crackgene clone pcr ${tplSlug}.cgene.json --fwd ${fwdSeq} --rev ${revSeq} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.cgene.json`;
     }
 
-    const stratFlag = sdmStrategy === "q5_back_to_back" ? "q5" : "quikchange";
+    const safeSdmName = safeFileSlug(sdmProductName || `${tplSlug}_mutant`);
     if (sdmMode === "codon_change") {
-      return `crackgene clone sdm --template ${tplSlug}.cgene --feature ${safeFileSlug(sdmFeatureName || codingFeatures[0]?.name || "CDS")} --mutation ${aaMutation.trim().toUpperCase() || "Y66H"} --strategy ${stratFlag} --organism ${sdmOrganism} --polymerase ${polymerase} --output ${safeFileSlug(sdmProductName || `${tplSlug}_mutant`)}.cgene --sync`;
+      const rawFeat = sdmFeatureName || codingFeatures[0]?.name || "CDS";
+      const featArg = /\s/.test(rawFeat) ? `"${rawFeat}"` : rawFeat;
+      const mutArg = aaMutation.trim().toUpperCase() || "Y66H";
+      return `crackgene clone sdm ${tplSlug}.cgene.json --mode codon_change --feature ${featArg} --mutation ${mutArg} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.cgene.json`;
     }
-    return `crackgene clone sdm --template ${tplSlug}.cgene --mode ${sdmMode} --pos ${sdmPosition1}${sdmMode !== "insertion" ? ` --len ${sdmLength}` : ""}${sdmMode !== "deletion" ? ` --seq ${cleanDnaInput(sdmNewSequence) || "ACGT"}` : ""} --strategy ${stratFlag} --polymerase ${polymerase} --output ${safeFileSlug(sdmProductName || `${tplSlug}_mutant`)}.cgene --sync`;
+
+    const pos0 = Math.max(0, Math.trunc(sdmPosition1) - 1);
+    const lenFlag =
+      sdmMode === "substitution" || sdmMode === "deletion"
+        ? ` --length ${Math.max(1, Math.trunc(sdmLength))}`
+        : "";
+    const seqFlag =
+      sdmMode === "substitution" || sdmMode === "insertion"
+        ? ` --seq ${cleanDnaInput(sdmNewSequence) || "ACGT"}`
+        : "";
+    return `crackgene clone sdm ${tplSlug}.cgene.json --mode ${sdmMode} --position ${pos0}${lenFlag}${seqFlag} --strategy ${sdmStrategy} --organism ${sdmOrganism} --polymerase ${polymerase} --name ${safeSdmName} -o ${safeSdmName}.cgene.json`;
   }, [
     template,
     wizardMode,
     pcrInputMode,
+    pcrCandidatePairs.pairs,
+    effectivePairIdx,
+    pcrSimulation.result,
     customFwd,
     customRev,
     polymerase,
     pcrProductName,
-    forwardTail,
-    reverseTail,
-    targetStart1,
-    targetEnd1,
     sdmStrategy,
     sdmMode,
     sdmFeatureName,
@@ -384,6 +680,8 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
   return (
     <div className="flex flex-col h-full min-h-0">
       <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-5">
+        <NonDnaExcludedNote excludedCount={excludedCount} theme={theme} />
+
         {/* Top Mode Switcher + Template & Polymerase */}
         <div className={`rounded-xl border ${t.surface} p-4 space-y-3.5`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -401,7 +699,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
                   wizardMode === "pcr"
                     ? "bg-indigo-600 text-white shadow-xs"
-                    : t.textMuted
+                    : t.textSecondary
                 }`}
               >
                 <FlaskConical className="w-3.5 h-3.5" />
@@ -413,7 +711,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
                   wizardMode === "sdm"
                     ? "bg-indigo-600 text-white shadow-xs"
-                    : t.textMuted
+                    : t.textSecondary
                 }`}
               >
                 <Dna className="w-3.5 h-3.5" />
@@ -448,7 +746,10 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                 onChange={(e) => handleTemplateChange(e.target.value)}
                 className={`w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none ${t.select}`}
               >
-                {constructs.map((c) => (
+                {dnaConstructs.length === 0 && (
+                  <option value="">No DNA constructs in vault</option>
+                )}
+                {dnaConstructs.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} ({c.sequence.length.toLocaleString()} bp, {c.topology})
                   </option>
@@ -478,9 +779,22 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         {wizardMode === "pcr" && (
           <div className={`rounded-xl border ${t.surface} p-4 space-y-4`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
-                Target Region or Custom Primers
-              </h3>
+              <div className="flex items-center gap-2">
+                <h3 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
+                  Target Region or Custom Primers
+                </h3>
+                {pcrInputMode === "auto" && pcrRangeInfo.wrapsOrigin && pcrRangeInfo.spanLen >= 30 && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-mono font-medium ${
+                      t.isDark
+                        ? "bg-cyan-500/15 text-cyan-300"
+                        : "bg-cyan-50 text-cyan-800 border border-cyan-200"
+                    }`}
+                  >
+                    Wraps origin · {formatBp(pcrRangeInfo.spanLen)}
+                  </span>
+                )}
+              </div>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -538,6 +852,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                       value={targetStart1}
                       onChange={(e) => {
                         setPcrFeatureId("");
+                        setSelectedPairIdx(0);
                         setTargetStart1(Number(e.target.value));
                       }}
                       className={`w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none ${t.input}`}
@@ -555,6 +870,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                       value={targetEnd1}
                       onChange={(e) => {
                         setPcrFeatureId("");
+                        setSelectedPairIdx(0);
                         setTargetEnd1(Number(e.target.value));
                       }}
                       className={`w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none ${t.input}`}
@@ -601,19 +917,23 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                           type="button"
                           onClick={() => setSelectedPairIdx(idx)}
                           className={`rounded-lg border p-2.5 text-left transition-all cursor-pointer ${
-                            selectedPairIdx === idx ? t.pillActive : t.surfaceElevated
+                            effectivePairIdx === idx ? t.pillActive : t.surfaceElevated
                           }`}
                         >
                           <div className="flex items-center justify-between text-xs font-semibold">
                             <span>Pair #{idx + 1}</span>
-                            <span className="font-mono text-[11px] text-emerald-400">
+                            <span
+                              className={`font-mono text-[11px] ${
+                                t.isDark ? "text-emerald-300" : "text-emerald-700"
+                              }`}
+                            >
                               Score {Math.round(pair.score)}
                             </span>
                           </div>
-                          <div className={`mt-1 font-mono text-[10px] ${t.textSecondary}`}>
+                          <div className={`mt-1 font-mono text-[11px] ${t.textSecondary}`}>
                             Ta {pair.recommendedTa.toFixed(1)}°C · {formatBp(pair.ampliconLength)}
                           </div>
-                          <div className={`font-mono text-[10px] ${t.textMuted}`}>
+                          <div className={`font-mono text-[11px] ${t.textMuted}`}>
                             F {pair.forward.annealingTm.tm.toFixed(1)}°C / R{" "}
                             {pair.reverse.annealingTm.tm.toFixed(1)}°C
                           </div>
@@ -657,6 +977,29 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         {/* ==================== SDM MODE ==================== */}
         {wizardMode === "sdm" && (
           <div className={`rounded-xl border ${t.surface} p-4 space-y-4`}>
+            {/* Linear-Template SDM Guard Banner */}
+            {template?.topology === "linear" && (
+              <div
+                className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
+                  t.isDark
+                    ? "bg-amber-500/12 border-amber-500/35 text-amber-200"
+                    : "bg-amber-50 border-amber-300 text-amber-950"
+                }`}
+              >
+                <AlertTriangle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    t.isDark ? "text-amber-400" : "text-amber-700"
+                  }`}
+                />
+                <div className="leading-relaxed">
+                  <strong>Linear template selected:</strong> whole-plasmid SDM (Q5 KLD / QuikChange) is
+                  designed for circular plasmids. Edits within {LINEAR_SDM_MIN_FLANK_BP} bp of either
+                  linear end are blocked, and overlap-extension PCR or cloning into a circular vector is
+                  recommended for linear fragments.
+                </div>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
@@ -815,10 +1158,14 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                 }`}
               >
                 <div className="flex items-center gap-3">
-                  <div className="rounded-lg bg-indigo-600/20 px-2.5 py-1.5 font-mono text-sm font-bold text-indigo-300">
-                    <span className={t.isDark ? "text-indigo-200" : "text-indigo-800"}>
-                      {sdmSimulation.result.codonChange.notation}
-                    </span>
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 font-mono text-sm font-bold ${
+                      t.isDark
+                        ? "bg-indigo-500/20 text-indigo-200"
+                        : "bg-indigo-100 text-indigo-900"
+                    }`}
+                  >
+                    {sdmSimulation.result.codonChange.notation}
                   </div>
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2 font-mono text-sm font-semibold">
@@ -828,7 +1175,9 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                           sdmSimulation.result.codonChange.refAa}
                         )
                       </span>
-                      <ArrowRight className="w-4 h-4 text-indigo-400" />
+                      <ArrowRight
+                        className={`w-4 h-4 ${t.isDark ? "text-indigo-400" : "text-indigo-600"}`}
+                      />
                       <span className={t.isDark ? "text-emerald-300" : "text-emerald-700"}>
                         {sdmSimulation.result.codonChange.altCodon} (
                         {AA_THREE[sdmSimulation.result.codonChange.altAa] ??
@@ -869,7 +1218,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
         {activeResult && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className={`rounded-xl border ${t.surface} px-3.5 py-2.5`}>
-              <div className={`text-[10px] uppercase tracking-wider ${t.textMuted}`}>
+              <div className={`text-[11px] uppercase tracking-wider ${t.textMuted}`}>
                 {wizardMode === "pcr" ? "Amplicon Size" : "Mutant Size"}
               </div>
               <div className={`font-mono tabular-nums text-base font-bold ${t.textPrimary}`}>
@@ -878,17 +1227,28 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
             </div>
 
             <div className={`rounded-xl border ${t.surface} px-3.5 py-2.5`}>
-              <div className={`text-[10px] uppercase tracking-wider flex items-center gap-1 ${t.textMuted}`}>
-                <Thermometer className="w-3 h-3 text-emerald-400" />
-                Recommended Ta
+              <div className={`text-[11px] uppercase tracking-wider flex items-center gap-1 ${t.textMuted}`}>
+                <Thermometer
+                  className={`w-3.5 h-3.5 ${t.isDark ? "text-emerald-400" : "text-emerald-700"}`}
+                />
+                <span>Recommended Ta</span>
+                <MetricHelpPopover
+                  title="Primer Tm & Annealing Temp"
+                  body={SCIENTIFIC_HELP.owczarzy}
+                  theme={theme}
+                />
               </div>
-              <div className="font-mono tabular-nums text-base font-bold text-emerald-400">
+              <div
+                className={`font-mono tabular-nums text-base font-bold ${
+                  t.isDark ? "text-emerald-300" : "text-emerald-700"
+                }`}
+              >
                 {activeResult.recommendedTa.toFixed(1)}°C
               </div>
             </div>
 
             <div className={`rounded-xl border ${t.surface} px-3.5 py-2.5`}>
-              <div className={`text-[10px] uppercase tracking-wider ${t.textMuted}`}>
+              <div className={`text-[11px] uppercase tracking-wider ${t.textMuted}`}>
                 Fwd / Rev Anneal Tm
               </div>
               <div className={`font-mono tabular-nums text-sm font-semibold ${t.textPrimary}`}>
@@ -897,7 +1257,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
             </div>
 
             <div className={`rounded-xl border ${t.surface} px-3.5 py-2.5`}>
-              <div className={`text-[10px] uppercase tracking-wider ${t.textMuted}`}>
+              <div className={`text-[11px] uppercase tracking-wider ${t.textMuted}`}>
                 Polymerase / Mode
               </div>
               <div className={`font-mono text-xs font-semibold truncate mt-0.5 ${t.textPrimary}`}>
@@ -926,7 +1286,7 @@ export const PcrSdmWizard: React.FC<WizardPanelProps> = ({
                 className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer ${
                   t.isDark
                     ? "text-indigo-300 hover:text-indigo-200"
-                    : "text-indigo-600 hover:text-indigo-700"
+                    : "text-indigo-700 hover:text-indigo-800"
                 }`}
               >
                 <FileText className="w-3.5 h-3.5" />

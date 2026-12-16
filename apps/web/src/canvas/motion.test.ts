@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeFrameDtSec,
   damp,
   easeOutCubic,
   easeOutQuart,
+  prefersReducedMotion,
+  resetReducedMotionCache,
   stepSpring,
 } from "./motion";
 
@@ -50,5 +52,50 @@ describe("Canvas 60/120fps motion primitives", () => {
     expect(easeOutQuart(0)).toBe(0);
     expect(easeOutQuart(1)).toBe(1);
     expect(easeOutQuart(0.5)).toBeGreaterThan(easeOutCubic(0.5));
+  });
+
+  describe("prefersReducedMotion() MediaQueryList caching", () => {
+    const origWindow = globalThis.window;
+
+    afterEach(() => {
+      resetReducedMotionCache();
+      if (origWindow === undefined) {
+        // @ts-expect-error restoring undefined window in node env
+        delete globalThis.window;
+      } else {
+        globalThis.window = origWindow;
+      }
+    });
+
+    it("caches matchMedia lookups across calls and updates reactively on change event", () => {
+      let changeListener: ((e: MediaQueryListEvent) => void) | null = null;
+      const matchMediaMock = vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: (_evt: string, fn: (e: MediaQueryListEvent) => void) => {
+          changeListener = fn;
+        },
+        removeEventListener: vi.fn(),
+      });
+
+      // @ts-expect-error minimal window mock for matchMedia
+      globalThis.window = { matchMedia: matchMediaMock };
+      resetReducedMotionCache();
+
+      expect(prefersReducedMotion()).toBe(false);
+      expect(prefersReducedMotion()).toBe(false);
+      expect(prefersReducedMotion()).toBe(false);
+      // matchMedia invoked only once across repeated per-frame queries!
+      expect(matchMediaMock).toHaveBeenCalledTimes(1);
+
+      // Simulate OS toggling reduced motion on
+      expect(changeListener).not.toBeNull();
+      changeListener!({ matches: true } as MediaQueryListEvent);
+      expect(prefersReducedMotion()).toBe(true);
+      expect(damp(0, 100, 14, 1 / 60)).toBe(100);
+
+      const sp = { value: 0, velocity: 12 };
+      expect(stepSpring(sp, 1, 320, 26, 1 / 60)).toBe(false);
+      expect(sp).toEqual({ value: 1, velocity: 0 });
+    });
   });
 });

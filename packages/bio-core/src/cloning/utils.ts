@@ -64,8 +64,7 @@ export function extractPart(part: CloningPart, fallbackLabel?: string): Extracte
     part.construct.topology === "circular" &&
     part.start !== undefined &&
     part.end !== undefined &&
-    parentStart >= parentEnd &&
-    !(parentStart === 0 && parentEnd === len);
+    parentStart > parentEnd;
 
   const rawSeq =
     part.start === undefined && part.end === undefined

@@ -8,12 +8,14 @@ export * from "./motion";
 
 export {
   CircularMapCanvas,
+  type CircularCanvasHit,
   type CircularMapCanvasHandle,
   type CircularMapCanvasProps,
 } from "./CircularMapCanvas";
 
 export {
   LinearMapCanvas,
+  type LinearCanvasHit,
   type LinearMapCanvasHandle,
   type LinearMapCanvasProps,
 } from "./LinearMapCanvas";
@@ -22,6 +24,7 @@ export {
   SequenceCanvas,
   DEFAULT_SEQUENCE_TRACKS,
   type AminoAcidFormat,
+  type SequenceCanvasContextHit,
   type SequenceCanvasHandle,
   type SequenceCanvasProps,
   type SequenceTrackVisibility,

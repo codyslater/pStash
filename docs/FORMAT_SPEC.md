@@ -125,7 +125,7 @@ Offset  Size    Endian  Field
 | Packet ID | Name | Payload Encoding | CrackGene Handling |
 | :--- | :--- | :--- | :--- |
 | **`0x00` (0)** | DNA Sequence | `[flags: u8][ASCII DNA]` | Parsed & regenerated on write |
-| **`0x01` (1)** | Compressed DNA | `[flags: u8][compressed DNA]` | Fallback reader; written as `0x00` |
+| **`0x01` (1)** | Compressed DNA | `[flags: u8][compressed DNA]` | Legacy/uncommon; not decoded natively (CrackGene reads and writes standard `0x00` uncompressed DNA packets) |
 | **`0x05` (5)** | Primers | UTF-8 XML `<Primers>` | Parsed & regenerated (`Construct.primers`) |
 | **`0x06` (6)** | Notes | UTF-8 XML `<Notes>` | Parsed & regenerated (`description`, UUID, timestamps, tags) |
 | **`0x07` (7)** | History Tree | UTF-8 XML `<HistoryTree>` | Parsed & regenerated (`Construct.history` DAG) |

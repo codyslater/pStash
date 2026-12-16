@@ -1,11 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeSecondaryStructure,
   cleanPastedDna,
   exportPrimerOrder,
   type CloningPart,
   type Construct,
-  type Feature,
   type PolymeraseId,
   type Primer,
   type PrimerOrderEntry,
@@ -20,8 +19,17 @@ import {
   Copy,
   Download,
   FileText,
+  Info,
   Terminal,
 } from "lucide-react";
+import {
+  copyToClipboard,
+  getFeatureSpan as panelGetFeatureSpan,
+  isDnaConstruct,
+} from "../panels/panelTheme";
+import { MetricHelpPopover, SCIENTIFIC_HELP } from "../panels/MetricHelpPopover";
+
+export { isDnaConstruct };
 
 export interface WizardThemeTokens {
   isDark: boolean;
@@ -65,28 +73,28 @@ export function getWizardTheme(theme: "dark" | "light"): WizardThemeTokens {
     borderStrong: isDark ? "border-white/20" : "border-slate-300",
     textPrimary: isDark ? "text-slate-100" : "text-slate-900",
     textSecondary: isDark ? "text-slate-300" : "text-slate-700",
-    textMuted: isDark ? "text-slate-400" : "text-slate-500",
+    textMuted: isDark ? "text-slate-400" : "text-slate-600",
     input: isDark
-      ? "bg-[#0B0D12] border-white/12 text-slate-100 placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20"
-      : "bg-white border-slate-300 text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15",
+      ? "bg-[#0B0D12] border-white/12 text-slate-100 placeholder:text-slate-400 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20"
+      : "bg-white border-slate-300 text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-500/15",
     select: isDark
       ? "bg-[#0B0D12] border-white/12 text-slate-100 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20"
-      : "bg-white border-slate-300 text-slate-900 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15",
+      : "bg-white border-slate-300 text-slate-900 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-500/15",
     buttonSecondary: isDark
       ? "bg-white/[0.05] hover:bg-white/[0.09] text-slate-200 border-white/12"
       : "bg-white hover:bg-slate-50 text-slate-700 border-slate-200 shadow-2xs",
     buttonGhost: isDark
       ? "hover:bg-white/[0.06] text-slate-400 hover:text-slate-100"
-      : "hover:bg-slate-100 text-slate-500 hover:text-slate-900",
+      : "hover:bg-slate-100 text-slate-600 hover:text-slate-900",
     pillIdle: isDark
       ? "bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 border-white/10"
       : "bg-slate-100 hover:bg-slate-200/70 text-slate-700 border-slate-200",
     pillActive: isDark
       ? "bg-indigo-500/20 text-indigo-200 border-indigo-400/40"
-      : "bg-indigo-50 text-indigo-700 border-indigo-300",
+      : "bg-indigo-50 text-indigo-800 border-indigo-300",
     tableHeader: isDark
-      ? "bg-[#0E1119] text-slate-400 border-white/10"
-      : "bg-slate-100/90 text-slate-600 border-slate-200",
+      ? "bg-[#0E1119] text-slate-300 border-white/10"
+      : "bg-slate-100/90 text-slate-700 border-slate-200",
     tableRowHover: isDark ? "hover:bg-white/[0.03]" : "hover:bg-slate-50",
     cliBar: isDark
       ? "bg-[#080A0F] border-white/10 text-emerald-300"
@@ -101,7 +109,12 @@ export const POLYMERASE_OPTIONS: Array<{
   note: string;
 }> = [
   { id: "q5", label: "NEB Q5 High-Fidelity", shortLabel: "NEB Q5", note: "Ta = min(Tm)+1°C" },
-  { id: "phusion", label: "Phusion High-Fidelity", shortLabel: "Phusion", note: "Ta = min(Tm)+3°C" },
+  {
+    id: "phusion",
+    label: "Phusion High-Fidelity",
+    shortLabel: "Phusion",
+    note: "Ta = min(Tm)+3°C (>20nt)",
+  },
   { id: "taq", label: "Taq DNA Polymerase", shortLabel: "Taq", note: "Ta = min(Tm)-5°C" },
 ];
 
@@ -113,6 +126,40 @@ export const ORGANISM_OPTIONS: Array<{ id: TargetOrganism; label: string }> = [
   { id: "cho", label: "CHO" },
   { id: "insect", label: "Insect (Sf9)" },
 ];
+
+export function filterDnaConstructs(constructs: Construct[]): {
+  dnaConstructs: Construct[];
+  excludedCount: number;
+} {
+  const dnaConstructs = constructs.filter(isDnaConstruct);
+  return {
+    dnaConstructs,
+    excludedCount: constructs.length - dnaConstructs.length,
+  };
+}
+
+export const NonDnaExcludedNote: React.FC<{
+  excludedCount: number;
+  theme: "dark" | "light";
+}> = ({ excludedCount, theme }) => {
+  if (excludedCount <= 0) return null;
+  const isDark = theme === "dark";
+  return (
+    <div
+      className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+        isDark
+          ? "border-amber-500/25 bg-amber-500/10 text-amber-200"
+          : "border-amber-200 bg-amber-50 text-amber-900"
+      }`}
+    >
+      <Info className="h-3.5 w-3.5 shrink-0" />
+      <span>
+        {excludedCount} non-DNA construct{excludedCount === 1 ? "" : "s"}{" "}
+        (protein/RNA) excluded from DNA cloning selectors.
+      </span>
+    </div>
+  );
+};
 
 export function formatBp(bp: number): string {
   return `${Math.round(bp).toLocaleString()} bp`;
@@ -126,21 +173,21 @@ export function safeFileSlug(name: string): string {
   return cleaned || "construct";
 }
 
-export function getFeatureSpan(
-  feature: Feature,
-  seqLength: number,
-): { start: number; end: number; length: number } {
-  if (feature.segments.length === 0) {
-    return { start: 0, end: seqLength, length: seqLength };
-  }
-  const first = feature.segments[0];
-  const last = feature.segments[feature.segments.length - 1];
-  const start = first.start;
-  const end = last.end;
-  const length =
-    end >= start ? end - start : Math.max(0, seqLength - start + end);
-  return { start, end, length };
+/**
+ * Formats a CloningPart into a 100% valid `crackgene` CLI part spec:
+ * `<slug>.cgene.json[:start-end][:rc]` (matches `packages/cli/src/io-helpers.ts:parsePartSpec`).
+ */
+export function formatCliPartSpec(part: CloningPart): string {
+  const file = `${safeFileSlug(part.construct.name)}.cgene.json`;
+  const range =
+    part.start !== undefined && part.end !== undefined
+      ? `:${part.start}-${part.end}`
+      : "";
+  const rc = part.reverseComplement ? ":rc" : "";
+  return `${file}${range}${rc}`;
 }
+
+export const getFeatureSpan = panelGetFeatureSpan;
 
 export function cleanDnaInput(raw: string): string {
   return cleanPastedDna(raw, false).sequence;
@@ -202,7 +249,9 @@ export function resolvePartDraft(
     };
   }
 
-  const construct = constructs.find((c) => c.id === draft.constructId);
+  const construct = constructs.find(
+    (c) => c.id === draft.constructId && isDnaConstruct(c),
+  );
   if (!construct) return null;
 
   if (draft.featureId) {
@@ -276,25 +325,37 @@ export const CliFooterBar: React.FC<CliFooterBarProps> = ({
 }) => {
   const t = getWizardTheme(theme);
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      navigator.clipboard.writeText(command).catch(() => {});
+    if (onCopyCli) {
+      // Delegate clipboard write + toast to parent handler (avoids double clipboard write)
+      onCopyCli(command);
+    } else {
+      void copyToClipboard(command);
     }
-    onCopyCli?.(command);
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
   };
 
   return (
     <div
       className={`shrink-0 border-t ${t.border} ${
         t.isDark ? "bg-[#0D1017]" : "bg-slate-50"
-      } px-5 py-3 flex flex-col gap-2.5`}
+      } px-5 py-2.5 flex flex-col gap-2`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div
-          className={`flex-1 min-w-[260px] flex items-center gap-2 rounded-lg border px-3 py-1.5 font-mono text-[11px] ${t.cliBar}`}
+          className={`flex-1 min-w-[180px] flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] ${t.cliBar}`}
         >
           <Terminal className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
           <code className="truncate select-all flex-1" title={command}>
@@ -333,19 +394,19 @@ function severityBadgeClasses(
     case "critical":
       return isDark
         ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
-        : "bg-rose-50 text-rose-700 border-rose-200";
+        : "bg-rose-50 text-rose-800 border-rose-300";
     case "warning":
       return isDark
         ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-        : "bg-amber-50 text-amber-700 border-amber-200";
+        : "bg-amber-50 text-amber-900 border-amber-300";
     case "low":
       return isDark
         ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
-        : "bg-sky-50 text-sky-700 border-sky-200";
+        : "bg-sky-50 text-sky-800 border-sky-300";
     default:
       return isDark
         ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-        : "bg-emerald-50 text-emerald-700 border-emerald-200";
+        : "bg-emerald-50 text-emerald-800 border-emerald-300";
   }
 }
 
@@ -363,6 +424,23 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
   compact = false,
 }) => {
   const t = getWizardTheme(theme);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPrimer = (primer: Primer) => {
+    void copyToClipboard(primer.sequence);
+    setCopiedId(primer.id);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
+  };
 
   const analyzed = useMemo(
     () =>
@@ -391,14 +469,26 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
-            <tr className={`border-b text-[10px] font-semibold uppercase tracking-wider ${t.tableHeader}`}>
+            <tr className={`border-b text-[11px] font-semibold uppercase tracking-wider ${t.tableHeader}`}>
               <th className="py-2 px-3">Primer</th>
               <th className="py-2 px-3">Sequence (5&apos; → 3&apos;)</th>
               <th className="py-2 px-2.5 text-right">Len</th>
-              <th className="py-2 px-2.5 text-right">Anneal Tm</th>
+              <th className="py-2 px-2.5 text-right">
+                <span className="inline-flex items-center justify-end gap-1">
+                  Anneal Tm
+                  <MetricHelpPopover
+                    title="Primer Tm, Ta & Secondary Structure"
+                    body={SCIENTIFIC_HELP.owczarzy}
+                    theme={theme}
+                  />
+                </span>
+              </th>
               <th className="py-2 px-2.5 text-right">Full Tm</th>
               <th className="py-2 px-2.5 text-right">GC%</th>
-              <th className="py-2 px-3">Hairpin / Dimer</th>
+              <th className="py-2 px-3">Hairpin / Dimer (kcal/mol)</th>
+              <th className="py-2 px-2 text-right">
+                <span className="sr-only">Copy</span>
+              </th>
             </tr>
           </thead>
           <tbody className={`divide-y ${t.isDark ? "divide-white/6" : "divide-slate-200/80"}`}>
@@ -410,7 +500,7 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
                 <td className="py-2 px-3 font-medium whitespace-nowrap">
                   <div className="flex items-center gap-1.5">
                     <span
-                      className={`inline-flex items-center justify-center w-4 h-4 rounded text-[9px] font-mono font-bold ${
+                      className={`inline-flex items-center justify-center w-5 h-5 rounded text-[11px] font-mono font-bold ${
                         primer.strand === 1
                           ? t.isDark
                             ? "bg-teal-500/20 text-teal-300"
@@ -425,7 +515,7 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
                     <span className={t.textPrimary}>{primer.name}</span>
                   </div>
                 </td>
-                <td className="py-2 px-3 font-mono text-[11px] max-w-[360px]">
+                <td className="py-2 px-3 font-mono text-[11px] max-w-[340px]">
                   <div className="break-all leading-relaxed select-all">
                     {tailSeq && (
                       <span
@@ -441,7 +531,7 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
                 <td className={`py-2 px-2.5 text-right font-mono tabular-nums ${t.textSecondary}`}>
                   {primer.sequence.length} nt
                 </td>
-                <td className="py-2 px-2.5 text-right font-mono tabular-nums font-medium text-emerald-400">
+                <td className="py-2 px-2.5 text-right font-mono tabular-nums font-medium">
                   <span className={t.isDark ? "text-emerald-300" : "text-emerald-700"}>
                     {primer.tm !== undefined ? `${primer.tm.toFixed(1)}°C` : "—"}
                   </span>
@@ -456,7 +546,7 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
                   <div className="flex items-center gap-1.5">
                     <span
                       title={`Hairpin ΔG = ${sec.hairpin.deltaG.toFixed(1)} kcal/mol (Tm ${sec.hairpin.tm.toFixed(0)}°C)`}
-                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-mono tabular-nums ${severityBadgeClasses(
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-mono tabular-nums ${severityBadgeClasses(
                         sec.hairpin.severity,
                         t.isDark,
                       )}`}
@@ -464,15 +554,39 @@ export const PrimerTable: React.FC<PrimerTableProps> = ({
                       HP {sec.hairpin.severity === "none" ? "OK" : `${sec.hairpin.deltaG.toFixed(1)}`}
                     </span>
                     <span
-                      title={`Self-Dimer ΔG = ${sec.selfDimer.deltaG.toFixed(1)} kcal/mol`}
-                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-mono tabular-nums ${severityBadgeClasses(
+                      title={`Self-Dimer ΔG = ${sec.selfDimer.deltaG.toFixed(1)} kcal/mol${
+                        sec.selfDimer.involves3PrimeEnd ? " (3' extensible dimer risk!)" : ""
+                      }`}
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-mono tabular-nums ${severityBadgeClasses(
                         sec.selfDimer.severity,
                         t.isDark,
                       )}`}
                     >
                       DM {sec.selfDimer.severity === "none" ? "OK" : `${sec.selfDimer.deltaG.toFixed(1)}`}
+                      {sec.selfDimer.involves3PrimeEnd && (
+                        <span className="font-bold">3&prime;!</span>
+                      )}
                     </span>
                   </div>
+                </td>
+                <td className="py-2 px-2 text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleCopyPrimer(primer)}
+                    aria-label={`Copy ${primer.name} sequence`}
+                    title="Copy 5'→3' sequence"
+                    className={`inline-flex items-center justify-center rounded-md border p-1 transition-colors cursor-pointer ${t.buttonSecondary}`}
+                  >
+                    {copiedId === primer.id ? (
+                      <Check
+                        className={`h-3.5 w-3.5 ${
+                          t.isDark ? "text-emerald-300" : "text-emerald-700"
+                        }`}
+                      />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                  </button>
                 </td>
               </tr>
             ))}
@@ -545,16 +659,18 @@ export const WarningsBanner: React.FC<WarningsBannerProps> = ({ warnings, theme 
       className={`rounded-lg border px-3.5 py-2.5 text-xs space-y-1 ${
         isDark
           ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
-          : "bg-amber-50 border-amber-200 text-amber-900"
+          : "bg-amber-50 border-amber-300 text-amber-950"
       }`}
     >
       <div className="flex items-center gap-1.5 font-semibold">
-        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+        <AlertTriangle
+          className={`w-3.5 h-3.5 shrink-0 ${isDark ? "text-amber-400" : "text-amber-700"}`}
+        />
         <span>
           {warnings.length} Simulation {warnings.length === 1 ? "Warning" : "Warnings"}
         </span>
       </div>
-      <ul className="list-disc pl-5 space-y-0.5 text-[11px] opacity-90">
+      <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
         {warnings.map((w, i) => (
           <li key={i}>{w}</li>
         ))}
@@ -573,13 +689,16 @@ export const ErrorBanner: React.FC<ErrorBannerProps> = ({ error, theme }) => {
   const isDark = theme === "dark";
   return (
     <div
+      role="alert"
       className={`rounded-lg border px-3.5 py-2.5 text-xs flex items-start gap-2 ${
         isDark
           ? "bg-rose-500/12 border-rose-500/35 text-rose-200"
-          : "bg-rose-50 border-rose-200 text-rose-800"
+          : "bg-rose-50 border-rose-300 text-rose-900"
       }`}
     >
-      <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400 mt-0.5" />
+      <AlertTriangle
+        className={`w-4 h-4 shrink-0 mt-0.5 ${isDark ? "text-rose-400" : "text-rose-700"}`}
+      />
       <div className="leading-relaxed">{error}</div>
     </div>
   );
@@ -595,7 +714,7 @@ export const VerifiedBadge: React.FC<{ label: string; theme: "dark" | "light" }>
       className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
         isDark
           ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
-          : "bg-emerald-50 border-emerald-200 text-emerald-700"
+          : "bg-emerald-50 border-emerald-300 text-emerald-800"
       }`}
     >
       <CheckCircle2 className="w-3 h-3" />

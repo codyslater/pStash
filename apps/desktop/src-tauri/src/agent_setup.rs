@@ -1,0 +1,1747 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::State;
+
+pub const DEFAULT_HTTP_MCP_PORT: u16 = 47822;
+pub const DEFAULT_HTTP_MCP_HOST: &str = "127.0.0.1";
+const HTTP_MCP_READINESS_TIMEOUT: Duration = Duration::from_millis(2000);
+const HTTP_MCP_POLL_INTERVAL: Duration = Duration::from_millis(40);
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentClientStatus {
+    pub id: String,
+    pub name: String,
+    pub config_path: String,
+    pub display_path: String,
+    pub config_exists: bool,
+    pub parent_exists: bool,
+    pub installed: bool,
+    pub detected: bool,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPathStatus {
+    pub installed: bool,
+    pub bin_path: Option<String>,
+    pub local_bin_path: String,
+    pub system_bin_path: String,
+    pub on_path: bool,
+    pub resolved_cli_entrypoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpMcpStatus {
+    pub running: bool,
+    pub port: u16,
+    pub host: String,
+    pub url: String,
+    pub mcp_endpoint: String,
+    pub open_api_endpoint: String,
+    pub health_endpoint: String,
+    pub pid: Option<u32>,
+    pub vault_path: Option<String>,
+    pub command: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetectionReport {
+    pub platform: String,
+    pub clients: Vec<AgentClientStatus>,
+    pub cli_path: CliPathStatus,
+    pub http_mcp: HttpMcpStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallAgentResult {
+    pub ok: bool,
+    pub target: String,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    pub already_configured: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCliResult {
+    pub ok: bool,
+    pub bin_path: String,
+    pub on_path: bool,
+    pub shell_hint: String,
+}
+
+struct RunningHttpMcp {
+    child: Child,
+    port: u16,
+    host: String,
+    vault_path: Option<String>,
+    command: String,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+pub struct HttpMcpManager {
+    inner: Arc<Mutex<Option<RunningHttpMcp>>>,
+}
+
+impl Default for HttpMcpManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn probe_http_health(host: &str, port: u16) -> bool {
+    let addr: SocketAddr = match format!("{}:{}", host, port).parse() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        host, port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
+impl HttpMcpManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn build_status(
+        running: bool,
+        port: u16,
+        host: &str,
+        pid: Option<u32>,
+        vault_path: Option<String>,
+        command: Option<String>,
+        last_error: Option<String>,
+    ) -> HttpMcpStatus {
+        let url = format!("http://{}:{}", host, port);
+        HttpMcpStatus {
+            running,
+            port,
+            host: host.to_string(),
+            mcp_endpoint: format!("{}/mcp", url),
+            open_api_endpoint: format!("{}/openapi.json", url),
+            health_endpoint: format!("{}/health", url),
+            url,
+            pid,
+            vault_path,
+            command,
+            last_error,
+        }
+    }
+
+    pub fn status(&self) -> HttpMcpStatus {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Self::build_status(
+                    false,
+                    DEFAULT_HTTP_MCP_PORT,
+                    DEFAULT_HTTP_MCP_HOST,
+                    None,
+                    None,
+                    None,
+                    Some("HTTP MCP state lock poisoned".to_string()),
+                );
+            }
+        };
+
+        if let Some(proc_state) = guard.as_mut() {
+            match proc_state.child.try_wait() {
+                Ok(None) => {
+                    let pid = proc_state.child.id();
+                    let err = proc_state.last_error.lock().ok().and_then(|e| e.clone());
+                    return Self::build_status(
+                        true,
+                        proc_state.port,
+                        &proc_state.host,
+                        Some(pid),
+                        proc_state.vault_path.clone(),
+                        Some(proc_state.command.clone()),
+                        err,
+                    );
+                }
+                Ok(Some(exit_status)) => {
+                    let port = proc_state.port;
+                    let host = proc_state.host.clone();
+                    let vault = proc_state.vault_path.clone();
+                    let err = proc_state
+                        .last_error
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .or_else(|| {
+                            if exit_status.success() {
+                                None
+                            } else {
+                                Some(format!(
+                                    "HTTP MCP server exited with status {}",
+                                    exit_status
+                                ))
+                            }
+                        });
+                    *guard = None;
+                    return Self::build_status(false, port, &host, None, vault, None, err);
+                }
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+
+        Self::build_status(
+            false,
+            DEFAULT_HTTP_MCP_PORT,
+            DEFAULT_HTTP_MCP_HOST,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn start(&self, port: u16, vault_path: Option<String>) -> Result<HttpMcpStatus, String> {
+        let effective_port = if port == 0 {
+            DEFAULT_HTTP_MCP_PORT
+        } else {
+            port
+        };
+        let normalized_vault = vault_path
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "HTTP MCP state lock poisoned".to_string())?;
+
+        // Check existing managed process
+        if let Some(existing) = guard.as_mut() {
+            match existing.child.try_wait() {
+                Ok(None) => {
+                    if existing.port == effective_port && existing.vault_path == normalized_vault {
+                        let pid = existing.child.id();
+                        let err = existing.last_error.lock().ok().and_then(|e| e.clone());
+                        return Ok(Self::build_status(
+                            true,
+                            existing.port,
+                            &existing.host,
+                            Some(pid),
+                            existing.vault_path.clone(),
+                            Some(existing.command.clone()),
+                            err,
+                        ));
+                    }
+                    let _ = existing.child.kill();
+                    let _ = existing.child.wait();
+                    *guard = None;
+                }
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+
+        let (program, args, display_cmd) =
+            resolve_http_mcp_spawn(effective_port, normalized_vault.as_deref())?;
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn CrackGene HTTP MCP server ({}): {}",
+                display_cmd, e
+            )
+        })?;
+
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let Some(stderr) = child.stderr.take() {
+            let err_sink = Arc::clone(&last_error);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(mut slot) = err_sink.lock() {
+                            *slot = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            });
+        }
+
+        // Poll up to 2s for real TCP + /health readiness instead of a blind sleep
+        let deadline = Instant::now() + HTTP_MCP_READINESS_TIMEOUT;
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                let detail = last_error
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone())
+                    .unwrap_or_else(|| format!("process exited with {}", exit_status));
+                return Err(format!(
+                    "HTTP MCP server stopped immediately on port {}: {}",
+                    effective_port, detail
+                ));
+            }
+            if probe_http_health(DEFAULT_HTTP_MCP_HOST, effective_port) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(HTTP_MCP_POLL_INTERVAL);
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            let detail = last_error
+                .lock()
+                .ok()
+                .and_then(|e| e.clone())
+                .unwrap_or_else(|| "timed out waiting for /health 200 OK".to_string());
+            return Err(format!(
+                "HTTP MCP server did not become ready on port {} within {} ms: {}",
+                effective_port,
+                HTTP_MCP_READINESS_TIMEOUT.as_millis(),
+                detail
+            ));
+        }
+
+        let pid = child.id();
+        let host = DEFAULT_HTTP_MCP_HOST.to_string();
+        let status = Self::build_status(
+            true,
+            effective_port,
+            &host,
+            Some(pid),
+            normalized_vault.clone(),
+            Some(display_cmd.clone()),
+            None,
+        );
+
+        *guard = Some(RunningHttpMcp {
+            child,
+            port: effective_port,
+            host,
+            vault_path: normalized_vault,
+            command: display_cmd,
+            last_error,
+        });
+
+        Ok(status)
+    }
+
+    pub fn stop(&self) -> HttpMcpStatus {
+        let mut last_port = DEFAULT_HTTP_MCP_PORT;
+        let mut last_host = DEFAULT_HTTP_MCP_HOST.to_string();
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut running) = guard.take() {
+                last_port = running.port;
+                last_host = running.host;
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+            }
+        }
+        Self::build_status(false, last_port, &last_host, None, None, None, None)
+    }
+}
+
+impl Drop for HttpMcpManager {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) == 1 {
+            let _ = self.stop();
+        }
+    }
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else {
+        "linux"
+    }
+}
+
+fn home_dir_or_err() -> Result<PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| "Unable to determine user home directory".to_string())
+}
+
+fn claude_desktop_config_path(home: &Path) -> (PathBuf, String) {
+    #[cfg(target_os = "macos")]
+    {
+        (
+            home.join("Library/Application Support/Claude/claude_desktop_config.json"),
+            "~/Library/Application Support/Claude/claude_desktop_config.json".to_string(),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = dirs::config_dir().unwrap_or_else(|| home.join("AppData\\Roaming"));
+        (
+            appdata.join("Claude\\claude_desktop_config.json"),
+            "%APPDATA%\\Claude\\claude_desktop_config.json".to_string(),
+        )
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        (
+            home.join(".config/Claude/claude_desktop_config.json"),
+            "~/.config/Claude/claude_desktop_config.json".to_string(),
+        )
+    }
+}
+
+fn local_cli_bin_path(home: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        home.join(".local\\bin\\crackgene.cmd")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        home.join(".local/bin/crackgene")
+    }
+}
+
+fn system_cli_bin_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from("C:\\Program Files\\CrackGene\\crackgene.cmd")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("/usr/local/bin/crackgene")
+    }
+}
+
+fn find_workspace_dist(rel_path: &str) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..9 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd);
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Compile-time manifest dir (apps/desktop/src-tauri) -> repo root is 3 parents up
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        roots.push(repo_root.to_path_buf());
+    }
+
+    for root in roots {
+        let candidate = root.join(rel_path);
+        if candidate.is_file() {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    None
+}
+
+fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("CRACKGENE_CLI_PATH") {
+        let p = PathBuf::from(override_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_workspace_dist("packages/cli/dist/index.js")
+}
+
+fn resolve_local_mcp_entrypoint() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("CRACKGENE_MCP_PATH") {
+        let p = PathBuf::from(override_path.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_workspace_dist("packages/mcp-server/dist/index.js")
+}
+
+fn find_in_path(executable: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(executable);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if !executable.contains('.') {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let with_ext = dir.join(format!("{}{}", executable, ext));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_node_binary() -> String {
+    #[cfg(target_os = "windows")]
+    let exe_name = "node.exe";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "node";
+
+    if let Some(found) = find_in_path(exe_name) {
+        return found.to_string_lossy().into_owned();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/node"),
+            PathBuf::from("/usr/local/bin/node"),
+            PathBuf::from("/usr/bin/node"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".volta/bin/node"));
+            candidates.push(home.join(".asdf/shims/node"));
+            candidates.push(home.join(".fnm/current/bin/node"));
+            let nvm_dir = home.join(".nvm/versions/node");
+            if let Ok(rd) = fs::read_dir(&nvm_dir) {
+                let mut versions: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin/node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                candidates.extend(versions);
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                return c.to_string_lossy().into_owned();
+            }
+        }
+    }
+
+    exe_name.to_string()
+}
+
+fn dir_is_on_path(dir: &Path) -> bool {
+    let path_var = match std::env::var_os("PATH") {
+        Some(v) => v,
+        None => return false,
+    };
+    let canonical_target = dir.canonicalize().ok();
+    for entry in std::env::split_paths(&path_var) {
+        if entry == dir {
+            return true;
+        }
+        if let (Some(ref target), Ok(canon_entry)) = (&canonical_target, entry.canonicalize()) {
+            if &canon_entry == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_mcp_command_and_args(
+    home: &Path,
+    vault_path: Option<&str>,
+) -> (String, Vec<String>) {
+    let local_bin = local_cli_bin_path(home);
+    let system_bin = system_cli_bin_path();
+
+    let mut command_and_args = if local_bin.is_file() {
+        (
+            local_bin.to_string_lossy().into_owned(),
+            vec!["mcp".to_string()],
+        )
+    } else if system_bin.is_file() {
+        (
+            system_bin.to_string_lossy().into_owned(),
+            vec!["mcp".to_string()],
+        )
+    } else if let Some(mcp_dist) = resolve_local_mcp_entrypoint() {
+        (
+            find_node_binary(),
+            vec![mcp_dist.to_string_lossy().into_owned()],
+        )
+    } else if let Some(cli_dist) = resolve_local_cli_entrypoint() {
+        (
+            find_node_binary(),
+            vec![cli_dist.to_string_lossy().into_owned(), "mcp".to_string()],
+        )
+    } else {
+        ("crackgene".to_string(), vec!["mcp".to_string()])
+    };
+
+    if let Some(vault) = vault_path.map(str::trim).filter(|v| !v.is_empty()) {
+        command_and_args.1.push("--vault".to_string());
+        command_and_args.1.push(vault.to_string());
+    }
+
+    command_and_args
+}
+
+fn resolve_http_mcp_spawn(
+    port: u16,
+    vault_path: Option<&str>,
+) -> Result<(String, Vec<String>, String), String> {
+    let port_str = port.to_string();
+    let home = dirs::home_dir();
+
+    if let Some(mcp_dist) = resolve_local_mcp_entrypoint() {
+        let node = find_node_binary();
+        let mut args = vec![
+            mcp_dist.to_string_lossy().into_owned(),
+            "--http".to_string(),
+            "--port".to_string(),
+            port_str,
+        ];
+        if let Some(vault) = vault_path {
+            args.push("--vault".to_string());
+            args.push(vault.to_string());
+        }
+        let display = format!("{} {}", node, args.join(" "));
+        return Ok((node, args, display));
+    }
+
+    if let Some(cli_dist) = resolve_local_cli_entrypoint() {
+        let node = find_node_binary();
+        let mut args = vec![
+            cli_dist.to_string_lossy().into_owned(),
+            "mcp".to_string(),
+            "--http".to_string(),
+            "--port".to_string(),
+            port_str,
+        ];
+        if let Some(vault) = vault_path {
+            args.push("--vault".to_string());
+            args.push(vault.to_string());
+        }
+        let display = format!("{} {}", node, args.join(" "));
+        return Ok((node, args, display));
+    }
+
+    let candidate_bin = home
+        .as_deref()
+        .map(local_cli_bin_path)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let sys = system_cli_bin_path();
+            sys.is_file().then_some(sys)
+        })
+        .or_else(|| find_in_path("crackgene"));
+
+    if let Some(bin) = candidate_bin {
+        let bin_str = bin.to_string_lossy().into_owned();
+        let mut args = vec![
+            "mcp".to_string(),
+            "--http".to_string(),
+            "--port".to_string(),
+            port_str,
+        ];
+        if let Some(vault) = vault_path {
+            args.push("--vault".to_string());
+            args.push(vault.to_string());
+        }
+        let display = format!("{} {}", bin_str, args.join(" "));
+        return Ok((bin_str, args, display));
+    }
+
+    Err(
+        "Could not locate CrackGene MCP server or CLI binary. Build @crackgene/mcp-server (`npm run build:mcp`) or install `crackgene` in PATH first."
+            .to_string(),
+    )
+}
+
+fn json_has_crackgene_mcp(path: &Path) -> bool {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    parsed
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|servers| servers.contains_key("crackgene"))
+        .unwrap_or(false)
+}
+
+fn is_crackgene_toml_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    matches!(
+        no_comment,
+        "[mcp_servers.crackgene]"
+            | "[mcp_servers.\"crackgene\"]"
+            | "[mcp_servers.'crackgene']"
+    )
+}
+
+fn is_any_toml_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    no_comment.starts_with('[') && no_comment.ends_with(']')
+}
+
+fn is_mcp_servers_root_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    matches!(
+        no_comment,
+        "[mcp_servers]" | "[\"mcp_servers\"]" | "['mcp_servers']"
+    )
+}
+
+fn is_inline_crackgene_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    for prefix in ["crackgene", "\"crackgene\"", "'crackgene'"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let after = rest.trim_start();
+            if after.starts_with('=') || after.starts_with('.') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn toml_delimiter_delta(line: &str) -> isize {
+    let mut delta: isize = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if ch == '#' {
+            break;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => delta += 1,
+            '}' | ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+fn toml_has_crackgene_mcp(path: &Path) -> bool {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
+    let mut in_mcp_servers = false;
+    for line in raw.lines() {
+        if is_crackgene_toml_header(line) {
+            return true;
+        }
+        if is_any_toml_table_header(line) {
+            in_mcp_servers = is_mcp_servers_root_header(line);
+            continue;
+        }
+        if in_mcp_servers && is_inline_crackgene_key(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn make_backup_path(path: &Path) -> PathBuf {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".bak.{}.{}", ts_ms, seq));
+    PathBuf::from(os)
+}
+
+fn backup_if_exists(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let backup_path = make_backup_path(path);
+    fs::copy(path, &backup_path).map_err(|e| {
+        format!(
+            "Failed creating backup {} -> {}: {}",
+            path.display(),
+            backup_path.display(),
+            e
+        )
+    })?;
+    Ok(Some(backup_path))
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Invalid path without parent directory: {}", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating directory {}: {}", parent.display(), e))?;
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{}.crackgene.tmp.{}.{}",
+        file_name,
+        std::process::id(),
+        nanos
+    ));
+
+    {
+        let mut tmp_file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {}: {}", tmp_path.display(), e))?;
+        tmp_file
+            .write_all(content.as_bytes())
+            .map_err(|e| format!("Failed writing temp file {}: {}", tmp_path.display(), e))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
+    }
+
+    crate::fs_vault::atomic_replace_file(&tmp_path, path)
+}
+
+fn install_json_mcp_at(
+    target_id: &str,
+    config_path: &Path,
+    command: &str,
+    args: &[String],
+) -> Result<InstallAgentResult, String> {
+    let backup_path = backup_if_exists(config_path)?;
+
+    let mut root: Value = if config_path.is_file() {
+        let raw = fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed reading {}: {}", config_path.display(), e))?;
+        if raw.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "Existing config {} is not valid JSON (left untouched): {}",
+                    config_path.display(),
+                    e
+                )
+            })?;
+            if !parsed.is_object() {
+                return Err(format!(
+                    "Existing config {} root must be a JSON object",
+                    config_path.display()
+                ));
+            }
+            parsed
+        }
+    } else {
+        Value::Object(Map::new())
+    };
+
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "Root config is not a JSON object".to_string())?;
+
+    if !root_obj.contains_key("mcpServers") {
+        root_obj.insert("mcpServers".to_string(), Value::Object(Map::new()));
+    }
+
+    let servers = root_obj
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            format!(
+                "Existing config {} has a non-object \"mcpServers\" field",
+                config_path.display()
+            )
+        })?;
+
+    let already_configured = servers.contains_key("crackgene");
+    // Preserve unknown user fields (e.g. env, disabled, timeout) when updating an existing entry
+    match servers.get_mut("crackgene").and_then(Value::as_object_mut) {
+        Some(existing_entry) => {
+            existing_entry.insert("command".to_string(), json!(command));
+            existing_entry.insert("args".to_string(), json!(args));
+        }
+        None => {
+            servers.insert(
+                "crackgene".to_string(),
+                json!({
+                    "command": command,
+                    "args": args,
+                }),
+            );
+        }
+    }
+
+    let mut serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("Failed serializing JSON config: {}", e))?;
+    serialized.push('\n');
+
+    atomic_write(config_path, &serialized)?;
+
+    let message = if already_configured {
+        format!(
+            "Updated existing CrackGene MCP server entry in {} (existing servers preserved).",
+            config_path.display()
+        )
+    } else {
+        format!(
+            "Installed CrackGene MCP server into {} (existing servers preserved).",
+            config_path.display()
+        )
+    };
+
+    Ok(InstallAgentResult {
+        ok: true,
+        target: target_id.to_string(),
+        config_path: config_path.to_string_lossy().into_owned(),
+        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+        already_configured,
+        message,
+    })
+}
+
+fn toml_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn format_codex_toml_block(command: &str, args: &[String]) -> String {
+    let escaped_args: Vec<String> = args
+        .iter()
+        .map(|a| format!("\"{}\"", toml_escape(a)))
+        .collect();
+    format!(
+        "[mcp_servers.crackgene]\ncommand = \"{}\"\nargs = [{}]",
+        toml_escape(command),
+        escaped_args.join(", ")
+    )
+}
+
+fn is_managed_toml_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    for key in ["command", "args"] {
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            if rest.trim_start().starts_with('=') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, bool) {
+    let command_line = format!("command = \"{}\"", toml_escape(command));
+    let escaped_args: Vec<String> = args
+        .iter()
+        .map(|a| format!("\"{}\"", toml_escape(a)))
+        .collect();
+    let args_line = format!("args = [{}]", escaped_args.join(", "));
+    let lines: Vec<&str> = existing.lines().collect();
+
+    // First strip any inline `crackgene = { ... }` / `crackgene.* = ...` keys under `[mcp_servers]`
+    let mut cleaned: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut in_mcp_servers_root = false;
+    let mut skipping_inline_depth: isize = 0;
+    let mut removed_inline = false;
+
+    for line in &lines {
+        if skipping_inline_depth > 0 {
+            skipping_inline_depth = (skipping_inline_depth + toml_delimiter_delta(line)).max(0);
+            continue;
+        }
+        if is_any_toml_table_header(line) {
+            in_mcp_servers_root = is_mcp_servers_root_header(line);
+            cleaned.push(line);
+            continue;
+        }
+        if in_mcp_servers_root && is_inline_crackgene_key(line) {
+            removed_inline = true;
+            let delta = toml_delimiter_delta(line);
+            if delta > 0 {
+                skipping_inline_depth = delta;
+            }
+            continue;
+        }
+        cleaned.push(line);
+    }
+
+    if let Some(start_idx) = cleaned.iter().position(|line| is_crackgene_toml_header(line)) {
+        let end_idx = ((start_idx + 1)..cleaned.len())
+            .find(|&i| is_any_toml_table_header(cleaned[i]))
+            .unwrap_or(cleaned.len());
+
+        // Preserve all unknown keys/comments inside existing [mcp_servers.crackgene]
+        let mut preserved_body: Vec<String> = Vec::new();
+        let mut skip_managed_depth: isize = 0;
+        for line in &cleaned[(start_idx + 1)..end_idx] {
+            if skip_managed_depth > 0 {
+                skip_managed_depth = (skip_managed_depth + toml_delimiter_delta(line)).max(0);
+                continue;
+            }
+            if is_managed_toml_key(line) {
+                let delta = toml_delimiter_delta(line);
+                if delta > 0 {
+                    skip_managed_depth = delta;
+                }
+                continue;
+            }
+            preserved_body.push((*line).to_string());
+        }
+        while preserved_body.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            preserved_body.pop();
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        for line in &cleaned[..start_idx] {
+            out.push((*line).to_string());
+        }
+        out.push("[mcp_servers.crackgene]".to_string());
+        out.push(command_line);
+        out.push(args_line);
+        for extra in preserved_body {
+            out.push(extra);
+        }
+        if end_idx < cleaned.len() {
+            out.push(String::new());
+            for line in &cleaned[end_idx..] {
+                out.push((*line).to_string());
+            }
+        }
+        let mut merged = out.join("\n");
+        if !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        (merged, true)
+    } else {
+        let block = format_codex_toml_block(command, args);
+        let rejoined = cleaned.join("\n");
+        let trimmed_end = rejoined.trim_end_matches(['\r', '\n']);
+        let merged = if trimmed_end.is_empty() {
+            format!("{}\n", block)
+        } else {
+            format!("{}\n\n{}\n", trimmed_end, block)
+        };
+        (merged, removed_inline)
+    }
+}
+
+fn install_toml_mcp_at(
+    target_id: &str,
+    config_path: &Path,
+    command: &str,
+    args: &[String],
+) -> Result<InstallAgentResult, String> {
+    let backup_path = backup_if_exists(config_path)?;
+    let existing = if config_path.is_file() {
+        fs::read_to_string(config_path)
+            .map_err(|e| format!("Failed reading {}: {}", config_path.display(), e))?
+    } else {
+        String::new()
+    };
+
+    let (merged, already_configured) = merge_codex_toml(&existing, command, args);
+    atomic_write(config_path, &merged)?;
+
+    let message = if already_configured {
+        format!(
+            "Updated existing [mcp_servers.crackgene] entry in {} (existing Codex config preserved).",
+            config_path.display()
+        )
+    } else {
+        format!(
+            "Installed [mcp_servers.crackgene] into {} (existing Codex config preserved).",
+            config_path.display()
+        )
+    };
+
+    Ok(InstallAgentResult {
+        ok: true,
+        target: target_id.to_string(),
+        config_path: config_path.to_string_lossy().into_owned(),
+        backup_path: backup_path.map(|p| p.to_string_lossy().into_owned()),
+        already_configured,
+        message,
+    })
+}
+
+fn canonical_target(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_lowercase().as_str() {
+        "claude_code" | "claude-code" => Ok("claude_code"),
+        "claude_desktop" | "claude-desktop" | "claude_cowork" | "claude-cowork" => {
+            Ok("claude_desktop")
+        }
+        "antigravity" => Ok("antigravity"),
+        "codex" | "openai-codex" | "openai_codex" => Ok("codex"),
+        other => Err(format!(
+            "Unsupported agent target '{}'. Expected one of: claude_code, claude_desktop, antigravity, codex.",
+            other
+        )),
+    }
+}
+
+fn install_cli_shim_at(
+    bin_path: &Path,
+    node_bin: &str,
+    cli_entrypoint: Option<&Path>,
+) -> Result<InstallCliResult, String> {
+    let parent = bin_path
+        .parent()
+        .ok_or_else(|| format!("Invalid CLI bin path: {}", bin_path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating {}: {}", parent.display(), e))?;
+
+    #[cfg(target_os = "windows")]
+    let script = if let Some(entry) = cli_entrypoint {
+        format!(
+            "@echo off\r\n\"{}\" \"{}\" %*\r\n",
+            node_bin,
+            entry.display()
+        )
+    } else {
+        "@echo off\r\nnpx --yes @crackgene/cli %*\r\n".to_string()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let script = if let Some(entry) = cli_entrypoint {
+        let escaped_node = node_bin.replace('\'', "'\\''");
+        let escaped_entry = entry.to_string_lossy().replace('\'', "'\\''");
+        format!(
+            "#!/usr/bin/env sh\n# CrackGene CLI shim managed by CrackGene Desktop (no sudo required)\nset -e\nNODE_BIN='{}'\nif [ ! -x \"$NODE_BIN\" ]; then\n  NODE_BIN=\"$(command -v node || true)\"\nfi\nif [ -z \"$NODE_BIN\" ]; then\n  echo \"crackgene error: Node.js (>=20) not found on PATH.\" >&2\n  exit 1\nfi\nexec \"$NODE_BIN\" '{}' \"$@\"\n",
+            escaped_node, escaped_entry
+        )
+    } else {
+        "#!/usr/bin/env sh\n# CrackGene CLI shim managed by CrackGene Desktop (no sudo required)\nexec npx --yes @crackgene/cli \"$@\"\n"
+            .to_string()
+    };
+
+    atomic_write(bin_path, &script)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(bin_path, perms)
+            .map_err(|e| format!("Failed setting +x on {}: {}", bin_path.display(), e))?;
+    }
+
+    let on_path = dir_is_on_path(parent);
+    let shell_hint = {
+        #[cfg(target_os = "windows")]
+        {
+            format!("Add {} to your User PATH environment variable", parent.display())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let shell = std::env::var("SHELL").unwrap_or_default();
+            let rc_file = if shell.contains("zsh") {
+                "~/.zshrc"
+            } else {
+                "~/.bashrc"
+            };
+            format!(
+                "export PATH=\"$HOME/.local/bin:$PATH\"  # add to {}",
+                rc_file
+            )
+        }
+    };
+
+    Ok(InstallCliResult {
+        ok: true,
+        bin_path: bin_path.to_string_lossy().into_owned(),
+        on_path,
+        shell_hint,
+    })
+}
+
+fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetectionReport, String> {
+    let home = home_dir_or_err()?;
+
+    // 1. Claude Code (~/.claude.json)
+    let claude_code_path = home.join(".claude.json");
+    let claude_code_exists = claude_code_path.is_file();
+    let claude_code_dir_exists = home.join(".claude").is_dir();
+    let claude_code_installed = claude_code_exists && json_has_crackgene_mcp(&claude_code_path);
+
+    // 2. Claude Desktop / Cowork
+    let (claude_desktop_path, claude_desktop_display) = claude_desktop_config_path(&home);
+    let claude_desktop_exists = claude_desktop_path.is_file();
+    let claude_desktop_parent = claude_desktop_path
+        .parent()
+        .map(|p| p.is_dir())
+        .unwrap_or(false);
+    let claude_desktop_installed =
+        claude_desktop_exists && json_has_crackgene_mcp(&claude_desktop_path);
+
+    // 3. Antigravity (~/.gemini/antigravity/mcp_config.json)
+    let antigravity_path = home.join(".gemini/antigravity/mcp_config.json");
+    let antigravity_exists = antigravity_path.is_file();
+    let antigravity_parent = antigravity_path
+        .parent()
+        .map(|p| p.is_dir())
+        .unwrap_or(false);
+    let antigravity_installed = antigravity_exists && json_has_crackgene_mcp(&antigravity_path);
+
+    // 4. OpenAI Codex (~/.codex/config.toml)
+    let codex_path = home.join(".codex/config.toml");
+    let codex_exists = codex_path.is_file();
+    let codex_parent = codex_path.parent().map(|p| p.is_dir()).unwrap_or(false);
+    let codex_installed = codex_exists && toml_has_crackgene_mcp(&codex_path);
+
+    let clients = vec![
+        AgentClientStatus {
+            id: "claude_code".to_string(),
+            name: "Claude Code".to_string(),
+            config_path: claude_code_path.to_string_lossy().into_owned(),
+            display_path: "~/.claude.json".to_string(),
+            config_exists: claude_code_exists,
+            parent_exists: claude_code_dir_exists,
+            installed: claude_code_installed,
+            detected: claude_code_exists || claude_code_dir_exists,
+            format: "json".to_string(),
+        },
+        AgentClientStatus {
+            id: "claude_desktop".to_string(),
+            name: "Claude Desktop / Cowork".to_string(),
+            config_path: claude_desktop_path.to_string_lossy().into_owned(),
+            display_path: claude_desktop_display,
+            config_exists: claude_desktop_exists,
+            parent_exists: claude_desktop_parent,
+            installed: claude_desktop_installed,
+            detected: claude_desktop_exists || claude_desktop_parent,
+            format: "json".to_string(),
+        },
+        AgentClientStatus {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            config_path: antigravity_path.to_string_lossy().into_owned(),
+            display_path: "~/.gemini/antigravity/mcp_config.json".to_string(),
+            config_exists: antigravity_exists,
+            parent_exists: antigravity_parent,
+            installed: antigravity_installed,
+            detected: antigravity_exists || antigravity_parent,
+            format: "json".to_string(),
+        },
+        AgentClientStatus {
+            id: "codex".to_string(),
+            name: "OpenAI Codex".to_string(),
+            config_path: codex_path.to_string_lossy().into_owned(),
+            display_path: "~/.codex/config.toml".to_string(),
+            config_exists: codex_exists,
+            parent_exists: codex_parent,
+            installed: codex_installed,
+            detected: codex_exists || codex_parent,
+            format: "toml".to_string(),
+        },
+    ];
+
+    // 5. CLI PATH check (~/.local/bin/crackgene and /usr/local/bin/crackgene)
+    let local_bin = local_cli_bin_path(&home);
+    let system_bin = system_cli_bin_path();
+    let active_bin = if local_bin.is_file() {
+        Some(local_bin.clone())
+    } else if system_bin.is_file() {
+        Some(system_bin.clone())
+    } else {
+        find_in_path("crackgene")
+    };
+    let on_path = active_bin
+        .as_deref()
+        .and_then(Path::parent)
+        .map(dir_is_on_path)
+        .unwrap_or(false)
+        || find_in_path("crackgene").is_some();
+
+    let cli_path = CliPathStatus {
+        installed: active_bin.is_some(),
+        bin_path: active_bin.map(|p| p.to_string_lossy().into_owned()),
+        local_bin_path: local_bin.to_string_lossy().into_owned(),
+        system_bin_path: system_bin.to_string_lossy().into_owned(),
+        on_path,
+        resolved_cli_entrypoint: resolve_local_cli_entrypoint()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    Ok(AgentDetectionReport {
+        platform: current_platform().to_string(),
+        clients,
+        cli_path,
+        http_mcp: http_state.status(),
+    })
+}
+
+/// Non-destructively probes local AI coding/desktop agent configs and `crackgene` CLI PATH status off the UI thread.
+#[tauri::command]
+pub async fn detect_agent_clients(
+    http_state: State<'_, HttpMcpManager>,
+) -> Result<AgentDetectionReport, String> {
+    let http_clone = http_state.inner().clone();
+    tokio::task::spawn_blocking(move || detect_agent_clients_sync(&http_clone))
+        .await
+        .map_err(|e| format!("Agent detection task failed: {}", e))?
+}
+
+/// Safely backs up existing config (`.bak.<ts>`) and atomically merges the `crackgene` MCP server
+/// into Claude Code, Claude Desktop / Cowork, Antigravity, or OpenAI Codex off the UI thread.
+#[tauri::command]
+pub async fn install_agent_mcp(
+    target: String,
+    vault_path: Option<String>,
+) -> Result<InstallAgentResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let target_id = canonical_target(&target)?;
+        let home = home_dir_or_err()?;
+        let (command, args) = resolve_mcp_command_and_args(&home, vault_path.as_deref());
+
+        match target_id {
+            "claude_code" => {
+                let path = home.join(".claude.json");
+                install_json_mcp_at(target_id, &path, &command, &args)
+            }
+            "claude_desktop" => {
+                let (path, _) = claude_desktop_config_path(&home);
+                install_json_mcp_at(target_id, &path, &command, &args)
+            }
+            "antigravity" => {
+                let path = home.join(".gemini/antigravity/mcp_config.json");
+                install_json_mcp_at(target_id, &path, &command, &args)
+            }
+            "codex" => {
+                let path = home.join(".codex/config.toml");
+                install_toml_mcp_at(target_id, &path, &command, &args)
+            }
+            _ => unreachable!(),
+        }
+    })
+    .await
+    .map_err(|e| format!("Install agent task failed: {}", e))?
+}
+
+/// Installs an executable `~/.local/bin/crackgene` wrapper shim off the UI thread.
+#[tauri::command]
+pub async fn install_cli_in_path() -> Result<InstallCliResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let home = home_dir_or_err()?;
+        let bin_path = local_cli_bin_path(&home);
+        let node_bin = find_node_binary();
+        let cli_entry = resolve_local_cli_entrypoint();
+        install_cli_shim_at(&bin_path, &node_bin, cli_entry.as_deref())
+    })
+    .await
+    .map_err(|e| format!("CLI shim install task failed: {}", e))?
+}
+
+/// Returns live status of the managed Streamable HTTP MCP Server for ChatGPT Work / Web Connectors.
+#[tauri::command]
+pub fn get_http_mcp_status(http_state: State<'_, HttpMcpManager>) -> HttpMcpStatus {
+    http_state.status()
+}
+
+/// Starts the Streamable HTTP MCP Server (`http://127.0.0.1:<port>/mcp`) off the UI thread,
+/// awaiting real `/health` readiness before returning.
+#[tauri::command]
+pub async fn start_http_mcp_server(
+    http_state: State<'_, HttpMcpManager>,
+    port: Option<u16>,
+    vault_path: Option<String>,
+) -> Result<HttpMcpStatus, String> {
+    let http_clone = http_state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        http_clone.start(port.unwrap_or(DEFAULT_HTTP_MCP_PORT), vault_path)
+    })
+    .await
+    .map_err(|e| format!("HTTP MCP start task failed: {}", e))?
+}
+
+/// Stops the managed Streamable HTTP MCP Server cleanly off the UI thread.
+#[tauri::command]
+pub async fn stop_http_mcp_server(
+    http_state: State<'_, HttpMcpManager>,
+) -> Result<HttpMcpStatus, String> {
+    let http_clone = http_state.inner().clone();
+    tokio::task::spawn_blocking(move || http_clone.stop())
+        .await
+        .map_err(|e| format!("HTTP MCP stop task failed: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crackgene_agent_setup_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn json_merge_preserves_existing_servers_and_creates_backup() {
+        let tmp = temp_test_dir("json_merge");
+        let cfg = tmp.join("Claude").join("claude_desktop_config.json");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
+        let original = r#"{
+  "globalShortcut": "Cmd+Shift+Space",
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    },
+    "github": {
+      "command": "gh-mcp",
+      "args": ["--readonly"]
+    }
+  }
+}
+"#;
+        fs::write(&cfg, original).unwrap();
+
+        let res = install_json_mcp_at(
+            "claude_desktop",
+            &cfg,
+            "/Users/lab/.local/bin/crackgene",
+            &[
+                "mcp".to_string(),
+                "--vault".to_string(),
+                "/Users/lab/Vault".to_string(),
+            ],
+        )
+        .expect("json install should succeed");
+
+        assert!(res.ok);
+        assert!(!res.already_configured);
+        let bak_path = PathBuf::from(res.backup_path.expect("backup path expected"));
+        assert!(bak_path.is_file());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), original);
+
+        let updated: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(updated["globalShortcut"], "Cmd+Shift+Space");
+        assert_eq!(updated["mcpServers"]["filesystem"]["command"], "npx");
+        assert_eq!(updated["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(
+            updated["mcpServers"]["crackgene"]["command"],
+            "/Users/lab/.local/bin/crackgene"
+        );
+        assert_eq!(
+            updated["mcpServers"]["crackgene"]["args"],
+            json!(["mcp", "--vault", "/Users/lab/Vault"])
+        );
+        assert!(json_has_crackgene_mcp(&cfg));
+
+        // Second run reports already_configured = true and still preserves sibling servers
+        let res2 = install_json_mcp_at(
+            "claude_desktop",
+            &cfg,
+            "/Users/lab/.local/bin/crackgene",
+            &["mcp".to_string()],
+        )
+        .expect("re-install should succeed");
+        assert!(res2.already_configured);
+        let updated2: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(updated2["mcpServers"]["filesystem"]["command"], "npx");
+        assert_eq!(updated2["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(updated2["mcpServers"]["crackgene"]["args"], json!(["mcp"]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn json_install_creates_missing_parent_dirs_without_backup() {
+        let tmp = temp_test_dir("json_create");
+        let cfg = tmp.join(".gemini/antigravity/mcp_config.json");
+
+        let res = install_json_mcp_at("antigravity", &cfg, "crackgene", &["mcp".to_string()])
+            .expect("create new json config");
+        assert!(res.ok);
+        assert!(!res.already_configured);
+        assert!(res.backup_path.is_none());
+        assert!(cfg.is_file());
+        assert!(json_has_crackgene_mcp(&cfg));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn toml_merge_preserves_existing_sections_comments_and_creates_backup() {
+        let tmp = temp_test_dir("toml_merge");
+        let cfg = tmp.join(".codex/config.toml");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+
+        let original = r#"# User Codex config
+model = "gpt-5"
+
+[mcp_servers.postgres]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-postgres"]
+"#;
+        fs::write(&cfg, original).unwrap();
+
+        let res = install_toml_mcp_at(
+            "codex",
+            &cfg,
+            "/Users/lab/.local/bin/crackgene",
+            &["mcp".to_string()],
+        )
+        .expect("toml install should succeed");
+
+        assert!(res.ok);
+        assert!(!res.already_configured);
+        let bak_path = PathBuf::from(res.backup_path.expect("backup expected"));
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), original);
+
+        let content = fs::read_to_string(&cfg).unwrap();
+        assert!(content.contains("# User Codex config"));
+        assert!(content.contains("model = \"gpt-5\""));
+        assert!(content.contains("[mcp_servers.postgres]"));
+        assert!(content.contains("[mcp_servers.crackgene]"));
+        assert!(content.contains("command = \"/Users/lab/.local/bin/crackgene\""));
+        assert!(content.contains("args = [\"mcp\"]"));
+        assert!(toml_has_crackgene_mcp(&cfg));
+
+        // Append another unrelated section after crackgene, then update crackgene in place
+        let with_trailing = format!(
+            "{}\n[mcp_servers.linear]\ncommand = \"linear-mcp\"\nargs = []\n",
+            content
+        );
+        fs::write(&cfg, &with_trailing).unwrap();
+
+        let res2 = install_toml_mcp_at(
+            "codex",
+            &cfg,
+            "/Users/lab/.local/bin/crackgene",
+            &[
+                "mcp".to_string(),
+                "--vault".to_string(),
+                "/tmp/plasmids".to_string(),
+            ],
+        )
+        .expect("toml update should succeed");
+
+        assert!(res2.already_configured);
+        let updated = fs::read_to_string(&cfg).unwrap();
+        assert!(updated.contains("[mcp_servers.postgres]"));
+        assert!(updated.contains("[mcp_servers.linear]"));
+        assert!(updated.contains("args = [\"mcp\", \"--vault\", \"/tmp/plasmids\"]"));
+        assert_eq!(updated.matches("[mcp_servers.crackgene]").count(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_shim_installs_executable_wrapper_in_temp_dir() {
+        let tmp = temp_test_dir("cli_shim");
+        let bin_path = tmp.join(".local/bin/crackgene");
+        let fake_entry = tmp.join("packages/cli/dist/index.js");
+
+        let res = install_cli_shim_at(&bin_path, "/opt/homebrew/bin/node", Some(&fake_entry))
+            .expect("cli shim install should succeed");
+
+        assert!(res.ok);
+        assert!(bin_path.is_file());
+        let script = fs::read_to_string(&bin_path).unwrap();
+        assert!(script.contains("index.js"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bin_path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "CLI shim must be executable");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_unknown_json_and_toml_fields_and_creates_versioned_backups() {
+        let tmp = temp_test_dir("preserve_unknown");
+
+        // 1. JSON: preserve custom fields like `env` and `timeout` on existing crackgene entry + versioned backups
+        let json_cfg = tmp.join("claude.json");
+        fs::write(
+            &json_cfg,
+            r#"{
+  "mcpServers": {
+    "crackgene": {
+      "command": "old-crackgene",
+      "args": ["mcp"],
+      "env": { "CUSTOM_FLAG": "1" },
+      "timeout": 45
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        let r1 = install_json_mcp_at("claude_code", &json_cfg, "crackgene", &["mcp".to_string()])
+            .expect("json update 1");
+        let r2 = install_json_mcp_at(
+            "claude_code",
+            &json_cfg,
+            "crackgene",
+            &["mcp".to_string(), "--vault".to_string(), "/v".to_string()],
+        )
+        .expect("json update 2");
+
+        let bak1 = r1.backup_path.expect("backup 1");
+        let bak2 = r2.backup_path.expect("backup 2");
+        assert_ne!(bak1, bak2, "Backups must be versioned/timestamped and distinct");
+        assert!(PathBuf::from(&bak1).is_file());
+        assert!(PathBuf::from(&bak2).is_file());
+
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&json_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["crackgene"]["env"]["CUSTOM_FLAG"], "1");
+        assert_eq!(parsed["mcpServers"]["crackgene"]["timeout"], 45);
+        assert_eq!(parsed["mcpServers"]["crackgene"]["args"], json!(["mcp", "--vault", "/v"]));
+
+        // 2. TOML: preserve unknown keys inside [mcp_servers.crackgene] AND handle inline [mcp_servers] crackgene = { ... }
+        let toml_cfg = tmp.join("config.toml");
+        fs::write(
+            &toml_cfg,
+            "[mcp_servers]\ngithub = { command = \"gh-mcp\" }\ncrackgene = { command = \"old\" }\n",
+        )
+        .unwrap();
+        assert!(toml_has_crackgene_mcp(&toml_cfg));
+
+        let t1 = install_toml_mcp_at("codex", &toml_cfg, "crackgene", &["mcp".to_string()])
+            .expect("inline toml replace");
+        assert!(t1.already_configured);
+        let after_inline = fs::read_to_string(&toml_cfg).unwrap();
+        assert!(after_inline.contains("github = { command = \"gh-mcp\" }"));
+        assert!(!after_inline.contains("crackgene = {"));
+        assert_eq!(after_inline.matches("[mcp_servers.crackgene]").count(), 1);
+
+        // Add custom field inside [mcp_servers.crackgene] and verify it survives update
+        let with_custom = format!("{}\nstartup_timeout_sec = 30\n", after_inline.trim_end());
+        fs::write(&toml_cfg, &with_custom).unwrap();
+        let _t2 = install_toml_mcp_at(
+            "codex",
+            &toml_cfg,
+            "/usr/local/bin/crackgene",
+            &["mcp".to_string()],
+        )
+        .expect("toml update preserving custom field");
+        let after_custom = fs::read_to_string(&toml_cfg).unwrap();
+        assert!(after_custom.contains("startup_timeout_sec = 30"));
+        assert!(after_custom.contains("command = \"/usr/local/bin/crackgene\""));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_health_probe_detects_ready_tcp_server() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}",
+                );
+            }
+        });
+        assert!(probe_http_health("127.0.0.1", port));
+        handle.join().unwrap();
+    }
+}

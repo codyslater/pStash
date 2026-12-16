@@ -90,8 +90,46 @@ fn resolve_default_shell(requested: Option<String>) -> String {
     }
 }
 
+/// Incrementally decodes UTF-8 bytes across arbitrary PTY read chunk boundaries,
+/// buffering trailing incomplete multi-byte sequences in `pending` until the next chunk arrives.
+pub fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, incoming: &[u8]) -> String {
+    if !incoming.is_empty() {
+        pending.extend_from_slice(incoming);
+    }
+    let mut output = String::new();
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                output.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[..valid_len]) {
+                        output.push_str(prefix);
+                    }
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        output.push('\u{FFFD}');
+                        pending.drain(..valid_len + invalid_len);
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at end of chunk: retain remaining bytes
+                        pending.drain(..valid_len);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    output
+}
+
 /// Spawns a native macOS/Windows/Linux PTY shell and streams UTF-8 output chunks
-/// via Tauri `"pty://data"` and `"pty://exit"` events for the embedded `xterm.js` drawer.
+/// via a single scoped Tauri `"pty://data"` and `"pty://exit"` event stream.
 #[tauri::command]
 pub fn pty_spawn(
     app: AppHandle,
@@ -169,20 +207,32 @@ pub fn pty_spawn(
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut pending_utf8: Vec<u8> = Vec::with_capacity(8);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let payload = PtyDataEvent {
-                        session_id: sid_reader.clone(),
-                        data: chunk,
-                    };
-                    let _ = app_reader.emit("pty://data", &payload);
-                    let _ = app_reader.emit(&format!("pty://data:{}", sid_reader), &payload);
+                    let chunk = decode_utf8_stream_chunk(&mut pending_utf8, &buf[..n]);
+                    if !chunk.is_empty() {
+                        let payload = PtyDataEvent {
+                            session_id: sid_reader.clone(),
+                            data: chunk,
+                        };
+                        let _ = app_reader.emit("pty://data", &payload);
+                    }
                 }
                 Err(_) => break,
             }
+        }
+
+        // Flush any trailing incomplete bytes at EOF
+        if !pending_utf8.is_empty() {
+            let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
+            let payload = PtyDataEvent {
+                session_id: sid_reader.clone(),
+                data: tail,
+            };
+            let _ = app_reader.emit("pty://data", &payload);
         }
 
         let exit_code = child.wait().ok().map(|status| status.exit_code());
@@ -194,7 +244,6 @@ pub fn pty_spawn(
             code: exit_code,
         };
         let _ = app_reader.emit("pty://exit", &exit_payload);
-        let _ = app_reader.emit(&format!("pty://exit:{}", sid_reader), &exit_payload);
     });
 
     Ok(PtySpawnResult {
@@ -285,4 +334,33 @@ pub fn pty_kill(state: State<'_, PtyManager>, session_id: String) -> Result<(), 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_stream_decoder_preserves_multibyte_chars_split_across_reads() {
+        let original = "Plasmid ─ 5'→3' · 🧬 eGFP €100";
+        let bytes = original.as_bytes();
+        let mut pending = Vec::new();
+        let mut reconstructed = String::new();
+
+        // Feed 1 byte at a time to split every multi-byte UTF-8 sequence across chunks
+        for chunk in bytes.chunks(1) {
+            reconstructed.push_str(&decode_utf8_stream_chunk(&mut pending, chunk));
+        }
+        assert!(pending.is_empty());
+        assert_eq!(reconstructed, original);
+        assert!(!reconstructed.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn utf8_stream_decoder_replaces_truly_invalid_bytes_without_stalling() {
+        let mut pending = Vec::new();
+        let out = decode_utf8_stream_chunk(&mut pending, b"ok\xFF\xFEend");
+        assert!(pending.is_empty());
+        assert_eq!(out, "ok\u{FFFD}\u{FFFD}end");
+    }
 }

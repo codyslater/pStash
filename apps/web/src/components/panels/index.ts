@@ -13,3 +13,4 @@ export { CodonOptPanel } from "./CodonOptPanel";
 export { AgaroseGelPanel, type AgaroseGelPanelProps } from "./AgaroseGelPanel";
 export { HistoryDagPanel } from "./HistoryDagPanel";
 export { RightInspectorPanel } from "./RightInspectorPanel";
+export { MetricHelpPopover, NonDnaGuard, SCIENTIFIC_HELP } from "./MetricHelpPopover";

@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
+  Copy,
   Edit3,
   Minus,
   Plus,
@@ -14,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   autoAnnotateConstruct,
+  reverseComplement,
   type Feature,
   type FeatureTemplate,
   type FeatureType,
@@ -24,8 +27,10 @@ import {
   ALL_FEATURE_TYPES,
   FEATURE_SWATCHES,
   JEWEL_FEATURE_COLORS,
+  copyToClipboard,
   getFeatureSpan,
   getPanelPalette,
+  resolveFeatureBadgeTextColor,
   resolveFeatureColor,
 } from "./panelTheme";
 
@@ -36,10 +41,36 @@ type FilterCategory =
   | "backbone"
   | "other";
 
-const CATEGORY_TYPES: Record<Exclude<FilterCategory, "all" | "other">, Set<string>> = {
-  coding: new Set(["CDS", "gene", "reporter", "tag", "signal_peptide", "linker", "exon"]),
-  regulatory: new Set(["promoter", "enhancer", "RBS", "operator", "terminator", "polyA_signal", "regulatory"]),
-  backbone: new Set(["rep_origin", "resistance", "oriT", "LTR", "MCS", "recombination_site"]),
+const CATEGORY_TYPES: Record<
+  Exclude<FilterCategory, "all" | "other">,
+  Set<string>
+> = {
+  coding: new Set([
+    "CDS",
+    "gene",
+    "reporter",
+    "tag",
+    "signal_peptide",
+    "linker",
+    "exon",
+  ]),
+  regulatory: new Set([
+    "promoter",
+    "enhancer",
+    "RBS",
+    "operator",
+    "terminator",
+    "polyA_signal",
+    "regulatory",
+  ]),
+  backbone: new Set([
+    "rep_origin",
+    "resistance",
+    "oriT",
+    "LTR",
+    "MCS",
+    "recombination_site",
+  ]),
 };
 
 interface FeatureFormState {
@@ -47,6 +78,9 @@ interface FeatureFormState {
   type: FeatureType;
   start1: string;
   end1: string;
+  originalStart1: string;
+  originalEnd1: string;
+  exonCount: number;
   strand: Strand;
   color: string;
   notes: string;
@@ -54,19 +88,46 @@ interface FeatureFormState {
 
 function makeDefaultForm(
   selection: InspectorPanelProps["selection"],
-  seqLen: number
+  seqLen: number,
+  isProtein: boolean
 ): FeatureFormState {
   const start = selection ? selection.start + 1 : 1;
-  const end = selection ? selection.end : Math.min(seqLen, 300);
+  const end = selection ? selection.end : Math.min(seqLen, isProtein ? 100 : 300);
   return {
     name: "",
-    type: "CDS",
+    type: isProtein ? "misc_feature" : "CDS",
     start1: String(Math.max(1, start)),
     end1: String(Math.max(1, end)),
-    strand: 1,
-    color: JEWEL_FEATURE_COLORS.CDS,
+    originalStart1: String(Math.max(1, start)),
+    originalEnd1: String(Math.max(1, end)),
+    exonCount: 1,
+    strand: isProtein ? 0 : 1,
+    color: JEWEL_FEATURE_COLORS[isProtein ? "misc_feature" : "CDS"],
     notes: "",
   };
+}
+
+function extractFeatureSequence(
+  sequence: string,
+  feature: Feature,
+  isProtein: boolean
+): string {
+  const seqLen = sequence.length;
+  if (seqLen === 0 || !feature.segments || feature.segments.length === 0) {
+    return "";
+  }
+  let raw = "";
+  for (const seg of feature.segments) {
+    if (seg.start <= seg.end) {
+      raw += sequence.slice(seg.start, seg.end);
+    } else {
+      raw += sequence.slice(seg.start) + sequence.slice(0, seg.end);
+    }
+  }
+  if (!isProtein && feature.strand === -1) {
+    return reverseComplement(raw, false);
+  }
+  return raw;
 }
 
 export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
@@ -80,24 +141,39 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
 }) => {
   const p = getPanelPalette(theme);
   const seqLen = construct.sequence.length;
+  const isProtein = construct.moleculeType === "protein";
+  const unit = isProtein ? "aa" : "bp";
 
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<FilterCategory>("all");
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [form, setForm] = useState<FeatureFormState>(() =>
-    makeDefaultForm(selection, seqLen)
+    makeDefaultForm(selection, seqLen, isProtein)
   );
   const [statusBanner, setStatusBanner] = useState<{
     kind: "success" | "info";
     text: string;
   } | null>(null);
 
+  // Reset search, category filter, form, and banner on construct switch
   useEffect(() => {
+    setQuery("");
+    setCategory("all");
     setShowAddForm(false);
     setEditingId(null);
     setStatusBanner(null);
   }, [construct.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Keep add-form coordinates synced with selection when opening fresh
   useEffect(() => {
@@ -116,9 +192,12 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
         feature,
         span: getFeatureSpan(feature, seqLen),
         color: resolveFeatureColor(feature),
+        badgeTextColor: resolveFeatureBadgeTextColor(feature, p.isDark),
       }))
-      .sort((a, b) => a.span.start - b.span.start || b.span.length - a.span.length);
-  }, [construct.features, seqLen]);
+      .sort(
+        (a, b) => a.span.start - b.span.start || b.span.length - a.span.length
+      );
+  }, [construct.features, seqLen, p.isDark]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -145,6 +224,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   }, [sortedFeatures, query, category]);
 
   const handleAutoAnnotate = () => {
+    if (isProtein) return;
     const customTemplates: FeatureTemplate[] = (customFeatures ?? [])
       .filter((cf) => cf.moleculeType !== "protein" && cf.sequence.length > 0)
       .map((cf) => ({
@@ -163,10 +243,17 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     });
 
     if (result.newFeatures.length > 0) {
-      onUpdateConstruct(result.construct);
+      onUpdateConstruct(
+        result.construct,
+        `Auto-annotated ${result.newFeatures.length} feature(s)`
+      );
       setStatusBanner({
         kind: "success",
-        text: `Added ${result.newFeatures.length} feature${result.newFeatures.length === 1 ? "" : "s"} from COMMON_FEATURES${customTemplates.length > 0 ? ` + ${customTemplates.length} custom` : ""}.`,
+        text: `Added ${result.newFeatures.length} feature${
+          result.newFeatures.length === 1 ? "" : "s"
+        } from COMMON_FEATURES${
+          customTemplates.length > 0 ? ` + ${customTemplates.length} custom` : ""
+        }.`,
       });
     } else {
       setStatusBanner({
@@ -178,19 +265,24 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
 
   const openAddForm = () => {
     setEditingId(null);
-    setForm(makeDefaultForm(selection, seqLen));
+    setForm(makeDefaultForm(selection, seqLen, isProtein));
     setShowAddForm(true);
   };
 
   const openEditForm = (feature: Feature) => {
     const span = getFeatureSpan(feature, seqLen);
+    const startStr = String(span.start + 1);
+    const endStr = String(span.end);
     setEditingId(feature.id);
     setForm({
       name: feature.name,
       type: feature.type,
-      start1: String(span.start + 1),
-      end1: String(span.end),
-      strand: feature.strand,
+      start1: startStr,
+      end1: endStr,
+      originalStart1: startStr,
+      originalEnd1: endStr,
+      exonCount: feature.segments?.length ?? 1,
+      strand: isProtein ? 0 : feature.strand,
       color: resolveFeatureColor(feature),
       notes: feature.notes ?? "",
     });
@@ -202,56 +294,84 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     const trimmedName = form.name.trim();
     if (!trimmedName || seqLen === 0) return;
 
-    const rawStart1 = Math.max(1, Math.min(seqLen, parseInt(form.start1, 10) || 1));
-    const rawEnd1 = Math.max(1, Math.min(seqLen, parseInt(form.end1, 10) || seqLen));
-    const start0 = rawStart1 - 1;
-    const end0 = rawEnd1;
+    const rawStart1 = Math.max(
+      1,
+      Math.min(seqLen, parseInt(form.start1, 10) || 1)
+    );
+    const rawEnd1 = Math.max(
+      1,
+      Math.min(seqLen, parseInt(form.end1, 10) || seqLen)
+    );
 
-    const segments =
-      start0 < end0
-        ? [{ start: start0, end: end0 }]
-        : construct.topology === "circular"
-          ? [
+    const coordsChanged =
+      form.start1 !== form.originalStart1 || form.end1 !== form.originalEnd1;
+
+    let start0: number;
+    let end0: number;
+    let computedSegments: Array<{ start: number; end: number }>;
+
+    if (construct.topology === "circular") {
+      start0 = rawStart1 - 1;
+      end0 = rawEnd1;
+      computedSegments =
+        start0 < end0
+          ? [{ start: start0, end: end0 }]
+          : [
               { start: start0, end: seqLen },
               { start: 0, end: end0 },
-            ]
-          : [{ start: Math.min(start0, end0), end: Math.max(start0 + 1, end0) }];
+            ];
+    } else {
+      // Normalize linear inverted coordinates cleanly (no off-by-1)
+      start0 = Math.min(rawStart1, rawEnd1) - 1;
+      end0 = Math.max(rawStart1, rawEnd1);
+      computedSegments = [{ start: start0, end: end0 }];
+    }
 
     const now = new Date().toISOString();
     if (editingId) {
-      const updatedFeatures = construct.features.map((f) =>
-        f.id === editingId
-          ? {
-              ...f,
-              name: trimmedName,
-              type: form.type,
-              segments,
-              strand: form.strand,
-              color: form.color,
-              notes: form.notes.trim() || undefined,
-            }
-          : f
-      );
-      onUpdateConstruct({
-        ...construct,
-        features: updatedFeatures,
-        metadata: { ...construct.metadata, updatedAt: now },
+      const updatedFeatures = construct.features.map((f) => {
+        if (f.id !== editingId) return f;
+        // Preserve multi-segment exons when coordinates weren't explicitly changed
+        const nextSegments =
+          f.segments.length > 1 && !coordsChanged
+            ? f.segments
+            : computedSegments;
+        return {
+          ...f,
+          name: trimmedName,
+          type: form.type,
+          segments: nextSegments,
+          strand: isProtein ? 0 : form.strand,
+          color: form.color,
+          notes: form.notes.trim() || undefined,
+        };
       });
+      onUpdateConstruct(
+        {
+          ...construct,
+          features: updatedFeatures,
+          metadata: { ...construct.metadata, updatedAt: now },
+        },
+        `Edit feature ${trimmedName}`
+      );
     } else {
       const newFeat: Feature = {
         id: `feat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: trimmedName,
         type: form.type,
-        segments,
-        strand: form.strand,
+        segments: computedSegments,
+        strand: isProtein ? 0 : form.strand,
         color: form.color,
         notes: form.notes.trim() || undefined,
       };
-      onUpdateConstruct({
-        ...construct,
-        features: [...construct.features, newFeat],
-        metadata: { ...construct.metadata, updatedAt: now },
-      });
+      onUpdateConstruct(
+        {
+          ...construct,
+          features: [...construct.features, newFeat],
+          metadata: { ...construct.metadata, updatedAt: now },
+        },
+        `Add feature ${trimmedName}`
+      );
       onSelectRange(start0, end0);
     }
 
@@ -260,15 +380,31 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   };
 
   const handleDelete = (featureId: string) => {
-    onUpdateConstruct({
-      ...construct,
-      features: construct.features.filter((f) => f.id !== featureId),
-      metadata: { ...construct.metadata, updatedAt: new Date().toISOString() },
-    });
+    const target = construct.features.find((f) => f.id === featureId);
+    onUpdateConstruct(
+      {
+        ...construct,
+        features: construct.features.filter((f) => f.id !== featureId),
+        metadata: {
+          ...construct.metadata,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      `Delete feature ${target?.name ?? ""}`.trim()
+    );
     if (editingId === featureId) {
       setShowAddForm(false);
       setEditingId(null);
     }
+  };
+
+  const handleCopyFeatureSeq = async (feature: Feature) => {
+    const seq = extractFeatureSequence(construct.sequence, feature, isProtein);
+    if (!seq) return;
+    await copyToClipboard(seq);
+    setCopiedId(feature.id);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
   };
 
   return (
@@ -276,28 +412,43 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
       {/* Header Toolbar */}
       <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs font-semibold tracking-tight">Features</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-xs font-semibold tracking-tight">
+              {isProtein ? "Domains / Features" : "Features"}
+            </span>
             <span
-              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono tabular-nums ${p.badgeNeutral}`}
+              className={`rounded-full px-1.5 py-0.5 text-[11px] font-mono tabular-nums ${p.badgeNeutral}`}
             >
               {construct.features.length}
             </span>
+            {isProtein && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${
+                  p.isDark
+                    ? "bg-purple-500/20 text-purple-200"
+                    : "bg-purple-100 text-purple-800"
+                }`}
+              >
+                Protein
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleAutoAnnotate}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${p.buttonPrimary}`}
-              title="Scan construct against COMMON_FEATURES and user custom feature libraries"
-            >
-              <Sparkles className="h-3 w-3" />
-              Auto-Annotate
-            </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!isProtein && (
+              <button
+                type="button"
+                onClick={handleAutoAnnotate}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${p.buttonPrimary}`}
+                title="Scan construct against COMMON_FEATURES and user custom feature libraries"
+              >
+                <Sparkles className="h-3 w-3" />
+                Auto-Annotate
+              </button>
+            )}
             <button
               type="button"
               onClick={openAddForm}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${p.buttonSecondary}`}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
             >
               <Plus className="h-3 w-3" />
               Add
@@ -315,13 +466,15 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter features by name, type, or note..."
+            aria-label="Filter features"
             className={`w-full rounded-md py-1.5 pl-8 pr-7 text-xs ${p.input}`}
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery("")}
-              className={`absolute right-2 top-1/2 -translate-y-1/2 ${p.textMuted} hover:text-indigo-400`}
+              aria-label="Clear feature filter"
+              className={`absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer ${p.textMuted} hover:text-indigo-500`}
             >
               <X className="h-3 w-3" />
             </button>
@@ -343,7 +496,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
               key={key}
               type="button"
               onClick={() => setCategory(key)}
-              className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors ${
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                 category === key ? p.chipActive : p.chipInactive
               }`}
             >
@@ -359,11 +512,11 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
           className={`flex items-center justify-between gap-2 border-b px-3 py-1.5 text-[11px] ${
             statusBanner.kind === "success"
               ? p.isDark
-                ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-300"
-                : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-200"
+                : "border-emerald-300 bg-emerald-50 text-emerald-900"
               : p.isDark
-                ? "border-indigo-500/20 bg-indigo-500/10 text-indigo-300"
-                : "border-indigo-200 bg-indigo-50 text-indigo-800"
+                ? "border-indigo-500/20 bg-indigo-500/10 text-indigo-200"
+                : "border-indigo-300 bg-indigo-50 text-indigo-900"
           }`}
         >
           <span className="flex items-center gap-1.5">
@@ -373,7 +526,8 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={() => setStatusBanner(null)}
-            className="opacity-70 hover:opacity-100"
+            aria-label="Dismiss status message"
+            className="opacity-75 hover:opacity-100 cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>
@@ -387,11 +541,15 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
           className={`border-b ${p.border} ${p.surface} px-3 py-2.5 space-y-2`}
         >
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-400">
+            <span
+              className={`text-[11px] font-semibold uppercase tracking-wider ${
+                p.isDark ? "text-indigo-300" : "text-indigo-700"
+              }`}
+            >
               {editingId ? "Edit Feature" : "New Feature"}
               {!editingId && selection && (
                 <span className={`ml-1.5 font-mono normal-case ${p.textMuted}`}>
-                  (from selection {selection.start + 1}..{selection.end})
+                  ({selection.start + 1}..{selection.end} {unit})
                 </span>
               )}
             </span>
@@ -401,15 +559,32 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                 setShowAddForm(false);
                 setEditingId(null);
               }}
-              className={`rounded p-0.5 ${p.buttonGhost}`}
+              aria-label="Close feature form"
+              className={`rounded p-0.5 cursor-pointer ${p.buttonGhost}`}
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
 
+          {editingId && form.exonCount > 1 && (
+            <div
+              className={`flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] ${
+                p.isDark
+                  ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                  : "border-amber-300 bg-amber-50 text-amber-900"
+              }`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span>
+                Multi-segment feature ({form.exonCount} exons). Exon boundaries
+                are preserved unless you modify Start/End coordinates.
+              </span>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2">
             <div className="col-span-2">
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
+              <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
                 Feature Name
               </label>
               <input
@@ -417,13 +592,17 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                 required
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="e.g. eGFP, T7 promoter, 6xHis"
+                placeholder={
+                  isProtein
+                    ? "e.g. Kinase domain, His-tag"
+                    : "e.g. eGFP, T7 promoter, 6xHis"
+                }
                 className={`w-full rounded-md px-2 py-1 text-xs ${p.input}`}
               />
             </div>
 
-            <div>
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
+            <div className={isProtein ? "col-span-2" : ""}>
+              <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
                 Type
               </label>
               <select
@@ -446,29 +625,31 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
-                Strand
-              </label>
-              <div className="grid grid-cols-3 gap-1">
-                {([1, -1, 0] as Strand[]).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setForm({ ...form, strand: st })}
-                    className={`rounded-md py-1 text-[11px] font-mono ${
-                      form.strand === st ? p.chipActive : p.chipInactive
-                    }`}
-                  >
-                    {st === 1 ? "+1 →" : st === -1 ? "-1 ←" : "None"}
-                  </button>
-                ))}
+            {!isProtein && (
+              <div>
+                <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
+                  Strand
+                </label>
+                <div className="grid grid-cols-3 gap-1">
+                  {([1, -1, 0] as Strand[]).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => setForm({ ...form, strand: st })}
+                      className={`rounded-md py-1 text-[11px] font-mono cursor-pointer ${
+                        form.strand === st ? p.chipActive : p.chipInactive
+                      }`}
+                    >
+                      {st === 1 ? "+1 →" : st === -1 ? "-1 ←" : "None"}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
 
             <div>
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
-                Start (1-indexed)
+              <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
+                Start (1-indexed {unit})
               </label>
               <input
                 type="number"
@@ -481,8 +662,8 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             <div>
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
-                End (1-indexed)
+              <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
+                End (1-indexed {unit})
               </label>
               <input
                 type="number"
@@ -495,7 +676,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             <div className="col-span-2">
-              <label className={`mb-1 block text-[10px] font-medium ${p.textMuted}`}>
+              <label className={`mb-1 block text-[11px] font-medium ${p.textMuted}`}>
                 Color
               </label>
               <div className="flex items-center gap-1.5">
@@ -504,9 +685,12 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                     key={hex}
                     type="button"
                     onClick={() => setForm({ ...form, color: hex })}
-                    className={`h-4 w-4 rounded-full transition-transform ${
+                    aria-label={`Feature color ${hex}`}
+                    className={`h-4 w-4 rounded-full transition-transform cursor-pointer ${
                       form.color.toLowerCase() === hex.toLowerCase()
-                        ? "scale-125 ring-2 ring-white/80"
+                        ? p.isDark
+                          ? "scale-125 ring-2 ring-white/90"
+                          : "scale-125 ring-2 ring-slate-900"
                         : "opacity-80 hover:opacity-100"
                     }`}
                     style={{ backgroundColor: hex }}
@@ -517,7 +701,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             </div>
 
             <div className="col-span-2">
-              <label className={`mb-0.5 block text-[10px] font-medium ${p.textMuted}`}>
+              <label className={`mb-0.5 block text-[11px] font-medium ${p.textMuted}`}>
                 Notes (optional)
               </label>
               <input
@@ -537,13 +721,13 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                 setShowAddForm(false);
                 setEditingId(null);
               }}
-              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${p.buttonSecondary}`}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
             >
               Cancel
             </button>
             <button
               type="submit"
-              className={`rounded-md px-2.5 py-1 text-[11px] font-medium ${p.buttonPrimary}`}
+              className={`rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer ${p.buttonPrimary}`}
             >
               {editingId ? "Save Changes" : "Add Feature"}
             </button>
@@ -562,25 +746,35 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             </p>
             <p className={`mt-1 text-[11px] ${p.textMuted}`}>
               {construct.features.length === 0
-                ? 'Click "Auto-Annotate" to detect promoters, origins, markers, and tags.'
+                ? isProtein
+                  ? 'Click "Add" to annotate protein domains, motifs, or tags.'
+                  : 'Click "Auto-Annotate" to detect promoters, origins, markers, and tags.'
                 : "Try clearing the search box or switching category."}
             </p>
           </div>
         ) : (
-          filtered.map(({ feature, span, color }) => {
+          filtered.map(({ feature, span, color, badgeTextColor }) => {
             const isSelected =
               selection !== null &&
               selection.start === span.start &&
               selection.end === span.end;
             const aaLen =
-              feature.type === "CDS" && span.length >= 3
+              !isProtein && feature.type === "CDS" && span.length >= 3
                 ? Math.floor(span.length / 3)
                 : null;
 
             return (
               <div
                 key={feature.id}
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectRange(span.start, span.end)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectRange(span.start, span.end);
+                  }
+                }}
                 className={`group flex cursor-pointer items-start gap-2.5 px-3 py-2 transition-colors ${
                   isSelected
                     ? p.isDark
@@ -604,66 +798,114 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                       {feature.label || feature.name}
                     </span>
                     <span
-                      className="shrink-0 rounded px-1.5 py-0.2 text-[10px] font-medium"
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[11px] leading-none font-semibold"
                       style={{
-                        backgroundColor: `${color}${p.isDark ? "22" : "18"}`,
-                        color: p.isDark ? color : color,
+                        backgroundColor: `${color}${p.isDark ? "24" : "18"}`,
+                        color: badgeTextColor,
                       }}
                     >
                       {feature.type}
                     </span>
+                    {feature.segments.length > 1 && (
+                      <span
+                        className={`shrink-0 rounded px-1 py-0.5 font-mono text-[11px] leading-none ${p.badgeNeutral}`}
+                        title={`${feature.segments.length} exons / segments`}
+                      >
+                        {feature.segments.length}×
+                      </span>
+                    )}
                   </div>
 
                   <div
-                    className={`mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] tabular-nums ${p.textMuted}`}
+                    className={`mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums ${p.textMuted}`}
                   >
                     <span>
                       {span.start + 1}..{span.end}
                       {span.wrapsOrigin ? " (wrap)" : ""}
                     </span>
-                    <span className="inline-flex items-center gap-0.5">
-                      {feature.strand === 1 ? (
-                        <ArrowRight className="h-3 w-3 text-emerald-400" />
-                      ) : feature.strand === -1 ? (
-                        <ArrowLeft className="h-3 w-3 text-amber-400" />
-                      ) : (
-                        <Minus className="h-3 w-3" />
-                      )}
-                      {feature.strand === 1 ? "fwd" : feature.strand === -1 ? "rev" : "none"}
+                    {!isProtein && (
+                      <span className="inline-flex items-center gap-0.5">
+                        {feature.strand === 1 ? (
+                          <ArrowRight
+                            className={`h-3 w-3 ${
+                              p.isDark ? "text-emerald-300" : "text-emerald-700"
+                            }`}
+                          />
+                        ) : feature.strand === -1 ? (
+                          <ArrowLeft
+                            className={`h-3 w-3 ${
+                              p.isDark ? "text-amber-300" : "text-amber-700"
+                            }`}
+                          />
+                        ) : (
+                          <Minus className="h-3 w-3" />
+                        )}
+                        {feature.strand === 1
+                          ? "fwd"
+                          : feature.strand === -1
+                            ? "rev"
+                            : "none"}
+                      </span>
+                    )}
+                    <span>
+                      {span.length.toLocaleString()} {unit}
                     </span>
-                    <span>{span.length.toLocaleString()} bp</span>
                     {aaLen !== null && <span>{aaLen} aa</span>}
                   </div>
 
                   {feature.notes && (
-                    <p className={`mt-0.5 truncate text-[10px] ${p.textMuted}`}>
+                    <p className={`mt-0.5 truncate text-[11px] ${p.textMuted}`}>
                       {feature.notes}
                     </p>
                   )}
                 </div>
 
-                {/* Hover actions */}
-                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                  {construct.topology === "circular" && onRotateOrigin && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRotateOrigin(span.start);
-                      }}
-                      className={`rounded p-1 ${p.buttonGhost}`}
-                      title={`Set origin to ${feature.name} start (bp ${span.start + 1})`}
-                    >
-                      <RotateCw className="h-3 w-3" />
-                    </button>
-                  )}
+                {/* Hover & Keyboard-Focus Actions */}
+                <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleCopyFeatureSeq(feature);
+                    }}
+                    aria-label={`Copy ${feature.name} ${isProtein ? "protein" : "DNA"} sequence`}
+                    className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                    title={`Copy ${isProtein ? "protein" : "DNA"} sequence`}
+                  >
+                    {copiedId === feature.id ? (
+                      <Check
+                        className={`h-3 w-3 ${
+                          p.isDark ? "text-emerald-300" : "text-emerald-700"
+                        }`}
+                      />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                  </button>
+                  {!isProtein &&
+                    construct.topology === "circular" &&
+                    onRotateOrigin && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRotateOrigin(span.start);
+                        }}
+                        aria-label={`Set origin to ${feature.name} start`}
+                        className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                        title={`Set origin to ${feature.name} start (bp ${span.start + 1})`}
+                      >
+                        <RotateCw className="h-3 w-3" />
+                      </button>
+                    )}
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       openEditForm(feature);
                     }}
-                    className={`rounded p-1 ${p.buttonGhost}`}
+                    aria-label={`Edit ${feature.name}`}
+                    className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
                     title="Edit feature"
                   >
                     <Edit3 className="h-3 w-3" />
@@ -674,7 +916,12 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                       e.stopPropagation();
                       handleDelete(feature.id);
                     }}
-                    className="rounded p-1 text-slate-400 transition-colors hover:bg-rose-500/15 hover:text-rose-400"
+                    aria-label={`Delete ${feature.name}`}
+                    className={`rounded p-1 transition-colors cursor-pointer ${
+                      p.isDark
+                        ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                        : "text-slate-600 hover:bg-rose-50 hover:text-rose-700"
+                    }`}
                     title="Delete feature"
                   >
                     <Trash2 className="h-3 w-3" />

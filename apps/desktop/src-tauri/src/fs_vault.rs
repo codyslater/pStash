@@ -2,12 +2,193 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "__pycache__"];
+
+/// Stores the user-approved local vault root selected via the native OS folder picker.
+/// Every native vault read/write/delete command validates targets against this scope.
+#[derive(Clone, Default)]
+pub struct ApprovedVaultScope {
+    root: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl ApprovedVaultScope {
+    pub fn new() -> Self {
+        Self {
+            root: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_root(root: PathBuf) -> Self {
+        let scope = Self::new();
+        scope.set_root(root);
+        scope
+    }
+
+    pub fn set_root(&self, root: PathBuf) {
+        let canonical = canonicalize_with_ancestor(&root);
+        if let Ok(mut guard) = self.root.lock() {
+            *guard = Some(canonical);
+        }
+    }
+
+    pub fn get_root(&self) -> Option<PathBuf> {
+        self.root.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn validate_path(&self, raw_path: &Path) -> Result<PathBuf, String> {
+        let approved_root = self
+            .get_root()
+            .ok_or_else(|| "No approved vault folder selected. Pick a vault folder first.".to_string())?;
+        let canonical_root = canonicalize_with_ancestor(&approved_root);
+        let canonical_target = canonicalize_with_ancestor(raw_path);
+
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(format!(
+                "Access denied: path \"{}\" is outside the approved vault \"{}\".",
+                raw_path.display(),
+                approved_root.display()
+            ));
+        }
+
+        Ok(canonical_target)
+    }
+}
+
+/// Lexically normalizes `.` and `..` components, then canonicalizes either the path itself
+/// or its nearest existing ancestor via `fs::canonicalize` to block symlink escapes.
+pub fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    if let Ok(real) = fs::canonicalize(&normalized) {
+        return real;
+    }
+
+    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized.as_path();
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            trailing.push(name.to_os_string());
+        }
+        if let Ok(real_parent) = fs::canonicalize(parent) {
+            let mut rebuilt = real_parent;
+            for seg in trailing.into_iter().rev() {
+                rebuilt.push(seg);
+            }
+            return rebuilt;
+        }
+        cursor = parent;
+    }
+
+    normalized
+}
+
+/// Atomically replaces `target` with `tmp_path` without ever deleting the original
+/// before replacement succeeds. On failure, the original remains intact and `tmp_path`
+/// is preserved for recovery.
+pub fn atomic_replace_with_ops<FRename, FRemove>(
+    tmp_path: &Path,
+    target: &Path,
+    mut rename_fn: FRename,
+    mut remove_fn: FRemove,
+) -> Result<(), String>
+where
+    FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
+    FRemove: FnMut(&Path) -> std::io::Result<()>,
+{
+    match rename_fn(tmp_path, target) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if target.exists() {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let file_name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_string());
+                let backup_path = target.with_file_name(format!(
+                    ".{}.crackgene.orig.{}.{}",
+                    file_name,
+                    std::process::id(),
+                    nanos
+                ));
+
+                // Move original aside to a sibling backup first (never delete it upfront)
+                if let Err(backup_err) = rename_fn(target, &backup_path) {
+                    return Err(format!(
+                        "Atomic replace failed for {} (rename: {}; backup-move: {}). Original intact; temp file preserved at {}.",
+                        target.display(),
+                        first_err,
+                        backup_err,
+                        tmp_path.display()
+                    ));
+                }
+
+                // Now move temp file into place
+                match rename_fn(tmp_path, target) {
+                    Ok(()) => {
+                        let _ = remove_fn(&backup_path);
+                        Ok(())
+                    }
+                    Err(second_err) => {
+                        // Restore original from backup immediately and keep tmp_path recoverable
+                        let restore_note = match rename_fn(&backup_path, target) {
+                            Ok(()) => "Original file restored.".to_string(),
+                            Err(restore_err) => format!(
+                                "Original backup retained at {} (restore error: {}).",
+                                backup_path.display(),
+                                restore_err
+                            ),
+                        };
+                        Err(format!(
+                            "Atomic replace failed for {} ({} / {}). {} Recoverable temp file kept at {}.",
+                            target.display(),
+                            first_err,
+                            second_err,
+                            restore_note,
+                            tmp_path.display()
+                        ))
+                    }
+                }
+            } else {
+                Err(format!(
+                    "Atomic rename failed ({}) for {}. Recoverable temp file kept at {}.",
+                    first_err,
+                    target.display(),
+                    tmp_path.display()
+                ))
+            }
+        }
+    }
+}
+
+pub fn atomic_replace_file(tmp_path: &Path, target: &Path) -> Result<(), String> {
+    atomic_replace_with_ops(tmp_path, target, |a, b| fs::rename(a, b), |p| fs::remove_file(p))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,30 +299,40 @@ fn collect_entries(
     Ok(())
 }
 
-/// Opens a native OS folder picker for selecting a CrackGene local vault.
+/// Opens a native OS folder picker for selecting a CrackGene local vault and records
+/// the user-approved root in Tauri state so subsequent filesystem commands are scoped to it.
 #[tauri::command]
-pub async fn vault_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn vault_pick_folder(
+    app: AppHandle,
+    scope: State<'_, ApprovedVaultScope>,
+) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
         .set_title("Select CrackGene Vault Folder")
         .pick_folder(move |folder_path| {
-            let resolved = folder_path.and_then(|fp| {
-                fp.into_path()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-            });
+            let resolved = folder_path.and_then(|fp| fp.into_path().ok());
             let _ = tx.send(resolved);
         });
 
-    rx.await
-        .map_err(|_| "Folder picker dialog was cancelled unexpectedly".to_string())
+    let picked = rx
+        .await
+        .map_err(|_| "Folder picker dialog was cancelled unexpectedly".to_string())?;
+
+    if let Some(ref dir) = picked {
+        scope.set_root(dir.clone());
+    }
+
+    Ok(picked.map(|p| p.to_string_lossy().into_owned()))
 }
 
-/// Scans a local vault directory and returns sorted entries.
-#[tauri::command]
-pub fn vault_read_dir(root_path: String, recursive: Option<bool>) -> Result<Vec<VaultEntry>, String> {
-    let root = expand_tilde(&root_path);
+pub fn vault_read_dir_scoped(
+    scope: &ApprovedVaultScope,
+    root_path: String,
+    recursive: Option<bool>,
+) -> Result<Vec<VaultEntry>, String> {
+    let raw_root = expand_tilde(&root_path);
+    let root = scope.validate_path(&raw_root)?;
     if !root.exists() {
         return Err(format!("Vault directory does not exist: {}", root.display()));
     }
@@ -159,10 +350,25 @@ pub fn vault_read_dir(root_path: String, recursive: Option<bool>) -> Result<Vec<
     Ok(entries)
 }
 
-/// Reads a single vault file and returns its base64-encoded bytes and metadata.
+/// Scans an approved local vault directory off the UI thread and returns sorted entries.
 #[tauri::command]
-pub fn vault_read_file(path: String) -> Result<VaultFilePayload, String> {
-    let target = expand_tilde(&path);
+pub async fn vault_read_dir(
+    scope: State<'_, ApprovedVaultScope>,
+    root_path: String,
+    recursive: Option<bool>,
+) -> Result<Vec<VaultEntry>, String> {
+    let scope_clone = scope.inner().clone();
+    tokio::task::spawn_blocking(move || vault_read_dir_scoped(&scope_clone, root_path, recursive))
+        .await
+        .map_err(|e| format!("Vault scan task failed: {}", e))?
+}
+
+pub fn vault_read_file_scoped(
+    scope: &ApprovedVaultScope,
+    path: String,
+) -> Result<VaultFilePayload, String> {
+    let raw_target = expand_tilde(&path);
+    let target = scope.validate_path(&raw_target)?;
     let metadata = fs::metadata(&target)
         .map_err(|e| format!("Failed to stat {}: {}", target.display(), e))?;
     if !metadata.is_file() {
@@ -185,15 +391,26 @@ pub fn vault_read_file(path: String) -> Result<VaultFilePayload, String> {
     })
 }
 
-/// Atomically writes a file to disk (write temp sibling + rename) to prevent partial writes.
-/// Accepts either `bytes_base64` (binary-safe for `.dna` / `.cgene.json`) or UTF-8 `text`.
+/// Reads a single file inside the approved vault off the UI thread.
 #[tauri::command]
-pub fn vault_write_file(
+pub async fn vault_read_file(
+    scope: State<'_, ApprovedVaultScope>,
+    path: String,
+) -> Result<VaultFilePayload, String> {
+    let scope_clone = scope.inner().clone();
+    tokio::task::spawn_blocking(move || vault_read_file_scoped(&scope_clone, path))
+        .await
+        .map_err(|e| format!("Vault read task failed: {}", e))?
+}
+
+pub fn vault_write_file_scoped(
+    scope: &ApprovedVaultScope,
     path: String,
     bytes_base64: Option<String>,
     text: Option<String>,
 ) -> Result<u64, String> {
-    let target = expand_tilde(&path);
+    let raw_target = expand_tilde(&path);
+    let target = scope.validate_path(&raw_target)?;
     let data: Vec<u8> = match (bytes_base64, text) {
         (Some(b64), _) => BASE64
             .decode(b64.as_bytes())
@@ -230,62 +447,86 @@ pub fn vault_write_file(
         tmp_file
             .write_all(&data)
             .map_err(|e| format!("Failed to write temp file {}: {}", tmp_path.display(), e))?;
-        let _ = tmp_file.sync_all();
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &target) {
-        // On Windows, rename over an existing file can fail; fall back to replace.
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-            fs::rename(&tmp_path, &target).map_err(|e2| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Atomic rename failed ({} / {}) for {}",
-                    err,
-                    e2,
-                    target.display()
-                )
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Atomic rename failed ({}) for {}",
-                err,
-                target.display()
-            ));
-        }
-    }
+    atomic_replace_file(&tmp_path, &target)?;
 
     Ok(data.len() as u64)
 }
 
-/// Deletes a file inside the user's vault.
+/// Atomically writes a file inside the approved vault off the UI thread.
 #[tauri::command]
-pub fn vault_delete_file(path: String) -> Result<(), String> {
-    let target = expand_tilde(&path);
+pub async fn vault_write_file(
+    scope: State<'_, ApprovedVaultScope>,
+    path: String,
+    bytes_base64: Option<String>,
+    text: Option<String>,
+) -> Result<u64, String> {
+    let scope_clone = scope.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        vault_write_file_scoped(&scope_clone, path, bytes_base64, text)
+    })
+    .await
+    .map_err(|e| format!("Vault write task failed: {}", e))?
+}
+
+pub fn vault_delete_file_scoped(
+    scope: &ApprovedVaultScope,
+    path: String,
+) -> Result<(), String> {
+    let raw_target = expand_tilde(&path);
+    let target = scope.validate_path(&raw_target)?;
     if !target.exists() {
         return Ok(());
     }
     fs::remove_file(&target).map_err(|e| format!("Failed to delete {}: {}", target.display(), e))
 }
 
+/// Deletes a file inside the user's approved vault off the UI thread.
+#[tauri::command]
+pub async fn vault_delete_file(
+    scope: State<'_, ApprovedVaultScope>,
+    path: String,
+) -> Result<(), String> {
+    let scope_clone = scope.inner().clone();
+    tokio::task::spawn_blocking(move || vault_delete_file_scoped(&scope_clone, path))
+        .await
+        .map_err(|e| format!("Vault delete task failed: {}", e))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn unique_tmp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crackgene_vault_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp vault");
+        dir
+    }
+
     #[test]
     fn atomic_write_read_scan_and_delete_roundtrip() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "crackgene_vault_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        fs::create_dir_all(&tmp_dir).expect("create temp vault");
+        let tmp_dir = unique_tmp_dir("roundtrip");
+        let scope = ApprovedVaultScope::with_root(tmp_dir.clone());
 
         let file_path = tmp_dir.join("plasmids").join("pUC19.cgene.json");
         let payload_text = r#"{"schemaVersion":"1.0.0","name":"pUC19"}"#;
 
-        let written = vault_write_file(
+        let written = vault_write_file_scoped(
+            &scope,
             file_path.to_string_lossy().into_owned(),
             None,
             Some(payload_text.to_string()),
@@ -293,20 +534,122 @@ mod tests {
         .expect("atomic write");
         assert_eq!(written as usize, payload_text.len());
 
-        let read_back =
-            vault_read_file(file_path.to_string_lossy().into_owned()).expect("read back");
+        let read_back = vault_read_file_scoped(&scope, file_path.to_string_lossy().into_owned())
+            .expect("read back");
         let decoded = BASE64
             .decode(read_back.bytes_base64.as_bytes())
             .expect("decode base64");
         assert_eq!(String::from_utf8(decoded).unwrap(), payload_text);
 
-        let entries = vault_read_dir(tmp_dir.to_string_lossy().into_owned(), Some(true))
-            .expect("read dir");
+        let entries =
+            vault_read_dir_scoped(&scope, tmp_dir.to_string_lossy().into_owned(), Some(true))
+                .expect("read dir");
         assert!(entries.iter().any(|e| e.name == "pUC19.cgene.json"
             && e.extension.as_deref() == Some("cgene.json")));
 
-        vault_delete_file(file_path.to_string_lossy().into_owned()).expect("delete file");
+        vault_delete_file_scoped(&scope, file_path.to_string_lossy().into_owned())
+            .expect("delete file");
         assert!(!file_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn vault_scope_rejects_unapproved_and_out_of_scope_paths() {
+        let vault_dir = unique_tmp_dir("scope_in");
+        let outside_dir = unique_tmp_dir("scope_out");
+        let outside_file = outside_dir.join("secret.txt");
+        fs::write(&outside_file, "sensitive").expect("write outside");
+
+        // Unapproved empty scope rejects all operations
+        let empty_scope = ApprovedVaultScope::new();
+        assert!(vault_read_file_scoped(
+            &empty_scope,
+            outside_file.to_string_lossy().into_owned()
+        )
+        .is_err());
+
+        // Scoped vault rejects outside paths and traversal
+        let scope = ApprovedVaultScope::with_root(vault_dir.clone());
+        assert!(vault_read_file_scoped(&scope, outside_file.to_string_lossy().into_owned())
+            .is_err());
+        assert!(vault_write_file_scoped(
+            &scope,
+            outside_dir.join("pwned.txt").to_string_lossy().into_owned(),
+            None,
+            Some("bad".to_string())
+        )
+        .is_err());
+        assert!(vault_delete_file_scoped(&scope, outside_file.to_string_lossy().into_owned())
+            .is_err());
+        assert!(outside_file.exists());
+
+        let traversal = vault_dir
+            .join("..")
+            .join(outside_dir.file_name().unwrap())
+            .join("secret.txt");
+        assert!(
+            vault_read_file_scoped(&scope, traversal.to_string_lossy().into_owned()).is_err()
+        );
+
+        // Symlink escape inside approved vault is also blocked
+        #[cfg(unix)]
+        {
+            let link_path = vault_dir.join("symlink_out.txt");
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("symlink");
+            assert!(
+                vault_read_file_scoped(&scope, link_path.to_string_lossy().into_owned()).is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn atomic_replace_preserves_original_and_temp_on_rename_failure() {
+        let tmp_dir = unique_tmp_dir("atomic_fail");
+        let target = tmp_dir.join("plasmid.cgene.json");
+        let tmp_file = tmp_dir.join(".plasmid.cgene.json.tmp");
+        fs::write(&target, "ORIGINAL_VALID_DATA").expect("write orig");
+        fs::write(&tmp_file, "NEW_PENDING_DATA").expect("write tmp");
+
+        // Fault injection: allow moving target -> backup, fail moving tmp -> target, allow restoring backup -> target
+        let mut call_num = 0usize;
+        let res = atomic_replace_with_ops(
+            &tmp_file,
+            &target,
+            |from, to| {
+                call_num += 1;
+                match call_num {
+                    // 1. Direct rename(tmp -> target) fails (simulating Windows lock/replace error)
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated rename over existing failure",
+                    )),
+                    // 2. Backup move(target -> backup) succeeds
+                    2 => fs::rename(from, to),
+                    // 3. Second rename(tmp -> target) fails
+                    3 => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated second rename failure",
+                    )),
+                    // 4. Restore(backup -> target) succeeds
+                    _ => fs::rename(from, to),
+                }
+            },
+            |p| fs::remove_file(p),
+        );
+
+        assert!(res.is_err(), "Replace should report error");
+        assert_eq!(
+            fs::read_to_string(&target).expect("original must remain readable"),
+            "ORIGINAL_VALID_DATA"
+        );
+        assert_eq!(
+            fs::read_to_string(&tmp_file).expect("temp file must be preserved for recovery"),
+            "NEW_PENDING_DATA"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

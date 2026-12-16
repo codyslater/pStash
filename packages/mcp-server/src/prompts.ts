@@ -16,7 +16,7 @@ export function registerVaultPrompts(server: McpServer): void {
         backbone: z.string().describe("Backbone construct name or path in vault"),
         inserts: z.string().describe("Comma-separated insert construct names or paths"),
         enzyme: z
-          .enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"])
+          .enum(["BsaI", "BsmBI", "BbsI", "Esp3I", "SapI", "PaqCI"])
           .optional()
           .describe("Type IIS restriction enzyme (default: BsaI)"),
         organism: z

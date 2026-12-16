@@ -2,12 +2,13 @@
  * LinearMapCanvas — 120fps Retina HTML5 Canvas 2D zoomable linear construct strip.
  *
  * Features:
- * - LOD-adaptive ruler ticks & coordinates.
- * - Directional feature arrows packed into non-overlapping horizontal lanes.
- * - Restriction site ticks with horizontal de-collided labels (unique bold, methylation `*`).
+ * - LOD-adaptive ruler ticks & coordinates with batched minor ticks and 1× hairline snapping.
+ * - Directional feature arrows packed into non-overlapping horizontal lanes with arrowhead-offset
+ *   ellipsized labels and WCAG 2.1 contrast text.
+ * - 2-pass unique-first restriction enzyme label placement (unique bold, methylation `*`).
  * - Primer binding arrows with 5' flap tails.
- * - Interactive selection brush (drag to create, drag edges to resize, drag body to slide),
- *   bidirectionally synced with CircularMapCanvas and SequenceCanvas.
+ * - Interactive selection brush (drag to create, drag edges to resize including origin-wrapping
+ *   selections, drag body to slide), throttled at ~30Hz during drag with instant 120fps canvas preview.
  */
 
 import React, {
@@ -28,7 +29,10 @@ import {
   getContrastTextColor,
   getFeatureColor,
   setupRetinaCanvas,
+  snapHairline,
   traceRoundedRect,
+  truncateTextWithEllipsis,
+  useDevicePixelRatio,
   withAlpha,
 } from "./theme";
 import {
@@ -37,6 +41,7 @@ import {
   clampBp,
   computeLinearLod,
   formatBp,
+  getFeatureCircularSpan,
   getLinearFeatureSpans,
   hitTestRects,
   normalizeCircularRange,
@@ -49,12 +54,18 @@ import {
   stepSpring,
 } from "./motion";
 
+export type LinearCanvasHit =
+  | { kind: "feature"; feature: Feature; x: number; y: number }
+  | { kind: "enzyme"; site: CutSite; x: number; y: number }
+  | { kind: "primer"; primer: Primer; x: number; y: number };
+
 export interface LinearMapCanvasProps {
   construct: Construct;
   cutSites?: CutSite[];
   selection?: SequenceSelection | null;
   selectedFeatureId?: string | null;
   theme?: CanvasThemeMode;
+  colorBlindSafe?: boolean;
   showEnzymes?: boolean;
   uniqueCuttersOnly?: boolean;
   showPrimers?: boolean;
@@ -65,6 +76,10 @@ export interface LinearMapCanvasProps {
   onCutSiteClick?: (site: CutSite) => void;
   onPrimerClick?: (primer: Primer) => void;
   onViewportChange?: (range: { start: number; end: number }) => void;
+  onContextMenuCanvas?: (
+    e: React.MouseEvent<HTMLCanvasElement>,
+    hit: LinearCanvasHit | null
+  ) => void;
 }
 
 export interface LinearMapCanvasHandle {
@@ -95,15 +110,18 @@ interface DragState {
   anchorBp: number;
   origSelStart: number;
   origSelEnd: number;
+  origWrapsOrigin: boolean;
   origViewStart: number;
   origViewEnd: number;
   moved: boolean;
 }
 
-type LinearHover =
-  | { kind: "feature"; feature: Feature; x: number; y: number }
-  | { kind: "enzyme"; site: CutSite; x: number; y: number }
-  | { kind: "primer"; primer: Primer; x: number; y: number };
+function getLinearHoverSig(h: LinearCanvasHit | null): string | null {
+  if (!h) return null;
+  if (h.kind === "feature") return `f:${h.feature.id}`;
+  if (h.kind === "enzyme") return `e:${h.site.enzymeName}@${h.site.topCut}`;
+  return `p:${h.primer.id}`;
+}
 
 function traceHorizontalArrow(
   ctx: CanvasRenderingContext2D,
@@ -112,13 +130,13 @@ function traceHorizontalArrow(
   w: number,
   h: number,
   strand: 1 | -1 | 0
-): void {
+): number {
   const head = strand === 0 ? 0 : Math.min(11, Math.max(5, w * 0.35), h * 0.85);
   const r = Math.min(3, h / 2, w / 4);
   ctx.beginPath();
   if (strand === 0 || w < 8) {
     traceRoundedRect(ctx, x, y, Math.max(2, w), h, r);
-    return;
+    return 0;
   }
   if (strand === 1) {
     ctx.moveTo(x + r, y);
@@ -140,6 +158,7 @@ function traceHorizontalArrow(
     ctx.lineTo(x, y + h / 2);
     ctx.closePath();
   }
+  return head;
 }
 
 export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvasProps>(
@@ -150,6 +169,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selection = null,
       selectedFeatureId = null,
       theme: themeMode = "dark",
+      colorBlindSafe = false,
       showEnzymes = true,
       uniqueCuttersOnly = false,
       showPrimers = true,
@@ -160,6 +180,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onCutSiteClick,
       onPrimerClick,
       onViewportChange,
+      onContextMenuCanvas,
     },
     ref
   ) {
@@ -169,10 +190,14 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     const rafIdRef = useRef<number | null>(null);
     const lastFrameTsRef = useRef<number>(0);
     const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
+    const lastSelectionEmitTsRef = useRef<number>(0);
 
     const seqLength = Math.max(1, construct.sequence.length);
     const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
-    const theme = useMemo(() => getCanvasTheme(effectiveThemeMode), [effectiveThemeMode]);
+    const theme = useMemo(
+      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe }),
+      [effectiveThemeMode, colorBlindSafe]
+    );
 
     const cameraRef = useRef<LinearCamera>({
       viewStart: 0,
@@ -189,6 +214,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         targetStart: 0,
         targetEnd: seqLength,
       };
+      hoverRef.current = null;
     }, [construct.id, seqLength]);
 
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
@@ -198,6 +224,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       anchorBp: 0,
       origSelStart: 0,
       origSelEnd: 0,
+      origWrapsOrigin: false,
       origViewStart: 0,
       origViewEnd: seqLength,
       moved: false,
@@ -209,7 +236,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       }
     }, [selection]);
 
-    const hoverRef = useRef<LinearHover | null>(null);
+    const hoverRef = useRef<LinearCanvasHit | null>(null);
     const featureRectsRef = useRef<RectHitTarget<Feature>[]>([]);
     const enzymeRectsRef = useRef<RectHitTarget<CutSite>[]>([]);
     const primerRectsRef = useRef<RectHitTarget<Primer>[]>([]);
@@ -296,6 +323,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onCutSiteClick,
       onPrimerClick,
       onViewportChange,
+      onContextMenuCanvas,
     });
 
     propsRef.current = {
@@ -314,6 +342,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onCutSiteClick,
       onPrimerClick,
       onViewportChange,
+      onContextMenuCanvas,
     };
 
     const padLeft = 18;
@@ -325,459 +354,523 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       return padLeft + ((bp - cam.viewStart) / span) * usableW;
     }, []);
 
-    const xToBp = useCallback((x: number, width: number, cam: LinearCamera): number => {
-      const usableW = Math.max(1, width - padLeft - padRight);
-      const span = Math.max(1, cam.viewEnd - cam.viewStart);
-      const raw = cam.viewStart + ((x - padLeft) / usableW) * span;
-      return clampBp(raw, propsRef.current.seqLength);
+    const xToBp = useCallback(
+      (x: number, width: number, cam: LinearCamera, useTarget = false): number => {
+        const usableW = Math.max(1, width - padLeft - padRight);
+        const start = useTarget ? cam.targetStart : cam.viewStart;
+        const end = useTarget ? cam.targetEnd : cam.viewEnd;
+        const span = Math.max(1, end - start);
+        const raw = start + ((x - padLeft) / usableW) * span;
+        return clampBp(raw, propsRef.current.seqLength);
+      },
+      []
+    );
+
+    const emitThrottledSelection = useCallback((sel: SequenceSelection | null, immediate = false) => {
+      const now = performance.now();
+      if (immediate || now - lastSelectionEmitTsRef.current >= 33) {
+        lastSelectionEmitTsRef.current = now;
+        propsRef.current.onSelectionChange?.(sel);
+      }
     }, []);
 
-    const drawFrame = useCallback((nowTs?: number) => {
-      rafIdRef.current = null;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const { width, height } = sizeRef.current;
-      if (width <= 0 || height <= 0) return;
+    const drawFrame = useCallback(
+      (nowTs?: number) => {
+        rafIdRef.current = null;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const { width, height } = sizeRef.current;
+        if (width <= 0 || height <= 0) return;
 
-      const ctx = setupRetinaCanvas(canvas, width, height);
-      if (!ctx) return;
+        const dpr =
+          typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 3) : 1;
+        const ctx = setupRetinaCanvas(canvas, width, height, { dpr, alpha: false });
+        if (!ctx) return;
 
-      const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
-      const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
-      lastFrameTsRef.current = frameNow;
+        const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
+        const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
+        lastFrameTsRef.current = frameNow;
 
-      const cam = cameraRef.current;
-      let needsAnotherFrame = false;
+        const cam = cameraRef.current;
+        let needsAnotherFrame = false;
 
-      if (
-        Math.abs(cam.targetStart - cam.viewStart) > 0.25 ||
-        Math.abs(cam.targetEnd - cam.viewEnd) > 0.25
-      ) {
-        cam.viewStart = damp(cam.viewStart, cam.targetStart, 15, dt);
-        cam.viewEnd = damp(cam.viewEnd, cam.targetEnd, 15, dt);
         if (
           Math.abs(cam.targetStart - cam.viewStart) > 0.25 ||
           Math.abs(cam.targetEnd - cam.viewEnd) > 0.25
         ) {
-          needsAnotherFrame = true;
+          cam.viewStart = damp(cam.viewStart, cam.targetStart, 15, dt);
+          cam.viewEnd = damp(cam.viewEnd, cam.targetEnd, 15, dt);
+          if (
+            Math.abs(cam.targetStart - cam.viewStart) > 0.25 ||
+            Math.abs(cam.targetEnd - cam.viewEnd) > 0.25
+          ) {
+            needsAnotherFrame = true;
+          } else {
+            cam.viewStart = cam.targetStart;
+            cam.viewEnd = cam.targetEnd;
+          }
         } else {
           cam.viewStart = cam.targetStart;
           cam.viewEnd = cam.targetEnd;
         }
-      } else {
-        cam.viewStart = cam.targetStart;
-        cam.viewEnd = cam.targetEnd;
-      }
 
-      const p = propsRef.current;
-      const t = p.theme;
-      const len = p.seqLength;
-      const pub = p.publicationMode;
-      const visibleSpan = Math.max(1, cam.viewEnd - cam.viewStart);
-      const usableW = Math.max(1, width - padLeft - padRight);
-      const lod = computeLinearLod(visibleSpan, usableW);
-      const hover = hoverRef.current;
+        const p = propsRef.current;
+        const t = p.theme;
+        const len = p.seqLength;
+        const pub = p.publicationMode;
+        const visibleSpan = Math.max(1, cam.viewEnd - cam.viewStart);
+        const usableW = Math.max(1, width - padLeft - padRight);
+        const lod = computeLinearLod(visibleSpan, usableW);
+        const hover = hoverRef.current;
 
-      ctx.fillStyle = t.bg;
-      ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = t.bg;
+        ctx.fillRect(0, 0, width, height);
 
-      const featureRects: RectHitTarget<Feature>[] = [];
-      const enzymeRects: RectHitTarget<CutSite>[] = [];
-      const primerRects: RectHitTarget<Primer>[] = [];
+        const featureRects: RectHitTarget<Feature>[] = [];
+        const enzymeRects: RectHitTarget<CutSite>[] = [];
+        const primerRects: RectHitTarget<Primer>[] = [];
 
-      const enzymeBandY = p.showEnzymes && p.visibleCutSites.length > 0 ? 24 : 8;
-      const rulerY = enzymeBandY + 14;
-      const backboneY = rulerY + 14;
+        const enzymeBandY = p.showEnzymes && p.visibleCutSites.length > 0 ? 24 : 8;
+        const rulerY = enzymeBandY + 14;
+        const backboneY = rulerY + 14;
 
-      // 1. Selection Brush Overlay (supports split origin-wrapping ranges on linear strip; hidden in publication mode)
-      const sel = activeSelectionRef.current;
-      if (!pub && sel) {
-        const norm = normalizeCircularRange(
-          sel.start,
-          sel.end,
-          len,
-          p.construct.topology === "circular",
-          sel.wrapsOrigin
-        );
-        if (norm.length > 0) {
-          const ranges: Array<[number, number]> = norm.wrapsOrigin
-            ? [
-                [norm.start, len],
-                [0, norm.end],
-              ]
-            : [[norm.start, norm.end]];
+        // 1. Selection Brush Overlay (supports split origin-wrapping ranges + draggable handles on BOTH ends!)
+        const sel = activeSelectionRef.current;
+        if (!pub && sel) {
+          const norm = normalizeCircularRange(
+            sel.start,
+            sel.end,
+            len,
+            p.construct.topology === "circular",
+            sel.wrapsOrigin
+          );
+          if (norm.length > 0) {
+            const ranges: Array<{ s: number; e: number; drawLeftHandle: boolean; drawRightHandle: boolean }> =
+              norm.wrapsOrigin
+                ? [
+                    { s: norm.start, e: len, drawLeftHandle: true, drawRightHandle: false },
+                    { s: 0, e: norm.end, drawLeftHandle: false, drawRightHandle: true },
+                  ]
+                : [{ s: norm.start, e: norm.end, drawLeftHandle: true, drawRightHandle: true }];
 
-          ctx.save();
-          for (const [s, e] of ranges) {
-            const x1 = Math.max(padLeft, bpToX(s, width, cam));
-            const x2 = Math.min(width - padRight, bpToX(e, width, cam));
-            if (x2 <= x1) continue;
+            ctx.save();
+            for (const r of ranges) {
+              const x1 = Math.max(padLeft, bpToX(r.s, width, cam));
+              const x2 = Math.min(width - padRight, bpToX(r.e, width, cam));
+              if (x2 <= x1) continue;
 
-            ctx.fillStyle = t.selectionFill;
-            ctx.fillRect(x1, rulerY - 2, x2 - x1, height - rulerY - 8);
+              ctx.fillStyle = t.selectionFill;
+              ctx.fillRect(x1, rulerY - 2, x2 - x1, height - rulerY - 8);
 
-            // Top active accent bar
-            ctx.fillStyle = t.selectionStroke;
-            ctx.fillRect(x1, rulerY - 2, x2 - x1, 2.5);
+              ctx.fillStyle = t.selectionStroke;
+              ctx.fillRect(x1, rulerY - 2, x2 - x1, 2.5);
 
-            // Draggable left/right handles
-            ctx.strokeStyle = t.selectionStroke;
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            ctx.moveTo(x1, rulerY - 2);
-            ctx.lineTo(x1, height - 10);
-            ctx.moveTo(x2, rulerY - 2);
-            ctx.lineTo(x2, height - 10);
-            ctx.stroke();
+              ctx.strokeStyle = t.selectionStroke;
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.moveTo(x1, rulerY - 2);
+              ctx.lineTo(x1, height - 10);
+              ctx.moveTo(x2, rulerY - 2);
+              ctx.lineTo(x2, height - 10);
+              ctx.stroke();
 
-            // Pill grip handles
-            for (const hx of [x1, x2]) {
-              traceRoundedRect(ctx, hx - 3, backboneY - 9, 6, 18, 3);
-              ctx.fillStyle = t.selectionHandle;
-              ctx.fill();
+              if (r.drawLeftHandle) {
+                traceRoundedRect(ctx, x1 - 3, backboneY - 9, 6, 18, 3);
+                ctx.fillStyle = t.selectionHandle;
+                ctx.fill();
+              }
+              if (r.drawRightHandle) {
+                traceRoundedRect(ctx, x2 - 3, backboneY - 9, 6, 18, 3);
+                ctx.fillStyle = t.selectionHandle;
+                ctx.fill();
+              }
             }
+            ctx.restore();
           }
-          ctx.restore();
         }
-      }
 
-      // 2. Restriction Enzyme Site Ticks & De-Collided Top Labels
-      if (p.showEnzymes && p.visibleCutSites.length > 0) {
-        ctx.save();
-        let lastLabelRightX = -Infinity;
-        let drawnLabels = 0;
+        // 2. Restriction Enzyme Site Ticks & 2-Pass Unique-First De-Collided Top Labels
+        if (p.showEnzymes && p.visibleCutSites.length > 0) {
+          ctx.save();
+          const inViewSites: Array<{
+            site: CutSite;
+            x: number;
+            isUnique: boolean;
+            isBlocked: boolean;
+            isHovered: boolean;
+          }> = [];
 
-        // Prioritize unique cutters first for label slots, then draw ticks for all visible
-        for (const site of p.visibleCutSites) {
-          if (site.topCut < cam.viewStart || site.topCut > cam.viewEnd) continue;
-          const x = bpToX(site.topCut, width, cam);
-          const isUnique = (site.totalCutsForEnzyme ?? 1) === 1;
-          const isBlocked = site.methylationBlocked;
-          const isHovered =
-            hover?.kind === "enzyme" &&
-            hover.site.enzymeName === site.enzymeName &&
-            hover.site.topCut === site.topCut;
+          for (const site of p.visibleCutSites) {
+            if (site.topCut < cam.viewStart || site.topCut > cam.viewEnd) continue;
+            const x = bpToX(site.topCut, width, cam);
+            const isUnique = (site.totalCutsForEnzyme ?? 1) === 1;
+            const isBlocked = site.methylationBlocked;
+            const isHovered =
+              hover?.kind === "enzyme" &&
+              hover.site.enzymeName === site.enzymeName &&
+              hover.site.topCut === site.topCut;
+            inViewSites.push({ site, x, isUnique, isBlocked, isHovered });
 
-          ctx.beginPath();
-          ctx.moveTo(x, enzymeBandY + 2);
-          ctx.lineTo(x, backboneY + 3);
-          ctx.strokeStyle = isBlocked
-            ? t.enzymeBlocked
-            : isHovered
-              ? t.selectionStroke
-              : isUnique
-                ? withAlpha(t.enzymeUnique, 0.55)
-                : withAlpha(t.enzymeMulti, 0.32);
-          ctx.lineWidth = isHovered ? 1.8 : isUnique ? 1.15 : 0.75;
-          if (isBlocked) ctx.setLineDash([2, 2]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          const text = isBlocked ? `${site.enzymeName}*` : site.enzymeName;
-          ctx.font = `${isUnique ? 600 : 400} 10px ${FONT_MONO}`;
-          const tw = ctx.measureText(text).width;
-          const lx = x - tw / 2;
-
-          if (
-            (isUnique || drawnLabels < lod.maxEnzymeLabels) &&
-            lx > lastLabelRightX + 6 &&
-            lx >= padLeft &&
-            lx + tw <= width - padRight
-          ) {
-            ctx.fillStyle = isBlocked
+            const sx = snapHairline(x, dpr);
+            ctx.beginPath();
+            ctx.moveTo(sx, enzymeBandY + 2);
+            ctx.lineTo(sx, backboneY + 3);
+            ctx.strokeStyle = isBlocked
               ? t.enzymeBlocked
               : isHovered
                 ? t.selectionStroke
                 : isUnique
+                  ? withAlpha(t.enzymeUnique, 0.55)
+                  : withAlpha(t.enzymeMulti, 0.32);
+            ctx.lineWidth = isHovered ? 1.8 : isUnique ? 1.15 : 0.75;
+            if (isBlocked) ctx.setLineDash([2, 2]);
+            ctx.stroke();
+            if (isBlocked) ctx.setLineDash([]);
+          }
+
+          // 2-pass label placement: unique cutters first, multi-cutters second in remaining gaps!
+          const placedIntervals: Array<[number, number]> = [];
+          const labeledSiteSet = new Set<CutSite>();
+          let drawnLabels = 0;
+
+          const overlapsPlaced = (lx: number, rx: number): boolean => {
+            for (const [a, b] of placedIntervals) {
+              if (lx < b + 6 && rx + 6 > a) return true;
+            }
+            return false;
+          };
+
+          const tryPlaceLabel = (entry: (typeof inViewSites)[number], enforceBudget: boolean) => {
+            if (enforceBudget && drawnLabels >= lod.maxEnzymeLabels) return;
+            const text = entry.isBlocked ? `${entry.site.enzymeName}*` : entry.site.enzymeName;
+            ctx.font = `${entry.isUnique ? 600 : 400} 10.5px ${FONT_MONO}`;
+            const tw = ctx.measureText(text).width;
+            const lx = entry.x - tw / 2;
+            const rx = lx + tw;
+            if (lx < padLeft || rx > width - padRight) return;
+            if (overlapsPlaced(lx, rx)) return;
+
+            ctx.fillStyle = entry.isBlocked
+              ? t.enzymeBlocked
+              : entry.isHovered
+                ? t.selectionStroke
+                : entry.isUnique
                   ? t.enzymeUnique
                   : t.enzymeMulti;
             ctx.textAlign = "left";
             ctx.textBaseline = "bottom";
             ctx.fillText(text, lx, enzymeBandY);
-            lastLabelRightX = lx + tw;
+            placedIntervals.push([lx, rx]);
+            labeledSiteSet.add(entry.site);
             drawnLabels++;
 
             enzymeRects.push({
-              id: `${site.enzymeName}@${site.topCut}`,
+              id: `${entry.site.enzymeName}@${entry.site.topCut}`,
               x: lx - 2,
-              y: enzymeBandY - 12,
+              y: enzymeBandY - 13,
               width: tw + 4,
-              height: 15,
-              data: site,
+              height: 16,
+              data: entry.site,
             });
-          } else {
-            enzymeRects.push({
-              id: `${site.enzymeName}@${site.topCut}`,
-              x: x - 3,
-              y: enzymeBandY,
-              width: 6,
-              height: backboneY - enzymeBandY + 4,
-              data: site,
-            });
+          };
+
+          // Pass 1: Unique cutters
+          for (const entry of inViewSites) {
+            if (entry.isUnique) tryPlaceLabel(entry, false);
           }
+          // Pass 2: Multi-cutters (skip measureText once budget exhausted)
+          if (drawnLabels < lod.maxEnzymeLabels) {
+            for (const entry of inViewSites) {
+              if (drawnLabels >= lod.maxEnzymeLabels) break;
+              if (!entry.isUnique) tryPlaceLabel(entry, true);
+            }
+          }
+          // Hit boxes for unlabeled ticks
+          for (const entry of inViewSites) {
+            if (!labeledSiteSet.has(entry.site)) {
+              enzymeRects.push({
+                id: `${entry.site.enzymeName}@${entry.site.topCut}`,
+                x: entry.x - 3,
+                y: enzymeBandY,
+                width: 6,
+                height: backboneY - enzymeBandY + 4,
+                data: entry.site,
+              });
+            }
+          }
+          ctx.restore();
         }
-        ctx.restore();
-      }
 
-      // 3. Coordinate Ruler + Backbone Line
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(padLeft, backboneY);
-      ctx.lineTo(width - padRight, backboneY);
-      ctx.strokeStyle = t.ringBackbone;
-      ctx.lineWidth = pub ? 2.2 : 2;
-      ctx.stroke();
-
-      const firstMinor = Math.ceil(cam.viewStart / lod.minorTickStep) * lod.minorTickStep;
-      ctx.strokeStyle = t.ringTick;
-      ctx.lineWidth = 1;
-      for (let bp = firstMinor; bp <= cam.viewEnd; bp += lod.minorTickStep) {
-        if (bp % lod.majorTickStep === 0) continue;
-        const x = bpToX(bp, width, cam);
+        // 3. Coordinate Ruler + Backbone Line (batched minor ticks + snapped hairlines!)
+        ctx.save();
         ctx.beginPath();
-        ctx.moveTo(x, backboneY - 4);
-        ctx.lineTo(x, backboneY);
+        ctx.moveTo(padLeft, snapHairline(backboneY, dpr));
+        ctx.lineTo(width - padRight, snapHairline(backboneY, dpr));
+        ctx.strokeStyle = pub ? "#1E293B" : t.ringBackbone;
+        ctx.lineWidth = pub ? 2.2 : 2;
         ctx.stroke();
-      }
 
-      const firstMajor = Math.ceil(cam.viewStart / lod.majorTickStep) * lod.majorTickStep;
-      ctx.font = `500 9.5px ${FONT_MONO}`;
-      ctx.fillStyle = t.textMuted;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      for (let bp = firstMajor; bp <= cam.viewEnd; bp += lod.majorTickStep) {
-        const x = bpToX(bp, width, cam);
+        const firstMinor = Math.ceil(cam.viewStart / lod.minorTickStep) * lod.minorTickStep;
         ctx.beginPath();
-        ctx.moveTo(x, backboneY - 7);
-        ctx.lineTo(x, backboneY + 1);
+        for (let bp = firstMinor; bp <= cam.viewEnd; bp += lod.minorTickStep) {
+          if (bp % lod.majorTickStep === 0) continue;
+          const x = snapHairline(bpToX(bp, width, cam), dpr);
+          ctx.moveTo(x, backboneY - 4);
+          ctx.lineTo(x, backboneY);
+        }
+        ctx.strokeStyle = t.ringTick;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        const firstMajor = Math.ceil(cam.viewStart / lod.majorTickStep) * lod.majorTickStep;
+        ctx.font = `500 10px ${FONT_MONO}`;
+        ctx.fillStyle = t.textMuted;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.beginPath();
+        for (let bp = firstMajor; bp <= cam.viewEnd; bp += lod.majorTickStep) {
+          const rawX = bpToX(bp, width, cam);
+          const x = snapHairline(rawX, dpr);
+          ctx.moveTo(x, backboneY - 7);
+          ctx.lineTo(x, backboneY + 1);
+          const label = bp === 0 ? "1" : bp >= 10000 ? `${(bp / 1000).toFixed(1)}k` : `${bp}`;
+          ctx.fillText(label, rawX, backboneY - 8);
+        }
         ctx.strokeStyle = t.ringTickMajor;
         ctx.lineWidth = 1.25;
         ctx.stroke();
-        const label = bp === 0 ? "1" : bp >= 10000 ? `${(bp / 1000).toFixed(1)}k` : `${bp}`;
-        ctx.fillText(label, x, backboneY - 8);
-      }
-      ctx.restore();
-
-      // 4. Packed Feature Lanes
-      const lanesTop = backboneY + 10;
-      const laneCount = Math.max(1, p.packedFeatures.laneCount);
-      const primerReserve = p.showPrimers && p.packedPrimers.items.length > 0 ? 28 : 10;
-      const availFeatureH = Math.max(24, height - lanesTop - primerReserve);
-      const lanePitch = Math.min(24, Math.max(14, availFeatureH / laneCount));
-      const barH = Math.max(10, lanePitch - 5);
-
-      const hoverSprings = hoverSpringsRef.current;
-      const seenFeatIds = new Set<string>();
-
-      for (const item of p.packedFeatures.items) {
-        if (item.end < cam.viewStart || item.start > cam.viewEnd) continue;
-        const feat = item.data;
-        seenFeatIds.add(feat.id);
-        const x1 = Math.max(padLeft, bpToX(item.start, width, cam));
-        const x2 = Math.min(width - padRight, bpToX(item.end, width, cam));
-        const w = Math.max(3, x2 - x1);
-        const baseY = lanesTop + item.lane * lanePitch;
-        const color = getFeatureColor(feat, t);
-        const isHovered = !pub && hover?.kind === "feature" && hover.feature.id === feat.id;
-        const isSelected = !pub && p.selectedFeatureId === feat.id;
-
-        let sp = hoverSprings.get(feat.id);
-        if (isHovered && !sp) {
-          sp = { value: 0, velocity: 0 };
-          hoverSprings.set(feat.id, sp);
-        }
-        let hoverVal = 0;
-        if (sp) {
-          const target = isHovered ? 1 : 0;
-          const moving = stepSpring(sp, target, 320, 26, dt);
-          if (moving) needsAnotherFrame = true;
-          hoverVal = Math.max(0, Math.min(1.2, sp.value));
-          if (!moving && target === 0) hoverSprings.delete(feat.id);
-        }
-        const y = baseY - hoverVal * 1.6;
-
-        ctx.save();
-        traceHorizontalArrow(ctx, x1, y, w, barH, feat.strand);
-        const glowBlur = isSelected ? 10 : 10 * hoverVal;
-        if (glowBlur > 0.2) {
-          ctx.shadowColor = withAlpha(color, 0.55);
-          ctx.shadowBlur = glowBlur;
-        }
-        const baseAlpha = pub ? 0.92 : t.mode === "dark" ? 0.85 : 0.88;
-        ctx.fillStyle = withAlpha(
-          color,
-          isSelected ? 0.97 : baseAlpha + (0.97 - baseAlpha) * Math.min(1, hoverVal)
-        );
-        ctx.fill();
-        ctx.shadowColor = "transparent";
-        ctx.shadowBlur = 0;
-
-        ctx.strokeStyle = isSelected
-          ? t.mode === "dark"
-            ? "#FFFFFF"
-            : "#0F172A"
-          : hoverVal > 0.15
-            ? t.hoverGlow
-            : withAlpha(color, 1);
-        ctx.lineWidth = isSelected ? 1.8 : 0.85 + 0.55 * Math.min(1, hoverVal);
-        ctx.stroke();
-
-        // Inline feature name when wide enough
-        if (lod.showInlineFeatureText && w >= 34) {
-          const text = feat.label || feat.name;
-          ctx.font = `600 10px ${FONT_SANS}`;
-          ctx.fillStyle = getContrastTextColor(color);
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.fillText(text, x1 + w / 2, y + barH / 2 + 0.5, w - 12);
-        }
         ctx.restore();
 
-        featureRects.push({
-          id: feat.id,
-          x: x1,
-          y: baseY,
-          width: w,
-          height: barH,
-          data: feat,
-        });
-      }
+        // 4. Packed Feature Lanes (arrowhead-offset ellipsized text + WCAG contrast!)
+        const lanesTop = backboneY + 10;
+        const laneCount = Math.max(1, p.packedFeatures.laneCount);
+        const primerReserve = p.showPrimers && p.packedPrimers.items.length > 0 ? 28 : 10;
+        const availFeatureH = Math.max(24, height - lanesTop - primerReserve);
+        const lanePitch = Math.min(24, Math.max(15, availFeatureH / laneCount));
+        const barH = Math.max(11, lanePitch - 5);
 
-      for (const id of hoverSprings.keys()) {
-        if (!seenFeatIds.has(id)) hoverSprings.delete(id);
-      }
+        const hoverSprings = hoverSpringsRef.current;
+        const seenFeatIds = new Set<string>();
 
-      // 5. Primer Arrows with 5' Flap Tails
-      if (!pub && p.showPrimers && p.packedPrimers.items.length > 0) {
-        const primerBaseY = lanesTop + laneCount * lanePitch + 6;
-        for (const item of p.packedPrimers.items) {
+        for (const item of p.packedFeatures.items) {
           if (item.end < cam.viewStart || item.start > cam.viewEnd) continue;
-          const pr = item.data;
+          const feat = item.data;
+          seenFeatIds.add(feat.id);
           const x1 = Math.max(padLeft, bpToX(item.start, width, cam));
           const x2 = Math.min(width - padRight, bpToX(item.end, width, cam));
-          const w = Math.max(8, x2 - x1);
-          const y = primerBaseY + item.lane * 11;
-          const color = pr.color || t.primerDefault;
-          const isHovered = hover?.kind === "primer" && hover.primer.id === pr.id;
+          const w = Math.max(3, x2 - x1);
+          const baseY = lanesTop + item.lane * lanePitch;
+          const color = getFeatureColor(feat, t);
+          const isHovered = !pub && hover?.kind === "feature" && hover.feature.id === feat.id;
+          const isSelected = !pub && p.selectedFeatureId === feat.id;
 
-          ctx.save();
-          ctx.strokeStyle = color;
-          ctx.fillStyle = color;
-          ctx.lineWidth = isHovered ? 2.6 : 1.8;
+          let sp = hoverSprings.get(feat.id);
+          if (isHovered && !sp) {
+            sp = { value: 0, velocity: 0 };
+            hoverSprings.set(feat.id, sp);
+          }
+          let hoverVal = 0;
+          if (sp) {
+            const target = isHovered ? 1 : 0;
+            const moving = stepSpring(sp, target, 320, 26, dt);
+            if (moving) needsAnotherFrame = true;
+            hoverVal = Math.max(0, Math.min(1.2, sp.value));
+            if (!moving && target === 0) hoverSprings.delete(feat.id);
+          }
+          const y = baseY - hoverVal * 1.6;
 
-          ctx.beginPath();
-          ctx.moveTo(x1, y);
-          ctx.lineTo(x1 + w, y);
+          const head = traceHorizontalArrow(ctx, x1, y, w, barH, feat.strand);
+          const glowBlur = isSelected ? 10 : 10 * hoverVal;
+          if (glowBlur > 0.2) {
+            ctx.shadowColor = withAlpha(color, 0.55);
+            ctx.shadowBlur = glowBlur;
+          }
+          const baseAlpha = pub ? 0.94 : t.mode === "dark" ? 0.85 : 0.89;
+          ctx.fillStyle = withAlpha(
+            color,
+            isSelected ? 0.97 : baseAlpha + (0.97 - baseAlpha) * Math.min(1, hoverVal)
+          );
+          ctx.fill();
+          if (glowBlur > 0.2) {
+            ctx.shadowColor = "transparent";
+            ctx.shadowBlur = 0;
+          }
+
+          ctx.strokeStyle = isSelected
+            ? t.mode === "dark"
+              ? "#FFFFFF"
+              : "#0F172A"
+            : hoverVal > 0.15
+              ? t.hoverGlow
+              : withAlpha(color, 1);
+          ctx.lineWidth = isSelected ? 1.8 : 0.85 + 0.55 * Math.min(1, hoverVal);
           ctx.stroke();
 
-          // Arrowhead
-          const tipX = pr.strand === 1 ? x1 + w : x1;
-          const dir = pr.strand === 1 ? -1 : 1;
-          ctx.beginPath();
-          ctx.moveTo(tipX, y);
-          ctx.lineTo(tipX + dir * 6, y - 3.5);
-          ctx.lineTo(tipX + dir * 6, y + 3.5);
-          ctx.closePath();
-          ctx.fill();
-
-          // 5' flap tail
-          if (pr.tailLength && pr.tailLength > 0) {
-            const fiveX = pr.strand === 1 ? x1 : x1 + w;
-            ctx.beginPath();
-            ctx.moveTo(fiveX, y);
-            ctx.lineTo(fiveX + dir * 7, y + 6);
-            ctx.strokeStyle = t.primerFlap;
-            ctx.lineWidth = 1.4;
-            ctx.setLineDash([2, 2]);
-            ctx.stroke();
-            ctx.setLineDash([]);
+          // Offset inline feature name away from arrowhead tip + truncate with ellipsis!
+          if (lod.showInlineFeatureText && w >= 34) {
+            const text = feat.label || feat.name;
+            ctx.font = `600 10.5px ${FONT_SANS}`;
+            const textBudget = Math.max(0, w - head - 10);
+            if (textBudget >= 14) {
+              const display = truncateTextWithEllipsis(ctx, text, textBudget);
+              const centerX =
+                x1 + w / 2 + (feat.strand === 1 ? -head / 3 : feat.strand === -1 ? head / 3 : 0);
+              ctx.fillStyle = getContrastTextColor(color);
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(display, centerX, y + barH / 2 + 0.5);
+            }
           }
-          ctx.restore();
 
-          primerRects.push({
-            id: pr.id,
-            x: x1 - 2,
-            y: y - 5,
-            width: w + 4,
-            height: 11,
-            data: pr,
+          featureRects.push({
+            id: feat.id,
+            x: x1,
+            y: baseY,
+            width: w,
+            height: barH,
+            data: feat,
           });
         }
-      }
 
-      featureRectsRef.current = featureRects;
-      enzymeRectsRef.current = enzymeRects;
-      primerRectsRef.current = primerRects;
-
-      // 6. Hover Tooltip
-      if (hover && dragRef.current.mode === "none") {
-        if (hover.kind === "feature") {
-          const f = hover.feature;
-          const spans = getLinearFeatureSpans(f, len);
-          const totalLen = spans.reduce((acc, s) => acc + (s.end - s.start), 0);
-          const first = spans[0];
-          drawCanvasTooltip(
-            ctx,
-            t,
-            width,
-            height,
-            hover.x,
-            hover.y,
-            f.name,
-            [
-              `${f.type} · ${f.strand === 1 ? "+" : f.strand === -1 ? "−" : "·"}`,
-              first ? `${first.start + 1}..${first.end} (${formatBp(totalLen)})` : formatBp(totalLen),
-            ],
-            getFeatureColor(f, t)
-          );
-        } else if (hover.kind === "enzyme") {
-          const s = hover.site;
-          const lines = [`${s.recognitionSeq} · cut ${s.topCut + 1}`];
-          if (s.methylationBlocked) {
-            lines.push(`⚠ Blocked (${s.methylationWarnings.join(", ").toUpperCase()})`);
-          }
-          drawCanvasTooltip(
-            ctx,
-            t,
-            width,
-            height,
-            hover.x,
-            hover.y,
-            s.methylationBlocked ? `${s.enzymeName}*` : s.enzymeName,
-            lines,
-            s.methylationBlocked ? t.enzymeBlocked : t.selectionStroke
-          );
-        } else if (hover.kind === "primer") {
-          const pr = hover.primer;
-          drawCanvasTooltip(
-            ctx,
-            t,
-            width,
-            height,
-            hover.x,
-            hover.y,
-            pr.name,
-            [
-              `${pr.strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${pr.start + 1}..${pr.end}`,
-              pr.tm ? `Tm ${pr.tm.toFixed(1)}°C` : `${pr.sequence.length} nt`,
-            ],
-            pr.color || t.primerDefault
-          );
+        for (const id of hoverSprings.keys()) {
+          if (!seenFeatIds.has(id)) hoverSprings.delete(id);
         }
-      }
 
-      if (needsAnotherFrame) {
-        rafIdRef.current = requestAnimationFrame(drawFrame);
-      } else {
-        lastFrameTsRef.current = 0;
-      }
-    }, [bpToX]);
+        // 5. Primer Arrows with 5' Flap Tails
+        if (!pub && p.showPrimers && p.packedPrimers.items.length > 0) {
+          const primerBaseY = lanesTop + laneCount * lanePitch + 6;
+          for (const item of p.packedPrimers.items) {
+            if (item.end < cam.viewStart || item.start > cam.viewEnd) continue;
+            const pr = item.data;
+            const x1 = Math.max(padLeft, bpToX(item.start, width, cam));
+            const x2 = Math.min(width - padRight, bpToX(item.end, width, cam));
+            const w = Math.max(8, x2 - x1);
+            const y = primerBaseY + item.lane * 11;
+            const color = pr.color || t.primerDefault;
+            const isHovered = hover?.kind === "primer" && hover.primer.id === pr.id;
+
+            ctx.save();
+            ctx.strokeStyle = color;
+            ctx.fillStyle = color;
+            ctx.lineWidth = isHovered ? 2.6 : 1.8;
+
+            ctx.beginPath();
+            ctx.moveTo(x1, y);
+            ctx.lineTo(x1 + w, y);
+            ctx.stroke();
+
+            const tipX = pr.strand === 1 ? x1 + w : x1;
+            const dir = pr.strand === 1 ? -1 : 1;
+            ctx.beginPath();
+            ctx.moveTo(tipX, y);
+            ctx.lineTo(tipX + dir * 6, y - 3.5);
+            ctx.lineTo(tipX + dir * 6, y + 3.5);
+            ctx.closePath();
+            ctx.fill();
+
+            if (pr.tailLength && pr.tailLength > 0) {
+              const fiveX = pr.strand === 1 ? x1 : x1 + w;
+              ctx.beginPath();
+              ctx.moveTo(fiveX, y);
+              ctx.lineTo(fiveX + dir * 7, y + 6);
+              ctx.strokeStyle = t.primerFlap;
+              ctx.lineWidth = 1.4;
+              ctx.setLineDash([2, 2]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            ctx.restore();
+
+            primerRects.push({
+              id: pr.id,
+              x: x1 - 2,
+              y: y - 5,
+              width: w + 4,
+              height: 11,
+              data: pr,
+            });
+          }
+        }
+
+        featureRectsRef.current = featureRects;
+        enzymeRectsRef.current = enzymeRects;
+        primerRectsRef.current = primerRects;
+
+        // 6. Hover Tooltip
+        if (hover && dragRef.current.mode === "none") {
+          if (hover.kind === "feature") {
+            const f = hover.feature;
+            const spans = getLinearFeatureSpans(f, len);
+            const totalLen = spans.reduce((acc, s) => acc + (s.end - s.start), 0);
+            const first = spans[0];
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              f.name,
+              [
+                `${f.type} · ${f.strand === 1 ? "+" : f.strand === -1 ? "−" : "·"}`,
+                first
+                  ? `${first.start + 1}..${first.end} (${formatBp(totalLen)})`
+                  : formatBp(totalLen),
+              ],
+              getFeatureColor(f, t)
+            );
+          } else if (hover.kind === "enzyme") {
+            const s = hover.site;
+            const lines = [`${s.recognitionSeq} · cut ${s.topCut + 1}`];
+            if (s.methylationBlocked) {
+              lines.push(`⚠ Blocked (${s.methylationWarnings.join(", ").toUpperCase()})`);
+            }
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              s.methylationBlocked ? `${s.enzymeName}*` : s.enzymeName,
+              lines,
+              s.methylationBlocked ? t.enzymeBlocked : t.selectionStroke
+            );
+          } else if (hover.kind === "primer") {
+            const pr = hover.primer;
+            drawCanvasTooltip(
+              ctx,
+              t,
+              width,
+              height,
+              hover.x,
+              hover.y,
+              pr.name,
+              [
+                `${pr.strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${pr.start + 1}..${pr.end}`,
+                pr.tm ? `Tm ${pr.tm.toFixed(1)}°C` : `${pr.sequence.length} nt`,
+              ],
+              pr.color || t.primerDefault
+            );
+          }
+        }
+
+        if (needsAnotherFrame) {
+          rafIdRef.current = requestAnimationFrame(drawFrame);
+        } else {
+          lastFrameTsRef.current = 0;
+        }
+      },
+      [bpToX]
+    );
 
     const scheduleRender = useCallback(() => {
       if (rafIdRef.current === null) {
         rafIdRef.current = requestAnimationFrame(drawFrame);
       }
     }, [drawFrame]);
+
+    useDevicePixelRatio(scheduleRender);
 
     useEffect(() => {
       scheduleRender();
@@ -787,6 +880,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selection,
       selectedFeatureId,
       themeMode,
+      colorBlindSafe,
       showEnzymes,
       uniqueCuttersOnly,
       showPrimers,
@@ -871,7 +965,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       [applyZoom, resetView, scheduleRender]
     );
 
-    // Wheel zoom & horizontal pan
+    // Wheel zoom (anchored strictly on targetStart/targetEnd to prevent drift!) & horizontal pan
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -883,12 +977,13 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         const len = propsRef.current.seqLength;
 
         if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-          const anchor = xToBp(mx, sizeRef.current.width, cam);
+          const anchor = xToBp(mx, sizeRef.current.width, cam, true);
           const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.009 : 0.0028));
           applyZoom(factor, anchor);
         } else {
           const span = cam.targetEnd - cam.targetStart;
-          const deltaBp = (e.deltaX / Math.max(1, sizeRef.current.width - padLeft - padRight)) * span;
+          const deltaBp =
+            (e.deltaX / Math.max(1, sizeRef.current.width - padLeft - padRight)) * span;
           let nextStart = cam.targetStart + deltaBp;
           let nextEnd = cam.targetEnd + deltaBp;
           if (nextStart < 0) {
@@ -910,6 +1005,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
 
     const handlePointerDown = useCallback(
       (e: React.PointerEvent<HTMLCanvasElement>) => {
+        if (e.button === 2) return;
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
@@ -926,6 +1022,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             anchorBp: bp,
             origSelStart: 0,
             origSelEnd: 0,
+            origWrapsOrigin: false,
             origViewStart: cam.targetStart,
             origViewEnd: cam.targetEnd,
             moved: false,
@@ -933,49 +1030,61 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           return;
         }
 
-        // Check existing selection brush handles / body
+        // Check existing selection brush handles / body (supports BOTH normal & origin-wrapping selections!)
         const sel = activeSelectionRef.current;
-        if (sel && !sel.wrapsOrigin) {
-          const leftX = bpToX(sel.start, width, cam);
-          const rightX = bpToX(sel.end, width, cam);
-          if (Math.abs(x - leftX) <= 8) {
-            dragRef.current = {
-              mode: "resize-left",
-              startX: x,
-              anchorBp: bp,
-              origSelStart: sel.start,
-              origSelEnd: sel.end,
-              origViewStart: cam.targetStart,
-              origViewEnd: cam.targetEnd,
-              moved: false,
-            };
-            return;
-          }
-          if (Math.abs(x - rightX) <= 8) {
-            dragRef.current = {
-              mode: "resize-right",
-              startX: x,
-              anchorBp: bp,
-              origSelStart: sel.start,
-              origSelEnd: sel.end,
-              origViewStart: cam.targetStart,
-              origViewEnd: cam.targetEnd,
-              moved: false,
-            };
-            return;
-          }
-          if (x > leftX + 8 && x < rightX - 8) {
-            dragRef.current = {
-              mode: "move",
-              startX: x,
-              anchorBp: bp,
-              origSelStart: sel.start,
-              origSelEnd: sel.end,
-              origViewStart: cam.targetStart,
-              origViewEnd: cam.targetEnd,
-              moved: false,
-            };
-            return;
+        if (sel) {
+          const norm = normalizeCircularRange(
+            sel.start,
+            sel.end,
+            propsRef.current.seqLength,
+            propsRef.current.construct.topology === "circular",
+            sel.wrapsOrigin
+          );
+          if (norm.length > 0) {
+            const startX = bpToX(norm.start, width, cam);
+            const endX = bpToX(norm.end, width, cam);
+            if (Math.abs(x - startX) <= 8) {
+              dragRef.current = {
+                mode: "resize-left",
+                startX: x,
+                anchorBp: bp,
+                origSelStart: norm.start,
+                origSelEnd: norm.end,
+                origWrapsOrigin: norm.wrapsOrigin,
+                origViewStart: cam.targetStart,
+                origViewEnd: cam.targetEnd,
+                moved: false,
+              };
+              return;
+            }
+            if (Math.abs(x - endX) <= 8) {
+              dragRef.current = {
+                mode: "resize-right",
+                startX: x,
+                anchorBp: bp,
+                origSelStart: norm.start,
+                origSelEnd: norm.end,
+                origWrapsOrigin: norm.wrapsOrigin,
+                origViewStart: cam.targetStart,
+                origViewEnd: cam.targetEnd,
+                moved: false,
+              };
+              return;
+            }
+            if (!norm.wrapsOrigin && x > startX + 8 && x < endX - 8) {
+              dragRef.current = {
+                mode: "move",
+                startX: x,
+                anchorBp: bp,
+                origSelStart: norm.start,
+                origSelEnd: norm.end,
+                origWrapsOrigin: false,
+                origViewStart: cam.targetStart,
+                origViewEnd: cam.targetEnd,
+                moved: false,
+              };
+              return;
+            }
           }
         }
 
@@ -985,6 +1094,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           anchorBp: bp,
           origSelStart: bp,
           origSelEnd: bp,
+          origWrapsOrigin: false,
           origViewStart: cam.targetStart,
           origViewEnd: cam.targetEnd,
           moved: false,
@@ -1028,11 +1138,21 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             const en = Math.max(drag.anchorBp, curBp);
             nextSel = { start: s, end: Math.max(s + 1, en), wrapsOrigin: false };
           } else if (drag.mode === "resize-left") {
-            const s = Math.min(curBp, drag.origSelEnd - 1);
-            nextSel = { start: clampBp(s, len), end: drag.origSelEnd, wrapsOrigin: false };
+            if (drag.origWrapsOrigin) {
+              const s = Math.max(drag.origSelEnd + 1, Math.min(len - 1, curBp));
+              nextSel = { start: s, end: drag.origSelEnd, wrapsOrigin: true };
+            } else {
+              const s = Math.min(curBp, drag.origSelEnd - 1);
+              nextSel = { start: clampBp(s, len), end: drag.origSelEnd, wrapsOrigin: false };
+            }
           } else if (drag.mode === "resize-right") {
-            const en = Math.max(curBp, drag.origSelStart + 1);
-            nextSel = { start: drag.origSelStart, end: clampBp(en, len), wrapsOrigin: false };
+            if (drag.origWrapsOrigin) {
+              const en = Math.max(1, Math.min(drag.origSelStart - 1, curBp));
+              nextSel = { start: drag.origSelStart, end: en, wrapsOrigin: true };
+            } else {
+              const en = Math.max(curBp, drag.origSelStart + 1);
+              nextSel = { start: drag.origSelStart, end: clampBp(en, len), wrapsOrigin: false };
+            }
           } else if (drag.mode === "move") {
             const delta = curBp - drag.anchorBp;
             const selLen = drag.origSelEnd - drag.origSelStart;
@@ -1042,13 +1162,14 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
 
           if (nextSel) {
             activeSelectionRef.current = nextSel;
-            propsRef.current.onSelectionChange?.(nextSel);
+            emitThrottledSelection(nextSel, false);
             scheduleRender();
           }
           return;
         }
 
         // Idle hover
+        const prevSig = getLinearHoverSig(hoverRef.current);
         const enz = hitTestRects(x, y, enzymeRectsRef.current, 2);
         if (enz) {
           hoverRef.current = { kind: "enzyme", site: enz.data, x, y };
@@ -1072,14 +1193,21 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         }
 
         hoverRef.current = null;
-        // Cursor hints for brush handles
+        // Cursor hints for brush handles (including wrapped selections!)
         const sel = activeSelectionRef.current;
-        if (sel && !sel.wrapsOrigin) {
-          const lx = bpToX(sel.start, width, cam);
-          const rx = bpToX(sel.end, width, cam);
+        if (sel) {
+          const norm = normalizeCircularRange(
+            sel.start,
+            sel.end,
+            len,
+            propsRef.current.construct.topology === "circular",
+            sel.wrapsOrigin
+          );
+          const lx = bpToX(norm.start, width, cam);
+          const rx = bpToX(norm.end, width, cam);
           if (Math.abs(x - lx) <= 8 || Math.abs(x - rx) <= 8) {
             canvas.style.cursor = "ew-resize";
-          } else if (x > lx + 8 && x < rx - 8) {
+          } else if (!norm.wrapsOrigin && x > lx + 8 && x < rx - 8) {
             canvas.style.cursor = "grab";
           } else {
             canvas.style.cursor = "crosshair";
@@ -1087,9 +1215,13 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         } else {
           canvas.style.cursor = "crosshair";
         }
-        scheduleRender();
+
+        // Bail out of redraws when empty background pointermove has no hover change!
+        if (prevSig !== null) {
+          scheduleRender();
+        }
       },
-      [bpToX, scheduleRender, xToBp]
+      [bpToX, emitThrottledSelection, scheduleRender, xToBp]
     );
 
     const handlePointerUp = useCallback(
@@ -1101,7 +1233,9 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         const y = e.clientY - rect.top;
         const drag = dragRef.current;
 
-        if (!drag.moved) {
+        if (drag.moved && drag.mode !== "pan" && drag.mode !== "none") {
+          emitThrottledSelection(activeSelectionRef.current, true);
+        } else if (!drag.moved) {
           const enz = hitTestRects(x, y, enzymeRectsRef.current, 2);
           const feat = hitTestRects(x, y, featureRectsRef.current, 1);
           const pr = hitTestRects(x, y, primerRectsRef.current, 2);
@@ -1110,21 +1244,35 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             propsRef.current.onCutSiteClick?.(enz.data);
           } else if (feat) {
             propsRef.current.onFeatureClick?.(feat.data);
-            const spans = getLinearFeatureSpans(feat.data, propsRef.current.seqLength);
-            if (spans.length > 0) {
-              const sel: SequenceSelection = {
-                start: spans[0].start,
-                end: spans[spans.length - 1].end,
-                wrapsOrigin: false,
-              };
-              activeSelectionRef.current = sel;
-              propsRef.current.onSelectionChange?.(sel);
+            const len = propsRef.current.seqLength;
+            if (propsRef.current.construct.topology === "circular") {
+              const span = getFeatureCircularSpan(feat.data, len);
+              if (span.length > 0) {
+                const sel: SequenceSelection = {
+                  start: span.start,
+                  end: span.end,
+                  wrapsOrigin: span.wrapsOrigin,
+                };
+                activeSelectionRef.current = sel;
+                emitThrottledSelection(sel, true);
+              }
+            } else {
+              const spans = getLinearFeatureSpans(feat.data, len);
+              if (spans.length > 0) {
+                const sel: SequenceSelection = {
+                  start: spans[0].start,
+                  end: spans[spans.length - 1].end,
+                  wrapsOrigin: false,
+                };
+                activeSelectionRef.current = sel;
+                emitThrottledSelection(sel, true);
+              }
             }
           } else if (pr) {
             propsRef.current.onPrimerClick?.(pr.data);
           } else if (activeSelectionRef.current) {
             activeSelectionRef.current = null;
-            propsRef.current.onSelectionChange?.(null);
+            emitThrottledSelection(null, true);
           }
         }
 
@@ -1135,15 +1283,44 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         }
         scheduleRender();
       },
-      [scheduleRender]
+      [emitThrottledSelection, scheduleRender]
     );
 
     const handlePointerLeave = useCallback(() => {
       if (dragRef.current.mode === "none") {
+        const hadHover = hoverRef.current !== null;
         hoverRef.current = null;
-        scheduleRender();
+        if (hadHover) {
+          scheduleRender();
+        }
       }
     }, [scheduleRender]);
+
+    const handleContextMenu = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+      if (!propsRef.current.onContextMenuCanvas) return;
+      e.preventDefault();
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const enz = hitTestRects(x, y, enzymeRectsRef.current, 2);
+      if (enz) {
+        propsRef.current.onContextMenuCanvas(e, { kind: "enzyme", site: enz.data, x, y });
+        return;
+      }
+      const feat = hitTestRects(x, y, featureRectsRef.current, 1);
+      if (feat) {
+        propsRef.current.onContextMenuCanvas(e, { kind: "feature", feature: feat.data, x, y });
+        return;
+      }
+      const pr = hitTestRects(x, y, primerRectsRef.current, 2);
+      if (pr) {
+        propsRef.current.onContextMenuCanvas(e, { kind: "primer", primer: pr.data, x, y });
+        return;
+      }
+      propsRef.current.onContextMenuCanvas(e, null);
+    }, []);
 
     return (
       <div
@@ -1153,13 +1330,15 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       >
         <canvas
           ref={canvasRef}
+          role="img"
           className="block h-full w-full touch-none"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerLeave={handlePointerLeave}
+          onContextMenu={handleContextMenu}
           onDoubleClick={resetView}
-          aria-label={`Linear map overview of ${construct.name}`}
+          aria-label={`Linear map overview of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features`}
         />
       </div>
     );

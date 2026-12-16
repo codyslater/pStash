@@ -199,7 +199,10 @@ function emptyStats(): CategoryMergeStats {
   return { imported: 0, skipped: 0, renamed: 0, overwritten: 0, failed: 0 };
 }
 
-function generateUniqueName(baseName: string, existingLowerNames: Set<string>): string {
+function generateUniqueName(
+  baseName: string,
+  existingLowerNames: { has(key: string): boolean }
+): string {
   let n = 2;
   let candidate = `${baseName} (imported ${n})`;
   while (existingLowerNames.has(candidate.toLowerCase())) {
@@ -207,6 +210,20 @@ function generateUniqueName(baseName: string, existingLowerNames: Set<string>): 
     candidate = `${baseName} (imported ${n})`;
   }
   return candidate;
+}
+
+/** Fast deterministic dual-32-bit FNV-1a sequence fingerprint for O(1) conflict indexing. */
+function hashSequenceKey(seq: string, salt: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < seq.length; i++) {
+    const ch = seq.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${salt}:${seq.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
 function cloneConstruct(c: Construct): Construct {
@@ -306,30 +323,82 @@ export function mergeMigrationBundle(
     newName: string;
   }> = [];
 
-  // 1. Constructs (conflict key: normalized name OR identical sequence + topology)
+  // 1. Constructs (O(1) Map lookup by normalized name OR sequence hash + topology)
   if (includeSet.has("constructs")) {
-    const names = new Set(working.constructs.map((c) => c.name.toLowerCase()));
+    const byName = new Map<string, number>();
+    const bySeqHash = new Map<string, number[]>();
+
+    const indexConstruct = (c: Construct, idx: number) => {
+      const lower = c.name.toLowerCase();
+      if (!byName.has(lower)) byName.set(lower, idx);
+      if (c.sequence.length > 0) {
+        const hk = hashSequenceKey(c.sequence, c.topology);
+        const bucket = bySeqHash.get(hk);
+        if (bucket) {
+          if (!bucket.includes(idx)) bucket.push(idx);
+        } else {
+          bySeqHash.set(hk, [idx]);
+        }
+      }
+    };
+
+    const deindexConstruct = (c: Construct, idx: number) => {
+      const lower = c.name.toLowerCase();
+      if (byName.get(lower) === idx) byName.delete(lower);
+      if (c.sequence.length > 0) {
+        const hk = hashSequenceKey(c.sequence, c.topology);
+        const bucket = bySeqHash.get(hk);
+        if (bucket) {
+          const pos = bucket.indexOf(idx);
+          if (pos !== -1) bucket.splice(pos, 1);
+          if (bucket.length === 0) bySeqHash.delete(hk);
+        }
+      }
+    };
+
+    for (let i = 0; i < working.constructs.length; i++) {
+      indexConstruct(working.constructs[i], i);
+    }
+
     for (const item of bundle.constructs) {
       const incoming = cloneConstruct(item.construct);
-      const conflictIdx = working.constructs.findIndex(
-        (c) =>
-          c.name.toLowerCase() === incoming.name.toLowerCase() ||
-          (incoming.sequence.length > 0 &&
-            c.sequence === incoming.sequence &&
-            c.topology === incoming.topology)
-      );
+      const lower = incoming.name.toLowerCase();
+      let conflictIdx = byName.get(lower) ?? -1;
+
+      if (incoming.sequence.length > 0) {
+        const hk = hashSequenceKey(incoming.sequence, incoming.topology);
+        const bucket = bySeqHash.get(hk);
+        if (bucket) {
+          for (const candidateIdx of bucket) {
+            const existing = working.constructs[candidateIdx];
+            if (
+              existing.sequence === incoming.sequence &&
+              existing.topology === incoming.topology
+            ) {
+              if (conflictIdx === -1 || candidateIdx < conflictIdx) {
+                conflictIdx = candidateIdx;
+              }
+              break;
+            }
+          }
+        }
+      }
 
       if (conflictIdx === -1) {
+        const newIdx = working.constructs.length;
         working.constructs.push(incoming);
-        names.add(incoming.name.toLowerCase());
+        indexConstruct(incoming, newIdx);
         counts.constructs.imported++;
       } else if (conflictStrategy === "skip") {
         counts.constructs.skipped++;
       } else if (conflictStrategy === "overwrite") {
+        const prev = working.constructs[conflictIdx];
+        deindexConstruct(prev, conflictIdx);
         working.constructs[conflictIdx] = incoming;
+        indexConstruct(incoming, conflictIdx);
         counts.constructs.overwritten++;
       } else {
-        const newName = generateUniqueName(incoming.name, names);
+        const newName = generateUniqueName(incoming.name, byName);
         renamedItems.push({
           category: "constructs",
           originalName: incoming.name,
@@ -337,36 +406,82 @@ export function mergeMigrationBundle(
         });
         incoming.name = newName;
         incoming.id = `${incoming.id}-${working.constructs.length + 1}`;
+        const newIdx = working.constructs.length;
         working.constructs.push(incoming);
-        names.add(newName.toLowerCase());
+        indexConstruct(incoming, newIdx);
         counts.constructs.renamed++;
         counts.constructs.imported++;
       }
     }
   }
 
-  // 2. Custom Features (conflict key: normalized name + type, or identical name + sequence)
+  // 2. Custom Features (O(1) Map lookup by normalized name OR sequence hash + type)
   if (includeSet.has("customFeatures")) {
-    const names = new Set(working.customFeatures.map((f) => f.name.toLowerCase()));
+    const byName = new Map<string, number>();
+    const bySeqType = new Map<string, number[]>();
+
+    const indexFeature = (f: (typeof working.customFeatures)[number], idx: number) => {
+      const lower = f.name.toLowerCase();
+      if (!byName.has(lower)) byName.set(lower, idx);
+      const hk = hashSequenceKey(f.sequence, f.type);
+      const bucket = bySeqType.get(hk);
+      if (bucket) {
+        if (!bucket.includes(idx)) bucket.push(idx);
+      } else {
+        bySeqType.set(hk, [idx]);
+      }
+    };
+
+    const deindexFeature = (f: (typeof working.customFeatures)[number], idx: number) => {
+      const lower = f.name.toLowerCase();
+      if (byName.get(lower) === idx) byName.delete(lower);
+      const hk = hashSequenceKey(f.sequence, f.type);
+      const bucket = bySeqType.get(hk);
+      if (bucket) {
+        const pos = bucket.indexOf(idx);
+        if (pos !== -1) bucket.splice(pos, 1);
+        if (bucket.length === 0) bySeqType.delete(hk);
+      }
+    };
+
+    for (let i = 0; i < working.customFeatures.length; i++) {
+      indexFeature(working.customFeatures[i], i);
+    }
+
     for (const item of bundle.customFeatures) {
       const incoming = { ...item };
-      const conflictIdx = working.customFeatures.findIndex(
-        (f) =>
-          f.name.toLowerCase() === incoming.name.toLowerCase() ||
-          (f.sequence === incoming.sequence && f.type === incoming.type)
-      );
+      let conflictIdx = byName.get(incoming.name.toLowerCase()) ?? -1;
+      const hk = hashSequenceKey(incoming.sequence, incoming.type);
+      const bucket = bySeqType.get(hk);
+      if (bucket) {
+        for (const candidateIdx of bucket) {
+          const existing = working.customFeatures[candidateIdx];
+          if (
+            existing.sequence === incoming.sequence &&
+            existing.type === incoming.type
+          ) {
+            if (conflictIdx === -1 || candidateIdx < conflictIdx) {
+              conflictIdx = candidateIdx;
+            }
+            break;
+          }
+        }
+      }
 
       if (conflictIdx === -1) {
+        const newIdx = working.customFeatures.length;
         working.customFeatures.push(incoming);
-        names.add(incoming.name.toLowerCase());
+        indexFeature(incoming, newIdx);
         counts.customFeatures.imported++;
       } else if (conflictStrategy === "skip") {
         counts.customFeatures.skipped++;
       } else if (conflictStrategy === "overwrite") {
+        deindexFeature(working.customFeatures[conflictIdx], conflictIdx);
         working.customFeatures[conflictIdx] = incoming;
+        indexFeature(incoming, conflictIdx);
         counts.customFeatures.overwritten++;
       } else {
-        const newName = generateUniqueName(incoming.name, names);
+        const newName = generateUniqueName(incoming.name, byName);
         renamedItems.push({
           category: "customFeatures",
           originalName: incoming.name,
@@ -374,17 +489,23 @@ export function mergeMigrationBundle(
         });
         incoming.name = newName;
         incoming.id = `${incoming.id}-${working.customFeatures.length + 1}`;
+        const newIdx = working.customFeatures.length;
         working.customFeatures.push(incoming);
-        names.add(newName.toLowerCase());
+        indexFeature(incoming, newIdx);
         counts.customFeatures.renamed++;
         counts.customFeatures.imported++;
       }
     }
   }
 
-  // 3. Enzyme Sets (conflict key: normalized name)
+  // 3. Enzyme Sets (O(1) Map lookup by normalized name)
   if (includeSet.has("enzymeSets")) {
-    const names = new Set(working.enzymeSets.map((e) => e.name.toLowerCase()));
+    const byName = new Map<string, number>();
+    for (let i = 0; i < working.enzymeSets.length; i++) {
+      const lower = working.enzymeSets[i].name.toLowerCase();
+      if (!byName.has(lower)) byName.set(lower, i);
+    }
+
     for (const item of bundle.enzymeSets) {
       const incoming = {
         ...item,
@@ -392,13 +513,13 @@ export function mergeMigrationBundle(
         unresolvedEnzymes: [...item.unresolvedEnzymes],
         ...(item.suppliers ? { suppliers: [...item.suppliers] } : {}),
       };
-      const conflictIdx = working.enzymeSets.findIndex(
-        (e) => e.name.toLowerCase() === incoming.name.toLowerCase()
-      );
+      const lower = incoming.name.toLowerCase();
+      const conflictIdx = byName.get(lower) ?? -1;
 
       if (conflictIdx === -1) {
+        const newIdx = working.enzymeSets.length;
         working.enzymeSets.push(incoming);
-        names.add(incoming.name.toLowerCase());
+        byName.set(lower, newIdx);
         counts.enzymeSets.imported++;
       } else if (conflictStrategy === "skip") {
         counts.enzymeSets.skipped++;
@@ -406,7 +527,7 @@ export function mergeMigrationBundle(
         working.enzymeSets[conflictIdx] = incoming;
         counts.enzymeSets.overwritten++;
       } else {
-        const newName = generateUniqueName(incoming.name, names);
+        const newName = generateUniqueName(incoming.name, byName);
         renamedItems.push({
           category: "enzymeSets",
           originalName: incoming.name,
@@ -414,36 +535,65 @@ export function mergeMigrationBundle(
         });
         incoming.name = newName;
         incoming.id = `${incoming.id}-${working.enzymeSets.length + 1}`;
+        const newIdx = working.enzymeSets.length;
         working.enzymeSets.push(incoming);
-        names.add(newName.toLowerCase());
+        byName.set(newName.toLowerCase(), newIdx);
         counts.enzymeSets.renamed++;
         counts.enzymeSets.imported++;
       }
     }
   }
 
-  // 4. Oligos (conflict key: normalized name OR identical 5'->3' sequence)
+  // 4. Oligos (O(1) Map lookup by normalized name OR uppercase sequence)
   if (includeSet.has("oligos")) {
-    const names = new Set(working.oligos.map((o) => o.name.toLowerCase()));
+    const byName = new Map<string, number>();
+    const bySeq = new Map<string, number>();
+
+    const indexOligo = (o: (typeof working.oligos)[number], idx: number) => {
+      const lower = o.name.toLowerCase();
+      if (!byName.has(lower)) byName.set(lower, idx);
+      const upperSeq = o.sequence.toUpperCase();
+      if (!bySeq.has(upperSeq)) bySeq.set(upperSeq, idx);
+    };
+
+    const deindexOligo = (o: (typeof working.oligos)[number], idx: number) => {
+      const lower = o.name.toLowerCase();
+      if (byName.get(lower) === idx) byName.delete(lower);
+      const upperSeq = o.sequence.toUpperCase();
+      if (bySeq.get(upperSeq) === idx) bySeq.delete(upperSeq);
+    };
+
+    for (let i = 0; i < working.oligos.length; i++) {
+      indexOligo(working.oligos[i], i);
+    }
+
     for (const item of bundle.oligos) {
       const incoming = { ...item, tags: [...item.tags] };
-      const conflictIdx = working.oligos.findIndex(
-        (o) =>
-          o.name.toLowerCase() === incoming.name.toLowerCase() ||
-          o.sequence.toUpperCase() === incoming.sequence.toUpperCase()
-      );
+      const nameIdx = byName.get(incoming.name.toLowerCase());
+      const seqIdx = bySeq.get(incoming.sequence.toUpperCase());
+      let conflictIdx = -1;
+      if (nameIdx !== undefined && seqIdx !== undefined) {
+        conflictIdx = Math.min(nameIdx, seqIdx);
+      } else if (nameIdx !== undefined) {
+        conflictIdx = nameIdx;
+      } else if (seqIdx !== undefined) {
+        conflictIdx = seqIdx;
+      }
 
       if (conflictIdx === -1) {
+        const newIdx = working.oligos.length;
         working.oligos.push(incoming);
-        names.add(incoming.name.toLowerCase());
+        indexOligo(incoming, newIdx);
         counts.oligos.imported++;
       } else if (conflictStrategy === "skip") {
         counts.oligos.skipped++;
       } else if (conflictStrategy === "overwrite") {
+        deindexOligo(working.oligos[conflictIdx], conflictIdx);
         working.oligos[conflictIdx] = incoming;
+        indexOligo(incoming, conflictIdx);
         counts.oligos.overwritten++;
       } else {
-        const newName = generateUniqueName(incoming.name, names);
+        const newName = generateUniqueName(incoming.name, byName);
         renamedItems.push({
           category: "oligos",
           originalName: incoming.name,
@@ -451,8 +601,9 @@ export function mergeMigrationBundle(
         });
         incoming.name = newName;
         incoming.id = `${incoming.id}-${working.oligos.length + 1}`;
+        const newIdx = working.oligos.length;
         working.oligos.push(incoming);
-        names.add(newName.toLowerCase());
+        indexOligo(incoming, newIdx);
         counts.oligos.renamed++;
         counts.oligos.imported++;
       }
@@ -495,20 +646,25 @@ export function mergeMigrationBundle(
     }
   }
 
-  // 6. CRISPR Guides (conflict key: constructName + spacer + pam)
+  // 6. CRISPR Guides (O(1) Map lookup by constructName + spacer + pam)
   if (includeSet.has("crisprGuides")) {
+    const guideKey = (g: (typeof working.crisprGuides)[number]) =>
+      `${(g.constructName ?? "").toLowerCase()}\0${g.guide.spacer}\0${g.guide.pam}`;
+    const byKey = new Map<string, number>();
+    for (let i = 0; i < working.crisprGuides.length; i++) {
+      const k = guideKey(working.crisprGuides[i]);
+      if (!byKey.has(k)) byKey.set(k, i);
+    }
+
     for (const item of bundle.crisprGuides) {
       const incoming = { ...item, guide: { ...item.guide } };
-      const conflictIdx = working.crisprGuides.findIndex(
-        (g) =>
-          (g.constructName ?? "").toLowerCase() ===
-            (incoming.constructName ?? "").toLowerCase() &&
-          g.guide.spacer === incoming.guide.spacer &&
-          g.guide.pam === incoming.guide.pam
-      );
+      const k = guideKey(incoming);
+      const conflictIdx = byKey.get(k) ?? -1;
 
       if (conflictIdx === -1) {
+        const newIdx = working.crisprGuides.length;
         working.crisprGuides.push(incoming);
+        byKey.set(k, newIdx);
         counts.crisprGuides.imported++;
       } else if (conflictStrategy === "skip") {
         counts.crisprGuides.skipped++;
@@ -524,24 +680,33 @@ export function mergeMigrationBundle(
     }
   }
 
-  // 7. Lab Notes (conflict key: title + folder)
+  // 7. Lab Notes (O(1) Map lookup by title + folder)
   if (includeSet.has("labNotes")) {
-    const titles = new Set(working.labNotes.map((n) => n.title.toLowerCase()));
+    const noteKey = (title: string, folder: string) =>
+      `${title.toLowerCase()}\0${folder.toLowerCase()}`;
+    const titles = new Set<string>();
+    const byTitleFolder = new Map<string, number>();
+    for (let i = 0; i < working.labNotes.length; i++) {
+      const n = working.labNotes[i];
+      titles.add(n.title.toLowerCase());
+      const k = noteKey(n.title, n.folder);
+      if (!byTitleFolder.has(k)) byTitleFolder.set(k, i);
+    }
+
     for (const item of bundle.labNotes) {
       const incoming = {
         ...item,
         linkedConstructNames: [...item.linkedConstructNames],
         attachments: item.attachments.map((a) => ({ ...a })),
       };
-      const conflictIdx = working.labNotes.findIndex(
-        (n) =>
-          n.title.toLowerCase() === incoming.title.toLowerCase() &&
-          n.folder.toLowerCase() === incoming.folder.toLowerCase()
-      );
+      const k = noteKey(incoming.title, incoming.folder);
+      const conflictIdx = byTitleFolder.get(k) ?? -1;
 
       if (conflictIdx === -1) {
+        const newIdx = working.labNotes.length;
         working.labNotes.push(incoming);
         titles.add(incoming.title.toLowerCase());
+        byTitleFolder.set(k, newIdx);
         counts.labNotes.imported++;
       } else if (conflictStrategy === "skip") {
         counts.labNotes.skipped++;
@@ -557,8 +722,10 @@ export function mergeMigrationBundle(
         });
         incoming.title = newTitle;
         incoming.id = `${incoming.id}-${working.labNotes.length + 1}`;
+        const newIdx = working.labNotes.length;
         working.labNotes.push(incoming);
         titles.add(newTitle.toLowerCase());
+        byTitleFolder.set(noteKey(newTitle, incoming.folder), newIdx);
         counts.labNotes.renamed++;
         counts.labNotes.imported++;
       }

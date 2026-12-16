@@ -486,4 +486,157 @@ describe("@crackgene/cli E2E", () => {
     expect(pdesign.ok).toBe(true);
     expect(pdesign.pairCount).toBeGreaterThan(0);
   });
+
+  it("executes properly when invoked through a symlink (npm link / npm i -g regression)", () => {
+    const symlinkBin = path.join(tmpDir, "crackgene-symlink.mjs");
+    fs.symlinkSync(CLI_BIN, symlinkBin);
+
+    const res = spawnSync(process.execPath, [symlinkBin, "starters", "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, NO_COLOR: "1", CRACKGENE_DISABLE_SYNC: "1" },
+    });
+    expect(res.status, `stderr: ${res.stderr}`).toBe(0);
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; starters: unknown[] };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.starters.length).toBeGreaterThan(0);
+  });
+
+  it("emits valid JSON { ok: false, error } on Commander parse errors when --json is passed", () => {
+    const missingOpt = runCliCmd(["convert", "pUC19", "--json"]);
+    expect(missingOpt.status).not.toBe(0);
+    const parsedMissing = JSON.parse(missingOpt.stdout) as { ok: boolean; error: string };
+    expect(parsedMissing.ok).toBe(false);
+    expect(parsedMissing.error).toMatch(/output/i);
+
+    const unknownOpt = runCliCmd(["inspect", "pUC19", "--definitely-unknown-flag", "--json"]);
+    expect(unknownOpt.status).not.toBe(0);
+    const parsedUnknown = JSON.parse(unknownOpt.stdout) as { ok: boolean; error: string };
+    expect(parsedUnknown.ok).toBe(false);
+    expect(parsedUnknown.error).toMatch(/unknown option/i);
+  });
+
+  it("rejects protein constructs in DNA-only commands and blocks invalid numbers/enzymes/enums", () => {
+    const protPath = path.join(tmpDir, "egfp.prot");
+    fs.writeFileSync(
+      protPath,
+      writeSnapGene(
+        {
+          ...PUC19_CONSTRUCT,
+          id: "cli-prot-egfp",
+          name: "EGFP_Prot",
+          topology: "linear",
+          moleculeType: "protein",
+          sequence: "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMKQHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKNGIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK",
+          features: [],
+          primers: [],
+          history: [],
+          alignments: [],
+        },
+        { format: "prot" },
+      ),
+    );
+
+    // Protein rejected across DNA-only commands
+    for (const args of [
+      ["digest", protPath, "-e", "EcoRI", "--json"],
+      ["primers", "design", protPath, "--json"],
+      ["domesticate", protPath, "-e", "BsaI", "--json"],
+      ["crispr", protPath, "--json"],
+      ["codon-opt", protPath, "--organism", "ecoli", "--json"],
+      ["convert", protPath, "-o", path.join(tmpDir, "bad.dna"), "--json"],
+    ]) {
+      const parsed = runCliJson<{ ok: boolean; error: string }>(args, 1);
+      expect(parsed.ok).toBe(false);
+      expect(parsed.error.length).toBeGreaterThan(0);
+    }
+
+    // NaN SDM position rejected cleanly
+    const badSdm = runCliJson<{ ok: boolean; error: string }>(
+      ["clone", "sdm", "pUC19", "--position", "abc", "--seq", "AAA", "--json"],
+      1,
+    );
+    expect(badSdm.ok).toBe(false);
+    expect(badSdm.error).toMatch(/--position/i);
+
+    // Unknown enzyme & negative agarose rejected in digest
+    const unknownEnz = runCliJson<{ ok: boolean; error: string }>(
+      ["digest", "pUC19", "-e", "EcoR1", "--json"],
+      1,
+    );
+    expect(unknownEnz.ok).toBe(false);
+    expect(unknownEnz.error).toMatch(/Unknown restriction enzyme/i);
+
+    const negAgarose = runCliJson<{ ok: boolean; error: string }>(
+      ["digest", "pUC19", "-e", "EcoRI", "--agarose", "-5", "--json"],
+      1,
+    );
+    expect(negAgarose.ok).toBe(false);
+
+    // Invalid primer sequence / polymerase / order format rejected
+    const badPrimer = runCliJson<{ ok: boolean; error: string }>(
+      ["primers", "check", "12345", "--polymerase", "bogus", "--json"],
+      1,
+    );
+    expect(badPrimer.ok).toBe(false);
+
+    const badOrderFmt = runCliJson<{ ok: boolean; error: string }>(
+      ["primers", "order", "pUC19", "--format", "bogus", "--json"],
+      1,
+    );
+    expect(badOrderFmt.ok).toBe(false);
+
+    // Virtual starter plasmid rejected for --save without -o and for open
+    const starterSave = runCliJson<{ ok: boolean; error: string }>(
+      ["annotate", "pUC19", "--save", "--json"],
+      1,
+    );
+    expect(starterSave.ok).toBe(false);
+    expect(starterSave.error).toMatch(/virtual starter/i);
+
+    const starterOpen = runCliJson<{ ok: boolean; error: string }>(["open", "pUC19", "--json"], 1);
+    expect(starterOpen.ok).toBe(false);
+    expect(starterOpen.error).toMatch(/virtual starter/i);
+
+    // Mutually exclusive --ab1 and --fastq rejected
+    const bothFlags = runCliJson<{ ok: boolean; error: string }>(
+      ["verify", "pUC19", puc19Path, "--ab1", "--fastq", "--json"],
+      1,
+    );
+    expect(bothFlags.ok).toBe(false);
+  });
+
+  it("loads .crackgene/custom-features.json in `crackgene annotate` and prints --help examples", () => {
+    const customVault = path.join(tmpDir, "custom_feat_vault");
+    fs.mkdirSync(path.join(customVault, ".crackgene"), { recursive: true });
+    const motif = "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA";
+    fs.writeFileSync(
+      path.join(customVault, ".crackgene", "custom-features.json"),
+      JSON.stringify([
+        {
+          id: "cf-1",
+          name: "LabCustomTag",
+          type: "misc_feature",
+          sequence: motif,
+          strand: 1,
+          color: "#FF00AA",
+        },
+      ]),
+      "utf8",
+    );
+    const targetFasta = path.join(customVault, "unannotated.fa");
+    fs.writeFileSync(targetFasta, `>CustomTest\nAAAAA${motif}TTTTT\n`, "utf8");
+
+    const ann = runCliJson<{
+      ok: boolean;
+      newFeatures: Array<{ name: string }>;
+    }>(["annotate", targetFasta, "--vault", customVault, "--json"]);
+    expect(ann.ok).toBe(true);
+    expect(ann.newFeatures.some((f) => f.name === "LabCustomTag")).toBe(true);
+
+    // Verify usage examples in --help
+    const help = runCliCmd(["--help"]);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain("Examples:");
+    expect(help.stdout).toContain("pUC19:400-2200:rc");
+  });
 });

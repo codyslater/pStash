@@ -618,6 +618,15 @@ export function designMutagenesis(
   const tplSeq = template.sequence.toUpperCase();
   const tplLen = tplSeq.length;
 
+  if (template.moleculeType === "protein") {
+    throw new Error(
+      `Cannot design mutagenesis primers for protein construct "${template.name}".`,
+    );
+  }
+  if (tplLen === 0) {
+    throw new Error(`Template construct "${template.name}" has an empty sequence.`);
+  }
+
   let editStart: number;
   let editEnd: number;
   let replacementSeq: string;
@@ -672,6 +681,11 @@ export function designMutagenesis(
 
     const actualRefAa = protein[codonIdx];
     const refCodon = cdsDna.slice(codonIdx * 3, codonIdx * 3 + 3);
+    if (actualRefAa === targetAa) {
+      throw new Error(
+        `No-op codon mutation: residue ${codonIdx + 1} of "${feature.name}" is already ${actualRefAa} (${refCodon}). Specify a different target amino acid.`,
+      );
+    }
     const altCodon = chooseOptimalMutantCodon(refCodon, targetAa, organism);
 
     // Map coding codon back to construct forward-strand coordinates
@@ -691,15 +705,41 @@ export function designMutagenesis(
       fwdCoords[codonIdx * 3 + 1],
       fwdCoords[codonIdx * 3 + 2],
     ];
+    if (codonPositions.some((p) => p === undefined)) {
+      throw new RangeError(
+        `Incomplete codon at residue ${codonIdx + 1} of "${feature.name}".`,
+      );
+    }
 
     // Forward-strand codon representation
     const altFwdCodon =
       feature.strand === -1 ? reverseComplement(altCodon, false) : altCodon;
-    const minPos = Math.min(...codonPositions);
-    const maxPos = Math.max(...codonPositions);
+    // Order codon positions in forward-strand 5'->3' order
+    const orderedFwdPositions =
+      feature.strand === -1
+        ? [codonPositions[2], codonPositions[1], codonPositions[0]]
+        : codonPositions;
+
+    const isContiguousLinear =
+      orderedFwdPositions[1] === orderedFwdPositions[0] + 1 &&
+      orderedFwdPositions[2] === orderedFwdPositions[1] + 1;
+    const isContiguousCircular =
+      template.topology === "circular" &&
+      mod(orderedFwdPositions[0] + 1, tplLen) === orderedFwdPositions[1] &&
+      mod(orderedFwdPositions[1] + 1, tplLen) === orderedFwdPositions[2];
+
+    if (!isContiguousLinear && !isContiguousCircular) {
+      throw new Error(
+        `Codon ${codonIdx + 1} of "${feature.name}" spans an intron/exon boundary (${orderedFwdPositions.join(", ")}) and cannot be mutated with a single contiguous oligo.`,
+      );
+    }
+
+    const refFwdCodon =
+      tplSeq[orderedFwdPositions[0]] +
+      tplSeq[orderedFwdPositions[1]] +
+      tplSeq[orderedFwdPositions[2]];
 
     // Trim unchanged flanking bases inside the codon so Q5 primers minimize non-annealing mismatch length!
-    const refFwdCodon = tplSeq.slice(minPos, maxPos + 1);
     let trimLeft = 0;
     while (trimLeft < 3 && refFwdCodon[trimLeft] === altFwdCodon[trimLeft]) {
       trimLeft++;
@@ -712,8 +752,16 @@ export function designMutagenesis(
       trimRight++;
     }
 
-    editStart = minPos + trimLeft;
-    editEnd = maxPos + 1 - trimRight;
+    editStart = orderedFwdPositions[trimLeft];
+    const lastChangedPos = orderedFwdPositions[2 - trimRight];
+    editEnd =
+      lastChangedPos + 1 === tplLen && isContiguousLinear
+        ? tplLen
+        : mod(lastChangedPos + 1, tplLen) || tplLen;
+    if (!isContiguousLinear && editStart > lastChangedPos) {
+      // Codon change itself wraps the circular origin (e.g. [tplLen - 1, 0])
+      editEnd = mod(lastChangedPos + 1, tplLen);
+    }
     replacementSeq = altFwdCodon.slice(trimLeft, 3 - trimRight);
 
     const notation = `${actualRefAa}${codonIdx + 1}${targetAa}`;
@@ -732,30 +780,107 @@ export function designMutagenesis(
     if (opts.position === undefined || !opts.newSequence) {
       throw new Error("`position` and `newSequence` are required for substitution mutagenesis.");
     }
+    if (
+      !Number.isFinite(opts.position) ||
+      !Number.isInteger(opts.position) ||
+      opts.position < 0 ||
+      opts.position >= tplLen
+    ) {
+      throw new RangeError(
+        `Invalid mutagenesis position ${String(opts.position)}: must be an integer in [0, ${tplLen - 1}].`,
+      );
+    }
     const cleanNew = normalizeOligoSequence(opts.newSequence);
+    if (cleanNew.length === 0) {
+      throw new Error("`newSequence` must contain at least 1 valid nucleotide for substitution mutagenesis.");
+    }
     const delLen = opts.length ?? cleanNew.length;
+    if (
+      !Number.isFinite(delLen) ||
+      !Number.isInteger(delLen) ||
+      delLen < 0 ||
+      (template.topology === "linear" && opts.position + delLen > tplLen) ||
+      delLen > tplLen
+    ) {
+      throw new RangeError(
+        `Invalid substitution length ${String(delLen)} at position ${opts.position} for ${tplLen} bp template.`,
+      );
+    }
     editStart = opts.position;
-    editEnd = opts.position + delLen;
+    editEnd =
+      template.topology === "circular" && opts.position + delLen > tplLen
+        ? mod(opts.position + delLen, tplLen)
+        : opts.position + delLen;
     replacementSeq = cleanNew;
-    mutationSummary = `Substitution at ${editStart + 1}..${editEnd}: ${tplSeq.slice(editStart, editEnd)} → ${cleanNew}`;
+    mutationSummary = `Substitution at ${editStart + 1}..${editEnd}: ${sliceCircular(tplSeq, editStart, editEnd, template.topology)} → ${cleanNew}`;
   } else if (mode === "insertion") {
     if (opts.position === undefined || !opts.newSequence) {
       throw new Error("`position` and `newSequence` are required for insertion mutagenesis.");
     }
+    if (
+      !Number.isFinite(opts.position) ||
+      !Number.isInteger(opts.position) ||
+      opts.position < 0 ||
+      opts.position > tplLen
+    ) {
+      throw new RangeError(
+        `Invalid mutagenesis position ${String(opts.position)}: must be an integer in [0, ${tplLen}].`,
+      );
+    }
     const cleanIns = normalizeOligoSequence(opts.newSequence);
+    if (cleanIns.length === 0) {
+      throw new Error("`newSequence` must contain at least 1 valid nucleotide for insertion mutagenesis.");
+    }
     editStart = opts.position;
     editEnd = opts.position;
     replacementSeq = cleanIns;
     mutationSummary = `Insertion of ${cleanIns.length} bp (${cleanIns}) at position ${editStart + 1}`;
   } else {
     // deletion
-    if (opts.position === undefined || !opts.length || opts.length <= 0) {
+    if (opts.position === undefined || opts.length === undefined) {
       throw new Error("`position` and positive `length` are required for deletion mutagenesis.");
     }
+    if (
+      !Number.isFinite(opts.position) ||
+      !Number.isInteger(opts.position) ||
+      opts.position < 0 ||
+      opts.position >= tplLen
+    ) {
+      throw new RangeError(
+        `Invalid mutagenesis position ${String(opts.position)}: must be an integer in [0, ${tplLen - 1}].`,
+      );
+    }
+    if (
+      !Number.isFinite(opts.length) ||
+      !Number.isInteger(opts.length) ||
+      opts.length <= 0 ||
+      opts.length >= tplLen ||
+      (template.topology === "linear" && opts.position + opts.length > tplLen)
+    ) {
+      throw new RangeError(
+        `Invalid deletion length ${String(opts.length)} at position ${opts.position} for ${tplLen} bp template.`,
+      );
+    }
     editStart = opts.position;
-    editEnd = opts.position + opts.length;
+    editEnd =
+      template.topology === "circular" && opts.position + opts.length > tplLen
+        ? mod(opts.position + opts.length, tplLen)
+        : opts.position + opts.length;
     replacementSeq = "";
     mutationSummary = `Deletion of ${opts.length} bp at ${editStart + 1}..${editEnd}`;
+  }
+
+  // Whole-plasmid SDM (Q5 KLD / QuikChange) requires >=20 bp flanking sequence on linear templates to prevent 0-nt primers
+  if (template.topology === "linear") {
+    const MIN_LINEAR_FLANK = 20;
+    if (editStart < MIN_LINEAR_FLANK || tplLen - editEnd < MIN_LINEAR_FLANK) {
+      throw new RangeError(
+        `Linear-template whole-plasmid SDM requires at least ${MIN_LINEAR_FLANK} bp of flanking sequence on both sides of the edit (edit at ${editStart + 1}..${editEnd} on ${tplLen} bp linear template).`,
+      );
+    }
+    warnings.push(
+      `Whole-plasmid SDM (${strategy === "q5_back_to_back" ? "Q5 KLD" : "QuikChange"}) normally requires a circular plasmid template; verify linear PCR strategy before ordering primers.`,
+    );
   }
 
   // Apply mutation to template construct

@@ -98,6 +98,8 @@ export interface CodonOptimizeOptions {
   /** Optional 0-indexed CDS range on a Construct (if optimizing an embedded CDS rather than raw sequence). */
   cdsStart?: number;
   cdsEnd?: number;
+  /** Optional explicit coding strand (`1` or `-1`) when optimizing a CDS on a Construct. Automatically inferred from matching CDS feature if omitted. */
+  cdsStrand?: 1 | -1;
   /** Deterministic PRNG seed for reproducible weighted sampling. */
   seed?: number;
 }

@@ -7,7 +7,13 @@ import {
   simulateDigest,
 } from "@crackgene/bio-core";
 import { ansi, printError, printJson, renderAsciiGel, renderTable } from "../formatters";
-import { loadConstructFromArg, parseEnzymeList } from "../io-helpers";
+import {
+  assertDnaConstruct,
+  assertKnownEnzymes,
+  loadConstructFromArg,
+  parseEnzymeList,
+  parseStrictFloat,
+} from "../io-helpers";
 
 export function registerDigestCommand(program: Command): void {
   program
@@ -33,13 +39,15 @@ export function registerDigestCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(file);
+          assertDnaConstruct(construct, "digest");
           const enzymes = parseEnzymeList(opts.enzymes);
           if (enzymes.length === 0) {
             throw new Error("Specify at least one restriction enzyme via -e / --enzymes.");
           }
+          assertKnownEnzymes(enzymes);
 
+          const agarosePercent = parseStrictFloat(opts.agarose, "--agarose", { min: 0.3, max: 5.0 });
           const fragments = simulateDigest(construct, enzymes);
-          const agarosePercent = Number.parseFloat(opts.agarose) || 1.0;
 
           const gelSim =
             opts.gel || opts.svg

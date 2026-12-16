@@ -11,7 +11,7 @@ import { detectFormat } from "../parsers/detect";
 import { parseGeneiousDetailed } from "../parsers/legacy-formats";
 import { parseMultipleConstructs } from "../parsers/universal";
 import { decodeUtf8, fileExtension, fileStem, makeSlugId } from "../parsers/utils";
-import { canonicalizeEnzymeList } from "./archive-utils";
+import { canonicalizeEnzymeList, sanitizeZipEntryPath } from "./archive-utils";
 import type {
   CustomEnzymeSet,
   ImportedConstructEntry,
@@ -23,7 +23,8 @@ import type {
 } from "./types";
 
 function folderOf(relativePath: string): string {
-  const parts = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
+  const safe = sanitizeZipEntryPath(relativePath);
+  const parts = safe.split("/").filter(Boolean);
   parts.pop();
   return parts.join("/");
 }

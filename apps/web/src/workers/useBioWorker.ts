@@ -1,9 +1,10 @@
 /**
- * React hook wrapping `bio-worker.ts` with automatic graceful main-thread fallback
+ * React hook wrapping `bio-worker.ts` with per-request deadlines, `messageerror`
+ * recovery, stale-result clearing, and automatic graceful main-thread fallback
  * (for headless/jsdom test environments or restricted CSP contexts).
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AutoAnnotateOptions,
   type AutoAnnotateResult,
@@ -17,15 +18,26 @@ import {
 } from "@crackgene/bio-core";
 import type { BioWorkerRequest, BioWorkerResponse } from "./bio-worker";
 
+const WORKER_REQUEST_TIMEOUT_MS = 15_000;
+
 type PendingResolver = {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 let sharedWorker: Worker | null = null;
 let workerFailed = false;
 let nextRequestId = 1;
 const pendingRequests = new Map<number, PendingResolver>();
+
+function failAllPending(reason: string): void {
+  for (const [, p] of pendingRequests) {
+    clearTimeout(p.timer);
+    p.reject(new Error(reason));
+  }
+  pendingRequests.clear();
+}
 
 function getWorker(): Worker | null {
   if (workerFailed || typeof Worker === "undefined") return null;
@@ -36,8 +48,10 @@ function getWorker(): Worker | null {
     });
     worker.onmessage = (event: MessageEvent<BioWorkerResponse>) => {
       const res = event.data;
+      if (!res || typeof res.id !== "number") return;
       const pending = pendingRequests.get(res.id);
       if (!pending) return;
+      clearTimeout(pending.timer);
       pendingRequests.delete(res.id);
       if (!res.ok) {
         pending.reject(new Error(res.error));
@@ -49,11 +63,23 @@ function getWorker(): Worker | null {
     };
     worker.onerror = () => {
       workerFailed = true;
-      sharedWorker = null;
-      for (const [, p] of pendingRequests) {
-        p.reject(new Error("Bio worker failed; falling back to main thread."));
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
       }
-      pendingRequests.clear();
+      sharedWorker = null;
+      failAllPending("Bio worker failed; falling back to main thread.");
+    };
+    worker.onmessageerror = () => {
+      workerFailed = true;
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
+      }
+      sharedWorker = null;
+      failAllPending("Bio worker message deserialization failed; falling back to main thread.");
     };
     sharedWorker = worker;
     return worker;
@@ -63,28 +89,59 @@ function getWorker(): Worker | null {
   }
 }
 
+function postWorkerRequest<T>(
+  reqBuilder: (id: number) => BioWorkerRequest,
+  fallback: () => T,
+): Promise<T> {
+  const worker = getWorker();
+  if (!worker) {
+    return Promise.resolve(fallback());
+  }
+  const id = nextRequestId++;
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const finish = (val: T) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => {
+      const entry = pendingRequests.get(id);
+      if (!entry) return;
+      pendingRequests.delete(id);
+      finish(fallback());
+    }, WORKER_REQUEST_TIMEOUT_MS);
+
+    pendingRequests.set(id, {
+      resolve: (val) => finish(val as T),
+      reject: () => finish(fallback()),
+      timer,
+    });
+
+    try {
+      worker.postMessage(reqBuilder(id));
+    } catch {
+      clearTimeout(timer);
+      pendingRequests.delete(id);
+      finish(fallback());
+    }
+  });
+}
+
 export async function runFindRestrictionSitesAsync(
   construct: Construct,
   options?: FindRestrictionSitesOptions,
 ): Promise<CutSite[]> {
-  const worker = getWorker();
-  if (!worker) {
-    return findRestrictionSites(construct, options);
-  }
-  const id = nextRequestId++;
-  return new Promise<CutSite[]>((resolve) => {
-    pendingRequests.set(id, {
-      resolve: (val) => resolve(val as CutSite[]),
-      reject: () => resolve(findRestrictionSites(construct, options)),
-    });
-    const req: BioWorkerRequest = {
+  return postWorkerRequest<CutSite[]>(
+    (id) => ({
       id,
       type: "findRestrictionSites",
       construct,
       options,
-    };
-    worker.postMessage(req);
-  });
+    }),
+    () => findRestrictionSites(construct, options),
+  );
 }
 
 export async function runAutoAnnotateAsync(
@@ -110,24 +167,15 @@ export async function runAutoAnnotateAsync(
     customFeatures: [...(options?.customFeatures ?? []), ...mappedCustom],
   };
 
-  const worker = getWorker();
-  if (!worker) {
-    return autoAnnotateConstruct(construct, mergedOptions);
-  }
-  const id = nextRequestId++;
-  return new Promise<AutoAnnotateResult>((resolve) => {
-    pendingRequests.set(id, {
-      resolve: (val) => resolve(val as AutoAnnotateResult),
-      reject: () => resolve(autoAnnotateConstruct(construct, mergedOptions)),
-    });
-    const req: BioWorkerRequest = {
+  return postWorkerRequest<AutoAnnotateResult>(
+    (id) => ({
       id,
       type: "autoAnnotate",
       construct,
       options: mergedOptions,
-    };
-    worker.postMessage(req);
-  });
+    }),
+    () => autoAnnotateConstruct(construct, mergedOptions),
+  );
 }
 
 export function useBioWorker() {
@@ -152,13 +200,16 @@ export function useBioWorker() {
 /**
  * Reactive hook computing restriction sites off-thread whenever the active
  * construct sequence, methylation state, or selected enzyme list changes.
+ * Immediately clears stale results when switching constructs so cut sites from
+ * construct A never bleed onto construct B while scanning.
  */
 export function useConstructCutSites(
   construct: Construct | null,
   activeEnzymes: string[],
-): { cutSites: CutSite[]; scanning: boolean } {
+): { cutSites: CutSite[]; isScanning: boolean; scanning: boolean } {
   const [cutSites, setCutSites] = useState<CutSite[]>([]);
-  const [scanning, setScanning] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const lastConstructIdRef = useRef<string | null>(null);
 
   const enzymesKey = activeEnzymes.join(",");
   const seqKey = construct
@@ -166,13 +217,21 @@ export function useConstructCutSites(
     : "";
 
   useEffect(() => {
-    if (!construct) {
+    if (!construct || construct.moleculeType === "protein") {
+      lastConstructIdRef.current = construct?.id ?? null;
       setCutSites([]);
-      setScanning(false);
+      setIsScanning(false);
       return;
     }
+
+    // Immediately clear stale sites when switching to a different construct
+    if (lastConstructIdRef.current !== construct.id) {
+      lastConstructIdRef.current = construct.id;
+      setCutSites([]);
+    }
+
     let cancelled = false;
-    setScanning(true);
+    setIsScanning(true);
 
     const options: FindRestrictionSitesOptions =
       activeEnzymes.length > 0
@@ -182,7 +241,7 @@ export function useConstructCutSites(
     void runFindRestrictionSitesAsync(construct, options).then((sites) => {
       if (!cancelled) {
         setCutSites(sites);
-        setScanning(false);
+        setIsScanning(false);
       }
     });
 
@@ -191,5 +250,5 @@ export function useConstructCutSites(
     };
   }, [construct, enzymesKey, seqKey]);
 
-  return { cutSites, scanning };
+  return { cutSites, isScanning, scanning: isScanning };
 }

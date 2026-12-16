@@ -1,22 +1,43 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   BookOpen,
   Camera,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Crosshair,
   Dna,
   Download,
   Eye,
   FileUp,
   Filter,
+  FlaskConical,
   GitMerge,
+  Globe,
+  Loader2,
   Maximize2,
   Plus,
+  RotateCw,
+  Search,
   Sparkles,
+  Upload,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { Construct, CutSite, Feature, Primer } from "@crackgene/bio-core";
+import {
+  type Construct,
+  type CutSite,
+  type Feature,
+  type Primer,
+  reverseComplement,
+  sliceCircular,
+  translateDna,
+} from "@crackgene/bio-core";
 import {
   CircularMapCanvas,
+  type CircularCanvasHit,
   type CircularMapCanvasHandle,
   LinearMapCanvas,
   type LinearMapCanvasHandle,
@@ -25,10 +46,12 @@ import {
   type TranslationTrackMode,
 } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
+import { ContextMenu, type ContextMenuItem } from "../common";
 
 export interface SplitWorkbenchProps {
   construct: Construct | null;
   cutSites: CutSite[];
+  isScanningCutSites?: boolean;
 }
 
 const TRANSLATION_MODES: Array<{ id: TranslationTrackMode; label: string }> = [
@@ -38,13 +61,214 @@ const TRANSLATION_MODES: Array<{ id: TranslationTrackMode; label: string }> = [
   { id: "frames_6", label: "6-Frame" },
 ];
 
+type FindMode = "dna" | "protein" | "feature";
+
+interface FindMatch {
+  start: number;
+  end: number;
+  wrapsOrigin?: boolean;
+  label: string;
+}
+
+const IUPAC_MAP: Record<string, string> = {
+  A: "A",
+  C: "C",
+  G: "G",
+  T: "T",
+  U: "T",
+  R: "[AG]",
+  Y: "[CT]",
+  S: "[GC]",
+  W: "[AT]",
+  K: "[GT]",
+  M: "[AC]",
+  B: "[CGT]",
+  D: "[AGT]",
+  H: "[ACT]",
+  V: "[ACG]",
+  N: "[ACGTN]",
+};
+
+function buildDnaRegex(motif: string, useIupac: boolean): RegExp | null {
+  const clean = motif.toUpperCase().replace(/[^ACGTURYSWKMBDHVN]/g, "");
+  if (clean.length < 3) return null;
+  const pattern = useIupac
+    ? clean
+        .split("")
+        .map((ch) => IUPAC_MAP[ch] ?? ch)
+        .join("")
+    : clean.replace(/U/g, "T");
+  try {
+    return new RegExp(pattern, "g");
+  } catch {
+    return null;
+  }
+}
+
+function searchConstructMatches(
+  construct: Construct,
+  cutSites: CutSite[],
+  rawQuery: string,
+  mode: FindMode,
+  includeRevComp: boolean,
+  useIupac: boolean,
+): FindMatch[] {
+  const q = rawQuery.trim();
+  if (!q) return [];
+  const seqLen = construct.sequence.length;
+  if (seqLen === 0) return [];
+
+  // Coordinate goto (e.g. `1420` or `1200..1850`) works in every mode
+  const rangeMatch = q.match(/^(\d+)\s*(?:\.\.|-|:)\s*(\d+)$/);
+  if (rangeMatch) {
+    const s = Math.max(1, Math.min(seqLen, Number(rangeMatch[1])));
+    const e = Math.max(1, Math.min(seqLen, Number(rangeMatch[2])));
+    return [{ start: s - 1, end: e, wrapsOrigin: s > e, label: `bp ${s}..${e}` }];
+  }
+
+  const hits: FindMatch[] = [];
+  const seenKeys = new Set<string>();
+
+  if (mode === "feature") {
+    const lower = q.toLowerCase();
+    for (const f of construct.features) {
+      if (
+        f.name.toLowerCase().includes(lower) ||
+        f.type.toLowerCase().includes(lower)
+      ) {
+        const seg = f.segments[0];
+        const endSeg = f.segments[f.segments.length - 1];
+        if (!seg || !endSeg) continue;
+        const key = `f:${seg.start}:${endSeg.end}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          hits.push({
+            start: seg.start,
+            end: endSeg.end,
+            wrapsOrigin: f.segments.length > 1 && endSeg.end < seg.start,
+            label: `${f.name} (${f.type})`,
+          });
+        }
+      }
+    }
+    for (const s of cutSites) {
+      if (
+        s.enzymeName.toLowerCase().includes(lower) ||
+        s.recognitionSeq.toLowerCase().includes(lower)
+      ) {
+        const key = `e:${s.recognitionStart}:${s.recognitionEnd}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          hits.push({
+            start: s.recognitionStart,
+            end: s.recognitionEnd,
+            wrapsOrigin: s.recognitionStart > s.recognitionEnd,
+            label: `${s.enzymeName} @ bp ${s.topCut + 1}`,
+          });
+        }
+      }
+    }
+    return hits.slice(0, 200);
+  }
+
+  if (mode === "protein") {
+    const peptide = q.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY*]/g, "");
+    if (peptide.length < 2) return [];
+    const upperSeq = construct.sequence.toUpperCase();
+    // Forward frames 0, 1, 2
+    for (let frame = 0; frame < 3; frame++) {
+      const aa = translateDna(upperSeq, { frame: frame as 0 | 1 | 2 });
+      let idx = aa.indexOf(peptide);
+      while (idx !== -1 && hits.length < 150) {
+        const start = frame + idx * 3;
+        const end = Math.min(seqLen, start + peptide.length * 3);
+        const key = `+${start}:${end}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          hits.push({ start, end, wrapsOrigin: false, label: `Frame +${frame + 1}` });
+        }
+        idx = aa.indexOf(peptide, idx + 1);
+      }
+    }
+    // Reverse frames if RevComp enabled
+    if (includeRevComp) {
+      const rc = reverseComplement(upperSeq);
+      for (let frame = 0; frame < 3; frame++) {
+        const aa = translateDna(rc, { frame: frame as 0 | 1 | 2 });
+        let idx = aa.indexOf(peptide);
+        while (idx !== -1 && hits.length < 150) {
+          const rcStart = frame + idx * 3;
+          const rcEnd = rcStart + peptide.length * 3;
+          const start = Math.max(0, seqLen - rcEnd);
+          const end = Math.min(seqLen, seqLen - rcStart);
+          const key = `-${start}:${end}`;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            hits.push({ start, end, wrapsOrigin: false, label: `Frame -${frame + 1}` });
+          }
+          idx = aa.indexOf(peptide, idx + 1);
+        }
+      }
+    }
+    return hits;
+  }
+
+  // DNA search (>=3 bp, circular wrap-around aware)
+  const cleanMotif = q.toUpperCase().replace(/[^ACGTURYSWKMBDHVN]/g, "");
+  if (cleanMotif.length < 3) return [];
+  const upperSeq = construct.sequence.toUpperCase();
+  const isCircular = construct.topology === "circular";
+  const searchSpace =
+    isCircular && cleanMotif.length > 1
+      ? upperSeq + upperSeq.slice(0, Math.min(seqLen, cleanMotif.length - 1))
+      : upperSeq;
+
+  const scanStrand = (motif: string, strandTag: string) => {
+    const regex = buildDnaRegex(motif, useIupac);
+    if (!regex) return;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(searchSpace)) !== null && hits.length < 250) {
+      const start = m.index;
+      if (start >= seqLen) break;
+      const rawEnd = start + m[0].length;
+      const wraps = isCircular && rawEnd > seqLen;
+      const end = wraps ? rawEnd - seqLen : rawEnd;
+      const key = `${start}:${end}:${strandTag}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        hits.push({
+          start,
+          end,
+          wrapsOrigin: wraps,
+          label: `${strandTag} bp ${start + 1}`,
+        });
+      }
+      // Advance by 1 to catch overlapping motifs
+      regex.lastIndex = m.index + 1;
+    }
+  };
+
+  scanStrand(cleanMotif, "+");
+  if (includeRevComp) {
+    const rcMotif = reverseComplement(cleanMotif);
+    if (rcMotif !== cleanMotif) {
+      scanStrand(rcMotif, "− (RC)");
+    }
+  }
+
+  hits.sort((a, b) => a.start - b.start);
+  return hits;
+}
+
 export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   construct,
   cutSites,
+  isScanningCutSites = false,
 }) => {
   const viewMode = useWorkbenchStore((s) => s.viewMode);
   const mapMode = useWorkbenchStore((s) => s.mapMode);
   const theme = useWorkbenchStore((s) => s.theme);
+  const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
   const selection = useWorkbenchStore((s) => s.selection);
   const selectedFeatureId = useWorkbenchStore((s) => s.selectedFeatureId);
   const sequenceTracks = useWorkbenchStore((s) => s.sequenceTracks);
@@ -52,6 +276,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   const verificationReports = useWorkbenchStore((s) => s.verificationReports);
   const publicationMode = useWorkbenchStore((s) => s.publicationMode);
   const lastSyncPulseAt = useWorkbenchStore((s) => s.lastSyncPulseAt);
+  const findBarOpen = useWorkbenchStore((s) => s.findBarOpen);
 
   const setSelection = useWorkbenchStore((s) => s.setSelection);
   const setSelectedFeatureId = useWorkbenchStore((s) => s.setSelectedFeatureId);
@@ -60,28 +285,127 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   const updateSequenceTracks = useWorkbenchStore((s) => s.updateSequenceTracks);
   const togglePublicationMode = useWorkbenchStore((s) => s.togglePublicationMode);
   const exportConstruct = useWorkbenchStore((s) => s.exportConstruct);
-  const createNewConstruct = useWorkbenchStore((s) => s.createNewConstruct);
+  const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
   const setMigrationWizardOpen = useWorkbenchStore((s) => s.setMigrationWizardOpen);
+  const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
+  const setFindBarOpen = useWorkbenchStore((s) => s.setFindBarOpen);
+  const setRightInspectorTab = useWorkbenchStore((s) => s.setRightInspectorTab);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
+  const importFiles = useWorkbenchStore((s) => s.importFiles);
+  const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
+  const rotateActiveOrigin = useWorkbenchStore((s) => s.rotateActiveOrigin);
+  const flipActiveConstruct = useWorkbenchStore((s) => s.flipActiveConstruct);
+  const duplicateConstruct = useWorkbenchStore((s) => s.duplicateConstruct);
+  const toggleTopology = useWorkbenchStore((s) => s.toggleTopology);
   const addToast = useWorkbenchStore((s) => s.addToast);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const circularRef = useRef<CircularMapCanvasHandle>(null);
   const linearRef = useRef<LinearMapCanvasHandle>(null);
   const sequenceRef = useRef<SequenceCanvasHandle>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
+  const emptyImportRef = useRef<HTMLInputElement>(null);
 
-  const [splitRatio, setSplitRatio] = useState(0.46);
+  const [splitRatio, setSplitRatio] = useState(0.47);
+  const [containerWidth, setContainerWidth] = useState(1000);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [showGcRing, setShowGcRing] = useState(false);
   const [showLabels, setShowLabels] = useState(true);
   const [uniqueCuttersOnly, setUniqueCuttersOnly] = useState(false);
+
+  // Floating Cmd+F Find-in-Construct state
+  const [findQuery, setFindQuery] = useState("");
+  const [findMode, setFindMode] = useState<FindMode>("dna");
+  const [findRevComp, setFindRevComp] = useState(true);
+  const [findIupac, setFindIupac] = useState(true);
+  const [findIdx, setFindIdx] = useState(0);
+
+  // Right-click canvas context menu state
+  const [canvasMenu, setCanvasMenu] = useState<{
+    x: number;
+    y: number;
+    hit: CircularCanvasHit | null;
+    bp?: number;
+    source: "map" | "sequence";
+  } | null>(null);
 
   const isDark = theme === "dark";
   const verificationReport = construct
     ? (verificationReports[construct.id] ?? null)
     : null;
 
-  // Respond to external jump-to-bp requests (features, variants, CommandPalette, Bio REPL)
+  // Track container width to enforce >= 280px min split pane widths
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 0) setContainerWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Focus find input whenever Cmd+F opens it
+  useEffect(() => {
+    if (findBarOpen) {
+      setTimeout(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      }, 10);
+    }
+  }, [findBarOpen]);
+
+  const findMatches = useMemo<FindMatch[]>(() => {
+    if (!findBarOpen || !construct || !findQuery.trim()) return [];
+    return searchConstructMatches(
+      construct,
+      cutSites,
+      findQuery,
+      findMode,
+      findRevComp,
+      findIupac,
+    );
+  }, [findBarOpen, construct, cutSites, findQuery, findMode, findRevComp, findIupac]);
+
+  // Jump to first match when query changes
+  useEffect(() => {
+    setFindIdx(0);
+    if (findMatches.length > 0) {
+      const first = findMatches[0];
+      setSelection({
+        start: first.start,
+        end: first.end,
+        wrapsOrigin: first.wrapsOrigin,
+      });
+      sequenceRef.current?.scrollToPosition(first.start, "smooth");
+    }
+  }, [findQuery, findMode, findRevComp, findIupac, construct?.id]);
+
+  const jumpToFindMatch = useCallback(
+    (nextIdx: number) => {
+      if (findMatches.length === 0) return;
+      const wrapped =
+        ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
+      setFindIdx(wrapped);
+      const target = findMatches[wrapped];
+      setSelection({
+        start: target.start,
+        end: target.end,
+        wrapsOrigin: target.wrapsOrigin,
+      });
+      sequenceRef.current?.scrollToPosition(target.start, "smooth");
+      if (construct && (mapMode === "linear" || construct.topology === "linear")) {
+        const span = Math.min(800, Math.max(200, Math.floor(construct.sequence.length * 0.25)));
+        const start = Math.max(0, target.start - Math.floor(span / 4));
+        const end = Math.min(construct.sequence.length, start + span);
+        linearRef.current?.focusRange(start, end);
+      }
+    },
+    [findMatches, setSelection, construct, mapMode],
+  );
+
+  // Respond to external jump-to-bp requests
   useEffect(() => {
     if (pendingScrollBp === null || !construct) return;
     sequenceRef.current?.scrollToPosition(pendingScrollBp, "smooth");
@@ -94,10 +418,52 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
     clearPendingScrollBp();
   }, [pendingScrollBp, construct, mapMode, clearPendingScrollBp]);
 
-  // Split divider pointer dragging
+  const handleExportPng = useCallback(() => {
+    const dataUrl = circularRef.current?.exportPng();
+    if (!dataUrl || !construct) {
+      addToast({ kind: "warning", title: "Switch to Circular Map to snapshot PNG" });
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = `${construct.name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.png`;
+    a.click();
+    addToast({ kind: "success", title: `Saved ${construct.name}.png` });
+  }, [construct, addToast]);
+
+  // Listen for TitleBar Export -> Retina PNG event
+  useEffect(() => {
+    const handler = () => handleExportPng();
+    window.addEventListener("crackgene:export-png", handler);
+    return () => window.removeEventListener("crackgene:export-png", handler);
+  }, [handleExportPng]);
+
+  // Split divider pointer dragging with pointer capture & full cancel/blur/unmount cleanup
+  const activeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      activeCleanupRef.current?.();
+    };
+  }, []);
+
+  const clampRatioToMinPane = useCallback((ratio: number, width: number) => {
+    const minPanePx = 280;
+    if (width <= minPanePx * 2) return 0.5;
+    const minR = Math.max(0.25, minPanePx / width);
+    const maxR = Math.min(0.75, 1 - minPanePx / width);
+    return Math.min(maxR, Math.max(minR, ratio));
+  }, []);
+
   const handleDividerPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
+      const targetEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        targetEl.setPointerCapture(pointerId);
+      } catch {
+        // ignore if unsupported
+      }
       setDraggingSplit(true);
       const container = containerRef.current;
       if (!container) return;
@@ -106,19 +472,32 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
         const rect = container.getBoundingClientRect();
         if (rect.width <= 0) return;
         const ratio = (ev.clientX - rect.left) / rect.width;
-        setSplitRatio(Math.min(0.75, Math.max(0.25, ratio)));
+        setSplitRatio(clampRatioToMinPane(ratio, rect.width));
       };
 
-      const onUp = () => {
+      const cleanup = () => {
         setDraggingSplit(false);
+        try {
+          if (targetEl.hasPointerCapture(pointerId)) {
+            targetEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // ignore
+        }
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
+        activeCleanupRef.current = null;
       };
 
+      activeCleanupRef.current = cleanup;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
     },
-    [],
+    [clampRatioToMinPane],
   );
 
   const handleFeatureClick = useCallback(
@@ -164,19 +543,6 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
     [setSelection, setSelectedFeatureId],
   );
 
-  const handleExportPng = useCallback(() => {
-    const dataUrl = circularRef.current?.exportPng();
-    if (!dataUrl || !construct) {
-      addToast({ kind: "warning", title: "Switch to Circular Map to snapshot PNG" });
-      return;
-    }
-    const a = document.createElement("a");
-    a.href = dataUrl;
-    a.download = `${construct.name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.png`;
-    a.click();
-    addToast({ kind: "success", title: `Saved ${construct.name}.png` });
-  }, [construct, addToast]);
-
   const cycleTranslationMode = useCallback(() => {
     const idx = TRANSLATION_MODES.findIndex(
       (m) => m.id === sequenceTracks.translation,
@@ -185,6 +551,140 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
     updateSequenceTracks({ translation: next.id });
   }, [sequenceTracks.translation, updateSequenceTracks]);
 
+  // Build right-click context menu items for Map & Sequence canvases
+  const canvasMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!canvasMenu || !construct) return [];
+    const items: ContextMenuItem[] = [];
+
+    const activeRange = selection;
+    const selectedSeq = activeRange
+      ? (activeRange.wrapsOrigin ?? activeRange.start > activeRange.end)
+        ? sliceCircular(construct.sequence, activeRange.start, activeRange.end)
+        : construct.sequence.slice(activeRange.start, activeRange.end)
+      : "";
+
+    if (selectedSeq) {
+      items.push(
+        {
+          id: "copy-sel",
+          label: `Copy Selected DNA (${selectedSeq.length} bp)`,
+          icon: <Copy className="w-3.5 h-3.5" />,
+          onSelect: () => void copyToClipboard(selectedSeq, `${selectedSeq.length} bp DNA`),
+        },
+        {
+          id: "copy-rc",
+          label: "Copy Reverse Complement",
+          icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
+          onSelect: () =>
+            void copyToClipboard(
+              reverseComplement(selectedSeq),
+              `${selectedSeq.length} bp RevComp`,
+            ),
+        },
+        {
+          id: "copy-aa",
+          label: "Copy Translation (Frame +1)",
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            const aa = translateDna(selectedSeq, { frame: 0 });
+            void copyToClipboard(aa, `${aa.length} aa translation`);
+          },
+        },
+      );
+    }
+
+    if (construct.topology === "circular") {
+      const originTarget =
+        canvasMenu.hit?.kind === "ring"
+          ? canvasMenu.hit.bp
+          : canvasMenu.bp !== undefined
+            ? canvasMenu.bp
+            : activeRange?.start ?? null;
+      if (originTarget !== null) {
+        items.push({
+          id: "set-origin",
+          label: `Set Origin (bp 1) Here (bp ${originTarget + 1})`,
+          icon: <RotateCw className="w-3.5 h-3.5" />,
+          separatorBefore: items.length > 0,
+          onSelect: () => rotateActiveOrigin(originTarget),
+        });
+      }
+    }
+
+    items.push(
+      {
+        id: "find-in-construct",
+        label: "Find in Construct…",
+        icon: <Search className="w-3.5 h-3.5" />,
+        separatorBefore: items.length > 0,
+        onSelect: () => setFindBarOpen(true),
+      },
+      {
+        id: "sdm",
+        label: "Site-Directed Mutagenesis (SDM)…",
+        icon: <FlaskConical className="w-3.5 h-3.5" />,
+        onSelect: () => openWizard("pcr_sdm", "sdm"),
+      },
+      {
+        id: "crispr",
+        label: "Design CRISPR gRNAs",
+        icon: <Crosshair className="w-3.5 h-3.5" />,
+        onSelect: () => setRightInspectorTab("crispr"),
+      },
+      {
+        id: "flip",
+        label: "Flip Construct (5'↔3' RevComp)",
+        icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
+        separatorBefore: true,
+        onSelect: () => flipActiveConstruct(),
+      },
+      {
+        id: "toggle-topo",
+        label:
+          construct.topology === "circular"
+            ? "Convert to Linear"
+            : "Convert to Circular",
+        icon: <Dna className="w-3.5 h-3.5" />,
+        disabled: construct.moleculeType === "protein",
+        onSelect: () => toggleTopology(construct.id),
+      },
+      {
+        id: "dup",
+        label: "Duplicate Construct",
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => duplicateConstruct(construct.id),
+      },
+      {
+        id: "export-dna",
+        label: "Export SnapGene (.dna)",
+        icon: <Download className="w-3.5 h-3.5" />,
+        separatorBefore: true,
+        onSelect: () => exportConstruct(construct, "dna"),
+      },
+      {
+        id: "export-svg",
+        label: "Export Publication SVG",
+        icon: <Download className="w-3.5 h-3.5" />,
+        onSelect: () => exportConstruct(construct, "svg"),
+      },
+    );
+
+    return items;
+  }, [
+    canvasMenu,
+    construct,
+    selection,
+    copyToClipboard,
+    rotateActiveOrigin,
+    setFindBarOpen,
+    openWizard,
+    setRightInspectorTab,
+    flipActiveConstruct,
+    toggleTopology,
+    duplicateConstruct,
+    exportConstruct,
+  ]);
+
   if (!construct) {
     return (
       <div
@@ -192,25 +692,62 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
           isDark ? "bg-[#0B0D12] text-slate-300" : "bg-white text-slate-700"
         }`}
       >
+        <input
+          ref={emptyImportRef}
+          type="file"
+          multiple
+          className="hidden"
+          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.cgene.json,.ab1,.fastq,.zip"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void importFiles(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
         <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-500/20 to-cyan-500/20 border border-indigo-500/30 flex items-center justify-center mb-4">
-          <Dna className="w-6 h-6 text-cyan-400" />
+          <Dna className={`w-6 h-6 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
         </div>
         <h2 className="text-base font-semibold">No Construct Open</h2>
-        <p className="text-xs text-slate-400 mt-1 max-w-sm">
-          Open a plasmid from the Vault sidebar, drag & drop any{" "}
+        <p className={`text-xs mt-1 max-w-md ${isDark ? "text-slate-400" : "text-slate-600"}`}>
+          Open a plasmid from the Vault sidebar, drag &amp; drop any{" "}
           <code className="font-mono">.dna</code>,{" "}
           <code className="font-mono">.gb</code>,{" "}
           <code className="font-mono">.ape</code>, or{" "}
           <code className="font-mono">.ab1</code> file, or start a cloning wizard.
         </p>
-        <div className="mt-5 flex items-center gap-2">
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
           <button
             type="button"
-            onClick={() => createNewConstruct()}
-            className="h-8 px-3 rounded-lg text-xs font-medium bg-indigo-500 hover:bg-indigo-400 text-white flex items-center gap-1.5 cursor-pointer"
+            onClick={() => setNewConstructOpen(true)}
+            className="h-8 px-3 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             New Construct
+          </button>
+          <button
+            type="button"
+            onClick={() => emptyImportRef.current?.click()}
+            className={`h-8 px-3 rounded-lg text-xs font-medium border flex items-center gap-1.5 cursor-pointer ${
+              isDark
+                ? "bg-[#1A1E2B] border-white/10 text-slate-200 hover:bg-white/10"
+                : "bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100"
+            }`}
+          >
+            <Upload className={`w-3.5 h-3.5 ${isDark ? "text-indigo-300" : "text-indigo-700"}`} />
+            Import File
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className={`h-8 px-3 rounded-lg text-xs font-medium border flex items-center gap-1.5 cursor-pointer ${
+              isDark
+                ? "bg-[#1A1E2B] border-white/10 text-slate-200 hover:bg-white/10"
+                : "bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100"
+            }`}
+          >
+            <Globe className={`w-3.5 h-3.5 ${isDark ? "text-cyan-300" : "text-cyan-700"}`} />
+            Fetch NCBI / Addgene
           </button>
           <button
             type="button"
@@ -218,10 +755,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
             className={`h-8 px-3 rounded-lg text-xs font-medium border flex items-center gap-1.5 cursor-pointer ${
               isDark
                 ? "bg-[#1A1E2B] border-white/10 text-slate-200 hover:bg-white/10"
-                : "bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100"
+                : "bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100"
             }`}
           >
-            <GitMerge className="w-3.5 h-3.5 text-cyan-400" />
+            <GitMerge className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
             Cloning Wizard
           </button>
           <button
@@ -230,10 +767,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
             className={`h-8 px-3 rounded-lg text-xs font-medium border flex items-center gap-1.5 cursor-pointer ${
               isDark
                 ? "bg-[#1A1E2B] border-white/10 text-slate-200 hover:bg-white/10"
-                : "bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100"
+                : "bg-slate-50 border-slate-300 text-slate-800 hover:bg-slate-100"
             }`}
           >
-            <FileUp className="w-3.5 h-3.5 text-emerald-400" />
+            <FileUp className={`w-3.5 h-3.5 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />
             Migrate Library
           </button>
         </div>
@@ -243,8 +780,11 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
 
   const effectiveMapMode =
     construct.topology === "linear" ? "linear" : mapMode;
-  const showMap = viewMode === "map" || viewMode === "split";
-  const showSeq = viewMode === "sequence" || viewMode === "split";
+  const clampedRatio = clampRatioToMinPane(splitRatio, containerWidth);
+  const canFitSplit = containerWidth >= 560;
+  const effectiveViewMode = viewMode === "split" && !canFitSplit ? "map" : viewMode;
+  const showMap = effectiveViewMode === "map" || effectiveViewMode === "split";
+  const showSeq = effectiveViewMode === "sequence" || effectiveViewMode === "split";
   const currentTranslationLabel =
     TRANSLATION_MODES.find((m) => m.id === sequenceTracks.translation)?.label ??
     "CDS AA";
@@ -256,22 +796,193 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
         draggingSplit ? "select-none cursor-col-resize" : ""
       } ${isDark ? "bg-[#0B0D12]" : "bg-white"}`}
     >
+      {/* Floating Cmd+F Inline Sequence Find Bar */}
+      {findBarOpen && (
+        <div
+          role="search"
+          aria-label="Find in active construct"
+          className={`absolute top-2.5 right-2.5 z-30 w-[360px] max-w-[calc(100%-20px)] rounded-xl border p-2 shadow-2xl backdrop-blur-xl cg-modal-in ${
+            isDark
+              ? "bg-[#161A26]/95 border-white/15 text-slate-100"
+              : "bg-white/98 border-slate-300 text-slate-900"
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <Search className={`w-3.5 h-3.5 shrink-0 ${isDark ? "text-cyan-400" : "text-indigo-600"}`} />
+            <input
+              ref={findInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setFindBarOpen(false);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  jumpToFindMatch(e.shiftKey ? findIdx - 1 : findIdx + 1);
+                }
+              }}
+              placeholder={
+                findMode === "dna"
+                  ? "Find DNA motif (≥3 bp, e.g. GAATTC) or 1200..1850"
+                  : findMode === "protein"
+                    ? "Find peptide motif (e.g. MVSKG)"
+                    : "Find feature or enzyme name (e.g. eGFP, EcoRI)"
+              }
+              aria-label="Search sequence, peptide, feature, or enzyme"
+              className={`flex-1 min-w-0 bg-transparent text-xs font-mono ${
+                isDark
+                  ? "text-slate-100 placeholder:text-slate-400"
+                  : "text-slate-900 placeholder:text-slate-500"
+              }`}
+            />
+            <span
+              className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                findMatches.length > 0
+                  ? isDark
+                    ? "text-cyan-300"
+                    : "text-cyan-700"
+                  : isDark
+                    ? "text-slate-400"
+                    : "text-slate-500"
+              }`}
+            >
+              {findQuery.trim()
+                ? findMatches.length > 0
+                  ? `${findIdx + 1}/${findMatches.length}`
+                  : "0/0"
+                : ""}
+            </span>
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={() => jumpToFindMatch(findIdx - 1)}
+              aria-label="Previous match"
+              title="Previous match (Shift+Enter)"
+              className={`p-1 rounded cursor-pointer disabled:opacity-35 ${
+                isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
+              }`}
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={findMatches.length === 0}
+              onClick={() => jumpToFindMatch(findIdx + 1)}
+              aria-label="Next match"
+              title="Next match (Enter)"
+              className={`p-1 rounded cursor-pointer disabled:opacity-35 ${
+                isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
+              }`}
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFindBarOpen(false)}
+              aria-label="Close find bar"
+              className={`p-1 rounded cursor-pointer ${
+                isDark ? "text-slate-400 hover:bg-white/10 hover:text-slate-100" : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              }`}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ["dna", "DNA"],
+                  ["protein", "Protein"],
+                  ["feature", "Feat / Enz"],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  aria-pressed={findMode === m}
+                  onClick={() => setFindMode(m)}
+                  className={`px-1.5 py-0.5 rounded font-medium cursor-pointer ${
+                    findMode === m
+                      ? isDark
+                        ? "bg-indigo-500/25 text-indigo-200"
+                        : "bg-indigo-100 text-indigo-800"
+                      : isDark
+                        ? "text-slate-400 hover:bg-white/[0.06]"
+                        : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {findMode !== "feature" && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-pressed={findRevComp}
+                  onClick={() => setFindRevComp((v) => !v)}
+                  className={`px-1.5 py-0.5 rounded font-mono cursor-pointer ${
+                    findRevComp
+                      ? isDark
+                        ? "bg-cyan-500/20 text-cyan-300"
+                        : "bg-cyan-100 text-cyan-800"
+                      : isDark
+                        ? "text-slate-400 hover:bg-white/[0.06]"
+                        : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  RC
+                </button>
+                {findMode === "dna" && (
+                  <button
+                    type="button"
+                    aria-pressed={findIupac}
+                    onClick={() => setFindIupac((v) => !v)}
+                    className={`px-1.5 py-0.5 rounded font-mono cursor-pointer ${
+                      findIupac
+                        ? isDark
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-emerald-100 text-emerald-800"
+                        : isDark
+                          ? "text-slate-400 hover:bg-white/[0.06]"
+                          : "text-slate-600 hover:bg-slate-100"
+                    }`}
+                  >
+                    IUPAC
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Map Pane */}
       {showMap && (
         <div
           style={
-            viewMode === "split"
-              ? { width: `${splitRatio * 100}%` }
+            effectiveViewMode === "split"
+              ? { width: `${clampedRatio * 100}%` }
               : { width: "100%" }
           }
           className="h-full min-w-0 relative flex flex-col overflow-hidden"
+          onContextMenu={(e) => {
+            if (effectiveMapMode === "linear") {
+              e.preventDefault();
+              setCanvasMenu({ x: e.clientX, y: e.clientY, hit: null, source: "map" });
+            }
+          }}
         >
-          {/* Floating Map Controls */}
+          {/* Floating Map Controls (wraps cleanly on narrow panes) */}
           <div
-            className={`absolute top-2.5 left-2.5 z-10 flex items-center gap-1 px-1.5 py-1 rounded-lg border backdrop-blur-md text-[11px] ${
+            className={`absolute top-2.5 left-2.5 z-10 flex flex-wrap items-center gap-1 px-1.5 py-1 max-w-[calc(100%-20px)] rounded-lg border backdrop-blur-md text-[11px] ${
               isDark
                 ? "bg-[#12151E]/85 border-white/[0.09] text-slate-300"
-                : "bg-white/90 border-slate-200/90 text-slate-700 shadow-xs"
+                : "bg-white/95 border-slate-200 text-slate-700 shadow-xs"
             }`}
           >
             <button
@@ -281,8 +992,9 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   ? circularRef.current?.zoomIn()
                   : linearRef.current?.zoomIn()
               }
+              aria-label="Zoom In Map"
               title="Zoom In"
-              className={`p-1 rounded transition-colors ${
+              className={`p-1 rounded transition-colors cursor-pointer ${
                 isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
               }`}
             >
@@ -295,8 +1007,9 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   ? circularRef.current?.zoomOut()
                   : linearRef.current?.zoomOut()
               }
+              aria-label="Zoom Out Map"
               title="Zoom Out"
-              className={`p-1 rounded transition-colors ${
+              className={`p-1 rounded transition-colors cursor-pointer ${
                 isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
               }`}
             >
@@ -309,8 +1022,9 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   ? circularRef.current?.resetView()
                   : linearRef.current?.resetView()
               }
+              aria-label="Reset Map Zoom"
               title="Reset Zoom"
-              className={`p-1 rounded transition-colors ${
+              className={`p-1 rounded transition-colors cursor-pointer ${
                 isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
               }`}
             >
@@ -325,14 +1039,17 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
 
             <button
               type="button"
+              aria-pressed={uniqueCuttersOnly}
               onClick={() => setUniqueCuttersOnly((v) => !v)}
               title="Show Unique Cutters Only"
-              className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium transition-colors ${
+              className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium transition-colors cursor-pointer ${
                 uniqueCuttersOnly
-                  ? "bg-cyan-500/20 text-cyan-300"
+                  ? isDark
+                    ? "bg-cyan-500/20 text-cyan-300"
+                    : "bg-cyan-100 text-cyan-800 border border-cyan-300"
                   : isDark
-                    ? "hover:bg-white/10 text-slate-400"
-                    : "hover:bg-slate-100 text-slate-500"
+                    ? "hover:bg-white/10 text-slate-300"
+                    : "hover:bg-slate-100 text-slate-600"
               }`}
             >
               <Filter className="w-3 h-3" />
@@ -343,14 +1060,17 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               <>
                 <button
                   type="button"
+                  aria-pressed={showGcRing}
                   onClick={() => setShowGcRing((v) => !v)}
                   title="Toggle GC% Sparkline Ring"
-                  className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium transition-colors ${
+                  className={`px-1.5 py-0.5 rounded flex items-center gap-1 font-medium transition-colors cursor-pointer ${
                     showGcRing
-                      ? "bg-emerald-500/20 text-emerald-300"
+                      ? isDark
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "bg-emerald-100 text-emerald-800 border border-emerald-300"
                       : isDark
-                        ? "hover:bg-white/10 text-slate-400"
-                        : "hover:bg-slate-100 text-slate-500"
+                        ? "hover:bg-white/10 text-slate-300"
+                        : "hover:bg-slate-100 text-slate-600"
                   }`}
                 >
                   <Sparkles className="w-3 h-3" />
@@ -358,23 +1078,28 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 </button>
                 <button
                   type="button"
+                  aria-label="Toggle Callout Labels"
+                  aria-pressed={showLabels}
                   onClick={() => setShowLabels((v) => !v)}
                   title="Toggle Callout Labels"
-                  className={`p-1 rounded transition-colors ${
+                  className={`p-1 rounded transition-colors cursor-pointer ${
                     showLabels
                       ? isDark
                         ? "text-slate-200 hover:bg-white/10"
                         : "text-slate-800 hover:bg-slate-100"
-                      : "text-slate-500 opacity-50 hover:opacity-100"
+                      : isDark
+                        ? "text-slate-500 opacity-60 hover:opacity-100"
+                        : "text-slate-400 hover:text-slate-700"
                   }`}
                 >
                   <Eye className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
+                  aria-label="Save Map PNG Snapshot"
                   onClick={handleExportPng}
                   title="Save Map PNG Snapshot"
-                  className={`cg-press p-1 rounded ${
+                  className={`cg-press p-1 rounded cursor-pointer ${
                     isDark ? "hover:bg-white/10" : "hover:bg-slate-100"
                   }`}
                 >
@@ -391,14 +1116,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
 
             <button
               type="button"
+              aria-pressed={publicationMode}
               onClick={togglePublicationMode}
               title="Toggle Clean Publication Mode (Print-white vector layout, ≤10 unique cutters)"
               className={`cg-press px-1.5 py-0.5 rounded flex items-center gap-1 font-medium cursor-pointer ${
                 publicationMode
-                  ? "bg-indigo-500 text-white shadow-xs"
+                  ? "bg-indigo-600 text-white shadow-xs"
                   : isDark
                     ? "hover:bg-white/10 text-slate-300"
-                    : "hover:bg-slate-100 text-slate-600"
+                    : "hover:bg-slate-100 text-slate-700"
               }`}
             >
               <BookOpen className="w-3 h-3" />
@@ -411,7 +1137,11 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   type="button"
                   onClick={() => exportConstruct(construct, "svg")}
                   title="Export Publication SVG"
-                  className="cg-press px-1.5 py-0.5 rounded flex items-center gap-1 font-medium bg-emerald-500/20 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-500/30 cursor-pointer"
+                  className={`cg-press px-1.5 py-0.5 rounded flex items-center gap-1 font-medium cursor-pointer ${
+                    isDark
+                      ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                      : "bg-emerald-100 text-emerald-800 hover:bg-emerald-200 border border-emerald-300"
+                  }`}
                 >
                   <Download className="w-3 h-3" />
                   <span>Export SVG</span>
@@ -421,13 +1151,29 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                     type="button"
                     onClick={handleExportPng}
                     title="Export 2× Retina PNG"
-                    className="cg-press px-1.5 py-0.5 rounded flex items-center gap-1 font-medium bg-cyan-500/20 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/30 cursor-pointer"
+                    className={`cg-press px-1.5 py-0.5 rounded flex items-center gap-1 font-medium cursor-pointer ${
+                      isDark
+                        ? "bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30"
+                        : "bg-cyan-100 text-cyan-800 hover:bg-cyan-200 border border-cyan-300"
+                    }`}
                   >
                     <Camera className="w-3 h-3" />
                     <span>2× PNG</span>
                   </button>
                 )}
               </>
+            )}
+
+            {isScanningCutSites && (
+              <span
+                aria-busy="true"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] ${
+                  isDark ? "text-cyan-300" : "text-cyan-700"
+                }`}
+              >
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Scanning…</span>
+              </span>
             )}
           </div>
 
@@ -442,6 +1188,8 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 selection={selection}
                 selectedFeatureId={selectedFeatureId}
                 theme={theme}
+                colorBlindSafe={colorBlindSafe}
+                showZoomControls={false}
                 showEnzymes
                 uniqueCuttersOnly={uniqueCuttersOnly}
                 showPrimers
@@ -458,6 +1206,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 onFeatureClick={handleFeatureClick}
                 onCutSiteClick={handleCutSiteClick}
                 onPrimerClick={handlePrimerClick}
+                onContextMenuCanvas={(e, hit) => {
+                  e.preventDefault();
+                  setCanvasMenu({ x: e.clientX, y: e.clientY, hit, source: "map" });
+                }}
               />
             ) : (
               <LinearMapCanvas
@@ -467,6 +1219,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 selection={selection}
                 selectedFeatureId={selectedFeatureId}
                 theme={theme}
+                colorBlindSafe={colorBlindSafe}
                 showEnzymes
                 uniqueCuttersOnly={uniqueCuttersOnly}
                 showPrimers
@@ -482,25 +1235,52 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
         </div>
       )}
 
-      {/* Draggable Split Divider */}
-      {viewMode === "split" && (
+      {/* Draggable & Keyboard-Accessible Split Divider with visible center grip pill */}
+      {effectiveViewMode === "split" && (
         <div
           role="separator"
           aria-orientation="vertical"
+          aria-label="Resize map and sequence panes"
+          aria-valuenow={Math.round(clampedRatio * 100)}
+          aria-valuemin={25}
+          aria-valuemax={75}
+          tabIndex={0}
           onPointerDown={handleDividerPointerDown}
           onDoubleClick={() => setSplitRatio(0.46)}
-          title="Drag to resize · Double-click to reset"
-          className={`w-1.5 shrink-0 cursor-col-resize relative group transition-colors ${
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") {
+              e.preventDefault();
+              setSplitRatio((r) => clampRatioToMinPane(r - 0.03, containerWidth));
+            } else if (e.key === "ArrowRight") {
+              e.preventDefault();
+              setSplitRatio((r) => clampRatioToMinPane(r + 0.03, containerWidth));
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              setSplitRatio(0.46);
+            }
+          }}
+          title="Drag or use Left/Right arrows to resize · Double-click to reset"
+          className={`w-2 shrink-0 cursor-col-resize relative group transition-colors ${
             draggingSplit
-              ? "bg-indigo-500/60"
+              ? "bg-indigo-500/50"
               : isDark
-                ? "bg-white/[0.04] hover:bg-indigo-500/40"
-                : "bg-slate-200/80 hover:bg-indigo-500/40"
+                ? "bg-white/[0.03] hover:bg-indigo-500/35"
+                : "bg-slate-200/70 hover:bg-indigo-500/30"
           }`}
         >
           <div
             className={`absolute inset-y-0 left-1/2 -translate-x-1/2 w-px ${
               isDark ? "bg-white/[0.08]" : "bg-slate-300"
+            }`}
+          />
+          <div
+            aria-hidden="true"
+            className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-9 rounded-full flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              draggingSplit
+                ? "bg-indigo-500"
+                : isDark
+                  ? "bg-white/20 group-hover:bg-indigo-400"
+                  : "bg-slate-400/80 group-hover:bg-indigo-500"
             }`}
           />
         </div>
@@ -510,11 +1290,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       {showSeq && (
         <div
           style={
-            viewMode === "split"
-              ? { width: `${(1 - splitRatio) * 100}%` }
+            effectiveViewMode === "split"
+              ? { width: `${(1 - clampedRatio) * 100}%` }
               : { width: "100%" }
           }
           className="h-full min-w-0 flex flex-col overflow-hidden"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setCanvasMenu({ x: e.clientX, y: e.clientY, hit: null, source: "sequence" });
+          }}
         >
           {/* Compact Sequence Track Toggle Bar */}
           <div
@@ -527,14 +1311,17 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
+                aria-pressed={sequenceTracks.translation !== "none"}
                 onClick={cycleTranslationMode}
                 title="Cycle Amino Acid Translation Track"
-                className={`px-2 py-0.5 rounded font-medium transition-colors ${
+                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
                   sequenceTracks.translation !== "none"
-                    ? "bg-indigo-500/20 text-indigo-300"
+                    ? isDark
+                      ? "bg-indigo-500/20 text-indigo-300"
+                      : "bg-indigo-100 text-indigo-800 border border-indigo-300"
                     : isDark
                       ? "hover:bg-white/[0.06] text-slate-400"
-                      : "hover:bg-slate-200/70 text-slate-500"
+                      : "hover:bg-slate-200/70 text-slate-600"
                 }`}
               >
                 {currentTranslationLabel}
@@ -552,13 +1339,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                     })
                   }
                   title="Toggle 1-letter / 3-letter Amino Acid Codes"
-                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] transition-colors ${
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] transition-colors cursor-pointer ${
                     isDark
-                      ? "bg-white/[0.06] text-slate-300 hover:bg-white/10"
-                      : "bg-slate-200/80 text-slate-700 hover:bg-slate-300/70"
+                      ? "bg-white/[0.06] text-slate-200 hover:bg-white/10"
+                      : "bg-slate-200/80 text-slate-800 hover:bg-slate-300/70"
                   }`}
                 >
-                  {sequenceTracks.aminoAcidFormat === "1-letter" ? "M" : "Met"}
+                  {sequenceTracks.aminoAcidFormat === "1-letter"
+                    ? "AA: 1-let"
+                    : "AA: 3-let"}
                 </button>
               )}
 
@@ -576,24 +1365,49 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   <button
                     key={key}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => updateSequenceTracks({ [key]: !active })}
-                    className={`px-1.5 py-0.5 rounded font-medium transition-colors ${
+                    className={`px-1.5 py-0.5 rounded font-medium transition-colors cursor-pointer ${
                       active
                         ? isDark
                           ? "bg-white/[0.09] text-slate-100"
-                          : "bg-white text-slate-900 shadow-2xs border border-slate-200"
+                          : "bg-white text-slate-900 shadow-2xs border border-slate-300"
                         : isDark
-                          ? "text-slate-500 hover:text-slate-300"
-                          : "text-slate-400 hover:text-slate-700"
+                          ? "text-slate-400 hover:text-slate-200"
+                          : "text-slate-600 hover:text-slate-900"
                     }`}
                   >
                     {label}
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                aria-label="Find in construct"
+                aria-pressed={findBarOpen}
+                onClick={() => setFindBarOpen(!findBarOpen)}
+                title="Find in Construct (Cmd+F / Ctrl+F)"
+                className={`ml-0.5 px-1.5 py-0.5 rounded font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                  findBarOpen
+                    ? isDark
+                      ? "bg-cyan-500/20 text-cyan-300"
+                      : "bg-cyan-100 text-cyan-800 border border-cyan-300"
+                    : isDark
+                      ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
+                      : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                }`}
+              >
+                <Search className="w-3 h-3" />
+                <span>Find</span>
+              </button>
             </div>
 
-            <span className="cg-mono-num text-[10px] text-slate-500 shrink-0 hidden sm:inline">
+            <span
+              className={`cg-mono-num text-[11px] shrink-0 hidden sm:inline ${
+                isDark ? "text-slate-400" : "text-slate-600"
+              }`}
+            >
               {construct.sequence.length.toLocaleString()} bp
             </span>
           </div>
@@ -607,6 +1421,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               selection={selection}
               selectedFeatureId={selectedFeatureId}
               theme={theme}
+              colorBlindSafe={colorBlindSafe}
               tracks={{
                 ...sequenceTracks,
                 uniqueCuttersOnly:
@@ -618,10 +1433,31 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               onCutSiteClick={handleCutSiteClick}
               onPrimerClick={handlePrimerClick}
               onHoverPositionChange={setHoverBp}
+              onContextMenuCanvas={(e, hit) => {
+                e.preventDefault();
+                setCanvasMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  hit: null,
+                  bp: hit?.bp,
+                  source: "sequence",
+                });
+              }}
             />
           </div>
         </div>
       )}
+
+      {/* Right-Click Canvas Context Menu */}
+      <ContextMenu
+        isOpen={Boolean(canvasMenu)}
+        x={canvasMenu?.x ?? 0}
+        y={canvasMenu?.y ?? 0}
+        items={canvasMenuItems}
+        isDark={isDark}
+        ariaLabel="Workbench canvas actions"
+        onClose={() => setCanvasMenu(null)}
+      />
     </div>
   );
 };

@@ -95,8 +95,24 @@ export type CrackGeneToolName = (typeof ALL_TOOL_NAMES)[number];
 
 const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
 const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
-const GoldenGateEnzymeEnum = z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"]);
+const GoldenGateEnzymeEnum = z.enum(["BsaI", "BsmBI", "BbsI", "Esp3I", "SapI", "PaqCI"]);
 const CasEnzymeEnum = z.enum(["SpCas9", "SaCas9", "Cas12a", "SpRY", "xCas9"]);
+
+function assertDnaConstruct(construct: Construct, toolName: string): void {
+  if (construct.moleculeType === "protein" || construct.moleculeType === "RNA") {
+    throw new Error(
+      `Tool "${toolName}" requires a DNA construct, but "${construct.name}" has moleculeType "${construct.moleculeType}".`,
+    );
+  }
+}
+
+function assertNucleicConstruct(construct: Construct, toolName: string): void {
+  if (construct.moleculeType === "protein") {
+    throw new Error(
+      `Tool "${toolName}" requires a DNA or RNA construct, but "${construct.name}" is a protein construct.`,
+    );
+  }
+}
 
 const CloningPartInputSchema = z.object({
   construct: z.string().describe("Construct name, ID, or path inside the vault"),
@@ -133,8 +149,10 @@ function errResult(error: unknown) {
 function resolveCloningPart(
   vault: VaultManager,
   input: z.infer<typeof CloningPartInputSchema>,
+  toolName = "cloning",
 ): CloningPart {
   const { construct } = vault.loadConstruct(input.construct);
+  assertDnaConstruct(construct, toolName);
   return {
     construct,
     start: input.start,
@@ -178,12 +196,31 @@ function normalizeExportFormat(fmt: string): ExportFormat | "svg" {
 }
 
 function findFeatureByName(construct: Construct, name: string) {
-  const lower = name.toLowerCase();
-  return (
-    construct.features.find((f) => f.name.toLowerCase() === lower) ??
-    construct.features.find((f) => f.label?.toLowerCase() === lower) ??
-    construct.features.find((f) => f.name.toLowerCase().includes(lower))
-  );
+  const lower = name.trim().toLowerCase();
+  const exactName = construct.features.filter((f) => f.name.toLowerCase() === lower);
+  if (exactName.length === 1) return exactName[0];
+  if (exactName.length > 1) {
+    throw new Error(
+      `Ambiguous feature name "${name}" on "${construct.name}": matched ${exactName.length} features (${exactName.map((f) => `${f.name}@${(f.segments[0]?.start ?? 0) + 1}`).join(", ")}).`,
+    );
+  }
+
+  const exactLabel = construct.features.filter((f) => f.label?.toLowerCase() === lower);
+  if (exactLabel.length === 1) return exactLabel[0];
+  if (exactLabel.length > 1) {
+    throw new Error(
+      `Ambiguous feature label "${name}" on "${construct.name}": matched ${exactLabel.length} features.`,
+    );
+  }
+
+  const partial = construct.features.filter((f) => f.name.toLowerCase().includes(lower));
+  if (partial.length === 1) return partial[0];
+  if (partial.length > 1) {
+    throw new Error(
+      `Ambiguous feature query "${name}" on "${construct.name}": matches multiple features (${partial.map((f) => f.name).join(", ")}). Specify an exact feature name.`,
+    );
+  }
+  return undefined;
 }
 
 export function registerAllTools(
@@ -488,6 +525,16 @@ export function registerAllTools(
       try {
         const { construct } = vault.loadConstruct(args.construct);
         const normalized = normalizeExportFormat(args.format);
+        if (construct.moleculeType === "protein" && (normalized === "dna" || normalized === "rna")) {
+          throw new Error(
+            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "cgene", or "svg".`,
+          );
+        }
+        if (construct.moleculeType !== "protein" && normalized === "prot") {
+          throw new Error(
+            `Cannot export ${construct.moleculeType} construct "${construct.name}" as a SnapGene protein (.prot) file.`,
+          );
+        }
         let data: string | Uint8Array;
         let isBinary = false;
 
@@ -504,7 +551,7 @@ export function registerAllTools(
 
         let writtenPath: string | undefined;
         if (args.outputPath) {
-          writtenPath = vault.writeOutputFile(args.outputPath, data, true);
+          writtenPath = vault.writeOutputFile(args.outputPath, data);
         }
 
         const shouldInclude = args.includeContent ?? !args.outputPath;
@@ -549,6 +596,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const loaded = vault.loadConstruct(args.construct);
+        assertNucleicConstruct(loaded.construct, "construct_auto_annotate");
         const customVaultFeatures = vault
           .readCustomFeatures()
           .filter((f) => f.moleculeType !== "protein")
@@ -623,6 +671,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
+        assertNucleicConstruct(construct, "construct_find_orfs");
         const orfs = findOrfs(construct, {
           minAaLength: args.minAaLength,
           startCodons: args.startCodons,
@@ -675,6 +724,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "construct_find_restriction_sites");
         const sites = findRestrictionSites(construct, {
           enzymeNames: args.enzymes,
           uniqueOnly: args.uniqueOnly,
@@ -710,6 +760,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "construct_simulate_digest");
         const fragments = simulateDigest(construct, args.enzymes);
         return okResult({
           ok: true,
@@ -767,6 +818,7 @@ export function registerAllTools(
       try {
         const gelLanes = args.lanes.map((lane) => {
           const { construct } = vault.loadConstruct(lane.construct);
+          assertDnaConstruct(construct, "construct_simulate_gel");
           if (lane.enzymes && lane.enzymes.length > 0) {
             return {
               label: lane.label,
@@ -871,7 +923,10 @@ export function registerAllTools(
     async (args) => {
       try {
         const vector = vault.loadConstruct(args.vector).construct;
-        const inserts = args.inserts.map((p) => resolveCloningPart(vault, p));
+        assertDnaConstruct(vector, "clone_restriction_ligation");
+        const inserts = args.inserts.map((p) =>
+          resolveCloningPart(vault, p, "clone_restriction_ligation"),
+        );
         const result = cloneRestrictionLigation({
           vector,
           inserts,
@@ -926,7 +981,7 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        const parts = args.parts.map((p) => resolveCloningPart(vault, p));
+        const parts = args.parts.map((p) => resolveCloningPart(vault, p, "clone_gibson_assembly"));
         const result = cloneGibsonAssembly({
           parts,
           overlapLength: args.overlapLength,
@@ -968,7 +1023,7 @@ export function registerAllTools(
     {
       title: "Clone via Golden Gate Assembly (Potapov Fidelity)",
       description:
-        "Design a Type IIS Golden Gate assembly (BsaI/BsmBI/BbsI/SapI/PaqCI) with Potapov overhang fidelity scoring, optional 1-click silent domestication, tailed PCR primers, and assembled construct.",
+        "Design a Type IIS Golden Gate assembly (BsaI/BsmBI/BbsI/Esp3I/SapI/PaqCI) with Potapov overhang fidelity scoring, optional 1-click silent domestication, tailed PCR primers, and assembled construct.",
       inputSchema: {
         backbone: CloningPartInputSchema,
         inserts: z.array(CloningPartInputSchema).min(1),
@@ -984,8 +1039,8 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        const backbone = resolveCloningPart(vault, args.backbone);
-        const inserts = args.inserts.map((p) => resolveCloningPart(vault, p));
+        const backbone = resolveCloningPart(vault, args.backbone, "clone_golden_gate");
+        const inserts = args.inserts.map((p) => resolveCloningPart(vault, p, "clone_golden_gate"));
         const result = cloneGoldenGate({
           backbone,
           inserts,
@@ -1043,6 +1098,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const loaded = vault.loadConstruct(args.construct);
+        assertDnaConstruct(loaded.construct, "sequence_domesticate");
         const result = domesticateSequence(loaded.construct, {
           enzyme: args.enzyme,
           enzymes: args.enzymes,
@@ -1098,6 +1154,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "pcr_design_primers");
         let start = args.targetStart;
         let end = args.targetEnd;
         if ((start === undefined || end === undefined) && args.featureName) {
@@ -1155,6 +1212,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const template = vault.loadConstruct(args.template).construct;
+        assertDnaConstruct(template, "pcr_amplify");
         const result = simulatePcr(template, args.forwardPrimer, args.reversePrimer, {
           thermo: { polymerase: args.polymerase as PolymeraseId },
           productName: args.productName,
@@ -1214,6 +1272,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const template = vault.loadConstruct(args.template).construct;
+        assertDnaConstruct(template, "mutagenesis_design");
         const result = designMutagenesis(template, {
           mode: args.mode,
           position: args.position,
@@ -1283,10 +1342,10 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        const backbone = resolveCloningPart(vault, args.backbone);
+        const backbone = resolveCloningPart(vault, args.backbone, "clone_combinatorial_batch");
         const slots = args.slots.map((s) => ({
           slotName: s.slotName,
-          parts: s.parts.map((p) => resolveCloningPart(vault, p)),
+          parts: s.parts.map((p) => resolveCloningPart(vault, p, "clone_combinatorial_batch")),
         }));
         const result = runCombinatorialBatch({
           method: args.method,
@@ -1299,13 +1358,15 @@ export function registerAllTools(
         });
 
         const savedPaths: string[] = [];
+        const savedAbsolutePaths: string[] = [];
         if (args.save || args.saveFolder) {
           for (const c of result.constructs) {
             const saved = vault.saveConstruct(c, { folder: args.saveFolder });
             savedPaths.push(saved.relativePath);
+            savedAbsolutePaths.push(saved.absolutePath);
           }
           if (result.constructs[0]) {
-            sync.emitConstructCreated(result.constructs[0], savedPaths[0], false);
+            sync.emitConstructCreated(result.constructs[0], savedAbsolutePaths[0], false);
           }
         }
 
@@ -1439,6 +1500,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const loaded = vault.loadConstruct(args.reference);
+        assertDnaConstruct(loaded.construct, "verify_sanger_ab1");
         const traces = args.tracePaths.map((p) => vault.loadTrace(p));
         const report = verifySangerTraces(loaded.construct, traces, {
           minCoveragePercent: args.minCoveragePercent,
@@ -1499,6 +1561,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.reference);
+        assertDnaConstruct(construct, "verify_whole_plasmid");
         const reads: NanoporeReadInput[] = [];
         for (const p of args.readPaths ?? []) {
           reads.push(...vault.loadSequencingReads(p));
@@ -1554,6 +1617,7 @@ export function registerAllTools(
     async (args) => {
       try {
         const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "crispr_design_guides");
         const result = designCrisprGuides(construct, {
           casEnzyme: args.casEnzyme,
           targetFeatureName: args.targetFeatureName,
@@ -1602,6 +1666,7 @@ export function registerAllTools(
 
         if (args.construct) {
           const loaded = vault.loadConstruct(args.construct);
+          assertDnaConstruct(loaded.construct, "codon_optimize");
           input = loaded.construct;
           loadedRelPath = loaded.relativePath;
           if (args.featureName && (cdsStart === undefined || cdsEnd === undefined)) {
@@ -1747,7 +1812,7 @@ export function registerAllTools(
           const folderMap = new Map<string, string>();
           for (const item of bundle.constructs) {
             if (item.folder) {
-              folderMap.set(item.construct.name, item.folder);
+              folderMap.set(item.construct.id, item.folder);
             }
           }
           const applied = vault.applyMergedVaultState(merged.mergedState, folderMap);

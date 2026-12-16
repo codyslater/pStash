@@ -160,11 +160,72 @@ export function formatFromFilename(filename: string): ExportFormat | "svg" {
   }
 }
 
+export interface VaultManagerOptions {
+  /**
+   * Explicitly opt in to reading/writing/migrating paths outside `rootDir`.
+   * Defaults to `false` (strict vault containment).
+   */
+  allowExternalPaths?: boolean;
+}
+
+interface LoadedVaultConstruct {
+  construct: Construct;
+  relativePath: string;
+  absolutePath: string;
+}
+
+function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    // Target does not exist yet: canonicalize nearest existing ancestor to catch symlinked parent dirs.
+    const missingSegments: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      missingSegments.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = fs.realpathSync(current);
+        return path.join(realParent, ...missingSegments);
+      } catch {
+        // Keep walking up
+      }
+    }
+  }
+}
+
+export function sanitizeRelativeSubpath(raw: string, label = "path"): string {
+  const normalized = raw.replace(/\\/g, "/").replace(/\0/g, "").trim();
+  if (!normalized) return "";
+  if (normalized.startsWith("/") || /^[a-zA-Z]:/.test(normalized)) {
+    throw new Error(`Unsafe absolute ${label} "${raw}" rejected (ZIP-slip protection).`);
+  }
+  const rawSegments = normalized.split("/");
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    const trimmed = seg.trim();
+    if (!trimmed || trimmed === ".") continue;
+    if (trimmed === "..") {
+      throw new Error(`Unsafe parent traversal ".." in ${label} "${raw}" rejected (ZIP-slip protection).`);
+    }
+    cleanSegments.push(trimmed);
+  }
+  return cleanSegments.join("/");
+}
+
 export class VaultManager {
   readonly rootDir: string;
+  readonly allowExternalPaths: boolean;
+  private lastLoadedConstructs: LoadedVaultConstruct[] | null = null;
 
-  constructor(vaultDir?: string) {
+  constructor(vaultDir?: string, options?: VaultManagerOptions) {
     this.rootDir = path.resolve(vaultDir ?? process.env.CRACKGENE_VAULT ?? process.cwd());
+    this.allowExternalPaths = Boolean(options?.allowExternalPaths);
   }
 
   ensureVaultDir(): void {
@@ -172,26 +233,29 @@ export class VaultManager {
   }
 
   /**
-   * Resolve a relative path strictly inside the vault (preventing path traversal).
-   * Absolute paths are allowed only when `allowOutsideVault` is true (e.g. external read files).
+   * Resolve a path strictly inside the vault (preventing path traversal and symlink escapes).
+   * Paths outside `rootDir` are permitted only when `allowOutsideVault` (or `this.allowExternalPaths`) is true.
    */
-  resolvePath(targetPath: string, allowOutsideVault = false): string {
+  resolvePath(targetPath: string, allowOutsideVault?: boolean): string {
+    const allowExternal = allowOutsideVault ?? this.allowExternalPaths;
     if (path.isAbsolute(targetPath)) {
       const normalized = path.resolve(targetPath);
-      if (!allowOutsideVault && !this.isInsideVault(normalized)) {
+      if (!allowExternal && !this.isInsideVault(normalized)) {
         throw new Error(`Path "${targetPath}" is outside the configured vault "${this.rootDir}"`);
       }
       return normalized;
     }
     const resolved = path.resolve(this.rootDir, targetPath);
-    if (!this.isInsideVault(resolved)) {
+    if (!allowExternal && !this.isInsideVault(resolved)) {
       throw new Error(`Relative path "${targetPath}" escapes the vault root`);
     }
     return resolved;
   }
 
   isInsideVault(absPath: string): boolean {
-    const rel = path.relative(this.rootDir, absPath);
+    const canonicalRoot = canonicalizePath(this.rootDir);
+    const canonicalTarget = canonicalizePath(absPath);
+    const rel = path.relative(canonicalRoot, canonicalTarget);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   }
 
@@ -252,8 +316,8 @@ export class VaultManager {
   }
 
   /**
-   * Load a construct by exact path (relative to vault or absolute), construct ID,
-   * construct name, or filename stem.
+   * Load a construct by exact path (relative to vault, or absolute if `allowExternalPaths`),
+   * construct ID, construct name, or filename stem.
    */
   loadConstruct(ref: string): { construct: Construct; absolutePath: string; relativePath: string } {
     const trimmed = ref.trim();
@@ -261,27 +325,35 @@ export class VaultManager {
       throw new Error("Construct reference must be a non-empty name, ID, or file path.");
     }
 
-    // 1. Direct file path (absolute or relative to vault)
+    // 1. Direct file path (enforcing vault containment unless allowExternalPaths is enabled)
     const directCandidates: string[] = [];
     if (path.isAbsolute(trimmed)) {
-      directCandidates.push(path.resolve(trimmed));
+      directCandidates.push(this.resolvePath(trimmed));
     } else {
-      try {
+      const hasPathTraversal = /(^|[\\/])\.\.([\\/]|$)/.test(trimmed);
+      if (hasPathTraversal) {
         directCandidates.push(this.resolvePath(trimmed));
-      } catch {
-        // ignore invalid relative path
-      }
-      if (!trimmed.endsWith(".cgene.json")) {
+      } else {
         try {
-          directCandidates.push(this.resolvePath(`${trimmed}.cgene.json`));
+          directCandidates.push(this.resolvePath(trimmed));
         } catch {
-          // ignore
+          // ignore invalid relative path
+        }
+        if (!trimmed.endsWith(".cgene.json")) {
+          try {
+            directCandidates.push(this.resolvePath(`${trimmed}.cgene.json`));
+          } catch {
+            // ignore
+          }
         }
       }
     }
 
     for (const candidate of directCandidates) {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        if (!this.allowExternalPaths && !this.isInsideVault(candidate)) {
+          throw new Error(`Path "${ref}" escapes the configured vault "${this.rootDir}" via symlink.`);
+        }
         const bytes = fs.readFileSync(candidate);
         const construct = parseConstruct(new Uint8Array(bytes), path.basename(candidate));
         const rel = this.isInsideVault(candidate)
@@ -291,27 +363,37 @@ export class VaultManager {
       }
     }
 
-    // 2. Search vault constructs by ID, exact name, or filename stem
+    // 2. Search vault constructs by ID, exact name, or filename stem (surface ambiguity explicitly)
     const lowerRef = trimmed.toLowerCase();
-    const files = fs.existsSync(this.rootDir) ? this.walkConstructFiles(this.rootDir) : [];
-    for (const absPath of files) {
-      try {
-        const bytes = fs.readFileSync(absPath);
-        const construct = parseConstruct(new Uint8Array(bytes), path.basename(absPath));
-        const base = path.basename(absPath).toLowerCase();
-        const stem = base.replace(/\.cgene\.json$/i, "").replace(/\.[^.]+$/, "");
-        if (
-          construct.id.toLowerCase() === lowerRef ||
-          construct.name.toLowerCase() === lowerRef ||
-          base === lowerRef ||
-          stem === lowerRef
-        ) {
-          const rel = path.relative(this.rootDir, absPath).split(path.sep).join("/");
-          return { construct, absolutePath: absPath, relativePath: rel };
-        }
-      } catch {
-        // skip unreadable files
-      }
+    const loadedAll = this.loadAllVaultConstructs();
+
+    const idMatches = loadedAll.filter((entry) => entry.construct.id.toLowerCase() === lowerRef);
+    if (idMatches.length === 1) {
+      return idMatches[0];
+    }
+    if (idMatches.length > 1) {
+      throw new Error(
+        `Ambiguous construct ID "${ref}" matches multiple vault files: ${idMatches.map((m) => m.relativePath).join(", ")}. Specify a relative file path.`,
+      );
+    }
+
+    const nameOrFileMatches = loadedAll.filter((entry) => {
+      const base = path.basename(entry.absolutePath).toLowerCase();
+      const stem = base.replace(/\.cgene\.json$/i, "").replace(/\.[^.]+$/, "");
+      return (
+        entry.construct.name.toLowerCase() === lowerRef ||
+        base === lowerRef ||
+        stem === lowerRef
+      );
+    });
+
+    if (nameOrFileMatches.length === 1) {
+      return nameOrFileMatches[0];
+    }
+    if (nameOrFileMatches.length > 1) {
+      throw new Error(
+        `Ambiguous construct reference "${ref}" matches ${nameOrFileMatches.length} vault files: ${nameOrFileMatches.map((m) => m.relativePath).join(", ")}. Specify a relative file path or construct ID.`,
+      );
     }
 
     throw new Error(`Construct "${ref}" not found in vault "${this.rootDir}".`);
@@ -357,11 +439,11 @@ export class VaultManager {
     };
   }
 
-  /** Write arbitrary text or binary output file (inside vault unless absolute path is given). */
+  /** Write arbitrary text or binary output file (strictly inside vault unless allowOutsideVault/allowExternalPaths is true). */
   writeOutputFile(
     targetPath: string,
     content: string | Uint8Array,
-    allowOutsideVault = true,
+    allowOutsideVault?: boolean,
   ): string {
     const absPath = this.resolvePath(targetPath, allowOutsideVault);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
@@ -375,7 +457,7 @@ export class VaultManager {
 
   /** Load a Sanger chromatogram trace (`.ab1`, `.scf`, `.ztr`). */
   loadTrace(filePath: string): Ab1TraceData {
-    const absPath = this.resolvePath(filePath, true);
+    const absPath = this.resolvePath(filePath);
     if (!fs.existsSync(absPath)) {
       throw new Error(`Trace file not found: ${absPath}`);
     }
@@ -385,7 +467,7 @@ export class VaultManager {
 
   /** Load Nanopore/Plasmidsaurus FASTQ or FASTA reads from a file path. */
   loadSequencingReads(filePath: string): NanoporeReadInput[] {
-    const absPath = this.resolvePath(filePath, true);
+    const absPath = this.resolvePath(filePath);
     if (!fs.existsSync(absPath)) {
       throw new Error(`Read file not found: ${absPath}`);
     }
@@ -579,34 +661,59 @@ export class VaultManager {
   }
 
   writeNote(note: ImportedLabNote): string {
-    const notesDir = path.join(this.rootDir, "notes", note.folder || "");
-    fs.mkdirSync(notesDir, { recursive: true });
+    const safeFolder = note.folder ? sanitizeRelativeSubpath(note.folder, "note.folder") : "";
     const fileName = `${sanitizeFilename(note.title)}.md`;
-    const full = path.join(notesDir, fileName);
+    const relNotePath = safeFolder
+      ? path.posix.join("notes", safeFolder, fileName)
+      : path.posix.join("notes", fileName);
+    const full = this.resolvePath(relNotePath, false);
+    const notesRoot = this.resolvePath("notes", false);
+    const relFromNotes = path.relative(canonicalizePath(notesRoot), canonicalizePath(full));
+    if (relFromNotes.startsWith("..") || path.isAbsolute(relFromNotes)) {
+      throw new Error(`Note path "${relNotePath}" escapes the vault notes directory.`);
+    }
+
+    fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, note.markdown, "utf8");
     if (note.attachments.length > 0) {
-      const assetsDir = path.join(this.rootDir, "notes", "assets");
+      const assetsDir = this.resolvePath(path.posix.join("notes", "assets"), false);
       fs.mkdirSync(assetsDir, { recursive: true });
       for (const att of note.attachments) {
-        fs.writeFileSync(path.join(assetsDir, sanitizeFilename(att.filename)), att.bytes);
+        const attPath = this.resolvePath(
+          path.posix.join("notes", "assets", sanitizeFilename(att.filename)),
+          false,
+        );
+        fs.writeFileSync(attPath, att.bytes);
       }
     }
     return full;
   }
 
-  /** Load full vault state into `ExistingVaultState` for deterministic migration merging. */
-  loadExistingVaultState(): ExistingVaultState {
-    const constructSummaries = this.listConstructs();
-    const constructs: Construct[] = [];
-    for (const s of constructSummaries) {
+  private loadAllVaultConstructs(): LoadedVaultConstruct[] {
+    if (!fs.existsSync(this.rootDir)) return [];
+    const files = this.walkConstructFiles(this.rootDir);
+    const loaded: LoadedVaultConstruct[] = [];
+    for (const absPath of files) {
+      if (!this.isInsideVault(absPath)) continue;
       try {
-        constructs.push(this.loadConstruct(s.absolutePath).construct);
+        const bytes = fs.readFileSync(absPath);
+        const construct = parseConstruct(new Uint8Array(bytes), path.basename(absPath));
+        const relativePath = path.relative(this.rootDir, absPath).split(path.sep).join("/");
+        loaded.push({ construct, relativePath, absolutePath: absPath });
       } catch {
-        // skip
+        // skip unreadable files
       }
     }
+    loaded.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    return loaded;
+  }
+
+  /** Load full vault state into `ExistingVaultState` for deterministic migration merging (parses files once). */
+  loadExistingVaultState(): ExistingVaultState {
+    const loaded = this.loadAllVaultConstructs();
+    this.lastLoadedConstructs = loaded;
     return {
-      constructs,
+      constructs: loaded.map((entry) => entry.construct),
       customFeatures: this.readCustomFeatures(),
       enzymeSets: this.readEnzymeSets(),
       oligos: this.readOligos(),
@@ -616,7 +723,31 @@ export class VaultManager {
     };
   }
 
-  /** Persist a merged `ExistingVaultState` back to disk. */
+  private resolveFolderForConstruct(
+    construct: Construct,
+    constructFolderMap?: Map<string, string>,
+  ): string {
+    if (!constructFolderMap || constructFolderMap.size === 0) return "";
+    const byExactId = constructFolderMap.get(construct.id);
+    if (byExactId) return sanitizeRelativeSubpath(byExactId, "construct folder");
+
+    // Support conflict-renamed IDs (`${originalId}-${index}`)
+    for (const [key, folder] of constructFolderMap.entries()) {
+      if (construct.id.startsWith(`${key}-`) && /^\d+$/.test(construct.id.slice(key.length + 1))) {
+        return sanitizeRelativeSubpath(folder, "construct folder");
+      }
+    }
+
+    const byName = constructFolderMap.get(construct.name);
+    if (byName) return sanitizeRelativeSubpath(byName, "construct folder");
+
+    return "";
+  }
+
+  /**
+   * Persist a merged `ExistingVaultState` back to disk without duplicating
+   * untouched existing constructs into the vault root.
+   */
   applyMergedVaultState(
     mergedState: ExistingVaultState,
     constructFolderMap?: Map<string, string>,
@@ -624,8 +755,51 @@ export class VaultManager {
     this.ensureVaultDir();
     const writtenConstructs: string[] = [];
 
-    for (const construct of mergedState.constructs) {
-      const folder = constructFolderMap?.get(construct.name) ?? "";
+    const existingRecords = this.lastLoadedConstructs ?? this.loadAllVaultConstructs();
+    const existingById = new Map<string, LoadedVaultConstruct>();
+    for (const rec of existingRecords) {
+      existingById.set(rec.construct.id, rec);
+    }
+
+    for (let i = 0; i < mergedState.constructs.length; i++) {
+      const construct = mergedState.constructs[i];
+      const exactExisting = existingById.get(construct.id);
+
+      // Untouched existing construct: keep its original path & format on disk
+      if (
+        exactExisting &&
+        exactExisting.construct.name === construct.name &&
+        exactExisting.construct.sequence === construct.sequence &&
+        exactExisting.construct.topology === construct.topology &&
+        exactExisting.construct.features.length === construct.features.length &&
+        exactExisting.construct.metadata.updatedAt === construct.metadata.updatedAt
+      ) {
+        continue;
+      }
+
+      // Overwritten existing construct at slot i < existingRecords.length
+      const replacedExisting = i < existingRecords.length ? existingRecords[i] : undefined;
+      if (replacedExisting && replacedExisting.construct.id !== construct.id) {
+        const existingDir = path.posix.dirname(replacedExisting.relativePath);
+        const targetFolder =
+          this.resolveFolderForConstruct(construct, constructFolderMap) ||
+          (existingDir === "." ? "" : existingDir);
+        const saved = this.saveConstruct(construct, {
+          folder: targetFolder || undefined,
+          format: "cgene",
+        });
+        if (
+          replacedExisting.relativePath !== saved.relativePath &&
+          fs.existsSync(replacedExisting.absolutePath) &&
+          this.isInsideVault(replacedExisting.absolutePath)
+        ) {
+          fs.rmSync(replacedExisting.absolutePath, { force: true });
+        }
+        writtenConstructs.push(saved.relativePath);
+        continue;
+      }
+
+      const folder = this.resolveFolderForConstruct(construct, constructFolderMap);
       const saved = this.saveConstruct(construct, {
         folder: folder || undefined,
         format: "cgene",
@@ -652,6 +826,7 @@ export class VaultManager {
       this.writeNote(note);
     }
 
+    this.lastLoadedConstructs = null;
     return { writtenConstructs };
   }
 
@@ -666,6 +841,9 @@ export class VaultManager {
     const missingPaths: string[] = [];
 
     const visitFile = (absFile: string, relBase: string): void => {
+      if (!this.allowExternalPaths && !this.isInsideVault(absFile)) {
+        throw new Error(`Migration path "${absFile}" escapes the configured vault "${this.rootDir}".`);
+      }
       const stat = fs.statSync(absFile);
       const rel = path.relative(relBase, absFile).split(path.sep).join("/") || path.basename(absFile);
       entries.push({
@@ -681,6 +859,9 @@ export class VaultManager {
         if (item.name.startsWith(".") && item.name !== ".ftrs") continue;
         if (IGNORED_DIRS.has(item.name)) continue;
         const full = path.join(absDir, item.name);
+        if (!this.allowExternalPaths && !this.isInsideVault(full)) {
+          continue;
+        }
         if (item.isDirectory()) {
           visitDir(full, rootBase);
         } else if (item.isFile()) {
@@ -690,19 +871,18 @@ export class VaultManager {
     };
 
     for (const rawPath of inputPaths) {
-      const abs = path.isAbsolute(rawPath)
-        ? path.resolve(rawPath)
-        : path.resolve(this.rootDir, rawPath);
+      const abs = this.resolvePath(rawPath);
       if (!fs.existsSync(abs)) {
-        // Also try resolving against process.cwd() if different from rootDir
-        const cwdAbs = path.resolve(process.cwd(), rawPath);
-        if (!fs.existsSync(cwdAbs)) {
-          missingPaths.push(rawPath);
-          continue;
+        if (this.allowExternalPaths) {
+          const cwdAbs = path.resolve(process.cwd(), rawPath);
+          if (fs.existsSync(cwdAbs)) {
+            const stat = fs.statSync(cwdAbs);
+            if (stat.isDirectory()) visitDir(cwdAbs, cwdAbs);
+            else if (stat.isFile()) visitFile(cwdAbs, path.dirname(cwdAbs));
+            continue;
+          }
         }
-        const stat = fs.statSync(cwdAbs);
-        if (stat.isDirectory()) visitDir(cwdAbs, cwdAbs);
-        else if (stat.isFile()) visitFile(cwdAbs, path.dirname(cwdAbs));
+        missingPaths.push(rawPath);
         continue;
       }
 
@@ -724,6 +904,7 @@ export class VaultManager {
       if (IGNORED_DIRS.has(entry.name)) continue;
       if (entry.name.startsWith(".")) continue;
       const full = path.join(dir, entry.name);
+      if (!this.isInsideVault(full)) continue;
       if (entry.isDirectory()) {
         out.push(...this.walkConstructFiles(full));
       } else if (entry.isFile() && isConstructFilename(entry.name)) {

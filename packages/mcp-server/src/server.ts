@@ -18,6 +18,7 @@ export const MCP_SERVER_VERSION = "0.1.0" as const;
 
 export interface CrackGeneMcpServerOptions {
   vaultDir?: string;
+  allowExternalPaths?: boolean;
   wsUrl?: string;
   enableSync?: boolean;
   name?: string;
@@ -39,7 +40,9 @@ export interface CrackGeneMcpServerInstance {
 export function createCrackGeneMcpServer(
   options: CrackGeneMcpServerOptions = {},
 ): CrackGeneMcpServerInstance {
-  const vault = new VaultManager(options.vaultDir);
+  const vault = new VaultManager(options.vaultDir, {
+    allowExternalPaths: options.allowExternalPaths,
+  });
   const sync = new SyncBridge({
     wsUrl: options.wsUrl,
     source: "mcp",

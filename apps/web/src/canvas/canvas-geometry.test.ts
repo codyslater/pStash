@@ -31,7 +31,17 @@ import {
   rowColToBp,
   translateCodon,
 } from "./geometry";
-import { DARK_THEME, LIGHT_THEME, getFeatureColor, withAlpha } from "./theme";
+import {
+  DARK_THEME,
+  LIGHT_THEME,
+  getCanvasTheme,
+  getContrastTextColor,
+  getFeatureColor,
+  getRelativeLuminance,
+  hexToRgb,
+  truncateTextWithEllipsis,
+  withAlpha,
+} from "./theme";
 
 describe("polar coordinate & angle-to-bp math", () => {
   it("maps 0 bp to 12 o'clock (-PI/2) and proceeds clockwise", () => {
@@ -102,6 +112,14 @@ describe("circular selection arc normalization & origin wrapping", () => {
     expect(ccw.wrapsOrigin).toBe(true);
     expect(ccw.end).toBe(100);
     expect(ccw.start).toBeGreaterThan(2000);
+
+    // Counter-clockwise drag starting from bp 0 produces a clean non-wrapping [start, seqLength) range!
+    const ccwFromZero = circularDragToSelection(0, -HALF_PI, len);
+    expect(ccwFromZero.wrapsOrigin).toBe(false);
+    expect(ccwFromZero.end).toBe(len);
+    expect(ccwFromZero.start).toBeGreaterThan(1900);
+    expect(ccwFromZero.start).toBeLessThan(len);
+    expect(getSelectionLength(ccwFromZero, len, true)).toBe(len - ccwFromZero.start);
   });
 
   it("handles multi-segment origin-wrapping features for both circular and linear views", () => {
@@ -253,6 +271,60 @@ describe("radial label de-collision", () => {
     expect(out).toHaveLength(12);
     expect(out.some((l) => l.id === "E39")).toBe(true);
   });
+
+  it("caps each side independently to vertical budget so labels never crush below minVerticalGap", () => {
+    // 40 labels all crammed on the right side in a tight 160px vertical window
+    const inputs = Array.from({ length: 40 }, (_, i) => ({
+      id: `R${i}`,
+      text: `Site${i}`,
+      angle: -HALF_PI + 0.05 + (i / 40) * (Math.PI - 0.1),
+      anchorRadius: 120,
+      color: "#FFF",
+      priority: i === 20 ? 500 : i,
+    }));
+
+    const minGap = 16;
+    const out = layoutRadialLabels(inputs, {
+      cx: 300,
+      cy: 200,
+      labelRadius: 150,
+      minVerticalGap: minGap,
+      minY: 120,
+      maxY: 280, // availableHeight = 160 -> maxPerSide = floor(160/16) + 1 = 11
+      maxLabels: 64,
+    });
+
+    expect(out.length).toBeLessThanOrEqual(11);
+    expect(out.some((l) => l.id === "R20")).toBe(true);
+
+    const sorted = [...out].sort((a, b) => a.y - b.y);
+    for (let i = 1; i < sorted.length; i++) {
+      expect(sorted[i].y - sorted[i - 1].y).toBeGreaterThanOrEqual(minGap - 0.01);
+    }
+  });
+
+  it("orders left-side labels monotonically by semicircle angle near 12 & 6 o'clock so leaders never cross", () => {
+    const inputs = [
+      { id: "topLeft", text: "TopLeft", angle: -HALF_PI - 0.15, anchorRadius: 140, color: "#FFF", priority: 10 },
+      { id: "midLeft", text: "MidLeft", angle: Math.PI, anchorRadius: 140, color: "#FFF", priority: 10 },
+      { id: "botLeft", text: "BotLeft", angle: HALF_PI + 0.15, anchorRadius: 140, color: "#FFF", priority: 10 },
+      { id: "nearTopLeft", text: "NearTop", angle: -HALF_PI - 0.04, anchorRadius: 140, color: "#FFF", priority: 10 },
+    ];
+
+    const out = layoutRadialLabels(inputs, {
+      cx: 300,
+      cy: 300,
+      labelRadius: 170,
+      minVerticalGap: 16,
+      minY: 40,
+      maxY: 560,
+    });
+
+    const byId = new Map(out.map((l) => [l.id, l]));
+    expect(byId.get("nearTopLeft")!.y).toBeLessThan(byId.get("topLeft")!.y);
+    expect(byId.get("topLeft")!.y).toBeLessThan(byId.get("midLeft")!.y);
+    expect(byId.get("midLeft")!.y).toBeLessThan(byId.get("botLeft")!.y);
+  });
 });
 
 describe("virtual row math for 100kb+ SequenceCanvas", () => {
@@ -372,5 +444,75 @@ describe("LOD culling, hit-testing, and sequence helpers", () => {
     expect(getFeatureColor({ type: "rep_origin", color: "" }, DARK_THEME)).toBe("#A855F7");
     expect(getFeatureColor({ type: "CDS", color: "#06B6D4" }, LIGHT_THEME)).toBe("#06B6D4");
     expect(withAlpha("#6366F1", 0.5)).toBe("rgba(99, 102, 241, 0.500)");
+
+    // Precomputed complement bases & aligned tokens
+    expect(DARK_THEME.bgElevated).toBe("#12151E");
+    expect(DARK_THEME.textMuted).toBe("#8B9BB2");
+    expect(LIGHT_THEME.textMuted).toBe("#526071");
+    expect(LIGHT_THEME.bases.A).toBe("#047857");
+    expect(DARK_THEME.mismatchFill).toBe("#E11D48");
+    expect(DARK_THEME.basesComplement.A).toContain("0.850");
+
+    // Color-blind-safe Okabe-Ito themes
+    const darkCb = getCanvasTheme("dark", { colorBlindSafe: true });
+    const lightCb = getCanvasTheme("light", { colorBlindSafe: true });
+    expect(darkCb.colorBlindSafe).toBe(true);
+    expect(darkCb.traceDyes.A).toBe("#00D2A0");
+    expect(darkCb.traceDyes.T).toBe("#F97316");
+    expect(lightCb.traceDyes.A).toBe("#007259");
+    expect(lightCb.traceDyes.T).toBe("#C84B00");
+    expect(getFeatureColor({ type: "CDS", color: "#FF0000" }, darkCb)).toBe("#56B4E9");
+
+    // Memoized hexToRgb returns identical cached reference
+    expect(hexToRgb("#10B981")).toBe(hexToRgb("#10B981"));
+  });
+
+  it("computes true WCAG 2.1 sRGB relative luminance in getContrastTextColor()", () => {
+    expect(getRelativeLuminance("#FFFFFF")).toBeCloseTo(1, 4);
+    expect(getRelativeLuminance("#000000")).toBeCloseTo(0, 4);
+
+    // Bright mid-saturation fills that old linear formula got wrong (now yield crisp #0F172A!)
+    expect(getContrastTextColor("#10B981")).toBe("#0F172A"); // Emerald (7.04:1 vs 2.54:1)
+    expect(getContrastTextColor("#14B8A6")).toBe("#0F172A"); // Teal
+    expect(getContrastTextColor("#F97316")).toBe("#0F172A"); // Orange
+    expect(getContrastTextColor("#D97706")).toBe("#0F172A"); // Amber
+    expect(getContrastTextColor("#F43F5E")).toBe("#0F172A"); // Rose-500 (4.86:1 vs 3.67:1)
+
+    // Deep saturated fills yield crisp #FFFFFF
+    expect(getContrastTextColor("#4F46E5")).toBe("#FFFFFF"); // Indigo-600
+    expect(getContrastTextColor("#6366F1")).toBe("#FFFFFF"); // Indigo-500
+    expect(getContrastTextColor("#E11D48")).toBe("#FFFFFF"); // Rose-600 (4.70:1)
+    expect(getContrastTextColor("#0F172A")).toBe("#FFFFFF"); // Dark slate
+  });
+
+  it("truncates long labels cleanly with ellipsis without squashing", () => {
+    // Mock fixed-width 8px/char CanvasRenderingContext2D.measureText
+    const mockCtx = {
+      measureText: (str: string) => ({ width: str.length * 8 } as TextMetrics),
+    };
+    expect(truncateTextWithEllipsis(mockCtx, "eGFP", 100)).toBe("eGFP");
+    expect(truncateTextWithEllipsis(mockCtx, "Thrombin cleavage site", 80)).toBe("Thrombin…");
+    expect(truncateTextWithEllipsis(mockCtx, "6xHis-eGFP", 48)).toBe("6xHis…");
+    expect(truncateTextWithEllipsis(mockCtx, "Hello", 4)).toBe("");
+    expect(truncateTextWithEllipsis(mockCtx, "", 40)).toBe("");
+  });
+
+  it("hit-tests tiny circular features using minSweepRad angular padding", () => {
+    const targets = [
+      {
+        id: "tiny-rbs",
+        start: 0,
+        end: 6, // 6 bp on 10,000 bp = 0.0037 rad, but drawn with 0.014 rad minSweepRad
+        wrapsOrigin: false,
+        innerRadius: 140,
+        outerRadius: 155,
+        minSweepRad: 0.014,
+        data: "RBS",
+      },
+    ];
+    // Point at angle -PI/2 + 0.010 rad (past exact 6bp, inside 0.014 rad rendered arc!)
+    const pt = polarToCartesian(200, 200, 148, -HALF_PI + 0.01);
+    const hit = hitTestCircularArcs(pt.x, pt.y, 200, 200, 10_000, targets);
+    expect(hit?.data).toBe("RBS");
   });
 });

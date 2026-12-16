@@ -3,10 +3,55 @@
  * Only invoked when the user passes `--auto-detect` to `crackgene migrate`.
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { KnownAppPaths, type PlatformKey } from "@crackgene/bio-core";
+
+const BPLIST_MAGIC = Buffer.from("bplist00", "ascii");
+
+/**
+ * On macOS, transparently convert binary `bplist00` `.plist` files to XML1
+ * via `plutil -convert xml1 -o -` so pure-TS XML plist parsers can read real
+ * SnapGene preference files without hitting `BINARY_PLIST_UNSUPPORTED`.
+ */
+export function maybeConvertBinaryPlist(
+  bytes: Uint8Array,
+  filePath?: string,
+): Uint8Array {
+  if (
+    process.platform !== "darwin" ||
+    bytes.length < BPLIST_MAGIC.length ||
+    !Buffer.from(bytes.subarray(0, BPLIST_MAGIC.length)).equals(BPLIST_MAGIC)
+  ) {
+    return bytes;
+  }
+
+  try {
+    if (filePath && fs.existsSync(filePath)) {
+      const xmlOut = execFileSync("plutil", ["-convert", "xml1", "-o", "-", filePath], {
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (xmlOut.length > 0) {
+        return new Uint8Array(xmlOut);
+      }
+    } else {
+      const xmlOut = execFileSync("plutil", ["-convert", "xml1", "-o", "-", "-"], {
+        input: Buffer.from(bytes),
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      if (xmlOut.length > 0) {
+        return new Uint8Array(xmlOut);
+      }
+    }
+  } catch {
+    // Fallback to original bytes if plutil is unavailable or fails
+  }
+  return bytes;
+}
 
 export interface ProbedPathInfo {
   path: string;

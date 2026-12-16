@@ -215,6 +215,9 @@ export function circularDragToSelection(
   } else {
     const rawStart = a + deltaBp;
     if (rawStart < 0) {
+      if (a === 0) {
+        return { start: rawStart + seqLength, end: seqLength, wrapsOrigin: false };
+      }
       return { start: rawStart + seqLength, end: a, wrapsOrigin: true };
     }
     return { start: rawStart, end: a, wrapsOrigin: false };
@@ -536,6 +539,7 @@ export function layoutRadialLabels<T>(
   interface WorkingLabel {
     input: RadialLabelInput<T>;
     side: "left" | "right";
+    semicircleOrder: number;
     anchor: Point2D;
     idealKnee: Point2D;
     y: number;
@@ -548,6 +552,10 @@ export function layoutRadialLabels<T>(
     const cos = Math.cos(input.angle);
     const sin = Math.sin(input.angle);
     const side: "left" | "right" = cos >= -1e-6 ? "right" : "left";
+    // Monotonic top-to-bottom ordering along each semicircle: -PI/2 (12 o'clock) -> +PI/2 (6 o'clock)
+    // Right side: atan2(sin, cos) ascending in [-PI/2, PI/2]
+    // Left side:  atan2(sin, -cos) ascending in [-PI/2, PI/2] (equivalent to angle descending in [PI/2, 3*PI/2])
+    const semicircleOrder = Math.atan2(sin, Math.abs(cos));
     const anchor = {
       x: cx + cos * input.anchorRadius,
       y: cy + sin * input.anchorRadius,
@@ -559,6 +567,7 @@ export function layoutRadialLabels<T>(
     const entry: WorkingLabel = {
       input,
       side,
+      semicircleOrder,
       anchor,
       idealKnee,
       y: idealKnee.y,
@@ -572,49 +581,56 @@ export function layoutRadialLabels<T>(
 
   const resolveColumn = (column: WorkingLabel[]): PositionedRadialLabel<T>[] => {
     if (column.length === 0) return [];
-    // Sort top to bottom by natural Y
-    column.sort((a, b) => a.y - b.y);
 
-    const availableHeight = Math.max(20, maxY - minY);
-    const gap =
-      column.length > 1
-        ? Math.min(minVerticalGap, availableHeight / (column.length - 1))
-        : minVerticalGap;
+    const availableHeight = Math.max(minVerticalGap, maxY - minY);
+    const maxPerSide = Math.max(1, Math.floor(availableHeight / minVerticalGap) + 1);
+
+    let active = column;
+    if (active.length > maxPerSide) {
+      active = [...active]
+        .sort((a, b) => (b.input.priority ?? 0) - (a.input.priority ?? 0))
+        .slice(0, maxPerSide);
+    }
+
+    // Sort strictly by semicircle angle so leader lines never cross near 12 or 6 o'clock
+    active.sort((a, b) => a.semicircleOrder - b.semicircleOrder);
+
+    const gap = minVerticalGap;
 
     // Clamp initial positions inside bounds
-    for (const item of column) {
+    for (const item of active) {
       item.y = Math.max(minY, Math.min(maxY, item.y));
     }
 
     // Forward pass: push overlapping labels downward
-    for (let i = 1; i < column.length; i++) {
-      if (column[i].y - column[i - 1].y < gap) {
-        column[i].y = column[i - 1].y + gap;
+    for (let i = 1; i < active.length; i++) {
+      if (active[i].y - active[i - 1].y < gap) {
+        active[i].y = active[i - 1].y + gap;
       }
     }
 
     // Overflow pushback from bottom bound
-    const last = column[column.length - 1];
+    const last = active[active.length - 1];
     if (last.y > maxY) {
       last.y = maxY;
-      for (let i = column.length - 2; i >= 0; i--) {
-        if (column[i + 1].y - column[i].y < gap) {
-          column[i].y = column[i + 1].y - gap;
+      for (let i = active.length - 2; i >= 0; i--) {
+        if (active[i + 1].y - active[i].y < gap) {
+          active[i].y = active[i + 1].y - gap;
         }
       }
     }
 
     // Final top bound safety pass
-    if (column[0].y < minY) {
-      column[0].y = minY;
-      for (let i = 1; i < column.length; i++) {
-        if (column[i].y - column[i - 1].y < gap) {
-          column[i].y = column[i - 1].y + gap;
+    if (active[0].y < minY) {
+      active[0].y = minY;
+      for (let i = 1; i < active.length; i++) {
+        if (active[i].y - active[i - 1].y < gap) {
+          active[i].y = active[i - 1].y + gap;
         }
       }
     }
 
-    return column.map((item) => {
+    return active.map((item) => {
       const dy = item.y - cy;
       const clampedDy = Math.max(-labelRadius * 0.98, Math.min(labelRadius * 0.98, dy));
       const arcX = Math.sqrt(Math.max(0, labelRadius * labelRadius - clampedDy * clampedDy));
@@ -866,6 +882,8 @@ export interface CircularArcHitTarget<T = unknown> {
   wrapsOrigin: boolean;
   innerRadius: number;
   outerRadius: number;
+  /** Optional minimum angular sweep in radians to match rendered arc padding for tiny features/primers. */
+  minSweepRad?: number;
   data: T;
 }
 
@@ -892,6 +910,18 @@ export function hitTestCircularArcs<T>(
   for (let i = targets.length - 1; i >= 0; i--) {
     const t = targets[i];
     if (dist < t.innerRadius - radiusPadding || dist > t.outerRadius + radiusPadding) {
+      continue;
+    }
+    if (t.minSweepRad && t.minSweepRad > 0) {
+      const norm = normalizeCircularRange(t.start, t.end, seqLength, true, t.wrapsOrigin);
+      const actualSweep = (norm.length / seqLength) * TWO_PI;
+      const effSweep = Math.max(actualSweep, t.minSweepRad);
+      const startA = bpToAngle(norm.start, seqLength);
+      let rel = (angle - startA) % TWO_PI;
+      if (rel < 0) rel += TWO_PI;
+      if (rel <= effSweep + 0.008 || rel >= TWO_PI - 0.008) {
+        return t;
+      }
       continue;
     }
     if (

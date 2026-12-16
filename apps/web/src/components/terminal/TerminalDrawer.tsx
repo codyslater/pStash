@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   Copy,
@@ -25,10 +25,12 @@ import {
 } from "@crackgene/bio-core";
 import { REBASE_ENZYMES } from "@crackgene/bio-data";
 import {
+  DEFAULT_TERMINAL_HEIGHT,
   type ExportFileFormat,
   useWorkbenchStore,
 } from "../../store/workbench-store";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
+import { getTauriInvoke, isTauriEnvironment } from "../common";
 
 export interface TerminalDrawerProps {
   activeConstruct: Construct | null;
@@ -67,10 +69,26 @@ const REPL_COMMANDS = [
 const CLI_CHEATSHEET = [
   { label: "Inspect plasmid", cmd: "crackgene inspect pET28a-eGFP.dna --json" },
   { label: "Auto-annotate", cmd: "crackgene annotate pET28a-eGFP.dna --sync" },
-  { label: "Golden Gate + Domesticate", cmd: "crackgene clone goldengate --enzyme BsaI --domesticate --sync" },
-  { label: "Codon-aware SDM (Y66H)", cmd: "crackgene mutate pET28a-eGFP.dna --feature eGFP --aa Y66H --sync" },
-  { label: "Verify Sanger .ab1", cmd: "crackgene verify pET28a-eGFP.dna traces/*.ab1 --sync" },
-  { label: "Migrate SnapGene/Benchling", cmd: "crackgene migrate --from auto ./exports" },
+  {
+    label: "Golden Gate + Domesticate",
+    cmd: "crackgene clone goldengate backbone.dna insert.dna --enzyme BsaI --sync",
+  },
+  {
+    label: "Restriction Digest Ligation",
+    cmd: "crackgene clone restriction vector.dna insert.dna --enzymes EcoRI,HindIII --sync",
+  },
+  {
+    label: "Codon-aware SDM (Y66H)",
+    cmd: "crackgene clone sdm pET28a-eGFP.dna --feature eGFP --aa Y66H --sync",
+  },
+  {
+    label: "Verify Sanger .ab1",
+    cmd: "crackgene verify pET28a-eGFP.dna traces/*.ab1 --sync",
+  },
+  {
+    label: "Migrate SnapGene/Benchling",
+    cmd: "crackgene migrate --auto-detect --from auto ./exports",
+  },
 ];
 
 const ALL_ENZYME_NAMES = REBASE_ENZYMES.map((e) => e.name);
@@ -82,13 +100,20 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const setOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const theme = useWorkbenchStore((s) => s.theme);
   const constructs = useWorkbenchStore((s) => s.constructs);
+  const constructRevisions = useWorkbenchStore((s) => s.constructRevisions);
   const customFeatures = useWorkbenchStore((s) => s.customFeatures);
+  const activeEnzymes = useWorkbenchStore((s) => s.activeEnzymes);
   const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
+  const terminalHeight = useWorkbenchStore((s) => s.terminalHeight);
 
   const selectRange = useWorkbenchStore((s) => s.selectRange);
   const setActiveEnzymes = useWorkbenchStore((s) => s.setActiveEnzymes);
   const setRightInspectorTab = useWorkbenchStore((s) => s.setRightInspectorTab);
+  const setTerminalHeight = useWorkbenchStore((s) => s.setTerminalHeight);
   const updateConstruct = useWorkbenchStore((s) => s.updateConstruct);
+  const updateConstructIfRevision = useWorkbenchStore(
+    (s) => s.updateConstructIfRevision,
+  );
   const addConstruct = useWorkbenchStore((s) => s.addConstruct);
   const openConstructByName = useWorkbenchStore((s) => s.openConstructByName);
   const exportConstruct = useWorkbenchStore((s) => s.exportConstruct);
@@ -98,9 +123,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   const [tab, setTab] = useState<TerminalTab>("repl");
   const [expanded, setExpanded] = useState(false);
+  const [resizing, setResizing] = useState(false);
   const [input, setInput] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
+  const [tabCycle, setTabCycle] = useState<{
+    prefix: string;
+    matches: string[];
+    idx: number;
+  } | null>(null);
   const [lastCliEquivalent, setLastCliEquivalent] = useState(
     "crackgene inspect pET28a-eGFP.dna --sync",
   );
@@ -113,7 +144,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     {
       id: "boot-2",
       kind: "code",
-      text: "Try: inspect | select 5130..5850 | digest NdeI BamHI | annotate | mutate eGFP Y66H | crispr eGFP | help",
+      text: "Click a quick chip below or type `help` to list all molecular biology commands.",
     },
   ]);
 
@@ -123,6 +154,23 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const xtermMountedRef = useRef(false);
 
   const isDark = theme === "dark";
+  const isTauri = isTauriEnvironment();
+
+  // Dynamic clickable example chips tailored to the currently open construct
+  const dynamicChips = useMemo(() => {
+    const firstCds =
+      activeConstruct?.features.find((f) => f.type === "CDS") ??
+      activeConstruct?.features[0];
+    const featName = firstCds?.name;
+    return [
+      "inspect",
+      "annotate",
+      "digest EcoRI HindIII",
+      ...(featName ? [`select ${featName}`, `crispr ${featName}`] : []),
+      "domesticate BsaI",
+      "help",
+    ];
+  }, [activeConstruct]);
 
   const pushLines = useCallback(
     (entries: Array<{ kind: ReplLine["kind"]; text: string }>) => {
@@ -150,9 +198,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   }, [isOpen, tab]);
 
-  // Mount xterm.js lazily when Shell PTY tab is opened
+  // Mount xterm.js lazily when Shell tab is opened; wire REAL Tauri PTY when in Desktop!
   useEffect(() => {
-    if (!isOpen || tab !== "shell" || !xtermHostRef.current || xtermMountedRef.current) {
+    if (
+      !isOpen ||
+      tab !== "shell" ||
+      !xtermHostRef.current ||
+      xtermMountedRef.current
+    ) {
       return;
     }
 
@@ -191,19 +244,93 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         fitAddon.fit();
         xtermMountedRef.current = true;
 
-        const isTauri = "__TAURI_INTERNALS__" in window;
-        if (isTauri) {
-          term.writeln("\x1b[36mCrackGene Desktop PTY Shell\x1b[0m — connected to local Tauri bridge.");
-          term.write("\r\n$ ");
-        } else {
-          term.writeln("\x1b[1;36mCrackGene Shell Preview\x1b[0m (Web Mode)");
-          term.writeln("\x1b[90mNative PTY shell activates automatically in CrackGene Desktop (Tauri).\x1b[0m");
-          term.writeln("\x1b[90mUse the Bio REPL tab for instant in-browser plasmid commands, or copy CLI snippets on the right.\x1b[0m");
+        const invoke = getTauriInvoke();
+        let activeSessionId: string | null = null;
+        let unlistenData: (() => void) | null = null;
+        let unlistenExit: (() => void) | null = null;
+        let ptyConnected = false;
+
+        if (isTauri && invoke) {
+          try {
+            const spawned = await invoke<{
+              sessionId: string;
+              shell: string;
+              cols: number;
+              rows: number;
+            }>("pty_spawn", {
+              cols: term.cols || 100,
+              rows: term.rows || 20,
+            });
+            if (disposed) {
+              void invoke("pty_kill", { sessionId: spawned.sessionId }).catch(() => {});
+              term.dispose();
+              xtermMountedRef.current = false;
+              return;
+            }
+            activeSessionId = spawned.sessionId;
+            ptyConnected = true;
+
+            const win = window as unknown as {
+              __TAURI__?: {
+                event?: {
+                  listen?: <T>(
+                    event: string,
+                    cb: (evt: { payload: T }) => void,
+                  ) => Promise<() => void>;
+                };
+              };
+            };
+            const listen = win.__TAURI__?.event?.listen;
+            if (listen) {
+              unlistenData = await listen<{ sessionId: string; data: string }>(
+                "pty://data",
+                (evt) => {
+                  if (evt.payload?.sessionId === activeSessionId) {
+                    term.write(evt.payload.data);
+                  }
+                },
+              );
+              unlistenExit = await listen<{
+                sessionId: string;
+                code?: number | null;
+              }>("pty://exit", (evt) => {
+                if (evt.payload?.sessionId === activeSessionId) {
+                  term.writeln(
+                    `\r\n\x1b[90m[PTY exited with code ${evt.payload.code ?? 0}]\x1b[0m`,
+                  );
+                  activeSessionId = null;
+                }
+              });
+            }
+          } catch (err) {
+            term.writeln(
+              `\x1b[33m[PTY fallback]\x1b[0m Could not attach native shell: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+          }
+        }
+
+        if (!ptyConnected) {
+          term.writeln("\x1b[1;36mCrackGene CLI Recipes (Web Preview)\x1b[0m");
+          term.writeln(
+            "\x1b[90mNative PTY shell activates automatically inside CrackGene Desktop (Tauri).\x1b[0m",
+          );
+          term.writeln(
+            "\x1b[90mUse the Bio REPL tab for instant in-browser commands, or copy a CLI recipe on the right.\x1b[0m",
+          );
           term.write("\r\n\x1b[32mcrackgene\x1b[0m $ ");
         }
 
         let buf = "";
         const dataDisp = term.onData((data) => {
+          if (ptyConnected && activeSessionId && invoke) {
+            void invoke("pty_write", {
+              sessionId: activeSessionId,
+              data,
+            }).catch(() => {});
+            return;
+          }
           if (data === "\r") {
             const cmd = buf.trim();
             term.write("\r\n");
@@ -211,9 +338,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               if (cmd === "clear") {
                 term.clear();
               } else if (cmd === "help") {
-                term.writeln("Available CLI commands: crackgene inspect | annotate | digest | clone | mutate | verify | migrate | mcp");
+                term.writeln(
+                  "Available CLI commands: crackgene inspect | annotate | digest | clone | verify | migrate | mcp | install-agent",
+                );
               } else {
-                term.writeln(`\x1b[33m[web preview]\x1b[0m Run in your local terminal: \x1b[36m${cmd}\x1b[0m`);
+                term.writeln(
+                  `\x1b[33m[web preview]\x1b[0m Run in your local terminal: \x1b[36m${cmd}\x1b[0m`,
+                );
               }
             }
             buf = "";
@@ -232,6 +363,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         const onResize = () => {
           try {
             fitAddon.fit();
+            if (ptyConnected && activeSessionId && invoke) {
+              void invoke("pty_resize", {
+                sessionId: activeSessionId,
+                cols: term.cols,
+                rows: term.rows,
+              }).catch(() => {});
+            }
           } catch {
             // ignore
           }
@@ -241,6 +379,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         cleanupFn = () => {
           window.removeEventListener("resize", onResize);
           dataDisp.dispose();
+          unlistenData?.();
+          unlistenExit?.();
+          if (activeSessionId && invoke) {
+            void invoke("pty_kill", { sessionId: activeSessionId }).catch(() => {});
+          }
           term.dispose();
           xtermMountedRef.current = false;
         };
@@ -253,7 +396,52 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       disposed = true;
       cleanupFn?.();
     };
-  }, [isOpen, tab, isDark]);
+  }, [isOpen, tab, isDark, isTauri]);
+
+  // Top-border drag handle to resize drawer smoothly
+  const handleResizePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const targetEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      const startY = e.clientY;
+      const startH = expanded ? 360 : terminalHeight;
+      try {
+        targetEl.setPointerCapture(pointerId);
+      } catch {
+        // ignore
+      }
+      setResizing(true);
+      setExpanded(false);
+
+      const onMove = (ev: PointerEvent) => {
+        const delta = startY - ev.clientY;
+        const maxH = Math.min(520, Math.floor(window.innerHeight * 0.55));
+        setTerminalHeight(Math.max(140, Math.min(maxH, startH + delta)));
+      };
+
+      const cleanup = () => {
+        setResizing(false);
+        try {
+          if (targetEl.hasPointerCapture(pointerId)) {
+            targetEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // ignore
+        }
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", cleanup);
+        window.removeEventListener("pointercancel", cleanup);
+        window.removeEventListener("blur", cleanup);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", cleanup);
+      window.addEventListener("pointercancel", cleanup);
+      window.addEventListener("blur", cleanup);
+    },
+    [expanded, terminalHeight, setTerminalHeight],
+  );
 
   const executeRepl = async (rawCmd: string) => {
     const trimmed = rawCmd.trim();
@@ -261,6 +449,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
     setHistory((h) => [trimmed, ...h.slice(0, 49)]);
     setHistoryIdx(-1);
+    setTabCycle(null);
     pushLines([{ kind: "input", text: `> ${trimmed}` }]);
 
     const parts = trimmed.split(/\s+/);
@@ -319,8 +508,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             return;
           }
           const name = args.join(" ");
+          const lower = name.trim().toLowerCase();
+          const match = constructs.find(
+            (c) =>
+              c.name.toLowerCase() === lower ||
+              c.id.toLowerCase() === lower ||
+              c.name.toLowerCase().includes(lower),
+          );
+          if (!match) {
+            pushLines([
+              { kind: "error", text: `Construct "${name}" not found in vault. Run \`ls\` to view available constructs.` },
+            ]);
+            return;
+          }
           openConstructByName(name);
-          pushLines([{ kind: "info", text: `Requested open "${name}"` }]);
+          pushLines([{ kind: "success", text: `Opened ${match.name} (${match.sequence.length.toLocaleString()} bp)` }]);
           return;
         }
 
@@ -371,7 +573,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             return;
           }
           const feat = c.features.find(
-            (f) => f.name.toLowerCase() === argStr.toLowerCase() || f.name.toLowerCase().includes(argStr.toLowerCase()),
+            (f) =>
+              f.name.toLowerCase() === argStr.toLowerCase() ||
+              f.name.toLowerCase().includes(argStr.toLowerCase()),
           );
           if (!feat || feat.segments.length === 0) {
             pushLines([{ kind: "error", text: `Feature "${argStr}" not found on ${c.name}.` }]);
@@ -393,11 +597,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const c = requireActive();
           if (!c) return;
           if (c.topology !== "circular") {
-            pushLines([{ kind: "warn", text: `${c.name} is linear — origin rotation only applies to circular constructs.` }]);
+            pushLines([
+              {
+                kind: "warn",
+                text: `${c.name} is linear — origin rotation only applies to circular constructs.`,
+              },
+            ]);
             return;
           }
           if (args.length === 0) {
-            pushLines([{ kind: "warn", text: "Usage: origin <bp | featureName>  (e.g. origin 5130  or  origin eGFP)" }]);
+            pushLines([
+              {
+                kind: "warn",
+                text: "Usage: origin <bp | featureName>  (e.g. origin 5130  or  origin eGFP)",
+              },
+            ]);
             return;
           }
           const argStr = args.join(" ");
@@ -406,21 +620,34 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             const origin0 = Math.max(0, Math.min(c.sequence.length - 1, Math.floor(num) - 1));
             rotateActiveOrigin(origin0);
             pushLines([
-              { kind: "success", text: `Rotated ${c.name} origin to bp ${(origin0 + 1).toLocaleString()}.` },
+              {
+                kind: "success",
+                text: `Rotated ${c.name} origin to bp ${(origin0 + 1).toLocaleString()}.`,
+              },
             ]);
             return;
           }
           const feat = c.features.find(
-            (f) => f.name.toLowerCase() === argStr.toLowerCase() || f.name.toLowerCase().includes(argStr.toLowerCase()),
+            (f) =>
+              f.name.toLowerCase() === argStr.toLowerCase() ||
+              f.name.toLowerCase().includes(argStr.toLowerCase()),
           );
           if (!feat || feat.segments.length === 0) {
-            pushLines([{ kind: "error", text: `Feature or coordinate "${argStr}" not found on ${c.name}.` }]);
+            pushLines([
+              {
+                kind: "error",
+                text: `Feature or coordinate "${argStr}" not found on ${c.name}.`,
+              },
+            ]);
             return;
           }
           const start0 = feat.segments[0].start;
           rotateActiveOrigin(start0);
           pushLines([
-            { kind: "success", text: `Rotated ${c.name} origin to ${feat.name} start (bp ${(start0 + 1).toLocaleString()}).` },
+            {
+              kind: "success",
+              text: `Rotated ${c.name} origin to ${feat.name} start (bp ${(start0 + 1).toLocaleString()}).`,
+            },
           ]);
           return;
         }
@@ -430,7 +657,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           if (!c) return;
           flipActiveConstruct();
           pushLines([
-            { kind: "success", text: `Flipped ${c.name} (5'↔3' reverse complement; ${c.features.length} features remapped).` },
+            {
+              kind: "success",
+              text: `Flipped ${c.name} (5'↔3' reverse complement; ${c.features.length} features remapped).`,
+            },
           ]);
           return;
         }
@@ -443,9 +673,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             return;
           }
           const frags = simulateDigest(c, args);
-          setActiveEnzymes(args);
+          // Merge requested enzymes with active enzymes instead of silently discarding user's map enzymes
+          const merged = Array.from(new Set([...activeEnzymes, ...args]));
+          setActiveEnzymes(merged);
           setRightInspectorTab("gel");
-          setLastCliEquivalent(`crackgene digest "${c.name}.dna" --enzymes ${args.join(",")} --sync`);
+          setLastCliEquivalent(
+            `crackgene digest "${c.name}.dna" --enzymes ${args.join(",")} --sync`,
+          );
           pushLines([
             {
               kind: "success",
@@ -462,18 +696,37 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         case "annotate": {
           const c = requireActive();
           if (!c) return;
+          const expectedRev = constructRevisions[c.id] ?? 1;
           setLastCliEquivalent(`crackgene annotate "${c.name}.dna" --sync`);
           const res = await runAutoAnnotateAsync(c, customFeatures);
           if (res.newFeatures.length === 0) {
-            pushLines([{ kind: "info", text: `No new features added (${c.features.length} already annotated).` }]);
-          } else {
-            updateConstruct(res.construct, `REPL auto-annotate (+${res.newFeatures.length})`);
             pushLines([
               {
-                kind: "success",
-                text: `Added ${res.newFeatures.length} feature(s): ${res.newFeatures.map((f) => f.name).join(", ")}`,
+                kind: "info",
+                text: `No new features added (${c.features.length} already annotated).`,
               },
             ]);
+          } else {
+            const committed = updateConstructIfRevision(
+              res.construct,
+              expectedRev,
+              `REPL auto-annotate (+${res.newFeatures.length})`,
+            );
+            if (committed) {
+              pushLines([
+                {
+                  kind: "success",
+                  text: `Added ${res.newFeatures.length} feature(s): ${res.newFeatures.map((f) => f.name).join(", ")}`,
+                },
+              ]);
+            } else {
+              pushLines([
+                {
+                  kind: "warn",
+                  text: `Skipped applying stale annotation because ${c.name} was edited during scan.`,
+                },
+              ]);
+            }
           }
           return;
         }
@@ -484,10 +737,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const enzyme = args[0] || "BsaI";
           const organism = (args[1] as TargetOrganism) || "ecoli";
           const res = domesticateSequence(c, { enzyme, organism });
-          setLastCliEquivalent(`crackgene domesticate "${c.name}.dna" --enzyme ${enzyme} --organism ${organism} --sync`);
+          setLastCliEquivalent(
+            `crackgene domesticate "${c.name}.dna" --enzyme ${enzyme} --organism ${organism} --sync`,
+          );
           if (res.sitesRemoved === 0) {
             pushLines([
-              { kind: "info", text: `${c.name} has 0 internal ${enzyme} sites — already domesticated!` },
+              {
+                kind: "info",
+                text: `${c.name} has 0 internal ${enzyme} sites — already domesticated!`,
+              },
             ]);
             return;
           }
@@ -509,7 +767,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const c = requireActive();
           if (!c) return;
           if (args.length < 2) {
-            pushLines([{ kind: "warn", text: "Usage: mutate <featureName> <AAmut>  (e.g. mutate eGFP Y66H)" }]);
+            pushLines([
+              { kind: "warn", text: "Usage: mutate <featureName> <AAmut>  (e.g. mutate eGFP Y66H)" },
+            ]);
             return;
           }
           const [featName, aaMut] = args;
@@ -521,7 +781,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             productName: `${c.name}_${aaMut}`,
           });
           addConstruct(res.construct, true);
-          setLastCliEquivalent(`crackgene mutate "${c.name}.dna" --feature ${featName} --aa ${aaMut} --sync`);
+          setLastCliEquivalent(
+            `crackgene clone sdm "${c.name}.dna" --feature ${featName} --aa ${aaMut} --sync`,
+          );
           pushLines([
             {
               kind: "success",
@@ -566,7 +828,12 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const c = requireActive();
           if (!c) return;
           if (args.length < 1) {
-            pushLines([{ kind: "warn", text: "Usage: codon-opt <featureName> [ecoli|human|mouse|yeast|cho|insect]" }]);
+            pushLines([
+              {
+                kind: "warn",
+                text: "Usage: codon-opt <featureName> [ecoli|human|mouse|yeast|cho|insect]",
+              },
+            ]);
             return;
           }
           const featName = args[0];
@@ -575,7 +842,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             (f) => f.name.toLowerCase() === featName.toLowerCase(),
           );
           if (!feat || feat.segments.length === 0) {
-            pushLines([{ kind: "error", text: `CDS feature "${featName}" not found on ${c.name}.` }]);
+            pushLines([
+              { kind: "error", text: `CDS feature "${featName}" not found on ${c.name}.` },
+            ]);
             return;
           }
           const seg = feat.segments[0];
@@ -587,9 +856,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             avoidEnzymes: ["BsaI", "BsmBI"],
           });
           if (res.updatedConstruct) {
-            updateConstruct(res.updatedConstruct, `Codon-optimize ${feat.name} for ${organism}`);
+            updateConstruct(
+              res.updatedConstruct,
+              `Codon-optimize ${feat.name} for ${organism}`,
+            );
           }
-          setLastCliEquivalent(`crackgene codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`);
+          setLastCliEquivalent(
+            `crackgene codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`,
+          );
           pushLines([
             {
               kind: "success",
@@ -663,17 +937,24 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           if (!c) return;
           const fmt = (args[0]?.toLowerCase() || "dna") as ExportFileFormat;
           if (!["dna", "gb", "ape", "fasta", "cgene", "svg"].includes(fmt)) {
-            pushLines([{ kind: "warn", text: "Supported formats: dna, gb, ape, fasta, cgene, svg" }]);
+            pushLines([
+              { kind: "warn", text: "Supported formats: dna, gb, ape, fasta, cgene, svg" },
+            ]);
             return;
           }
           exportConstruct(c, fmt);
           setLastCliEquivalent(`crackgene convert "${c.name}.cgene.json" --to ${fmt}`);
-          pushLines([{ kind: "success", text: `Exported ${c.name}.${fmt === "cgene" ? "cgene.json" : fmt}` }]);
+          pushLines([
+            {
+              kind: "success",
+              text: `Exported ${c.name}.${fmt === "cgene" ? "cgene.json" : fmt}`,
+            },
+          ]);
           return;
         }
 
         case "copy-cli": {
-          copyToClipboard(lastCliEquivalent, "CLI command");
+          void copyToClipboard(lastCliEquivalent, "CLI command");
           pushLines([{ kind: "success", text: `Copied: ${lastCliEquivalent}` }]);
           return;
         }
@@ -698,18 +979,37 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (input.trim()) {
+        setInput("");
+        setTabCycle(null);
+      } else {
+        setOpen(false);
+      }
+      return;
+    }
+
     if (e.key === "Enter") {
       e.preventDefault();
       const val = input;
       setInput("");
+      setTabCycle(null);
       void executeRepl(val);
-    } else if (e.key === "ArrowUp") {
+      return;
+    }
+
+    if (e.key === "ArrowUp") {
       e.preventDefault();
       if (history.length === 0) return;
       const next = Math.min(history.length - 1, historyIdx + 1);
       setHistoryIdx(next);
       setInput(history[next] ?? "");
-    } else if (e.key === "ArrowDown") {
+      setTabCycle(null);
+      return;
+    }
+
+    if (e.key === "ArrowDown") {
       e.preventDefault();
       if (historyIdx <= 0) {
         setHistoryIdx(-1);
@@ -719,13 +1019,31 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         setHistoryIdx(next);
         setInput(history[next] ?? "");
       }
-    } else if (e.key === "Tab") {
-      e.preventDefault();
+      setTabCycle(null);
+      return;
+    }
+
+    // WCAG 2.1.2 NO KEYBOARD TRAP: Only preventDefault on Tab when !shiftKey AND an actual candidate matches!
+    if (e.key === "Tab" && !e.shiftKey) {
       const tokens = input.split(/\s+/);
       const last = tokens[tokens.length - 1] ?? "";
-      if (!last) return;
-      const lower = last.toLowerCase();
+      if (!last) return; // Allow normal Tab focus traversal when input is empty or ends with space!
 
+      // Cycle existing autocomplete candidates if user presses Tab repeatedly
+      if (
+        tabCycle &&
+        tabCycle.matches.length > 1 &&
+        tabCycle.matches[tabCycle.idx] === last
+      ) {
+        e.preventDefault();
+        const nextIdx = (tabCycle.idx + 1) % tabCycle.matches.length;
+        tokens[tokens.length - 1] = tabCycle.matches[nextIdx];
+        setInput(tokens.join(" "));
+        setTabCycle({ ...tabCycle, idx: nextIdx });
+        return;
+      }
+
+      const lower = last.toLowerCase();
       let pool: string[] = [];
       if (tokens.length === 1) {
         pool = REPL_COMMANDS;
@@ -735,26 +1053,84 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         pool = [...featNames, ...ALL_ENZYME_NAMES, ...constructNames];
       }
 
-      const match = pool.find((item) => item.toLowerCase().startsWith(lower));
-      if (match) {
-        tokens[tokens.length - 1] = match;
-        setInput(tokens.join(" "));
-      }
+      const matches = Array.from(
+        new Set(pool.filter((item) => item.toLowerCase().startsWith(lower))),
+      );
+      if (matches.length === 0) return; // No match -> let Tab move focus normally!
+      // If exact single match already typed, let Tab move focus normally so user is never trapped!
+      if (matches.length === 1 && matches[0].toLowerCase() === lower) return;
+
+      e.preventDefault();
+      tokens[tokens.length - 1] = matches[0];
+      setInput(tokens.join(" "));
+      setTabCycle({ prefix: lower, matches, idx: 0 });
     }
   };
 
   if (!isOpen) return null;
 
+  const heightStyle = expanded
+    ? { height: "min(360px, 45vh)" }
+    : { height: `min(${terminalHeight}px, 48vh)` };
+
   return (
     <section
-      className={`shrink-0 border-t flex flex-col cg-drawer-up transition-[height] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-        expanded ? "h-[360px]" : "h-[220px]"
+      aria-label="Bio Console and Shell Drawer"
+      style={heightStyle}
+      className={`shrink-0 border-t flex flex-col cg-drawer-up ${
+        resizing ? "select-none" : "transition-[height] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
       } ${
         isDark
           ? "bg-[#0B0D12] border-white/[0.1] text-slate-200"
           : "bg-slate-50 border-slate-300 text-slate-800"
       }`}
     >
+      {/* Draggable Top Resize Handle */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize Bio Console drawer"
+        aria-valuenow={terminalHeight}
+        aria-valuemin={140}
+        aria-valuemax={520}
+        tabIndex={0}
+        onPointerDown={handleResizePointerDown}
+        onDoubleClick={() => {
+          setExpanded(false);
+          setTerminalHeight(DEFAULT_TERMINAL_HEIGHT);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setExpanded(false);
+            setTerminalHeight(terminalHeight + 24);
+          } else if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setExpanded(false);
+            setTerminalHeight(terminalHeight - 24);
+          }
+        }}
+        title="Drag up/down to resize · Double-click to reset"
+        className={`h-1.5 shrink-0 cursor-row-resize relative group ${
+          resizing
+            ? "bg-indigo-500/50"
+            : isDark
+              ? "hover:bg-indigo-500/35"
+              : "hover:bg-indigo-500/30"
+        }`}
+      >
+        <span
+          aria-hidden="true"
+          className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 h-1 w-10 rounded-full ${
+            resizing
+              ? "bg-indigo-400"
+              : isDark
+                ? "bg-white/20 group-hover:bg-indigo-400"
+                : "bg-slate-400/70 group-hover:bg-indigo-500"
+          }`}
+        />
+      </div>
+
       {/* Drawer Header */}
       <div
         className={`h-8 shrink-0 px-3 flex items-center justify-between border-b text-xs ${
@@ -763,33 +1139,43 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             : "bg-slate-100 border-slate-200"
         }`}
       >
-        <div className="flex items-center gap-1">
-          <TerminalIcon className="w-3.5 h-3.5 text-cyan-400 mr-1" />
+        <div role="tablist" aria-label="Console modes" className="flex items-center gap-1">
+          <TerminalIcon
+            className={`w-3.5 h-3.5 mr-1 ${isDark ? "text-cyan-400" : "text-cyan-700"}`}
+          />
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "repl"}
             onClick={() => setTab("repl")}
             className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
               tab === "repl"
                 ? isDark
                   ? "bg-white/10 text-cyan-300"
-                  : "bg-white text-cyan-700 shadow-2xs"
-                : "text-slate-400 hover:text-slate-200"
+                  : "bg-white text-cyan-800 shadow-2xs"
+                : isDark
+                  ? "text-slate-400 hover:text-slate-200"
+                  : "text-slate-600 hover:text-slate-900"
             }`}
           >
             Bio REPL
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "shell"}
             onClick={() => setTab("shell")}
             className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
               tab === "shell"
                 ? isDark
                   ? "bg-white/10 text-indigo-300"
-                  : "bg-white text-indigo-700 shadow-2xs"
-                : "text-slate-400 hover:text-slate-200"
+                  : "bg-white text-indigo-800 shadow-2xs"
+                : isDark
+                  ? "text-slate-400 hover:text-slate-200"
+                  : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            Shell PTY
+            {isTauri ? "Shell PTY" : "CLI Recipes (Web Preview)"}
           </button>
         </div>
 
@@ -798,44 +1184,59 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             <>
               <button
                 type="button"
-                onClick={() => copyToClipboard(lastCliEquivalent, "CLI command")}
+                onClick={() => void copyToClipboard(lastCliEquivalent, "CLI command")}
                 title={`Copy equivalent CLI: ${lastCliEquivalent}`}
-                className={`h-5 px-2 rounded text-[10px] font-mono flex items-center gap-1 transition-colors cursor-pointer ${
+                className={`h-6 px-2 rounded text-[11px] font-mono flex items-center gap-1 transition-colors cursor-pointer ${
                   isDark
                     ? "bg-white/[0.06] hover:bg-white/10 text-slate-300"
-                    : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"
+                    : "bg-white border border-slate-300 text-slate-700 hover:bg-slate-50"
                 }`}
               >
-                <Copy className="w-2.5 h-2.5" />
+                <Copy className="w-3 h-3" />
                 Copy CLI
               </button>
               <button
                 type="button"
+                aria-label="Clear console output"
                 onClick={() => setLines([])}
                 title="Clear Console"
-                className="p-1 rounded text-slate-400 hover:text-slate-200"
+                className={`p-1 rounded cursor-pointer ${
+                  isDark
+                    ? "text-slate-400 hover:text-slate-100"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
               >
-                <Trash2 className="w-3 h-3" />
+                <Trash2 className="w-3.5 h-3.5" />
               </button>
             </>
           )}
           <button
             type="button"
+            aria-label={expanded ? "Compact console height" : "Expand console height"}
             onClick={() => setExpanded((v) => !v)}
             title={expanded ? "Compact height" : "Expand height"}
-            className="p-1 rounded text-slate-400 hover:text-slate-200"
+            className={`p-1 rounded cursor-pointer ${
+              isDark
+                ? "text-slate-400 hover:text-slate-100"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
           >
             {expanded ? (
-              <Minimize2 className="w-3 h-3" />
+              <Minimize2 className="w-3.5 h-3.5" />
             ) : (
-              <Maximize2 className="w-3 h-3" />
+              <Maximize2 className="w-3.5 h-3.5" />
             )}
           </button>
           <button
             type="button"
+            aria-label="Close Bio Console"
             onClick={() => setOpen(false)}
-            title="Close Console (Ctrl+`)"
-            className="p-1 rounded text-slate-400 hover:text-slate-200"
+            title="Close Console (Ctrl+` or Esc)"
+            className={`p-1 rounded cursor-pointer ${
+              isDark
+                ? "text-slate-400 hover:text-slate-100"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -844,7 +1245,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       {/* Bio REPL Body */}
       {tab === "repl" ? (
-        <div className="flex-1 min-h-0 flex flex-col font-mono text-xs">
+        <div role="tabpanel" className="flex-1 min-h-0 flex flex-col font-mono text-xs">
           <div
             ref={scrollRef}
             onClick={() => inputRef.current?.focus()}
@@ -853,26 +1254,68 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             {lines.map((line) => {
               const cls =
                 line.kind === "input"
-                  ? "text-cyan-400 font-semibold mt-1"
+                  ? isDark
+                    ? "text-cyan-400 font-semibold mt-1"
+                    : "text-cyan-800 font-semibold mt-1"
                   : line.kind === "success"
-                    ? "text-emerald-400"
+                    ? isDark
+                      ? "text-emerald-400"
+                      : "text-emerald-800"
                     : line.kind === "warn"
-                      ? "text-amber-400"
+                      ? isDark
+                        ? "text-amber-300"
+                        : "text-amber-800"
                       : line.kind === "error"
-                        ? "text-rose-400"
+                        ? isDark
+                          ? "text-rose-400"
+                          : "text-rose-700"
                         : line.kind === "info"
                           ? isDark
                             ? "text-indigo-300"
-                            : "text-indigo-700"
+                            : "text-indigo-800"
                           : isDark
                             ? "text-slate-300"
                             : "text-slate-700";
               return (
-                <div key={line.id} className={`whitespace-pre-wrap break-all leading-relaxed ${cls}`}>
+                <div
+                  key={line.id}
+                  className={`whitespace-pre-wrap break-all leading-relaxed ${cls}`}
+                >
                   {line.text}
                 </div>
               );
             })}
+          </div>
+
+          {/* Clickable Dynamic Example Chips */}
+          <div
+            className={`px-3 py-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-t ${
+              isDark
+                ? "bg-[#0E1118] border-white/[0.06]"
+                : "bg-slate-100/80 border-slate-200"
+            }`}
+          >
+            <span
+              className={`font-sans text-[11px] shrink-0 ${
+                isDark ? "text-slate-400" : "text-slate-600"
+              }`}
+            >
+              Try:
+            </span>
+            {dynamicChips.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => void executeRepl(chip)}
+                className={`px-2 py-0.5 rounded-md text-[11px] shrink-0 transition-colors cursor-pointer ${
+                  isDark
+                    ? "bg-white/[0.06] hover:bg-cyan-500/20 text-slate-300 hover:text-cyan-200"
+                    : "bg-white hover:bg-indigo-50 text-slate-700 hover:text-indigo-800 border border-slate-300/80"
+                }`}
+              >
+                {chip}
+              </button>
+            ))}
           </div>
 
           {/* Prompt Bar */}
@@ -883,33 +1326,49 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 : "bg-white border-slate-200"
             }`}
           >
-            <span className="text-cyan-400 flex items-center gap-1 shrink-0 font-semibold">
+            <span
+              className={`flex items-center gap-1 shrink-0 font-semibold ${
+                isDark ? "text-cyan-400" : "text-cyan-800"
+              }`}
+            >
               <span>{activeConstruct?.name ?? "bio"}</span>
               <ChevronRight className="w-3.5 h-3.5" />
             </span>
             <input
               ref={inputRef}
               type="text"
+              aria-label="Bio REPL command input"
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                setTabCycle(null);
+              }}
               onKeyDown={handleKeyDown}
-              placeholder="Type command (Tab autocompletes enzymes & features)…"
-              className="flex-1 bg-transparent outline-none text-xs placeholder:text-slate-500"
+              placeholder="Type command (Tab completes matching enzymes & features; Esc clears/closes)…"
+              className={`flex-1 bg-transparent text-xs ${
+                isDark
+                  ? "text-slate-100 placeholder:text-slate-400"
+                  : "text-slate-900 placeholder:text-slate-500"
+              }`}
             />
           </div>
         </div>
       ) : (
         /* Shell PTY (xterm.js) + Quick-Copy CLI Cheat Sheet */
-        <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div role="tabpanel" className="flex-1 min-h-0 flex overflow-hidden">
           <div ref={xtermHostRef} className="flex-1 min-w-0 h-full overflow-hidden" />
           <div
-            className={`w-72 shrink-0 border-l p-2.5 overflow-y-auto hidden md:block ${
+            className={`w-76 shrink-0 border-l p-2.5 overflow-y-auto hidden md:block ${
               isDark
                 ? "bg-[#12151E] border-white/[0.07]"
                 : "bg-white border-slate-200"
             }`}
           >
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-2">
+            <div
+              className={`text-[11px] font-semibold uppercase tracking-wider mb-2 ${
+                isDark ? "text-slate-400" : "text-slate-600"
+              }`}
+            >
               Quick-Copy CLI Recipes
             </div>
             <div className="space-y-1.5">
@@ -917,7 +1376,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 <button
                   key={item.label}
                   type="button"
-                  onClick={() => copyToClipboard(item.cmd, item.label)}
+                  onClick={() => void copyToClipboard(item.cmd, item.label)}
                   className={`w-full text-left p-2 rounded-lg border transition-colors cursor-pointer group ${
                     isDark
                       ? "bg-[#0B0D12] border-white/[0.07] hover:border-cyan-500/40"
@@ -926,9 +1385,19 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 >
                   <div className="flex items-center justify-between text-[11px] font-medium">
                     <span>{item.label}</span>
-                    <Copy className="w-3 h-3 text-slate-500 group-hover:text-cyan-400" />
+                    <Copy
+                      className={`w-3 h-3 ${
+                        isDark
+                          ? "text-slate-400 group-hover:text-cyan-400"
+                          : "text-slate-500 group-hover:text-indigo-700"
+                      }`}
+                    />
                   </div>
-                  <div className="mt-0.5 font-mono text-[10px] text-slate-400 truncate">
+                  <div
+                    className={`mt-0.5 font-mono text-[11px] truncate ${
+                      isDark ? "text-slate-400" : "text-slate-600"
+                    }`}
+                  >
                     {item.cmd}
                   </div>
                 </button>

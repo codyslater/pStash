@@ -1,4 +1,4 @@
-import type { Construct, Primer } from "@crackgene/bio-core";
+import type { Construct, PolymeraseId, Primer } from "@crackgene/bio-core";
 
 export type WizardTab =
   | "gibson"
@@ -10,6 +10,10 @@ export type WizardTab =
 export interface CloningWizardModalProps {
   isOpen: boolean;
   initialTab?: WizardTab;
+  initialSubMode?: "pcr" | "sdm";
+  selection?: { start: number; end: number; wrapsOrigin?: boolean } | null;
+  defaultPolymerase?: PolymeraseId;
+  colorBlindSafe?: boolean;
   constructs: Construct[];
   activeConstruct: Construct | null;
   theme: "dark" | "light";
@@ -22,6 +26,10 @@ export interface CloningWizardModalProps {
 export interface WizardPanelProps {
   constructs: Construct[];
   activeConstruct: Construct | null;
+  initialSubMode?: "pcr" | "sdm";
+  selection?: { start: number; end: number; wrapsOrigin?: boolean } | null;
+  defaultPolymerase?: PolymeraseId;
+  colorBlindSafe?: boolean;
   theme: "dark" | "light";
   onClose: () => void;
   onConstructCreated: (construct: Construct, primers?: Primer[]) => void;

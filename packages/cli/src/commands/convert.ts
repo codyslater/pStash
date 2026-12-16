@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import { ansi, printError, printJson } from "../formatters";
-import { loadConstructFromArg, writeConstructToFile } from "../io-helpers";
+import { assertOneOf, loadConstructFromArg, writeConstructToFile } from "../io-helpers";
 
 export function registerConvertCommand(program: Command): void {
   program
@@ -24,10 +24,14 @@ export function registerConvertCommand(program: Command): void {
       ) => {
         try {
           const { construct } = loadConstructFromArg(input);
+          const theme = assertOneOf(opts.theme, ["dark", "light"] as const, "--theme");
+          const mapType = opts.mapType
+            ? assertOneOf(opts.mapType, ["circular", "linear"] as const, "--map-type")
+            : undefined;
           const written = writeConstructToFile(construct, opts.output, {
             format: opts.format,
-            theme: opts.theme,
-            mapType: opts.mapType,
+            theme,
+            mapType,
           });
 
           const payload = {

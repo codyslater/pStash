@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   Dna,
   FlaskConical,
@@ -21,6 +21,7 @@ const WIZARD_TABS: Array<{
   label: string;
   subtitle: string;
   shortcut: string;
+  code: string;
   badge?: string;
   Icon: React.FC<{ className?: string }>;
 }> = [
@@ -29,6 +30,7 @@ const WIZARD_TABS: Array<{
     label: "Gibson / HiFi",
     subtitle: "Seamless multi-fragment",
     shortcut: "1",
+    code: "Digit1",
     Icon: Layers,
   },
   {
@@ -36,6 +38,7 @@ const WIZARD_TABS: Array<{
     label: "Golden Gate",
     subtitle: "Potapov fidelity + domestication",
     shortcut: "2",
+    code: "Digit2",
     badge: "Flagship",
     Icon: Sparkles,
   },
@@ -44,6 +47,7 @@ const WIZARD_TABS: Array<{
     label: "Restriction",
     subtitle: "Digest & T4 ligation",
     shortcut: "3",
+    code: "Digit3",
     Icon: Scissors,
   },
   {
@@ -51,6 +55,7 @@ const WIZARD_TABS: Array<{
     label: "PCR & SDM",
     subtitle: "Amplicons & codon mutations",
     shortcut: "4",
+    code: "Digit4",
     Icon: FlaskConical,
   },
   {
@@ -58,13 +63,27 @@ const WIZARD_TABS: Array<{
     label: "Combinatorial Batch",
     subtitle: "Libraries & 96-well plates",
     shortcut: "5",
+    code: "Digit5",
     Icon: Grid,
   },
 ];
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
 export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
   isOpen,
   initialTab = "golden_gate",
+  initialSubMode,
+  selection,
+  defaultPolymerase,
+  colorBlindSafe,
   constructs,
   activeConstruct,
   theme,
@@ -74,7 +93,11 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
   onCopyCli,
 }) => {
   const t = getWizardTheme(theme);
+  const titleId = useId();
   const [activeTab, setActiveTab] = useState<WizardTab>(initialTab);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
   // Sync tab when modal opens or initialTab prop changes
   useEffect(() => {
@@ -83,44 +106,114 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
     }
   }, [isOpen, initialTab]);
 
-  // Keyboard shortcuts: Esc to close, Alt+1..5 (or 1..5 outside text inputs) to switch tabs
+  // Focus capture, initial focus inside modal, Tab focus trap, and restoration on close
   useEffect(() => {
     if (!isOpen) return;
+
+    previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
+    const raf = window.requestAnimationFrame(() => {
+      const activeIdx = WIZARD_TABS.findIndex((tb) => tb.id === initialTab);
+      const targetTab = tabRefs.current[activeIdx >= 0 ? activeIdx : 0];
+      if (targetTab) {
+        targetTab.focus();
+      } else {
+        dialogRef.current?.focus();
+      }
+    });
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
         return;
       }
 
-      const target = e.target as HTMLElement | null;
-      const isTyping =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
+      // Focus trap: cycle Tab / Shift+Tab within modal dialog
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+        ).filter((el) => el.offsetParent !== null && !el.hasAttribute("inert"));
 
-      if (e.key >= "1" && e.key <= "5" && (e.altKey || !isTyping)) {
-        const idx = Number(e.key) - 1;
-        const tab = WIZARD_TABS[idx];
-        if (tab) {
+        if (focusables.length === 0) {
           e.preventDefault();
-          setActiveTab(tab.id);
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const current = document.activeElement as HTMLElement | null;
+
+        if (e.shiftKey) {
+          if (!current || current === first || !dialogRef.current.contains(current)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!current || current === last || !dialogRef.current.contains(current)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+
+      // WCAG 2.1.4 safe shortcut: Alt+Shift+1..5 (uses e.code for macOS option-key compatibility,
+      // and guards against Cmd/Ctrl collisions with browser/app shortcuts)
+      if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey) {
+        const matchedTab = WIZARD_TABS.find((tab) => tab.code === e.code);
+        if (matchedTab) {
+          e.preventDefault();
+          setActiveTab(matchedTab.id);
         }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", handleKeyDown);
+      if (
+        previouslyFocusedRef.current &&
+        typeof previouslyFocusedRef.current.focus === "function" &&
+        document.contains(previouslyFocusedRef.current)
+      ) {
+        previouslyFocusedRef.current.focus();
+      }
+    };
+  }, [isOpen, initialTab, onClose]);
 
   if (!isOpen) return null;
+
+  const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      const next = (idx + 1) % WIZARD_TABS.length;
+      setActiveTab(WIZARD_TABS[next].id);
+      tabRefs.current[next]?.focus();
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const prev = (idx - 1 + WIZARD_TABS.length) % WIZARD_TABS.length;
+      setActiveTab(WIZARD_TABS[prev].id);
+      tabRefs.current[prev]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setActiveTab(WIZARD_TABS[0].id);
+      tabRefs.current[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      const last = WIZARD_TABS.length - 1;
+      setActiveTab(WIZARD_TABS[last].id);
+      tabRefs.current[last]?.focus();
+    }
+  };
 
   const panelProps = {
     constructs,
     activeConstruct,
+    initialSubMode,
+    selection,
+    defaultPolymerase,
+    colorBlindSafe,
     theme,
     onClose,
     onConstructCreated,
@@ -130,7 +223,8 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 backdrop-blur-md cg-backdrop-in ${
+      data-modal="cloning-wizard"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 backdrop-blur-md cg-backdrop-in ${
         t.isDark ? "bg-black/75" : "bg-slate-900/45"
       }`}
       onMouseDown={(e) => {
@@ -138,10 +232,12 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
       }}
       role="dialog"
       aria-modal="true"
-      aria-label="CrackGene Cloning Studio"
+      aria-labelledby={titleId}
     >
       <div
-        className={`relative flex flex-col w-full max-w-[1220px] h-[92vh] max-h-[880px] rounded-2xl border shadow-2xl overflow-hidden cg-modal-in ${t.modalBg}`}
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`relative flex flex-col w-full max-w-[1220px] h-[94vh] sm:h-[92vh] max-h-[880px] rounded-2xl border shadow-2xl overflow-hidden cg-modal-in ${t.modalBg}`}
         style={{
           boxShadow: t.isDark
             ? "0 25px 70px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255,255,255,0.06)"
@@ -150,7 +246,7 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
       >
         {/* Header */}
         <div
-          className={`shrink-0 border-b ${t.border} px-5 py-3.5 flex items-center justify-between gap-4 ${
+          className={`shrink-0 border-b ${t.border} px-5 py-3 flex items-center justify-between gap-4 ${
             t.isDark ? "bg-[#0E1118]/90" : "bg-slate-50/90"
           }`}
         >
@@ -165,7 +261,10 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
               <Dna className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h2 className={`text-sm font-semibold tracking-tight truncate ${t.textPrimary}`}>
+              <h2
+                id={titleId}
+                className={`text-sm font-semibold tracking-tight truncate ${t.textPrimary}`}
+              >
                 In-Silico Cloning &amp; Assembly Studio
               </h2>
               <p className={`text-[11px] truncate ${t.textMuted}`}>
@@ -176,13 +275,13 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             <span
-              className={`hidden md:inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[10px] ${
+              className={`hidden md:inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
                 t.isDark
-                  ? "bg-white/[0.04] border-white/10 text-slate-400"
-                  : "bg-white border-slate-200 text-slate-500"
+                  ? "bg-white/[0.04] border-white/10 text-slate-300"
+                  : "bg-white border-slate-200 text-slate-600"
               }`}
             >
-              1–5 switch · Esc close
+              Alt+Shift+1–5 switch · Esc close
             </span>
             <button
               type="button"
@@ -203,22 +302,29 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
             t.isDark ? "bg-[#0B0D12]" : "bg-white"
           }`}
         >
-          {WIZARD_TABS.map(({ id, label, shortcut, badge, Icon }) => {
+          {WIZARD_TABS.map(({ id, label, shortcut, badge, Icon }, idx) => {
             const active = activeTab === id;
             return (
               <button
                 key={id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                id={`wizard-tab-${id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls={`wizard-panel-${id}`}
+                tabIndex={active ? 0 : -1}
                 onClick={() => setActiveTab(id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className={`group shrink-0 inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
                   active
                     ? t.isDark
                       ? "bg-indigo-500/20 border-indigo-400/45 text-indigo-100 shadow-xs"
-                      : "bg-indigo-50 border-indigo-300 text-indigo-800 shadow-2xs"
+                      : "bg-indigo-50 border-indigo-300 text-indigo-900 shadow-2xs"
                     : t.isDark
-                      ? "bg-transparent border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                      ? "bg-transparent border-transparent text-slate-300 hover:bg-white/[0.04] hover:text-white"
                       : "bg-transparent border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                 }`}
               >
@@ -227,14 +333,14 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
                     active
                       ? t.isDark
                         ? "text-indigo-300"
-                        : "text-indigo-600"
-                      : "opacity-70 group-hover:opacity-100"
+                        : "text-indigo-700"
+                      : "opacity-75 group-hover:opacity-100"
                   }`}
                 />
                 <span>{label}</span>
                 {badge && (
                   <span
-                    className={`rounded-full px-1.5 py-0.2 text-[9px] font-semibold uppercase tracking-wide ${
+                    className={`rounded-full px-1.5 py-0.5 text-[11px] leading-none font-semibold uppercase tracking-wide ${
                       t.isDark
                         ? "bg-emerald-500/20 text-emerald-300"
                         : "bg-emerald-100 text-emerald-800"
@@ -244,14 +350,14 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
                   </span>
                 )}
                 <kbd
-                  className={`hidden sm:inline-block rounded px-1 font-mono text-[9px] ${
+                  className={`hidden sm:inline-block rounded px-1 font-mono text-[11px] ${
                     active
                       ? t.isDark
                         ? "bg-indigo-400/20 text-indigo-200"
-                        : "bg-indigo-200/70 text-indigo-800"
+                        : "bg-indigo-200/80 text-indigo-900"
                       : t.isDark
-                        ? "bg-white/[0.06] text-slate-500"
-                        : "bg-slate-200/70 text-slate-500"
+                        ? "bg-white/[0.06] text-slate-400"
+                        : "bg-slate-200/80 text-slate-600"
                   }`}
                 >
                   {shortcut}
@@ -262,7 +368,12 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
         </div>
 
         {/* Active Wizard Workspace (zero overflow: each wizard manages its own inner scroll + pinned footer) */}
-        <div className="flex-1 min-h-0 overflow-hidden">
+        <div
+          id={`wizard-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`wizard-tab-${activeTab}`}
+          className="flex-1 min-h-0 overflow-hidden"
+        >
           {activeTab === "gibson" && <GibsonWizard {...panelProps} />}
           {activeTab === "golden_gate" && <GoldenGateWizard {...panelProps} />}
           {activeTab === "restriction" && <RestrictionLigationWizard {...panelProps} />}

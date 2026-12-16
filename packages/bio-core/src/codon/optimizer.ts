@@ -17,7 +17,18 @@ import {
   GENETIC_CODE_1,
   getEnzyme,
 } from "@crackgene/bio-data";
-import type { Construct, CloningHistoryNode } from "../types/construct";
+import type {
+  Construct,
+  CloningHistoryNode,
+  Feature,
+  FeatureSegment,
+} from "../types/construct";
+import { sliceCircular } from "../sequence/operations";
+import {
+  extractFeatureSequence,
+  translateDna,
+  translateFeature,
+} from "../sequence/translation";
 import type {
   CodonOptimizeOptions,
   CodonOptimizeResult,
@@ -492,15 +503,44 @@ function mod(n: number, m: number): number {
   return ((n % m) + m) % m;
 }
 
-/** Extract CDS and flanking context from a Construct (handling circular wrap-around). */
+const CODING_FEATURE_TYPES = new Set([
+  "CDS",
+  "reporter",
+  "resistance",
+  "gene",
+]);
+
+function findMatchingFeatureForRange(
+  construct: Construct,
+  cdsStart: number,
+  cdsEnd: number,
+): Feature | undefined {
+  const exactMatches = construct.features.filter(
+    (f) =>
+      f.segments.length > 0 &&
+      f.segments[0].start === cdsStart &&
+      f.segments[f.segments.length - 1].end === cdsEnd,
+  );
+  if (exactMatches.length === 0) return undefined;
+  return (
+    exactMatches.find((f) => CODING_FEATURE_TYPES.has(f.type)) ??
+    exactMatches[0]
+  );
+}
+
+/** Extract CDS and flanking context from a Construct (handling reverse strand, multi-segment exons, and circular wrap-around). */
 function extractConstructCds(
   construct: Construct,
   cdsStart?: number,
   cdsEnd?: number,
+  cdsStrand?: 1 | -1,
 ): {
   cdsSeq: string;
   start: number;
   end: number;
+  strand: 1 | -1;
+  segments: FeatureSegment[];
+  matchedFeature?: Feature;
   wrapsOrigin: boolean;
   leftFlank: string;
   rightFlank: string;
@@ -509,44 +549,91 @@ function extractConstructCds(
   const n = full.length;
   let start = cdsStart;
   let end = cdsEnd;
+  let matchedFeature: Feature | undefined;
+  let segments: FeatureSegment[];
 
   if (start === undefined || end === undefined) {
-    const feat = construct.features.find(
-      (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
-    );
+    const feat =
+      construct.features.find(
+        (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
+      ) ??
+      construct.features.find(
+        (f) => f.type === "resistance" && f.segments.length > 0,
+      );
     if (feat) {
+      matchedFeature = feat;
+      segments = feat.segments.map((s) => ({ start: s.start, end: s.end }));
       start = feat.segments[0].start;
       end = feat.segments[feat.segments.length - 1].end;
     } else {
       start = 0;
       end = Math.floor(n / 3) * 3;
+      segments = [{ start, end }];
     }
+  } else {
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      end < 0 ||
+      start > n ||
+      end > n
+    ) {
+      throw new RangeError(
+        `Invalid CDS range [${start}, ${end}) for construct "${construct.name}" of length ${n} bp.`,
+      );
+    }
+    matchedFeature = findMatchingFeatureForRange(construct, start, end);
+    segments = matchedFeature
+      ? matchedFeature.segments.map((s) => ({ start: s.start, end: s.end }))
+      : [{ start, end }];
   }
 
-  const wrapsOrigin = construct.topology === "circular" && start > end;
-  let cdsSeq: string;
-  if (wrapsOrigin) {
-    cdsSeq = full.slice(start) + full.slice(0, end);
-  } else {
-    cdsSeq = full.slice(start, end);
-  }
+  const strand: 1 | -1 =
+    cdsStrand ?? (matchedFeature?.strand === -1 ? -1 : 1);
+
+  const wrapsOrigin =
+    construct.topology === "circular" &&
+    (start > end || segments.some((s) => s.start > s.end));
+
+  const fwdJoined = segments
+    .map((seg) => sliceCircular(full, seg.start, seg.end, construct.topology))
+    .join("");
 
   const flankLen = 18;
-  let leftFlank = "";
-  let rightFlank = "";
-  if (construct.topology === "circular") {
-    for (let k = flankLen; k >= 1; k--) {
-      leftFlank += full[mod(start - k, n)];
+  let fwdLeftFlank = "";
+  let fwdRightFlank = "";
+  if (n > 0) {
+    if (construct.topology === "circular") {
+      for (let k = flankLen; k >= 1; k--) {
+        fwdLeftFlank += full[mod(start - k, n)];
+      }
+      for (let k = 0; k < flankLen; k++) {
+        fwdRightFlank += full[mod(end + k, n)];
+      }
+    } else {
+      fwdLeftFlank = full.slice(Math.max(0, start - flankLen), start);
+      fwdRightFlank = full.slice(end, Math.min(n, end + flankLen));
     }
-    for (let k = 0; k < flankLen; k++) {
-      rightFlank += full[mod(end + k, n)];
-    }
-  } else {
-    leftFlank = full.slice(Math.max(0, start - flankLen), start);
-    rightFlank = full.slice(end, Math.min(n, end + flankLen));
   }
 
-  return { cdsSeq, start, end, wrapsOrigin, leftFlank, rightFlank };
+  const cdsSeq = strand === -1 ? reverseComplementIupac(fwdJoined) : fwdJoined;
+  const leftFlank =
+    strand === -1 ? reverseComplementIupac(fwdRightFlank) : fwdLeftFlank;
+  const rightFlank =
+    strand === -1 ? reverseComplementIupac(fwdLeftFlank) : fwdRightFlank;
+
+  return {
+    cdsSeq,
+    start,
+    end,
+    strand,
+    segments,
+    matchedFeature,
+    wrapsOrigin,
+    leftFlank,
+    rightFlank,
+  };
 }
 
 /** Splice an equal-length optimized CDS back into a Construct cleanly with history tracking. */
@@ -555,31 +642,47 @@ function spliceOptimizedCdsIntoConstruct(
   optimizedCds: string,
   start: number,
   end: number,
-  wrapsOrigin: boolean,
+  strand: 1 | -1,
+  segments: FeatureSegment[],
   organism: TargetOrganism,
   codonsChanged: number,
 ): Construct {
   const full = normalizeDna(construct.sequence);
-  let newSeq: string;
-  if (wrapsOrigin) {
-    const tailLen = full.length - start;
-    newSeq =
-      optimizedCds.slice(tailLen) +
-      full.slice(end, start) +
-      optimizedCds.slice(0, tailLen);
-  } else {
-    newSeq = full.slice(0, start) + optimizedCds + full.slice(end);
+  const n = full.length;
+  const fwdOptimized =
+    strand === -1 ? reverseComplementIupac(optimizedCds) : optimizedCds;
+
+  const chars = full.split("");
+  let cursor = 0;
+  for (const seg of segments) {
+    if (seg.start <= seg.end) {
+      const s = Math.max(0, Math.min(n, seg.start));
+      const e = Math.max(0, Math.min(n, seg.end));
+      for (let pos = s; pos < e && cursor < fwdOptimized.length; pos++) {
+        chars[pos] = fwdOptimized[cursor++];
+      }
+    } else if (construct.topology === "circular" && n > 0) {
+      const s = mod(seg.start, n);
+      const e = mod(seg.end, n);
+      for (let pos = s; pos < n && cursor < fwdOptimized.length; pos++) {
+        chars[pos] = fwdOptimized[cursor++];
+      }
+      for (let pos = 0; pos < e && cursor < fwdOptimized.length; pos++) {
+        chars[pos] = fwdOptimized[cursor++];
+      }
+    }
   }
+  const newSeq = chars.join("");
 
   const now = new Date().toISOString();
   const historyNode: CloningHistoryNode = {
     id: `hist-codon-opt-${organism}-${start}-${end}`,
     timestamp: now,
     operation: "codon_optimization",
-    summary: `Codon-optimized region [${start + 1}..${end}] for ${organism} (${codonsChanged} synonymous codons changed)`,
+    summary: `Codon-optimized region [${start + 1}..${end}] (${strand === -1 ? "-1" : "+1"} strand) for ${organism} (${codonsChanged} synonymous codons changed)`,
     parentIds: [construct.id],
     parentNames: [construct.name],
-    parameters: { organism, cdsStart: start, cdsEnd: end, codonsChanged },
+    parameters: { organism, cdsStart: start, cdsEnd: end, strand, codonsChanged },
   };
 
   return {
@@ -614,7 +717,14 @@ export function optimizeCodons(
   // 1. Resolve input (Construct vs raw DNA CDS vs raw protein sequence)
   let constructInput: Construct | undefined;
   let constructRange:
-    | { start: number; end: number; wrapsOrigin: boolean }
+    | {
+        start: number;
+        end: number;
+        strand: 1 | -1;
+        segments: FeatureSegment[];
+        matchedFeature?: Feature;
+        wrapsOrigin: boolean;
+      }
     | undefined;
   let leftFlank = "";
   let rightFlank = "";
@@ -626,25 +736,57 @@ export function optimizeCodons(
 
   if (typeof input !== "string") {
     constructInput = input;
-    const extracted = extractConstructCds(input, options.cdsStart, options.cdsEnd);
-    constructRange = {
-      start: extracted.start,
-      end: extracted.end,
-      wrapsOrigin: extracted.wrapsOrigin,
-    };
-    leftFlank = extracted.leftFlank;
-    rightFlank = extracted.rightFlank;
-    originalSequence = extracted.cdsSeq;
-    if (originalSequence.length % 3 !== 0) {
+    if (input.moleculeType === "protein") {
+      // Back-translate protein Construct cleanly into host-optimized dsDNA (never treat AA triplets as DNA codons or splice DNA into a protein construct)
+      isProteinInput = true;
+      const cleanProtein = input.sequence.replace(/\s+/g, "").toUpperCase();
+      const pStart = options.cdsStart ?? 0;
+      const pEnd = options.cdsEnd ?? cleanProtein.length;
+      if (
+        !Number.isFinite(pStart) ||
+        !Number.isFinite(pEnd) ||
+        pStart < 0 ||
+        pEnd < pStart ||
+        pEnd > cleanProtein.length
+      ) {
+        throw new RangeError(
+          `Invalid protein range [${pStart}, ${pEnd}) for protein construct "${input.name}" of length ${cleanProtein.length} aa.`,
+        );
+      }
+      originalSequence = cleanProtein.slice(pStart, pEnd);
+      expectedProtein = originalSequence;
       warnings.push(
-        `CDS length (${originalSequence.length} bp) is not divisible by 3; trailing ${originalSequence.length % 3} base(s) preserved unchanged.`,
+        `Construct "${input.name}" has moleculeType "protein": back-translated amino acid sequence into host-optimized dsDNA without splicing into the protein construct.`,
       );
+    } else {
+      const extracted = extractConstructCds(
+        input,
+        options.cdsStart,
+        options.cdsEnd,
+        options.cdsStrand,
+      );
+      constructRange = {
+        start: extracted.start,
+        end: extracted.end,
+        strand: extracted.strand,
+        segments: extracted.segments,
+        matchedFeature: extracted.matchedFeature,
+        wrapsOrigin: extracted.wrapsOrigin,
+      };
+      leftFlank = extracted.leftFlank;
+      rightFlank = extracted.rightFlank;
+      originalSequence = extracted.cdsSeq;
+      if (originalSequence.length % 3 !== 0) {
+        warnings.push(
+          `CDS length (${originalSequence.length} bp) is not divisible by 3; trailing ${originalSequence.length % 3} base(s) preserved unchanged.`,
+        );
+      }
+      const codonCount = Math.floor(originalSequence.length / 3);
+      for (let i = 0; i < codonCount; i++) {
+        originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
+      }
+      expectedProtein = translateCds(originalSequence);
     }
-    const codonCount = Math.floor(originalSequence.length / 3);
-    for (let i = 0; i < codonCount; i++) {
-      originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
-    }
-    expectedProtein = translateCds(originalSequence);
   } else {
     const trimmed = input.replace(/\s+/g, "").toUpperCase();
     if (isDnaCodingInput(trimmed, overrides?.inputType)) {
@@ -1043,10 +1185,46 @@ export function optimizeCodons(
       optimizedSequence,
       constructRange.start,
       constructRange.end,
-      constructRange.wrapsOrigin,
+      constructRange.strand,
+      constructRange.segments,
       organism,
       codonsChanged,
     );
+
+    // Strictly assert protein translation identity on the actual coding strand of updatedConstruct
+    if (constructRange.matchedFeature) {
+      const origFeatProtein = translateFeature(
+        constructInput,
+        constructRange.matchedFeature,
+      );
+      const updatedFeatProtein = translateFeature(
+        updatedConstruct,
+        constructRange.matchedFeature,
+      );
+      if (origFeatProtein !== updatedFeatProtein) {
+        throw new Error(
+          `Codon optimization protein identity check failed on feature "${constructRange.matchedFeature.name}" (strand ${constructRange.strand}).`,
+        );
+      }
+    } else {
+      const syntheticFeat = {
+        segments: constructRange.segments,
+        strand: constructRange.strand,
+      };
+      const origStrandProtein = translateDna(
+        extractFeatureSequence(constructInput, syntheticFeat),
+        { table: 1, includeStopSymbol: true },
+      );
+      const updatedStrandProtein = translateDna(
+        extractFeatureSequence(updatedConstruct, syntheticFeat),
+        { table: 1, includeStopSymbol: true },
+      );
+      if (origStrandProtein !== updatedStrandProtein) {
+        throw new Error(
+          `Codon optimization protein identity check failed on spliced construct range [${constructRange.start}..${constructRange.end}) (strand ${constructRange.strand}).`,
+        );
+      }
+    }
   }
 
   return {

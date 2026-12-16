@@ -123,6 +123,9 @@ export function insertSequence(
   position: number,
   insertSeq: string,
 ): Construct {
+  if (!Number.isFinite(position)) {
+    throw new RangeError(`Invalid insert position: ${String(position)}`);
+  }
   const len = construct.sequence.length;
   const pos =
     construct.topology === "circular" && len > 0
@@ -209,6 +212,9 @@ function adjustSegmentForLinearDelete(
  * For circular constructs, supports wrap-around deletion when `start > end`.
  */
 export function deleteRange(construct: Construct, start: number, end: number): Construct {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    throw new RangeError(`Invalid delete range: [${String(start)}, ${String(end)})`);
+  }
   const len = construct.sequence.length;
   if (len === 0 || start === end) return { ...construct };
 
@@ -284,6 +290,9 @@ export function replaceRange(
   end: number,
   replacementSeq: string,
 ): Construct {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    throw new RangeError(`Invalid replace range: [${String(start)}, ${String(end)})`);
+  }
   const len = construct.sequence.length;
   const cleanRep = normalizeSequence(replacementSeq, construct.moleculeType);
 
@@ -373,6 +382,9 @@ export function replaceRange(
 export function rotateOrigin(construct: Construct, newOrigin: number): Construct {
   if (construct.topology !== "circular") {
     throw new Error("Cannot rotate origin of a linear construct");
+  }
+  if (!Number.isFinite(newOrigin)) {
+    throw new RangeError(`Invalid rotation origin: ${String(newOrigin)}`);
   }
   const len = construct.sequence.length;
   if (len === 0) return { ...construct };

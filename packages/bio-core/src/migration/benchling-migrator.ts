@@ -21,7 +21,12 @@ import {
 import { detectFormat } from "../parsers/detect";
 import { parseMultipleConstructs } from "../parsers/universal";
 import { decodeUtf8, fileExtension, fileStem, makeSlugId } from "../parsers/utils";
-import { htmlToMarkdown, isZipBytes, readZipEntries } from "./archive-utils";
+import {
+  htmlToMarkdown,
+  isZipBytes,
+  readZipEntries,
+  sanitizeZipEntryPath,
+} from "./archive-utils";
 import type {
   CustomFeatureEntry,
   ImportedConstructEntry,
@@ -34,31 +39,58 @@ import type {
   MigrationFileEntry,
 } from "./types";
 
-function expandZipEntries(entries: MigrationFileEntry[]): MigrationFileEntry[] {
+function expandZipEntries(
+  entries: MigrationFileEntry[],
+  diagnostics: MigrationDiagnostic[]
+): MigrationFileEntry[] {
   const expanded: MigrationFileEntry[] = [];
   for (const entry of entries) {
     const ext = fileExtension(entry.relativePath);
-    if (ext === ".zip" && isZipBytes(entry.bytes)) {
-      const zipFiles = readZipEntries(entry.bytes);
-      for (const zf of zipFiles) {
-        if (zf.isDirectory) continue;
-        // Skip macOS AppleDouble junk entries
-        if (zf.path.startsWith("__MACOSX/") || zf.path.includes("/._")) continue;
-        expanded.push({
-          relativePath: zf.path,
-          bytes: zf.data,
-          modifiedAt: entry.modifiedAt,
+    if (ext === ".zip") {
+      if (!isZipBytes(entry.bytes)) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: "Invalid or corrupted ZIP archive (missing PK signature)",
+        });
+        continue;
+      }
+      try {
+        const zipFiles = readZipEntries(entry.bytes);
+        for (const zf of zipFiles) {
+          if (zf.isDirectory) continue;
+          const safePath = sanitizeZipEntryPath(zf.path);
+          if (!safePath) continue;
+          // Skip macOS AppleDouble junk entries
+          if (safePath.startsWith("__MACOSX/") || safePath.includes("/._")) continue;
+          expanded.push({
+            relativePath: safePath,
+            bytes: zf.data,
+            modifiedAt: entry.modifiedAt,
+          });
+        }
+      } catch (err) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: err instanceof Error ? err.message : String(err),
         });
       }
     } else {
-      expanded.push(entry);
+      expanded.push({
+        ...entry,
+        relativePath: sanitizeZipEntryPath(entry.relativePath) || entry.relativePath,
+      });
     }
   }
   return expanded;
 }
 
 function folderOf(relativePath: string): string {
-  const parts = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
+  const safe = sanitizeZipEntryPath(relativePath);
+  const parts = safe.split("/").filter(Boolean);
   parts.pop();
   return parts.join("/");
 }
@@ -139,12 +171,12 @@ export function migrateBenchlingFiles(
   rawEntries: MigrationFileEntry[],
   options: MigrateOptions = {}
 ): MigrationBundle {
-  const entries = expandZipEntries(rawEntries);
+  const diagnostics: MigrationDiagnostic[] = [];
+  const entries = expandZipEntries(rawEntries, diagnostics);
   const constructs: ImportedConstructEntry[] = [];
   const customFeatures: CustomFeatureEntry[] = [];
   const oligos: ImportedOligoEntry[] = [];
   const crisprGuides: ImportedCrisprEntry[] = [];
-  const diagnostics: MigrationDiagnostic[] = [];
 
   const pendingNotes: Array<{
     id: string;

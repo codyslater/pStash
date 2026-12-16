@@ -12,9 +12,11 @@ import {
   decodeUtf8,
   toUint8Array,
 } from "./utils";
-import { inflateZlib } from "./zip";
+import { inflateZlib, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES } from "./zip";
 
 const VALID_CHANNELS = new Set<BaseChannel>(["A", "C", "G", "T"]);
+const MAX_TRACE_ALLOC_BYTES = MAX_ZIP_ENTRY_BYTES; // 128 MiB per trace chunk/section
+const MAX_TRACE_TOTAL_BYTES = MAX_ZIP_TOTAL_BYTES; // 256 MiB cumulative per trace file
 
 function toBaseChannel(ch: string, fallback: BaseChannel): BaseChannel {
   const upper = ch.toUpperCase() as BaseChannel;
@@ -41,7 +43,25 @@ function getAbifEntryBytes(
   entry: AbifDirEntry
 ): Uint8Array {
   if (entry.dataSize <= 4) {
+    if (entry.inlineOffset + entry.dataSize > bytes.length) {
+      throw new Error(
+        `Truncated ABIF file: inline entry "${entry.tagName}${entry.tagNum}" extends past end of file`
+      );
+    }
     return bytes.subarray(entry.inlineOffset, entry.inlineOffset + entry.dataSize);
+  }
+  if (entry.dataSize > MAX_TRACE_ALLOC_BYTES) {
+    throw new Error(
+      `ABIF entry "${entry.tagName}${entry.tagNum}" exceeds maximum allowed size (${entry.dataSize} > ${MAX_TRACE_ALLOC_BYTES} bytes)`
+    );
+  }
+  if (
+    entry.dataOffset > bytes.length ||
+    entry.dataSize > bytes.length - entry.dataOffset
+  ) {
+    throw new Error(
+      `Truncated ABIF file: entry "${entry.tagName}${entry.tagNum}" (offset ${entry.dataOffset}, size ${entry.dataSize}) extends past end of file (${bytes.length} bytes)`
+    );
   }
   return bytes.subarray(entry.dataOffset, entry.dataOffset + entry.dataSize);
 }
@@ -97,7 +117,10 @@ export function parseAb1(
   const numDirEntries = view.getUint32(18, false);
   const dirOffset = view.getUint32(26, false);
 
-  if (dirOffset + numDirEntries * 28 > bytes.length) {
+  if (
+    dirOffset > bytes.length ||
+    numDirEntries > Math.floor((bytes.length - dirOffset) / 28)
+  ) {
     throw new Error("Invalid ABIF file: directory extends past end of file");
   }
 
@@ -258,6 +281,32 @@ export function parseScf(
   const versionStr = decodeLatin1(bytes, 36, 40).trim();
   const version = parseFloat(versionStr) || 3.0;
   const sampleSize = view.getUint32(40, false) || 2; // 1 or 2 bytes per sample
+  if (sampleSize !== 1 && sampleSize !== 2) {
+    throw new Error(`Invalid SCF file: unsupported sample size ${sampleSize}`);
+  }
+
+  const sampleBytesNeeded = numSamples * 4 * sampleSize;
+  if (
+    sampleBytesNeeded > MAX_TRACE_ALLOC_BYTES ||
+    samplesOffset > bytes.length ||
+    sampleBytesNeeded > bytes.length - samplesOffset
+  ) {
+    throw new Error(
+      `Invalid or truncated SCF file: sample section (offset ${samplesOffset}, ${numSamples} samples x ${sampleSize}B x 4) exceeds file length (${bytes.length} bytes)`
+    );
+  }
+
+  const baseRecordBytes = version >= 3.0 ? 9 : 12;
+  const baseBytesNeeded = numBases * baseRecordBytes;
+  if (
+    baseBytesNeeded > MAX_TRACE_ALLOC_BYTES ||
+    basesOffset > bytes.length ||
+    baseBytesNeeded > bytes.length - basesOffset
+  ) {
+    throw new Error(
+      `Invalid or truncated SCF file: bases section (offset ${basesOffset}, ${numBases} bases) exceeds file length (${bytes.length} bytes)`
+    );
+  }
 
   const traces: Record<BaseChannel, number[]> = {
     A: new Array<number>(numSamples),
@@ -416,6 +465,11 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       if (buf.length < 6) throw new Error("Truncated ZTR RLE chunk");
       const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
       const uncompLen = view.getUint32(1, true);
+      if (uncompLen > MAX_TRACE_ALLOC_BYTES) {
+        throw new Error(
+          `ZTR RLE chunk exceeds maximum allowed size (${uncompLen} > ${MAX_TRACE_ALLOC_BYTES} bytes)`
+        );
+      }
       const guardByte = buf[5];
       const out = new Uint8Array(uncompLen);
       let src = 6;
@@ -423,10 +477,16 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       while (src < buf.length && dst < uncompLen) {
         const b = buf[src++];
         if (b === guardByte) {
+          if (src >= buf.length) {
+            throw new Error("Truncated ZTR RLE escape sequence");
+          }
           const runLen = buf[src++];
           if (runLen === 0) {
             out[dst++] = guardByte;
           } else {
+            if (src >= buf.length) {
+              throw new Error("Truncated ZTR RLE run value");
+            }
             const val = buf[src++];
             for (let r = 0; r < runLen && dst < uncompLen; r++) {
               out[dst++] = val;
@@ -440,7 +500,14 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
     } else if (fmt === 2) {
       // ZLIB: [2][uncompLen: u32le][zlib stream...]
       if (buf.length < 6) throw new Error("Truncated ZTR ZLIB chunk");
-      buf = inflateZlib(buf.subarray(5));
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const uncompLen = view.getUint32(1, true);
+      if (uncompLen > MAX_TRACE_ALLOC_BYTES) {
+        throw new Error(
+          `ZTR ZLIB chunk exceeds maximum allowed size (${uncompLen} > ${MAX_TRACE_ALLOC_BYTES} bytes)`
+        );
+      }
+      buf = inflateZlib(buf.subarray(5), MAX_TRACE_ALLOC_BYTES);
     } else if (fmt === 64) {
       // DELTA1 (8-bit): [64][level: u8][data...]
       const level = buf[1];
@@ -486,6 +553,9 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       const outBytes: number[] = [];
       let i = 1;
       while (i < buf.length) {
+        if (outBytes.length + 2 > MAX_TRACE_ALLOC_BYTES) {
+          throw new Error(`ZTR 16-to-8 chunk exceeds maximum allowed size (${MAX_TRACE_ALLOC_BYTES} bytes)`);
+        }
         const b = (buf[i++] << 24) >> 24;
         if (b === -128 && i + 1 < buf.length) {
           outBytes.push(buf[i++], buf[i++]);
@@ -500,6 +570,9 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       const outBytes: number[] = [];
       let i = 1;
       while (i < buf.length) {
+        if (outBytes.length + 4 > MAX_TRACE_ALLOC_BYTES) {
+          throw new Error(`ZTR 32-to-8 chunk exceeds maximum allowed size (${MAX_TRACE_ALLOC_BYTES} bytes)`);
+        }
         const b = (buf[i++] << 24) >> 24;
         if (b === -128 && i + 3 < buf.length) {
           outBytes.push(buf[i++], buf[i++], buf[i++], buf[i++]);
@@ -561,18 +634,33 @@ export function parseZtr(
   const traces: Record<BaseChannel, number[]> = { A: [], C: [], G: [], T: [] };
   let sampleName: string | undefined;
 
+  let totalDecodedBytes = 0;
+
   while (pos + 12 <= bytes.length) {
     const chunkType = decodeLatin1(bytes, pos, pos + 4);
     const metaLen = view.getUint32(pos + 4, false);
+    if (metaLen > bytes.length - (pos + 8)) {
+      throw new Error(`Truncated ZTR chunk "${chunkType}": metadata extends past end of file`);
+    }
     pos += 8 + metaLen;
-    if (pos + 4 > bytes.length) break;
+    if (pos + 4 > bytes.length) {
+      throw new Error(`Truncated ZTR chunk "${chunkType}": missing data length`);
+    }
     const dataLen = view.getUint32(pos, false);
     pos += 4;
-    if (pos + dataLen > bytes.length) break;
+    if (dataLen > bytes.length - pos) {
+      throw new Error(`Truncated ZTR chunk "${chunkType}": data extends past end of file`);
+    }
     const rawChunkData = bytes.subarray(pos, pos + dataLen);
     pos += dataLen;
 
     const decoded = decodeZtrFilterChain(rawChunkData);
+    totalDecodedBytes += decoded.length;
+    if (totalDecodedBytes > MAX_TRACE_TOTAL_BYTES) {
+      throw new Error(
+        `ZTR file exceeds maximum total decoded size (${MAX_TRACE_TOTAL_BYTES} bytes)`
+      );
+    }
 
     if (chunkType === "BASE") {
       // Byte 0 is padding/format byte; remaining bytes are ASCII base calls

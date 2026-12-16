@@ -1,8 +1,11 @@
 import type {
+  Ab1TraceData,
   Construct,
   CustomEnzymeSet,
   CustomFeatureEntry,
+  PolymeraseId,
   Primer,
+  VerificationReport,
 } from "@crackgene/bio-core";
 
 export type InspectorTab =
@@ -24,11 +27,19 @@ export interface InspectorPanelProps {
   activeEnzymes: string[];
   customFeatures?: CustomFeatureEntry[];
   customEnzymeSets?: CustomEnzymeSet[];
+  defaultPolymerase?: PolymeraseId;
+  colorBlindSafe?: boolean;
+  storedVerificationReport?: VerificationReport | null;
+  storedTraces?: Ab1TraceData[];
   onSelectRange: (start: number, end: number) => void;
-  onUpdateConstruct: (updated: Construct) => void;
+  onUpdateConstruct: (updated: Construct, summary?: string) => void;
   onSelectEnzymes: (enzymes: string[]) => void;
   onAddPrimer: (primer: Primer) => void;
   onOpenConstruct?: (id: string) => void;
+  onCreateConstruct?: (construct: Construct) => void;
+  onLaunchCloningWizard?: (
+    tab?: "gibson" | "golden_gate" | "restriction" | "pcr_sdm" | "batch"
+  ) => void;
   onCopyCli?: (cmd: string) => void;
   onRotateOrigin?: (newOrigin: number) => void;
 }

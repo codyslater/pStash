@@ -64,7 +64,7 @@ export class SyncBridge {
   emitNonBlocking(event: ExtendedSyncEvent): void {
     this.recordEvent(event);
     if (!this.enabled) return;
-    void this.sendEvent(event).catch(() => {
+    void this.deliverEvent(event).catch(() => {
       // Fail silently when desktop app is not running
     });
   }
@@ -76,7 +76,10 @@ export class SyncBridge {
   async sendEvent(event: ExtendedSyncEvent): Promise<boolean> {
     this.recordEvent(event);
     if (!this.enabled) return false;
+    return this.deliverEvent(event);
+  }
 
+  private deliverEvent(event: ExtendedSyncEvent): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       let settled = false;
       let ws: WebSocket | null = null;

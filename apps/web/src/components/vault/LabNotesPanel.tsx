@@ -3,10 +3,12 @@ import type { Construct, VerificationStatus } from "@crackgene/bio-core";
 import {
   AtSign,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
   Clock,
   Columns2,
+  Download,
   Edit3,
   Eye,
   Plus,
@@ -22,6 +24,7 @@ import {
   resolveVerificationStatus,
 } from "./types";
 import { getRailTheme } from "./themeClasses";
+import { VerificationStatusIcon } from "../common";
 
 type EditorViewMode = "edit" | "preview" | "split";
 
@@ -85,38 +88,7 @@ function VerificationDot({
   status: VerificationStatus;
   isDark: boolean;
 }) {
-  if (status === "verified") {
-    return (
-      <span
-        title="Sequence verified"
-        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-          isDark
-            ? "bg-emerald-400 shadow-[0_0_5px_rgba(52,211,153,0.85)]"
-            : "bg-emerald-500"
-        }`}
-      />
-    );
-  }
-  if (status === "mismatches") {
-    return (
-      <span
-        title="Verification mismatches"
-        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-          isDark
-            ? "bg-rose-400 shadow-[0_0_5px_rgba(251,113,133,0.85)]"
-            : "bg-rose-500"
-        }`}
-      />
-    );
-  }
-  return (
-    <span
-      title="Unverified"
-      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-        isDark ? "bg-slate-400/50" : "bg-slate-400/60"
-      }`}
-    />
-  );
+  return <VerificationStatusIcon status={status} isDark={isDark} size="xs" />;
 }
 
 /**
@@ -180,8 +152,8 @@ function PlasmidWikilinkPill({
       />
       <span className="max-w-[140px] truncate">{construct.name}</span>
       <span
-        className={`font-mono text-[9.5px] tabular-nums ${
-          isDark ? "text-cyan-200/85" : "text-indigo-700/80"
+        className={`font-mono text-[11px] tabular-nums ${
+          isDark ? "text-cyan-200/90" : "text-indigo-800"
         }`}
       >
         {lengthLabel}
@@ -309,11 +281,13 @@ function MarkdownPreview({
   constructs,
   isDark,
   onOpenConstructByName,
+  onToggleTaskLine,
 }: {
   content: string;
   constructs: Construct[];
   isDark: boolean;
   onOpenConstructByName: (name: string) => void;
+  onToggleTaskLine?: (lineIdx: number) => void;
 }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
@@ -454,21 +428,26 @@ function MarkdownPreview({
               className={item.checked !== undefined ? "list-none -ml-3.5 flex items-start gap-1.5" : "list-disc"}
             >
               {item.checked !== undefined && (
-                <span
-                  className={`mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] ${
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={item.checked}
+                  aria-label={`Toggle task: ${item.text}`}
+                  onClick={() => onToggleTaskLine?.(item.lineIdx)}
+                  className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[11px] cursor-pointer transition-colors ${
                     item.checked
                       ? isDark
-                        ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-300"
-                        : "border-emerald-500 bg-emerald-500 text-white"
+                        ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-500/35"
+                        : "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700"
                       : isDark
-                        ? "border-white/20 bg-transparent"
-                        : "border-slate-300 bg-white"
+                        ? "border-white/25 bg-transparent hover:border-cyan-400"
+                        : "border-slate-400 bg-white hover:border-indigo-500"
                   }`}
                 >
                   {item.checked ? "✓" : ""}
-                </span>
+                </button>
               )}
-              <span>
+              <span className={item.checked ? "line-through opacity-70" : ""}>
                 {renderInlineMarkdown(
                   item.text,
                   constructs,
@@ -575,6 +554,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
   const [listExpanded, setListExpanded] = useState(true);
   const [tagDraft, setTagDraft] = useState("");
   const [showTagInput, setShowTagInput] = useState(false);
+  const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<string | null>(null);
 
   // `@Insert Plasmid Link` popover & inline `[[@` autocomplete state
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -749,6 +729,40 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
     updateActiveNote({ tags: activeNote.tags.filter((tag) => tag !== tagToRemove) });
   };
 
+  const handleToggleTaskLine = (lineIdx: number) => {
+    if (!activeNote) return;
+    const rawLines = activeNote.content.replace(/\r\n/g, "\n").split("\n");
+    const target = rawLines[lineIdx];
+    if (target === undefined) return;
+    if (/^(\s*[-*+]\s+)\[ \](.*)$/.test(target)) {
+      rawLines[lineIdx] = target.replace(/^(\s*[-*+]\s+)\[ \](.*)$/, "$1[x]$2");
+    } else if (/^(\s*[-*+]\s+)\[[xX]\](.*)$/.test(target)) {
+      rawLines[lineIdx] = target.replace(/^(\s*[-*+]\s+)\[[xX]\](.*)$/, "$1[ ]$2");
+    } else {
+      return;
+    }
+    updateActiveNote({ content: rawLines.join("\n") });
+  };
+
+  const handleDownloadMarkdown = () => {
+    if (!activeNote || typeof document === "undefined") return;
+    const safeTitle =
+      (activeNote.title || "lab-note")
+        .replace(/[^a-zA-Z0-9._-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || "lab-note";
+    const blob = new Blob([activeNote.content], {
+      type: "text/markdown;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${safeTitle}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* Top Bar: + New Note & Search */}
@@ -820,89 +834,109 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
               <p className={`text-xs ${t.textMuted}`}>No notes match &ldquo;{query}&rdquo;</p>
             </div>
           ) : (
-            <ul className="space-y-1" role="listbox" aria-label="Lab notes">
+            <ul className="space-y-1" aria-label="Lab notes">
               {filteredNotes.map((note) => {
                 const isSelected = activeNote?.id === note.id;
+                const isConfirmDelete = confirmDeleteNoteId === note.id;
                 const linkCount = extractLinkedConstructNames(note.content).length;
                 return (
                   <li
                     key={note.id}
-                    role="option"
-                    aria-selected={isSelected}
                     className={`group rounded-md border px-2 py-1.5 transition-colors ${
                       isSelected ? t.cardBgActive : `${t.cardBg} ${t.cardBgHover}`
                     }`}
                   >
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => onSelectNote(note.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          onSelectNote(note.id);
-                        }
-                      }}
-                      className="cursor-pointer outline-none"
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span
-                          className={`truncate text-xs font-medium ${t.textPrimary}`}
-                          title={note.title || "Untitled Note"}
-                        >
+                    <div className="flex items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        aria-current={isSelected ? "true" : undefined}
+                        onClick={() => onSelectNote(note.id)}
+                        className="flex-1 min-w-0 text-left truncate text-xs font-medium cursor-pointer"
+                        title={note.title || "Untitled Note"}
+                      >
+                        <span className={t.textPrimary}>
                           {note.title || "Untitled Note"}
                         </span>
+                      </button>
+
+                      {isConfirmDelete ? (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteNoteId(null);
+                              onDeleteNote(note.id);
+                            }}
+                            title={`Confirm delete ${note.title || "note"}`}
+                            aria-label={`Confirm delete ${note.title || "note"}`}
+                            className="rounded bg-rose-600 p-0.5 text-white hover:bg-rose-500 cursor-pointer"
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteNoteId(null)}
+                            title="Cancel delete"
+                            aria-label="Cancel delete note"
+                            className={`rounded p-0.5 cursor-pointer ${t.buttonGhost}`}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteNote(note.id);
-                          }}
+                          onClick={() => setConfirmDeleteNoteId(note.id)}
                           title={`Delete ${note.title || "note"}`}
                           aria-label={`Delete ${note.title || "note"}`}
                           className={`shrink-0 rounded p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 cursor-pointer ${
                             t.isDark
                               ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
-                              : "text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                              : "text-slate-500 hover:bg-rose-50 hover:text-rose-700"
                           }`}
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
-                      </div>
-
-                      <div className="mt-1 flex items-center justify-between gap-2 text-[10px]">
-                        <span className={`inline-flex items-center gap-1 ${t.textMuted}`}>
-                          <Clock className="h-2.5 w-2.5" />
-                          <span>{formatNoteTimestamp(note.updatedAt)}</span>
-                        </span>
-
-                        <div className="flex items-center gap-1 truncate">
-                          {linkCount > 0 && (
-                            <span
-                              className={`rounded px-1 py-0 font-mono tabular-nums ${
-                                t.isDark
-                                  ? "bg-indigo-500/20 text-indigo-300"
-                                  : "bg-indigo-100 text-indigo-700"
-                              }`}
-                            >
-                              @{linkCount}
-                            </span>
-                          )}
-                          {note.tags.slice(0, 2).map((tag) => (
-                            <span
-                              key={tag}
-                              className={`truncate rounded px-1 py-0 ${
-                                t.isDark
-                                  ? "bg-white/[0.06] text-slate-300"
-                                  : "bg-slate-100 text-slate-600"
-                              }`}
-                            >
-                              #{tag}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
+                      )}
                     </div>
+
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => onSelectNote(note.id)}
+                      className="mt-1 flex w-full items-center justify-between gap-2 text-[11px] cursor-pointer"
+                    >
+                      <span className={`inline-flex items-center gap-1 ${t.textMuted}`}>
+                        <Clock className="h-2.5 w-2.5" />
+                        <span>{formatNoteTimestamp(note.updatedAt)}</span>
+                      </span>
+
+                      <div className="flex items-center gap-1 truncate">
+                        {linkCount > 0 && (
+                          <span
+                            className={`rounded px-1 py-0 font-mono tabular-nums ${
+                              t.isDark
+                                ? "bg-indigo-500/20 text-indigo-300"
+                                : "bg-indigo-100 text-indigo-800"
+                            }`}
+                          >
+                            @{linkCount}
+                          </span>
+                        )}
+                        {note.tags.slice(0, 2).map((tag) => (
+                          <span
+                            key={tag}
+                            className={`truncate rounded px-1 py-0 ${
+                              t.isDark
+                                ? "bg-white/[0.06] text-slate-300"
+                                : "bg-slate-100 text-slate-700"
+                            }`}
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                      </div>
+                    </button>
                   </li>
                 );
               })}
@@ -1023,25 +1057,37 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                 })}
               </div>
 
-              {/* @Insert Plasmid Link Helper Button */}
-              <div className="relative" data-plasmid-picker>
+              {/* @Insert Plasmid Link + Download .md Controls */}
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => {
-                    setInlineTriggerStart(null);
-                    setPickerFilter("");
-                    setPickerOpen((prev) => !prev);
-                  }}
-                  title="Insert [[@ConstructName]] plasmid wikilink"
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
-                    t.isDark
-                      ? "border-cyan-400/30 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20"
-                      : "border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100"
-                  }`}
+                  onClick={handleDownloadMarkdown}
+                  title="Download lab note as Markdown (.md)"
+                  aria-label="Download lab note as Markdown"
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${t.buttonSecondary}`}
                 >
-                  <AtSign className="h-2.5 w-2.5" />
-                  <span>Insert Plasmid</span>
+                  <Download className="h-3 w-3" />
+                  <span>.md</span>
                 </button>
+
+                <div className="relative" data-plasmid-picker>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineTriggerStart(null);
+                      setPickerFilter("");
+                      setPickerOpen((prev) => !prev);
+                    }}
+                    title="Insert [[@ConstructName]] plasmid wikilink"
+                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                      t.isDark
+                        ? "border-cyan-400/30 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20"
+                        : "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
+                    }`}
+                  >
+                    <AtSign className="h-3 w-3" />
+                    <span>Insert Plasmid</span>
+                  </button>
 
                 {pickerOpen && (
                   <div
@@ -1098,6 +1144,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                   </div>
                 )}
               </div>
+              </div>
             </div>
           </div>
 
@@ -1137,6 +1184,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                   constructs={constructs}
                   isDark={t.isDark}
                   onOpenConstructByName={onOpenConstructByName}
+                  onToggleTaskLine={handleToggleTaskLine}
                 />
               </div>
             )}
@@ -1150,7 +1198,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
               }`}
             >
               <div
-                className={`mb-1 text-[9.5px] font-semibold uppercase tracking-wider ${t.textMuted}`}
+                className={`mb-1 text-[11px] font-semibold uppercase tracking-wider ${t.textMuted}`}
               >
                 Linked Constructs ({activeLinkedNames.length})
               </div>

@@ -1,4 +1,9 @@
-import type { Construct, Primer, VerificationStatus } from "@crackgene/bio-core";
+import type {
+  Construct,
+  PolymeraseId,
+  Primer,
+  VerificationStatus,
+} from "@crackgene/bio-core";
 
 export type SidebarTab = "vault" | "oligos" | "notes";
 
@@ -22,10 +27,20 @@ export interface LeftSidebarRailProps {
   notes: LabNote[];
   activeNoteId: string | null;
   theme: "dark" | "light";
+  defaultPolymerase?: PolymeraseId;
   onSelectConstruct: (id: string) => void;
+  onSelectConstructRange?: (
+    id: string,
+    start: number,
+    end: number,
+    wrapsOrigin?: boolean,
+  ) => void;
   onImportFiles: (files: FileList | File[]) => void;
   onCreateConstruct: () => void;
   onDeleteConstruct: (id: string) => void;
+  onRenameConstruct?: (id: string, newName: string) => void;
+  onDuplicateConstruct?: (id: string) => void;
+  onToggleTopology?: (id: string) => void;
   onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
   onOpenMigrationWizard: () => void;
   onAddOligo: (oligo: Primer) => void;
@@ -42,9 +57,18 @@ export interface VaultExplorerProps {
   activeConstructId: string | null;
   theme: "dark" | "light";
   onSelectConstruct: (id: string) => void;
+  onSelectConstructRange?: (
+    id: string,
+    start: number,
+    end: number,
+    wrapsOrigin?: boolean,
+  ) => void;
   onImportFiles: (files: FileList | File[]) => void;
   onCreateConstruct: () => void;
   onDeleteConstruct: (id: string) => void;
+  onRenameConstruct?: (id: string, newName: string) => void;
+  onDuplicateConstruct?: (id: string) => void;
+  onToggleTopology?: (id: string) => void;
   onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
   onOpenMigrationWizard: () => void;
 }
@@ -53,6 +77,7 @@ export interface OligoLibraryPanelProps {
   oligos: Primer[];
   constructs: Construct[];
   theme: "dark" | "light";
+  defaultPolymerase?: PolymeraseId;
   onAddOligo: (oligo: Primer) => void;
   onDeleteOligo: (id: string) => void;
   onOpenConstructByName: (name: string) => void;

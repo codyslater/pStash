@@ -11,18 +11,18 @@ CrackGene migrates **all of it** from **SnapGene**, **Benchling**, **ApE**, and 
 | Asset | SnapGene | Benchling | ApE | Geneious Prime | CrackGene Target |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **Plasmids & Sequences** | `.dna`, `.rna`, `.prot`, Collections | `.zip` of `.gb`/`.fasta` | `.ape`, `.gb` | `.geneious`, `.gb`, `.fasta` | Vault constructs (`.cgene.json` + optional `originals/`) |
-| **Custom Auto-Annotate Features** | `customCommonFeatures.ftrs` | Feature Library `.csv` | `Default_Features.txt` | Annotations / `.gb` | `.crackgene/custom-features.json` (used by `Auto-Annotate` immediately!) |
+| **Custom Auto-Annotate Features** | `customCommonFeatures.ftrs` | Feature Library `.csv` | `Default_Features.txt` | — | `.crackgene/custom-features.json` (used by `Auto-Annotate` immediately!) |
 | **Custom Enzyme Sets** | `SnapGene.ini`, `.plist`, enzyme `.txt` | — | `Default_Enzymes.txt` | Enzyme `.txt`/`.csv` | `.crackgene/enzyme-sets.json` (validated against REBASE) |
 | **Oligo & Primer Libraries** | Primer `.csv`/`.tsv` + `.dna` primers | Oligos / Registry `.csv` | Primer `.txt`/`.fa` | Primer `.csv`/`.geneious` | `oligos.json` (with Q5/Phusion/Taq $T_m$) |
 | **Display & Methylation Prefs** | `SnapGene.ini` / `.plist` | — | Tk/hex feature colors | Annotation colors | `.crackgene/preferences.json` |
-| **CRISPR Guides & Inventory** | Collection `.csv` | CRISPR `.csv` & Registry `.csv` | — | Document table `.csv` | `Construct.crisprGuides` & `metadata.inventory` |
-| **Lab Notes (ELN)** | Notes XML (`0x06`) | HTML/MD Notebook `.zip` | Comments | Notes / descriptions | `notes/*.md` with auto-linked `[[@PlasmidName]]` wiki-links |
+| **CRISPR Guides & Inventory** | — | CRISPR `.csv` & Registry `.csv` | — | — | `.crackgene/crispr-guides.json` & `metadata.inventory` |
+| **Lab Notes (ELN)** | — *(notes XML preserved on construct)* | HTML/MD Notebook `.zip` | — *(comments preserved on construct)* | — *(descriptions preserved on construct)* | `notes/*.md` with auto-linked `[[@PlasmidName]]` wiki-links |
 
 ---
 
 ## 2. Option A — 3-Step GUI Migration Wizard
 
-Open the **1-Click Setup & Library Migration Wizard** in CrackGene Web or Desktop from **Settings → Migrate from Legacy Suite** (or the Vault Explorer toolbar):
+Open the **1-Click Setup & Library Migration Wizard** in CrackGene Web or Desktop from **Settings → Migrate Library…** (or the Vault Explorer toolbar):
 
 1. **Step 1 — `1. Source & Files`:**
    - Choose **Auto-Detect** (recommended), **SnapGene**, **Benchling**, **ApE**, or **Geneious Prime**.
@@ -70,7 +70,7 @@ crackgene migrate [paths...] \
 | :--- | :--- | :--- |
 | **macOS** | `~/.config/GSLBiotech/SnapGene.ini`<br>`~/Library/Preferences/com.gslbiotech.SnapGene.plist`<br>`~/Library/Preferences/com.snapgene.SnapGene.plist` | `~/Library/Application Support/SnapGene/customCommonFeatures.ftrs`<br>`~/Library/Application Support/SnapGene/` |
 | **Windows** | `%APPDATA%\GSLBiotech\SnapGene.ini` | `%APPDATA%\SnapGene\customCommonFeatures.ftrs`<br>`%APPDATA%\SnapGene\` |
-| **Linux** | `~/.snapgene/SnapGene.ini`, `~/.snapgene/settings.ini`<br>`~/.config/GSLBiotech/SnapGene.ini` | `~/.local/share/SnapGene/`<br>`~/.config/SnapGene/` |
+| **Linux** | `~/.snapgene/SnapGene.ini`<br>`~/.config/GSLBiotech/SnapGene.ini` | `~/.local/share/SnapGene/customCommonFeatures.ftrs`<br>`~/.local/share/SnapGene/` |
 
 #### Recommended Commands
 ```bash
@@ -151,9 +151,9 @@ crackgene migrate --from geneious ~/Exports/CloningProject.geneious \
 
 1. **Test Auto-Annotation with Your Migrated Custom Features:**
    ```bash
-   crackgene annotate ~/LabVault/my_unannotated_construct.cgene.json --json
+   crackgene annotate ~/LabVault/my_unannotated_construct.cgene.json --vault ~/LabVault --json
    ```
-   Confirm your migrated SnapGene `.ftrs`, Benchling CSV, or ApE `Default_Features.txt` motifs appear in `newFeatures`.
+   Confirm your migrated SnapGene `.ftrs`, Benchling CSV, or ApE `Default_Features.txt` motifs appear in `newFeatures` (`crackgene annotate` also auto-discovers the nearest `.crackgene/custom-features.json` when `--vault` is omitted).
 2. **Enable Git Diffs on Imported `.dna` Files:**
    ```bash
    crackgene git-init --dir ~/LabVault

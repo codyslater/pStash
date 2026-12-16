@@ -5,9 +5,15 @@
  * Exposes 27 Zod-validated bioinformatics & vault tools, resources, and prompts.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BIO_CORE_VERSION, STARTER_PLASMIDS } from "@crackgene/bio-core";
+import {
+  DEFAULT_HTTP_MCP_HOST,
+  DEFAULT_HTTP_MCP_PORT,
+  startCrackGeneHttpMcpServer,
+} from "./http-server";
 import {
   MCP_SERVER_VERSION,
   createCrackGeneMcpServer,
@@ -23,6 +29,16 @@ export {
   type CrackGeneMcpServerOptions,
 } from "./server";
 export {
+  DEFAULT_HTTP_MAX_SESSIONS,
+  DEFAULT_HTTP_MCP_HOST,
+  DEFAULT_HTTP_MCP_PORT,
+  DEFAULT_HTTP_SESSION_TTL_MS,
+  buildCrackGeneOpenApiSchema,
+  startCrackGeneHttpMcpServer,
+  type CrackGeneHttpMcpServerInstance,
+  type CrackGeneHttpMcpServerOptions,
+} from "./http-server";
+export {
   SyncBridge,
   DEFAULT_WS_URL,
   type ExtendedSyncEvent,
@@ -32,9 +48,11 @@ export {
 export {
   VaultManager,
   sanitizeFilename,
+  sanitizeRelativeSubpath,
   extensionForFormat,
   formatFromFilename,
   type VaultConstructSummary,
+  type VaultManagerOptions,
   type VaultNoteSummary,
 } from "./vault-io";
 export { ALL_TOOL_NAMES, registerAllTools, type CrackGeneToolName } from "./tools/register-tools";
@@ -57,12 +75,66 @@ export function getServerInfo(): {
   };
 }
 
-function parseCliFlags(argv: string[]): { vaultDir?: string; wsUrl?: string } {
+interface McpCliFlags {
+  http: boolean;
+  port?: number;
+  host?: string;
+  token?: string;
+  requireAuth: boolean;
+  allowNoAuth?: boolean;
+  allowExternalPaths: boolean;
+  allowedOrigins: string[];
+  vaultDir?: string;
+  wsUrl?: string;
+}
+
+function parsePortValue(raw: string): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid --port value "${raw}". Expected an integer between 0 and 65535.`);
+  }
+  return parsed;
+}
+
+function parseCliFlags(argv: string[]): McpCliFlags {
+  let http = false;
+  let port: number | undefined;
+  let host: string | undefined;
+  let token: string | undefined;
+  let requireAuth = false;
+  let allowNoAuth: boolean | undefined;
+  let allowExternalPaths = false;
+  const allowedOrigins: string[] = [];
   let vaultDir: string | undefined;
   let wsUrl: string | undefined;
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--vault" && argv[i + 1]) {
+    if (arg === "--http") {
+      http = true;
+    } else if (arg === "--auth") {
+      requireAuth = true;
+    } else if (arg === "--allow-no-auth") {
+      allowNoAuth = true;
+    } else if (arg === "--allow-external-paths") {
+      allowExternalPaths = true;
+    } else if (arg === "--allowed-origin" && argv[i + 1]) {
+      allowedOrigins.push(argv[++i]);
+    } else if (arg.startsWith("--allowed-origin=")) {
+      allowedOrigins.push(arg.slice("--allowed-origin=".length));
+    } else if (arg === "--port" && argv[i + 1]) {
+      port = parsePortValue(argv[++i]);
+    } else if (arg.startsWith("--port=")) {
+      port = parsePortValue(arg.slice("--port=".length));
+    } else if (arg === "--host" && argv[i + 1]) {
+      host = argv[++i];
+    } else if (arg.startsWith("--host=")) {
+      host = arg.slice("--host=".length);
+    } else if (arg === "--token" && argv[i + 1]) {
+      token = argv[++i];
+    } else if (arg.startsWith("--token=")) {
+      token = arg.slice("--token=".length);
+    } else if (arg === "--vault" && argv[i + 1]) {
       vaultDir = argv[++i];
     } else if (arg.startsWith("--vault=")) {
       vaultDir = arg.slice("--vault=".length);
@@ -72,14 +144,33 @@ function parseCliFlags(argv: string[]): { vaultDir?: string; wsUrl?: string } {
       wsUrl = arg.slice("--ws-url=".length);
     }
   }
-  return { vaultDir, wsUrl };
+  return {
+    http,
+    port,
+    host,
+    token,
+    requireAuth,
+    allowNoAuth,
+    allowExternalPaths,
+    allowedOrigins,
+    vaultDir,
+    wsUrl,
+  };
+}
+
+function canonicalizeEntryPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
 }
 
 function isDirectEntrypoint(): boolean {
   if (!process.argv[1]) return false;
   try {
-    const thisFile = path.resolve(fileURLToPath(import.meta.url));
-    const entryFile = path.resolve(process.argv[1]);
+    const thisFile = canonicalizeEntryPath(fileURLToPath(import.meta.url));
+    const entryFile = canonicalizeEntryPath(process.argv[1]);
     return thisFile === entryFile;
   } catch {
     return false;
@@ -87,11 +178,60 @@ function isDirectEntrypoint(): boolean {
 }
 
 if (isDirectEntrypoint()) {
-  const { vaultDir, wsUrl } = parseCliFlags(process.argv.slice(2));
-  runMcpStdioServer({ vaultDir, wsUrl }).catch((err) => {
+  try {
+    const flags = parseCliFlags(process.argv.slice(2));
+    if (flags.http) {
+      startCrackGeneHttpMcpServer({
+        port: flags.port ?? DEFAULT_HTTP_MCP_PORT,
+        host: flags.host ?? DEFAULT_HTTP_MCP_HOST,
+        token: flags.token,
+        requireAuth: flags.requireAuth,
+        allowNoAuth: flags.allowNoAuth,
+        allowExternalPaths: flags.allowExternalPaths,
+        allowedOrigins: flags.allowedOrigins,
+        vaultDir: flags.vaultDir,
+        wsUrl: flags.wsUrl,
+      })
+        .then((instance) => {
+          const authLine = instance.generatedToken
+            ? `Bearer token enabled (generated: ${instance.generatedToken})`
+            : instance.tokenProtected
+              ? "Bearer token enabled"
+              : "Open (local bind)";
+          process.stdout.write(
+            `[crackgene-mcp] Streamable HTTP MCP server listening on ${instance.mcpEndpoint}\n` +
+              `  Health:  ${instance.healthEndpoint}\n` +
+              `  OpenAPI: ${instance.openApiEndpoint}\n` +
+              `  Auth:    ${authLine}\n`,
+          );
+          const shutdown = () => {
+            void instance.close().finally(() => process.exit(0));
+          };
+          process.once("SIGINT", shutdown);
+          process.once("SIGTERM", shutdown);
+        })
+        .catch((err) => {
+          process.stderr.write(
+            `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+          process.exit(1);
+        });
+    } else {
+      runMcpStdioServer({
+        vaultDir: flags.vaultDir,
+        allowExternalPaths: flags.allowExternalPaths,
+        wsUrl: flags.wsUrl,
+      }).catch((err) => {
+        process.stderr.write(
+          `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+        process.exit(1);
+      });
+    }
+  } catch (err) {
     process.stderr.write(
       `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
     );
     process.exit(1);
-  });
+  }
 }

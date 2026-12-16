@@ -8,9 +8,9 @@ import {
   mergeMigrationBundle,
   migrateFromFiles,
 } from "@crackgene/bio-core";
-import { VaultManager } from "@crackgene/mcp-server";
+import { VaultManager, sanitizeRelativeSubpath } from "@crackgene/mcp-server";
 import { ansi, printError, printJson, renderTable } from "../formatters";
-import { probeLocalInstallations } from "../migrate-paths";
+import { maybeConvertBinaryPlist, probeLocalInstallations } from "../migrate-paths";
 import { syncMigrationCompleted } from "../sync-client";
 
 function parseIncludeCategories(raw?: string): MigrationCategory[] | undefined {
@@ -65,6 +65,16 @@ export function registerMigrateCommand(program: Command): void {
     .option("--dry-run", "Preview counts & diagnostics without writing files")
     .option("--sync", "Broadcast migration.completed event to live CrackGene Desktop app")
     .option("--json", "Output strict JSON MigrationReport")
+    .addHelpText(
+      "after",
+      [
+        "",
+        "Examples:",
+        "  $ crackgene migrate --from snapgene --auto-detect --vault ~/LabVault --dry-run",
+        "  $ crackgene migrate --from benchling ~/Downloads/export.zip --vault ~/LabVault --conflict skip",
+        "  $ crackgene migrate --from ape --auto-detect ~/ApE_Plasmids --vault ~/LabVault --keep-original",
+      ].join("\n"),
+    )
     .action(
       async (
         inputPaths: string[],
@@ -137,8 +147,19 @@ export function registerMigrateCommand(program: Command): void {
             return;
           }
 
-          const vault = new VaultManager(path.resolve(opts.vault));
-          const { entries, scannedPaths, missingPaths } = vault.collectMigrationFiles(allPaths);
+          const vault = new VaultManager(path.resolve(opts.vault), { allowExternalPaths: true });
+          const { entries: rawEntries, scannedPaths, missingPaths } = vault.collectMigrationFiles(allPaths);
+
+          // On macOS, transparently convert binary bplist00 `.plist` files to XML1 via `plutil`
+          const entries = rawEntries.map((entry, idx) => {
+            if (entry.relativePath.toLowerCase().endsWith(".plist")) {
+              return {
+                ...entry,
+                bytes: maybeConvertBinaryPlist(entry.bytes, scannedPaths[idx]),
+              };
+            }
+            return entry;
+          });
 
           if (entries.length === 0) {
             printError(
@@ -166,14 +187,15 @@ export function registerMigrateCommand(program: Command): void {
           if (!opts.dryRun) {
             const folderMap = new Map<string, string>();
             for (const item of bundle.constructs) {
-              if (item.folder) folderMap.set(item.construct.name, item.folder);
+              if (item.folder) folderMap.set(item.construct.id, item.folder);
             }
             vault.applyMergedVaultState(merged.mergedState, folderMap);
 
             if (opts.keepOriginal) {
-              const originalsDir = path.join(vault.rootDir, "originals");
               for (const entry of entries) {
-                const dest = path.join(originalsDir, entry.relativePath);
+                const safeRel = sanitizeRelativeSubpath(entry.relativePath, "original file path");
+                if (!safeRel) continue;
+                const dest = vault.resolvePath(path.posix.join("originals", safeRel), false);
                 fs.mkdirSync(path.dirname(dest), { recursive: true });
                 fs.writeFileSync(dest, entry.bytes);
               }
