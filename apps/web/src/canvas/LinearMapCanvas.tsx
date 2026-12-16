@@ -22,8 +22,7 @@ import React, {
 import type { Construct, CutSite, Feature, Primer } from "@crackgene/bio-core";
 import {
   type CanvasThemeMode,
-  FONT_MONO,
-  FONT_SANS,
+  type FontPreset,
   drawCanvasTooltip,
   getCanvasTheme,
   getContrastTextColor,
@@ -32,6 +31,8 @@ import {
   snapHairline,
   traceRoundedRect,
   truncateTextWithEllipsis,
+  useCanvasFontPreset,
+  useCanvasFontReady,
   useDevicePixelRatio,
   withAlpha,
 } from "./theme";
@@ -65,6 +66,7 @@ export interface LinearMapCanvasProps {
   selection?: SequenceSelection | null;
   selectedFeatureId?: string | null;
   theme?: CanvasThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   showEnzymes?: boolean;
   uniqueCuttersOnly?: boolean;
@@ -169,6 +171,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selection = null,
       selectedFeatureId = null,
       theme: themeMode = "dark",
+      fontPreset,
       colorBlindSafe = false,
       showEnzymes = true,
       uniqueCuttersOnly = false,
@@ -192,11 +195,12 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
     const lastSelectionEmitTsRef = useRef<number>(0);
 
+    const activeFontPreset = useCanvasFontPreset(fontPreset);
     const seqLength = Math.max(1, construct.sequence.length);
     const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
     const theme = useMemo(
-      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe }),
-      [effectiveThemeMode, colorBlindSafe]
+      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe, fontPreset: activeFontPreset }),
+      [effectiveThemeMode, colorBlindSafe, activeFontPreset]
     );
 
     const cameraRef = useRef<LinearCamera>({
@@ -543,7 +547,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           const tryPlaceLabel = (entry: (typeof inViewSites)[number], enforceBudget: boolean) => {
             if (enforceBudget && drawnLabels >= lod.maxEnzymeLabels) return;
             const text = entry.isBlocked ? `${entry.site.enzymeName}*` : entry.site.enzymeName;
-            ctx.font = `${entry.isUnique ? 600 : 400} 10.5px ${FONT_MONO}`;
+            ctx.font = `${entry.isUnique ? 600 : 400} 10.5px ${t.fontMono}`;
             const tw = ctx.measureText(text).width;
             const lx = entry.x - tw / 2;
             const rx = lx + tw;
@@ -623,7 +627,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         ctx.stroke();
 
         const firstMajor = Math.ceil(cam.viewStart / lod.majorTickStep) * lod.majorTickStep;
-        ctx.font = `500 10px ${FONT_MONO}`;
+        ctx.font = `500 10px ${t.fontMono}`;
         ctx.fillStyle = t.textMuted;
         ctx.textAlign = "center";
         ctx.textBaseline = "bottom";
@@ -709,7 +713,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           // Offset inline feature name away from arrowhead tip + truncate with ellipsis!
           if (lod.showInlineFeatureText && w >= 34) {
             const text = feat.label || feat.name;
-            ctx.font = `600 10.5px ${FONT_SANS}`;
+            ctx.font = `600 10.5px ${t.fontSans}`;
             const textBudget = Math.max(0, w - head - 10);
             if (textBudget >= 14) {
               const display = truncateTextWithEllipsis(ctx, text, textBudget);
@@ -871,6 +875,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     }, [drawFrame]);
 
     useDevicePixelRatio(scheduleRender);
+    useCanvasFontReady(scheduleRender);
 
     useEffect(() => {
       scheduleRender();
@@ -880,6 +885,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       selection,
       selectedFeatureId,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       showEnzymes,
       uniqueCuttersOnly,

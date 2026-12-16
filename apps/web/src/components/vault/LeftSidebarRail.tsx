@@ -83,14 +83,14 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
                     onTabChange(tabs[(idx - 1 + tabs.length) % tabs.length].id);
                   }
                 }}
-                className={`flex items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium transition-all cursor-pointer ${
+                className={`flex items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium tracking-[-0.01em] transition-all cursor-pointer ${
                   isActive ? t.segmentedActive : t.segmentedInactive
                 }`}
               >
                 <Icon className="h-3 w-3 shrink-0" />
                 <span>{label}</span>
                 <span
-                  className={`rounded-full px-1.5 py-0 font-mono text-[11px] leading-4 tabular-nums transition-colors ${
+                  className={`rounded px-1 py-0 font-mono text-[10.5px] leading-4 tabular-nums transition-colors ${
                     isActive ? t.countBadgeActive : t.countBadge
                   }`}
                 >

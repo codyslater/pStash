@@ -451,9 +451,15 @@ test.describe("CrackGene Workbench E2E & Visual Verification", () => {
     // Switch back to pET28a-eGFP
     await page.getByRole("tab", { name: /pET28a-eGFP/ }).click();
 
-    // 5d. Settings / Agent MCP Setup Modal (including ChatGPT Work HTTP MCP card)
+    // 5d. Settings / Agent MCP Setup Modal (including offline Typography switcher + ChatGPT Work HTTP MCP card)
     await page.getByRole("button", { name: "Settings and AI Agent Setup" }).click();
     await expect(page.getByText("Workbench Settings & Agent Setup")).toBeVisible();
+    await expect(page.getByRole("radiogroup", { name: "Typography font preset" })).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-font-preset", "native");
+    await page.getByRole("radio", { name: /IBM Plex/ }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-font-preset", "plex");
+    await page.getByRole("radio", { name: /Native Pro/ }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-font-preset", "native");
     await page.getByRole("tab", { name: /CLI & AI Agents/ }).click();
     await expect(page.getByRole("button", { name: "Claude Code" })).toBeVisible();
     await expect(page.getByText("claude mcp add crackgene")).toBeVisible();

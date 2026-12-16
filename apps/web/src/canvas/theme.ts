@@ -10,19 +10,110 @@ import type { BaseChannel, Feature, FeatureType } from "@crackgene/bio-core";
 
 export type CanvasThemeMode = "dark" | "light";
 
-export interface CanvasThemeOptions {
-  colorBlindSafe?: boolean;
+export type FontPreset = "native" | "plex" | "source" | "publication";
+
+export interface FontPresetDefinition {
+  id: FontPreset;
+  name: string;
+  tagline: string;
+  description: string;
+  sans: string;
+  mono: string;
+  sansLabel: string;
+  monoLabel: string;
 }
 
-export const FONT_SANS =
-  '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+export const FONT_PRESETS: Record<FontPreset, FontPresetDefinition> = {
+  native: {
+    id: "native",
+    name: "Native Pro",
+    tagline: "System Default",
+    description: "SF Pro + SF Mono on macOS · Segoe UI + Cascadia on Windows",
+    sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif',
+    mono: '"SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace',
+    sansLabel: "SF Pro",
+    monoLabel: "SF Mono",
+  },
+  plex: {
+    id: "plex",
+    name: "IBM Plex",
+    tagline: "Precision Lab",
+    description: "Engineered neo-grotesque for dense molecular readouts",
+    sans: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif',
+    mono: '"IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace',
+    sansLabel: "IBM Plex Sans",
+    monoLabel: "IBM Plex Mono",
+  },
+  source: {
+    id: "source",
+    name: "Adobe Source",
+    tagline: "Editorial Clarity",
+    description: "Open humanist sans paired with crisp Source Code Pro",
+    sans: '"Source Sans 3", -apple-system, BlinkMacSystemFont, sans-serif',
+    mono: '"Source Code Pro", ui-monospace, Menlo, Consolas, monospace',
+    sansLabel: "Source Sans 3",
+    monoLabel: "Source Code Pro",
+  },
+  publication: {
+    id: "publication",
+    name: "Publication",
+    tagline: "Journal Figure",
+    description: "Classic Helvetica Neue & Menlo tuned for manuscript figures",
+    sans: '"Helvetica Neue", Helvetica, Arial, sans-serif',
+    mono: 'Menlo, "SF Mono", Consolas, monospace',
+    sansLabel: "Helvetica Neue",
+    monoLabel: "Menlo",
+  },
+};
 
-export const FONT_MONO =
-  '"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace';
+export const FONT_PRESET_LIST: ReadonlyArray<FontPresetDefinition> = [
+  FONT_PRESETS.native,
+  FONT_PRESETS.plex,
+  FONT_PRESETS.source,
+  FONT_PRESETS.publication,
+];
+
+export function resolveFontPreset(raw?: string | null): FontPreset {
+  if (raw === "plex" || raw === "source" || raw === "publication" || raw === "native") {
+    return raw;
+  }
+  return "native";
+}
+
+export function getActiveFontPreset(): FontPreset {
+  if (typeof document === "undefined") return "native";
+  return resolveFontPreset(document.documentElement.dataset.fontPreset);
+}
+
+export function getCanvasFonts(preset?: FontPreset): {
+  preset: FontPreset;
+  fontSans: string;
+  fontMono: string;
+} {
+  const resolved = resolveFontPreset(preset ?? getActiveFontPreset());
+  const def = FONT_PRESETS[resolved];
+  return {
+    preset: resolved,
+    fontSans: def.sans,
+    fontMono: def.mono,
+  };
+}
+
+export interface CanvasThemeOptions {
+  colorBlindSafe?: boolean;
+  fontPreset?: FontPreset;
+}
+
+export const FONT_SANS = FONT_PRESETS.native.sans;
+
+export const FONT_MONO = FONT_PRESETS.native.mono;
 
 export interface CanvasTheme {
   mode: CanvasThemeMode;
   colorBlindSafe: boolean;
+  fontPreset: FontPreset;
+  fontSans: string;
+  fontMono: string;
   bg: string;
   bgElevated: string;
   bgSubtle: string;
@@ -302,6 +393,9 @@ const CB_LIGHT_BASES: Record<BaseChannel | "U" | "N", string> = {
 export const DARK_THEME: CanvasTheme = {
   mode: "dark",
   colorBlindSafe: false,
+  fontPreset: "native",
+  fontSans: FONT_PRESETS.native.sans,
+  fontMono: FONT_PRESETS.native.mono,
   bg: "#0B0D12",
   bgElevated: "#12151E",
   bgSubtle: "#161B28",
@@ -370,6 +464,9 @@ export const DARK_THEME: CanvasTheme = {
 export const LIGHT_THEME: CanvasTheme = {
   mode: "light",
   colorBlindSafe: false,
+  fontPreset: "native",
+  fontSans: FONT_PRESETS.native.sans,
+  fontMono: FONT_PRESETS.native.mono,
   bg: "#FFFFFF",
   bgElevated: "#F8FAFC",
   bgSubtle: "#F1F5F9",
@@ -503,15 +600,37 @@ export const LIGHT_CB_THEME: CanvasTheme = {
   featurePalette: CB_LIGHT_FEATURES,
 };
 
+const CANVAS_THEME_CACHE = new Map<string, CanvasTheme>();
+
 export function getCanvasTheme(
   mode: CanvasThemeMode = "dark",
   options?: CanvasThemeOptions
 ): CanvasTheme {
   const cb = Boolean(options?.colorBlindSafe);
-  if (mode === "light") {
-    return cb ? LIGHT_CB_THEME : LIGHT_THEME;
+  const preset = resolveFontPreset(options?.fontPreset ?? getActiveFontPreset());
+  const base =
+    mode === "light"
+      ? cb
+        ? LIGHT_CB_THEME
+        : LIGHT_THEME
+      : cb
+        ? DARK_CB_THEME
+        : DARK_THEME;
+  if (preset === "native") {
+    return base;
   }
-  return cb ? DARK_CB_THEME : DARK_THEME;
+  const key = `${mode}:${cb ? 1 : 0}:${preset}`;
+  const cached = CANVAS_THEME_CACHE.get(key);
+  if (cached) return cached;
+  const def = FONT_PRESETS[preset];
+  const derived: CanvasTheme = {
+    ...base,
+    fontPreset: preset,
+    fontSans: def.sans,
+    fontMono: def.mono,
+  };
+  CANVAS_THEME_CACHE.set(key, derived);
+  return derived;
 }
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
@@ -676,6 +795,87 @@ export function useDevicePixelRatio(onChange?: (dpr: number) => void): number {
 }
 
 /**
+ * React hook that tracks the active font preset (either an explicit prop override
+ * or `document.documentElement.dataset.fontPreset`) and notifies Canvas 2D renderers
+ * immediately when the user switches Typography in Settings or when offline font
+ * faces finish decoding (`document.fonts.ready` / `loadingdone`).
+ */
+export function useCanvasFontPreset(
+  override?: FontPreset,
+  onFontsChange?: () => void
+): FontPreset {
+  const [preset, setPreset] = useState<FontPreset>(() =>
+    override ? resolveFontPreset(override) : getActiveFontPreset()
+  );
+
+  useEffect(() => {
+    if (override) {
+      const next = resolveFontPreset(override);
+      setPreset(next);
+      onFontsChange?.();
+    } else {
+      setPreset(getActiveFontPreset());
+    }
+  }, [override, onFontsChange]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let observer: MutationObserver | null = null;
+
+    if (!override && typeof MutationObserver !== "undefined") {
+      observer = new MutationObserver(() => {
+        const next = getActiveFontPreset();
+        setPreset((prev) => (prev === next ? prev : next));
+        onFontsChange?.();
+      });
+      observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-font-preset"],
+      });
+    }
+
+    let cancelled = false;
+    const fontSet = document.fonts;
+    const handleFontsLoaded = () => {
+      if (!cancelled) onFontsChange?.();
+    };
+    if (fontSet) {
+      void fontSet.ready.then(handleFontsLoaded);
+      fontSet.addEventListener?.("loadingdone", handleFontsLoaded);
+    }
+
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+      fontSet?.removeEventListener?.("loadingdone", handleFontsLoaded);
+    };
+  }, [override, onFontsChange]);
+
+  return override ? resolveFontPreset(override) : preset;
+}
+
+/**
+ * Triggers a Canvas 2D redraw callback whenever offline `@fontsource` web fonts
+ * finish loading/decoding (`document.fonts.ready` & `loadingdone`).
+ */
+export function useCanvasFontReady(onFontsReady: () => void): void {
+  useEffect(() => {
+    if (typeof document === "undefined" || !document.fonts) return;
+    let cancelled = false;
+    const fontSet = document.fonts;
+    const handleReady = () => {
+      if (!cancelled) onFontsReady();
+    };
+    void fontSet.ready.then(handleReady);
+    fontSet.addEventListener?.("loadingdone", handleReady);
+    return () => {
+      cancelled = true;
+      fontSet.removeEventListener?.("loadingdone", handleReady);
+    };
+  }, [onFontsReady]);
+}
+
+/**
  * Traces a rounded rectangle path cleanly across all Canvas 2D environments.
  */
 export function traceRoundedRect(
@@ -720,10 +920,10 @@ export function drawCanvasTooltip(
   const lineH = 16;
   const titleH = 18;
 
-  ctx.font = `600 12px ${FONT_SANS}`;
+  ctx.font = `600 12px ${theme.fontSans}`;
   let maxW = ctx.measureText(title).width + (accentColor ? 14 : 0);
 
-  ctx.font = `400 11px ${FONT_MONO}`;
+  ctx.font = `400 11px ${theme.fontMono}`;
   for (const line of lines) {
     maxW = Math.max(maxW, ctx.measureText(line).width);
   }
@@ -769,14 +969,14 @@ export function drawCanvasTooltip(
     cursorX += 13;
   }
 
-  ctx.font = `600 12px ${FONT_SANS}`;
+  ctx.font = `600 12px ${theme.fontSans}`;
   ctx.fillStyle = theme.tooltipText;
   ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
   const maxTitleW = boxW - padX * 2 - (accentColor ? 13 : 0);
   ctx.fillText(truncateTextWithEllipsis(ctx, title, maxTitleW), cursorX, titleY);
 
-  ctx.font = `400 11px ${FONT_MONO}`;
+  ctx.font = `400 11px ${theme.fontMono}`;
   ctx.fillStyle = theme.tooltipMuted;
   const maxLineW = boxW - padX * 2;
   for (let i = 0; i < lines.length; i++) {

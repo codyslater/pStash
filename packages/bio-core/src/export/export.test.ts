@@ -90,6 +90,21 @@ describe("Publication SVG Exporters (svg-map.ts)", () => {
     expect(lightGel).toContain('data-theme="light"');
     expect(lightGel).not.toContain('id="gel-glow"');
   });
+
+  it("uses native/publication default fonts (no Inter/JetBrains Mono) and supports custom fontSans/fontMono", () => {
+    const defaultSvg = exportCircularMapSvg(PUC19_CONSTRUCT, { theme: "light" });
+    expect(defaultSvg).toContain("Helvetica Neue");
+    expect(defaultSvg).toContain("SF Mono");
+    expect(defaultSvg).not.toContain("Inter");
+    expect(defaultSvg).not.toContain("JetBrains Mono");
+
+    const customSvg = exportLinearMapSvg(PUC19_CONSTRUCT, {
+      fontSans: '"IBM Plex Sans", sans-serif',
+      fontMono: '"IBM Plex Mono", monospace',
+    });
+    expect(customSvg).toContain("IBM Plex Sans");
+    expect(customSvg).toContain("IBM Plex Mono");
+  });
 });
 
 describe("Primer Order Exporters (primer-orders.ts)", () => {

@@ -2,9 +2,28 @@
 @custom-variant dark (&:where(.dark, .dark *));
 @import "@xterm/xterm/css/xterm.css";
 
+:root,
+html[data-font-preset="native"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+}
+
+html[data-font-preset="plex"] {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+html[data-font-preset="source"] {
+  --font-sans: "Source Sans 3", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, Menlo, Consolas, monospace;
+}
+
+html[data-font-preset="publication"] {
+  --font-sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --font-mono: Menlo, "SF Mono", Consolas, monospace;
+}
+
 :root {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
   /* Dark Mode (Default — Obsidian Slate) */
   --cg-bg: #0B0D12;
@@ -66,10 +85,19 @@ html.light {
     margin: 0;
     padding: 0;
     font-family: var(--font-sans);
+    font-optical-sizing: auto;
+    text-rendering: optimizeLegibility;
     background-color: var(--cg-bg);
     color: var(--cg-text);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    letter-spacing: -0.012em;
   }
 
   code,
@@ -77,6 +105,7 @@ html.light {
   kbd,
   .font-mono {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   ::selection {
@@ -140,8 +169,13 @@ html.light {
 [data-tauri-drag-region] button,
 [data-tauri-drag-region] input,
 [data-tauri-drag-region] select,
+[data-tauri-drag-region] textarea,
 [data-tauri-drag-region] a,
-[data-tauri-drag-region] [data-no-drag] {
+[data-tauri-drag-region] [role="tab"],
+[data-tauri-drag-region] [role="menu"],
+[data-tauri-drag-region] [role="menuitem"],
+[data-tauri-drag-region] [data-no-drag],
+[data-tauri-drag-region] [data-no-drag-interactive] {
   -webkit-app-region: no-drag;
 }
 

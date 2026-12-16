@@ -31,13 +31,15 @@ import type {
 } from "@crackgene/bio-core";
 import {
   type CanvasThemeMode,
-  FONT_MONO,
+  type FontPreset,
   drawCanvasTooltip,
   getCanvasTheme,
   getContrastTextColor,
   setupRetinaCanvas,
   snapHairline,
   traceRoundedRect,
+  useCanvasFontPreset,
+  useCanvasFontReady,
   useDevicePixelRatio,
   withAlpha,
 } from "./theme";
@@ -62,6 +64,7 @@ export interface ChromatogramCanvasProps {
   referenceSequence?: string;
   referenceOffset?: number;
   theme?: CanvasThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   showQualityBars?: boolean;
   showTrimRegions?: boolean;
@@ -120,6 +123,7 @@ export const ChromatogramCanvas = forwardRef<
     referenceSequence,
     referenceOffset = 0,
     theme: themeMode = "dark",
+    fontPreset,
     colorBlindSafe = false,
     showQualityBars = true,
     showTrimRegions = true,
@@ -137,9 +141,10 @@ export const ChromatogramCanvas = forwardRef<
   const rafIdRef = useRef<number | null>(null);
   const lastFrameTsRef = useRef<number>(0);
 
+  const activeFontPreset = useCanvasFontPreset(fontPreset);
   const theme = useMemo(
-    () => getCanvasTheme(themeMode, { colorBlindSafe }),
-    [themeMode, colorBlindSafe]
+    () => getCanvasTheme(themeMode, { colorBlindSafe, fontPreset: activeFontPreset }),
+    [themeMode, colorBlindSafe, activeFontPreset]
   );
 
   const mixedPeakByReadIdx = useMemo(() => {
@@ -721,7 +726,7 @@ export const ChromatogramCanvas = forwardRef<
       // Draw Q20 / Q30 pill badges AFTER traces so fluorescence peaks never paint over them!
       if (p.showQualityBars && peaks.length > 0) {
         ctx.save();
-        ctx.font = `600 10px ${FONT_MONO}`;
+        ctx.font = `600 10px ${t.fontMono}`;
         ctx.textAlign = "right";
         ctx.textBaseline = "middle";
         const drawQBadge = (label: string, y: number, color: string) => {
@@ -820,7 +825,7 @@ export const ChromatogramCanvas = forwardRef<
           ctx.stroke();
 
           if (showBaseChars) {
-            ctx.font = `700 10px ${FONT_MONO}`;
+            ctx.font = `700 10px ${t.fontMono}`;
             ctx.fillStyle = amber;
             ctx.textAlign = "center";
             ctx.textBaseline = "top";
@@ -845,7 +850,7 @@ export const ChromatogramCanvas = forwardRef<
         const isTrimmed = i < p.trace.trimStart || i >= p.trace.trimEnd;
 
         if ((i + 1) % 10 === 0 || i === 0) {
-          ctx.font = `500 10px ${FONT_MONO}`;
+          ctx.font = `500 10px ${t.fontMono}`;
           ctx.fillStyle = t.textMuted;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
@@ -853,7 +858,7 @@ export const ChromatogramCanvas = forwardRef<
         }
 
         if (showBaseChars) {
-          ctx.font = `700 12px ${FONT_MONO}`;
+          ctx.font = `700 12px ${t.fontMono}`;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           const baseColor = dyeColors[base as BaseChannel] ?? t.bases.N;
@@ -870,7 +875,7 @@ export const ChromatogramCanvas = forwardRef<
             } else {
               ctx.fillStyle = t.textMuted;
             }
-            ctx.font = `${isDiff ? 700 : 500} 11px ${FONT_MONO}`;
+            ctx.font = `${isDiff ? 700 : 500} 11px ${t.fontMono}`;
             ctx.fillText(refBase, x, refRowY + 8.5);
           }
         }
@@ -889,7 +894,7 @@ export const ChromatogramCanvas = forwardRef<
       ctx.lineTo(gutterEdgeX, traceTop);
       ctx.stroke();
 
-      ctx.font = `600 10px ${FONT_MONO}`;
+      ctx.font = `600 10px ${t.fontMono}`;
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillStyle = t.textMuted;
@@ -1007,6 +1012,7 @@ export const ChromatogramCanvas = forwardRef<
   }, [drawFrame]);
 
   useDevicePixelRatio(scheduleRender);
+  useCanvasFontReady(scheduleRender);
 
   useEffect(() => {
     scheduleRender();
@@ -1018,6 +1024,7 @@ export const ChromatogramCanvas = forwardRef<
     referenceSequence,
     referenceOffset,
     themeMode,
+    activeFontPreset,
     colorBlindSafe,
     showQualityBars,
     showTrimRegions,

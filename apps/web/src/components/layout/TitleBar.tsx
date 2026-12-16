@@ -38,6 +38,7 @@ import {
   type ContextMenuItem,
   VerificationStatusIcon,
   formatShortcut,
+  getTauriInvoke,
   isTauriEnvironment,
 } from "../common";
 
@@ -236,9 +237,29 @@ export const TitleBar: React.FC = () => {
       ]
     : [];
 
+  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (!isTauriEnv || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'button, input, select, textarea, a, [role="tab"], [role="menu"], [role="menuitem"], [data-no-drag-interactive]',
+      )
+    ) {
+      return;
+    }
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    if (e.detail === 2) {
+      void invoke("plugin:window|toggle_maximize").catch(() => {});
+    } else {
+      void invoke("plugin:window|start_dragging").catch(() => {});
+    }
+  };
+
   return (
     <header
       data-tauri-drag-region
+      onMouseDown={handleHeaderMouseDown}
       className={`h-11 shrink-0 flex items-center gap-1.5 border-b px-2.5 select-none transition-colors ${
         isTauriEnv ? "pl-[76px]" : "pl-2.5"
       } ${
@@ -248,18 +269,22 @@ export const TitleBar: React.FC = () => {
       }`}
     >
       {/* Left: Brand & Sidebar Toggle */}
-      <div className="flex items-center gap-1.5 shrink-0" data-no-drag>
-        <div className="flex items-center gap-1.5 pr-0.5">
-          <div className="w-6 h-6 rounded-md bg-gradient-to-br from-indigo-500 via-cyan-500 to-emerald-400 p-[1px] shadow-sm shadow-indigo-500/20">
-            <div
-              className={`w-full h-full rounded-[5px] flex items-center justify-center ${
-                isDark ? "bg-[#0B0D12]" : "bg-white"
-              }`}
-            >
-              <Dna className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
-            </div>
+      <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
+        <div data-tauri-drag-region className="flex items-center gap-1.5 pr-0.5">
+          <div
+            data-tauri-drag-region
+            className={`w-6 h-6 rounded-md border flex items-center justify-center ${
+              isDark
+                ? "bg-[#151924] border-white/[0.12]"
+                : "bg-white border-slate-300/90 shadow-2xs"
+            }`}
+          >
+            <Dna className={`w-3.5 h-3.5 pointer-events-none ${isDark ? "text-cyan-400" : "text-indigo-600"}`} />
           </div>
-          <span className="text-[13px] font-semibold tracking-tight hidden 2xl:inline">
+          <span
+            data-tauri-drag-region
+            className="text-[13px] font-semibold tracking-[-0.015em] hidden 2xl:inline"
+          >
             CrackGene
           </span>
         </div>
@@ -284,10 +309,10 @@ export const TitleBar: React.FC = () => {
         </button>
       </div>
 
-      {/* Center-Left: Keyboard-Accessible Construct Tablist */}
+      {/* Center-Left: Keyboard-Accessible Construct Tablist + Native Drag Region */}
       <div
-        data-no-drag
-        className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar py-1"
+        data-tauri-drag-region
+        className="flex-1 min-w-0 h-full flex items-center gap-1 overflow-x-auto no-scrollbar py-1"
       >
         <div
           role="tablist"
@@ -445,6 +470,9 @@ export const TitleBar: React.FC = () => {
         >
           <Plus className="w-3.5 h-3.5" />
         </button>
+
+        {/* Dedicated native macOS / Tauri drag spacer filling remaining tab strip */}
+        <div data-tauri-drag-region className="flex-1 min-w-[24px] h-full" />
       </div>
 
       {/* Right Controls */}
@@ -586,7 +614,7 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => openWizard()}
-          className="cg-press h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/25 cursor-pointer"
+          className="cg-press h-7 px-2.5 rounded-md text-xs font-medium tracking-[-0.01em] flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white border border-indigo-400/20 shadow-2xs cursor-pointer"
         >
           <GitMerge className="w-3.5 h-3.5" />
           <span>Clone</span>

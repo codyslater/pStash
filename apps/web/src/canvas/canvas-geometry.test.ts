@@ -33,7 +33,11 @@ import {
 } from "./geometry";
 import {
   DARK_THEME,
+  FONT_MONO,
+  FONT_PRESETS,
+  FONT_SANS,
   LIGHT_THEME,
+  getCanvasFonts,
   getCanvasTheme,
   getContrastTextColor,
   getFeatureColor,
@@ -465,6 +469,27 @@ describe("LOD culling, hit-testing, and sequence helpers", () => {
 
     // Memoized hexToRgb returns identical cached reference
     expect(hexToRgb("#10B981")).toBe(hexToRgb("#10B981"));
+
+    // Dynamic typography presets (Native Pro default, zero Inter/JetBrains Mono)
+    expect(FONT_SANS).toContain("SF Pro Text");
+    expect(FONT_MONO).toContain("SF Mono");
+    expect(FONT_SANS).not.toContain("Inter");
+    expect(FONT_MONO).not.toContain("JetBrains Mono");
+    expect(Object.keys(FONT_PRESETS)).toEqual(["native", "plex", "source", "publication"]);
+
+    const plexFonts = getCanvasFonts("plex");
+    expect(plexFonts.fontSans).toContain("IBM Plex Sans");
+    expect(plexFonts.fontMono).toContain("IBM Plex Mono");
+
+    const sourceTheme = getCanvasTheme("dark", { fontPreset: "source" });
+    expect(sourceTheme.fontPreset).toBe("source");
+    expect(sourceTheme.fontSans).toContain("Source Sans 3");
+    expect(sourceTheme.fontMono).toContain("Source Code Pro");
+
+    const pubTheme = getCanvasTheme("light", { fontPreset: "publication" });
+    expect(pubTheme.fontPreset).toBe("publication");
+    expect(pubTheme.fontSans).toContain("Helvetica Neue");
+    expect(pubTheme.fontMono).toContain("Menlo");
   });
 
   it("computes true WCAG 2.1 sRGB relative luminance in getContrastTextColor()", () => {

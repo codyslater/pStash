@@ -30,8 +30,12 @@ export interface CircularMapSvgOptions {
   showTicks?: boolean;
   /** Show scale bar in bottom-right corner (default: true). */
   showScaleBar?: boolean;
-  /** Font family override. */
+  /** Sans-serif font family override (alias: `fontSans`). */
   fontFamily?: string;
+  /** Sans-serif font family override for titles and feature labels. */
+  fontSans?: string;
+  /** Monospace font family override for numeric coordinates, ruler ticks, and enzyme cut sites. */
+  fontMono?: string;
 }
 
 export interface LinearMapSvgOptions {
@@ -43,6 +47,8 @@ export interface LinearMapSvgOptions {
   maxEnzymes?: number;
   showScaleBar?: boolean;
   fontFamily?: string;
+  fontSans?: string;
+  fontMono?: string;
 }
 
 export interface GelSvgOptions {
@@ -52,6 +58,8 @@ export interface GelSvgOptions {
   title?: string;
   showLadderLabels?: boolean;
   fontFamily?: string;
+  fontSans?: string;
+  fontMono?: string;
 }
 
 interface ThemeColors {
@@ -106,8 +114,10 @@ const THEMES: Record<SvgTheme, ThemeColors> = {
   },
 };
 
-const DEFAULT_FONT =
-  "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+const DEFAULT_FONT_SANS =
+  '-apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif';
+const DEFAULT_FONT_MONO =
+  '"SF Mono", Menlo, Consolas, monospace';
 
 function escapeXml(str: string): string {
   return str
@@ -336,7 +346,8 @@ export function exportCircularMapSvg(
   const height = options.height ?? 720;
   const themeKey: SvgTheme = options.theme ?? "light";
   const t = THEMES[themeKey];
-  const font = options.fontFamily ?? DEFAULT_FONT;
+  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
+  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
   const showEnzymes = options.showEnzymes ?? true;
   const maxEnzymes = options.maxEnzymes ?? 14;
   const showTicks = options.showTicks ?? true;
@@ -356,7 +367,7 @@ export function exportCircularMapSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
   );
   svg.push(
-    `  <style>text { font-family: ${font}; user-select: none; }</style>`,
+    `  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`,
   );
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
 
@@ -378,7 +389,7 @@ export function exportCircularMapSvg(
       const pLbl = polarToCartesian(cx, cy, backboneR - 18, ang);
       svg.push(
         `    <line x1="${pIn.x.toFixed(1)}" y1="${pIn.y.toFixed(1)}" x2="${pOut.x.toFixed(1)}" y2="${pOut.y.toFixed(1)}" stroke="${t.tick}" stroke-width="1.2" />`,
-        `    <text x="${pLbl.x.toFixed(1)}" y="${(pLbl.y + 3).toFixed(1)}" font-size="9.5" fill="${t.textSecondary}" text-anchor="middle">${bp === 0 ? "1" : bp}</text>`,
+        `    <text class="mono" x="${pLbl.x.toFixed(1)}" y="${(pLbl.y + 3).toFixed(1)}" font-size="9.5" fill="${t.textSecondary}" text-anchor="middle">${bp === 0 ? "1" : bp}</text>`,
       );
     }
     svg.push(`  </g>`);
@@ -509,7 +520,7 @@ export function exportCircularMapSvg(
       );
     }
     svg.push(
-      `    <text x="${(lbl.side === "right" ? textX + 2 : textX - 2).toFixed(1)}" y="${(lbl.adjustedY + 3.5).toFixed(1)}" font-size="${fontSize}" font-weight="${fontWeight}" fill="${textFill}" text-anchor="${anchorAlign}">${escapeXml(lbl.text)}</text>`,
+      `    <text${lbl.kind === "enzyme" ? ' class="mono"' : ""} x="${(lbl.side === "right" ? textX + 2 : textX - 2).toFixed(1)}" y="${(lbl.adjustedY + 3.5).toFixed(1)}" font-size="${fontSize}" font-weight="${fontWeight}" fill="${textFill}" text-anchor="${anchorAlign}">${escapeXml(lbl.text)}</text>`,
     );
   }
   svg.push(`  </g>`);
@@ -518,8 +529,8 @@ export function exportCircularMapSvg(
   svg.push(
     `  <g class="center-title">`,
     `    <text x="${cx.toFixed(1)}" y="${(cy - 10).toFixed(1)}" font-size="18" font-weight="700" fill="${t.textPrimary}" text-anchor="middle">${escapeXml(construct.name)}</text>`,
-    `    <text x="${cx.toFixed(1)}" y="${(cy + 12).toFixed(1)}" font-size="13" font-weight="500" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(fmtBp(construct.sequence.length))}</text>`,
-    `    <text x="${cx.toFixed(1)}" y="${(cy + 30).toFixed(1)}" font-size="10.5" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(construct.topology)} · ${gc.toFixed(1)}% GC</text>`,
+    `    <text class="mono" x="${cx.toFixed(1)}" y="${(cy + 12).toFixed(1)}" font-size="13" font-weight="500" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(fmtBp(construct.sequence.length))}</text>`,
+    `    <text class="mono" x="${cx.toFixed(1)}" y="${(cy + 30).toFixed(1)}" font-size="10.5" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(construct.topology)} · ${gc.toFixed(1)}% GC</text>`,
     `  </g>`,
   );
 
@@ -534,7 +545,7 @@ export function exportCircularMapSvg(
       `    <line x1="${bx}" y1="${by}" x2="${bx + barW}" y2="${by}" stroke="${t.textSecondary}" stroke-width="2" />`,
       `    <line x1="${bx}" y1="${by - 4}" x2="${bx}" y2="${by + 4}" stroke="${t.textSecondary}" stroke-width="1.5" />`,
       `    <line x1="${bx + barW}" y1="${by - 4}" x2="${bx + barW}" y2="${by + 4}" stroke="${t.textSecondary}" stroke-width="1.5" />`,
-      `    <text x="${(bx + barW / 2).toFixed(1)}" y="${by - 6}" font-size="10" fill="${t.textSecondary}" text-anchor="middle">Tick: ${escapeXml(fmtBp(scaleBp))}</text>`,
+      `    <text class="mono" x="${(bx + barW / 2).toFixed(1)}" y="${by - 6}" font-size="10" fill="${t.textSecondary}" text-anchor="middle">Tick: ${escapeXml(fmtBp(scaleBp))}</text>`,
       `  </g>`,
     );
   }
@@ -554,7 +565,8 @@ export function exportLinearMapSvg(
   const width = options.width ?? 920;
   const themeKey: SvgTheme = options.theme ?? "light";
   const t = THEMES[themeKey];
-  const font = options.fontFamily ?? DEFAULT_FONT;
+  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
+  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
   const showEnzymes = options.showEnzymes ?? true;
   const maxEnzymes = options.maxEnzymes ?? 16;
   const showScaleBar = options.showScaleBar ?? true;
@@ -589,14 +601,14 @@ export function exportLinearMapSvg(
   svg.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
   );
-  svg.push(`  <style>text { font-family: ${font}; user-select: none; }</style>`);
+  svg.push(`  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
 
   // Header
   svg.push(
     `  <g class="header">`,
     `    <text x="${padX}" y="28" font-size="16" font-weight="700" fill="${t.textPrimary}">${escapeXml(construct.name)}</text>`,
-    `    <text x="${width - padX}" y="28" font-size="11.5" fill="${t.textSecondary}" text-anchor="end">${escapeXml(fmtBp(construct.sequence.length))} · ${escapeXml(construct.topology)} · ${gc.toFixed(1)}% GC</text>`,
+    `    <text class="mono" x="${width - padX}" y="28" font-size="11.5" fill="${t.textSecondary}" text-anchor="end">${escapeXml(fmtBp(construct.sequence.length))} · ${escapeXml(construct.topology)} · ${gc.toFixed(1)}% GC</text>`,
     `  </g>`,
   );
 
@@ -610,7 +622,7 @@ export function exportLinearMapSvg(
     const x = bpToX(bp);
     svg.push(
       `    <line x1="${x.toFixed(1)}" y1="${backboneY}" x2="${x.toFixed(1)}" y2="${backboneY + 6}" stroke="${t.tick}" stroke-width="1.2" />`,
-      `    <text x="${x.toFixed(1)}" y="${backboneY + 18}" font-size="9.5" fill="${t.textSecondary}" text-anchor="middle">${bp === 0 ? "1" : bp}</text>`,
+      `    <text class="mono" x="${x.toFixed(1)}" y="${backboneY + 18}" font-size="9.5" fill="${t.textSecondary}" text-anchor="middle">${bp === 0 ? "1" : bp}</text>`,
     );
   }
   svg.push(`  </g>`);
@@ -635,7 +647,7 @@ export function exportLinearMapSvg(
         const labelY = backboneY - 12 - row * 14;
         svg.push(
           `    <line x1="${x.toFixed(1)}" y1="${backboneY}" x2="${x.toFixed(1)}" y2="${labelY + 3}" stroke="${t.enzymeTick}" stroke-width="1" />`,
-          `    <text x="${x.toFixed(1)}" y="${labelY}" font-size="10" font-weight="500" fill="${t.enzymeText}" text-anchor="middle">${escapeXml(site.enzymeName)} (${site.topCut + 1})</text>`,
+          `    <text class="mono" x="${x.toFixed(1)}" y="${labelY}" font-size="10" font-weight="500" fill="${t.enzymeText}" text-anchor="middle">${escapeXml(site.enzymeName)} (${site.topCut + 1})</text>`,
         );
       }
       svg.push(`  </g>`);
@@ -712,7 +724,7 @@ export function exportLinearMapSvg(
       `    <line x1="${bx.toFixed(1)}" y1="${by}" x2="${(bx + barW).toFixed(1)}" y2="${by}" stroke="${t.textSecondary}" stroke-width="2" />`,
       `    <line x1="${bx.toFixed(1)}" y1="${by - 4}" x2="${bx.toFixed(1)}" y2="${by + 4}" stroke="${t.textSecondary}" stroke-width="1.5" />`,
       `    <line x1="${(bx + barW).toFixed(1)}" y1="${by - 4}" x2="${(bx + barW).toFixed(1)}" y2="${by + 4}" stroke="${t.textSecondary}" stroke-width="1.5" />`,
-      `    <text x="${(bx + barW / 2).toFixed(1)}" y="${by - 6}" font-size="10" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(fmtBp(scaleBp))}</text>`,
+      `    <text class="mono" x="${(bx + barW / 2).toFixed(1)}" y="${by - 6}" font-size="10" fill="${t.textSecondary}" text-anchor="middle">${escapeXml(fmtBp(scaleBp))}</text>`,
       `  </g>`,
     );
   }
@@ -731,7 +743,8 @@ export function exportGelSvg(
 ): string {
   const themeKey: SvgTheme = options.theme ?? "dark";
   const t = THEMES[themeKey];
-  const font = options.fontFamily ?? DEFAULT_FONT;
+  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
+  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
   const showLadderLabels = options.showLadderLabels ?? true;
 
   const laneCount = Math.max(1, gel.lanes.length);
@@ -757,7 +770,7 @@ export function exportGelSvg(
   svg.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
   );
-  svg.push(`  <style>text { font-family: ${font}; user-select: none; }</style>`);
+  svg.push(`  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
   if (themeKey === "dark") {
     svg.push(
       `  <defs>`,
@@ -773,7 +786,7 @@ export function exportGelSvg(
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
   svg.push(
     `  <text x="${gelLeft}" y="${headerY}" font-size="14" font-weight="700" fill="${t.textPrimary}">${escapeXml(options.title ?? "Virtual Agarose Gel Electrophoresis")}</text>`,
-    `  <text x="${gelRight}" y="${headerY}" font-size="11" fill="${t.textSecondary}" text-anchor="end">${gel.agarosePercent.toFixed(1)}% agarose · ${gel.voltageV} V · ${gel.runTimeMin} min</text>`,
+    `  <text class="mono" x="${gelRight}" y="${headerY}" font-size="11" fill="${t.textSecondary}" text-anchor="end">${gel.agarosePercent.toFixed(1)}% agarose · ${gel.voltageV} V · ${gel.runTimeMin} min</text>`,
   );
   svg.push(
     `  <rect x="${gelLeft}" y="${gelTop}" width="${gelW}" height="${gelH}" rx="6" fill="${t.gelBg}" stroke="${t.gelBorder}" stroke-width="1.5" />`,
@@ -821,7 +834,7 @@ export function exportGelSvg(
       for (const lbl of placed) {
         svg.push(
           `    <line x1="${(gelLeft - 6).toFixed(1)}" y1="${lbl.adjustedY.toFixed(1)}" x2="${gelLeft}" y2="${lbl.y.toFixed(1)}" stroke="${t.tick}" stroke-width="0.8" />`,
-          `    <text x="${(gelLeft - 9).toFixed(1)}" y="${(lbl.adjustedY + 3.2).toFixed(1)}" font-size="${lbl.isRef ? "10" : "9"}" font-weight="${lbl.isRef ? "700" : "400"}" fill="${lbl.isRef ? t.textPrimary : t.textSecondary}" text-anchor="end">${escapeXml(lbl.text)}</text>`,
+          `    <text class="mono" x="${(gelLeft - 9).toFixed(1)}" y="${(lbl.adjustedY + 3.2).toFixed(1)}" font-size="${lbl.isRef ? "10" : "9"}" font-weight="${lbl.isRef ? "700" : "400"}" fill="${lbl.isRef ? t.textPrimary : t.textSecondary}" text-anchor="end">${escapeXml(lbl.text)}</text>`,
         );
       }
       svg.push(`  </g>`);

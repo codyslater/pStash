@@ -29,13 +29,14 @@ import type {
 } from "@crackgene/bio-core";
 import {
   type CanvasThemeMode,
-  FONT_MONO,
-  FONT_SANS,
+  type FontPreset,
   drawCanvasTooltip,
   getCanvasTheme,
   setupRetinaCanvas,
   traceRoundedRect,
   truncateTextWithEllipsis,
+  useCanvasFontPreset,
+  useCanvasFontReady,
   useDevicePixelRatio,
   withAlpha,
 } from "./theme";
@@ -65,6 +66,7 @@ export interface AgaroseGelCanvasProps {
   fragmentsByLane?: Record<string, DigestFragment[]>;
   selectedBand?: { laneId: string; bandIndex: number } | null;
   theme?: CanvasThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   dyePreset?: GelDyePreset;
   /** UV transilluminator exposure multiplier (0.4 - 2.0, default 1.0). */
@@ -102,6 +104,7 @@ interface GelCacheEntry {
   dpr: number;
   simulation: GelSimulationResult;
   themeMode: CanvasThemeMode;
+  fontPreset: FontPreset;
   colorBlindSafe: boolean;
   dyePreset: GelDyePreset;
   exposure: number;
@@ -307,6 +310,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       fragmentsByLane,
       selectedBand = null,
       theme: themeMode = "dark",
+      fontPreset,
       colorBlindSafe = false,
       dyePreset = "sybr_safe",
       exposure = 1.0,
@@ -338,9 +342,10 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
     });
     const lastRunTriggerRef = useRef<number | undefined>(runTrigger);
 
+    const activeFontPreset = useCanvasFontPreset(fontPreset);
     const theme = useMemo(
-      () => getCanvasTheme(themeMode, { colorBlindSafe }),
-      [themeMode, colorBlindSafe]
+      () => getCanvasTheme(themeMode, { colorBlindSafe, fontPreset: activeFontPreset }),
+      [themeMode, colorBlindSafe, activeFontPreset]
     );
     const dye = useMemo(() => getDyePalette(themeMode, dyePreset), [themeMode, dyePreset]);
 
@@ -350,6 +355,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       selectedBand,
       theme,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       dyePreset,
       dye,
@@ -366,6 +372,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       selectedBand,
       theme,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       dyePreset,
       dye,
@@ -406,14 +413,14 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
           ? `${Math.round(sim.runTimeMin * rawT)} / ${sim.runTimeMin} min`
           : `${sim.runTimeMin} min`;
 
-        ctx.font = `600 11px ${FONT_MONO}`;
+        ctx.font = `600 11px ${t.fontMono}`;
         ctx.fillStyle = t.textSecondary;
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
         const metaText = `${sim.agarosePercent.toFixed(1)}% Agarose · ${sim.voltageV}V · ${timeStr}`;
         ctx.fillText(truncateTextWithEllipsis(ctx, metaText, Math.max(80, width - 135)), 16, headerY);
 
-        ctx.font = `500 10.5px ${FONT_MONO}`;
+        ctx.font = `500 10.5px ${t.fontMono}`;
         ctx.fillStyle = t.textMuted;
         ctx.textAlign = "right";
         ctx.fillText(getDyeHeaderLabel(t.mode, p.dyePreset), width - 16, headerY);
@@ -454,7 +461,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
         ctx.restore();
 
         if (lanes.length === 0) {
-          ctx.font = `500 12px ${FONT_SANS}`;
+          ctx.font = `500 12px ${t.fontSans}`;
           ctx.fillStyle = t.textMuted;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
@@ -496,7 +503,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
           const wellX = centerX - wellW / 2;
 
           ctx.save();
-          ctx.font = `${lane.kind === "ladder" ? 700 : 500} 11px ${FONT_SANS}`;
+          ctx.font = `${lane.kind === "ladder" ? 700 : 500} 11px ${t.fontSans}`;
           ctx.fillStyle = lane.kind === "ladder" ? t.textPrimary : t.textSecondary;
           ctx.textAlign = "center";
           ctx.textBaseline = "bottom";
@@ -649,7 +656,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
               ctx.lineWidth = item.band.isReferenceBand ? 1.2 : 0.85;
               ctx.stroke();
 
-              ctx.font = `${item.band.isReferenceBand ? 700 : 400} 10.5px ${FONT_MONO}`;
+              ctx.font = `${item.band.isReferenceBand ? 700 : 400} 10.5px ${t.fontMono}`;
               ctx.fillStyle = item.band.isReferenceBand ? t.textPrimary : t.textMuted;
               ctx.textAlign = "right";
               ctx.textBaseline = "middle";
@@ -723,6 +730,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
             cache.dpr === dpr &&
             cache.simulation === p.simulation &&
             cache.themeMode === p.themeMode &&
+            cache.fontPreset === p.theme.fontPreset &&
             cache.colorBlindSafe === p.colorBlindSafe &&
             cache.dyePreset === p.dyePreset &&
             cache.exposure === p.exposure &&
@@ -744,6 +752,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
                 dpr,
                 simulation: p.simulation,
                 themeMode: p.themeMode,
+                fontPreset: p.theme.fontPreset,
                 colorBlindSafe: p.colorBlindSafe,
                 dyePreset: p.dyePreset,
                 exposure: p.exposure,
@@ -847,7 +856,13 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       }
     }, [drawFrame]);
 
+    const handleFontsReady = useCallback(() => {
+      gelCacheRef.current = null;
+      scheduleRender();
+    }, [scheduleRender]);
+
     useDevicePixelRatio(scheduleRender);
+    useCanvasFontReady(handleFontsReady);
 
     const runAnimation = useCallback(() => {
       if (prefersReducedMotion()) {
@@ -877,6 +892,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       fragmentsByLane,
       selectedBand,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       dyePreset,
       exposure,

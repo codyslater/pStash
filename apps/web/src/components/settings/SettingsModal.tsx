@@ -20,6 +20,7 @@ import {
   Sun,
   Terminal,
   Trash2,
+  Type,
   X,
   Zap,
 } from "lucide-react";
@@ -29,6 +30,7 @@ import {
   cleanPastedDna,
 } from "@crackgene/bio-core";
 import { REBASE_ENZYMES } from "@crackgene/bio-data";
+import { FONT_PRESET_LIST } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { ConfirmModal, getTauriInvoke, useModalFocusTrap } from "../common";
 
@@ -219,6 +221,8 @@ export const SettingsModal: React.FC = () => {
   const setOpen = useWorkbenchStore((s) => s.setSettingsOpen);
   const theme = useWorkbenchStore((s) => s.theme);
   const setTheme = useWorkbenchStore((s) => s.setTheme);
+  const fontPreset = useWorkbenchStore((s) => s.fontPreset);
+  const setFontPreset = useWorkbenchStore((s) => s.setFontPreset);
   const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
   const setColorBlindSafe = useWorkbenchStore((s) => s.setColorBlindSafe);
   const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
@@ -324,8 +328,8 @@ export const SettingsModal: React.FC = () => {
   const isDark = theme === "dark";
   const mutedText = isDark ? "text-slate-400" : "text-slate-600";
   const sectionHeading = isDark
-    ? "text-xs font-semibold uppercase tracking-wider text-slate-300"
-    : "text-xs font-semibold uppercase tracking-wider text-slate-700";
+    ? "text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-400"
+    : "text-[11px] font-semibold uppercase tracking-[0.05em] text-slate-500";
 
   const copyWithState = async (key: string, text: string, label: string) => {
     const ok = await copyToClipboard(text, label);
@@ -785,6 +789,106 @@ export const SettingsModal: React.FC = () => {
                           }`}
                         />
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Offline Typography Preset Switcher (2x2 Grid) */}
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-3">
+                      <h3 className={`${sectionHeading} flex items-center gap-1.5`}>
+                        <Type className="w-3.5 h-3.5 opacity-80" />
+                        <span>Typography</span>
+                      </h3>
+                      <span className={`text-[11px] ${mutedText}`}>
+                        100% offline · UI, Canvas &amp; SVG export
+                      </span>
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label="Typography font preset"
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                    >
+                      {FONT_PRESET_LIST.map((preset) => {
+                        const selected = fontPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => setFontPreset(preset.id)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                              selected
+                                ? isDark
+                                  ? "border-indigo-400/70 bg-indigo-500/12 ring-1 ring-indigo-400/25"
+                                  : "border-indigo-600 bg-indigo-50/80 ring-1 ring-indigo-500/20"
+                                : isDark
+                                  ? "border-white/[0.08] bg-[#1A1E2B]/50 hover:border-white/20"
+                                  : "border-slate-200 bg-slate-50/80 hover:border-slate-300"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className="text-xs font-semibold truncate"
+                                  style={{ fontFamily: preset.sans }}
+                                >
+                                  {preset.name}
+                                </span>
+                                <span
+                                  className={`text-[10.5px] px-1.5 py-0.5 rounded font-medium shrink-0 ${
+                                    selected
+                                      ? isDark
+                                        ? "bg-indigo-400/20 text-indigo-200"
+                                        : "bg-indigo-100 text-indigo-800"
+                                      : isDark
+                                        ? "bg-white/[0.06] text-slate-400"
+                                        : "bg-slate-200/80 text-slate-600"
+                                  }`}
+                                >
+                                  {preset.tagline}
+                                </span>
+                              </div>
+                              {selected && (
+                                <Check
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isDark ? "text-indigo-300" : "text-indigo-600"
+                                  }`}
+                                />
+                              )}
+                            </div>
+
+                            {/* Live real-font sans + mono specimen */}
+                            <div
+                              className={`mt-2 px-2.5 py-1.5 rounded-lg border text-[11.5px] flex items-center justify-between gap-2 ${
+                                isDark
+                                  ? "bg-[#0B0D12]/80 border-white/[0.07]"
+                                  : "bg-white border-slate-200/90"
+                              }`}
+                            >
+                              <span
+                                className="font-semibold truncate"
+                                style={{ fontFamily: preset.sans }}
+                              >
+                                pET28a-eGFP
+                              </span>
+                              <span className="opacity-35 shrink-0">·</span>
+                              <span
+                                className={`tabular-nums tracking-tight shrink-0 ${
+                                  isDark ? "text-cyan-300" : "text-indigo-700"
+                                }`}
+                                style={{ fontFamily: preset.mono }}
+                              >
+                                ATGGTGAGCA
+                              </span>
+                            </div>
+
+                            <div className={`text-[10.5px] mt-1.5 flex items-center justify-between gap-2 ${mutedText}`}>
+                              <span className="truncate">{preset.sansLabel} + {preset.monoLabel}</span>
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 

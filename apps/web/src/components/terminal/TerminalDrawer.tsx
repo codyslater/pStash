@@ -29,6 +29,7 @@ import {
   type ExportFileFormat,
   useWorkbenchStore,
 } from "../../store/workbench-store";
+import { getCanvasFonts } from "../../canvas";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
 import { getTauriInvoke, isTauriEnvironment } from "../common";
 
@@ -99,6 +100,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const isOpen = useWorkbenchStore((s) => s.terminalOpen);
   const setOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const theme = useWorkbenchStore((s) => s.theme);
+  const fontPreset = useWorkbenchStore((s) => s.fontPreset);
   const constructs = useWorkbenchStore((s) => s.constructs);
   const constructRevisions = useWorkbenchStore((s) => s.constructRevisions);
   const customFeatures = useWorkbenchStore((s) => s.customFeatures);
@@ -152,6 +154,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const xtermHostRef = useRef<HTMLDivElement>(null);
   const xtermMountedRef = useRef(false);
+  const xtermInstanceRef = useRef<{ options: { fontFamily?: string } } | null>(null);
+
+  useEffect(() => {
+    if (xtermInstanceRef.current) {
+      xtermInstanceRef.current.options.fontFamily = getCanvasFonts(fontPreset).fontMono;
+    }
+  }, [fontPreset]);
 
   const isDark = theme === "dark";
   const isTauri = isTauriEnvironment();
@@ -223,7 +232,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         const term = new Terminal({
           cursorBlink: true,
           fontSize: 12,
-          fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
+          fontFamily: getCanvasFonts(useWorkbenchStore.getState().fontPreset).fontMono,
           theme: isDark
             ? {
                 background: "#0B0D12",
@@ -243,6 +252,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         term.open(xtermHostRef.current);
         fitAddon.fit();
         xtermMountedRef.current = true;
+        xtermInstanceRef.current = term;
 
         const invoke = getTauriInvoke();
         let activeSessionId: string | null = null;
@@ -385,6 +395,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             void invoke("pty_kill", { sessionId: activeSessionId }).catch(() => {});
           }
           term.dispose();
+          xtermInstanceRef.current = null;
           xtermMountedRef.current = false;
         };
       } catch {

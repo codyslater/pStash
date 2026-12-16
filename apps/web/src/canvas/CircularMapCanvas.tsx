@@ -32,14 +32,15 @@ import type {
 import {
   type CanvasTheme,
   type CanvasThemeMode,
-  FONT_MONO,
-  FONT_SANS,
+  type FontPreset,
   drawCanvasTooltip,
   getCanvasTheme,
   getFeatureColor,
   setupRetinaCanvas,
   traceRoundedRect,
   truncateTextWithEllipsis,
+  useCanvasFontPreset,
+  useCanvasFontReady,
   useDevicePixelRatio,
   withAlpha,
 } from "./theme";
@@ -93,6 +94,7 @@ export interface CircularMapCanvasProps {
   selectedFeatureId?: string | null;
   selectedCutSiteKey?: string | null;
   theme?: CanvasThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   showEnzymes?: boolean;
   uniqueCuttersOnly?: boolean;
@@ -196,6 +198,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       selectedFeatureId = null,
       selectedCutSiteKey = null,
       theme: themeMode = "dark",
+      fontPreset,
       colorBlindSafe = false,
       showEnzymes = true,
       uniqueCuttersOnly = false,
@@ -291,10 +294,11 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
     const seqLength = Math.max(1, construct.sequence.length);
     const activeGuides = crisprGuides ?? construct.crisprGuides ?? [];
+    const activeFontPreset = useCanvasFontPreset(fontPreset);
     const effectiveThemeMode: CanvasThemeMode = publicationMode ? "light" : themeMode;
     const theme = useMemo(
-      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe }),
-      [effectiveThemeMode, colorBlindSafe]
+      () => getCanvasTheme(effectiveThemeMode, { colorBlindSafe, fontPreset: activeFontPreset }),
+      [effectiveThemeMode, colorBlindSafe, activeFontPreset]
     );
 
     // Precompute GC% and radial GC profile (memoized on sequence)
@@ -952,7 +956,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         // Draw coordinate tick numbers AFTER inner features, cleanly inside `innerFeatureFloor - 12`!
         if (tickNumberR > 42 && majorTickBps.length > 0) {
           ctx.save();
-          ctx.font = `500 10px ${FONT_MONO}`;
+          ctx.font = `500 10px ${t.fontMono}`;
           ctx.fillStyle = t.textMuted;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
@@ -1279,7 +1283,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
                 ? 600
                 : 400;
             const fontSize = isFeat ? (pub ? 11.5 : 11) : 10.5;
-            ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? FONT_SANS : FONT_MONO}`;
+            ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? t.fontSans : t.fontMono}`;
             ctx.textAlign = lbl.align;
 
             const textX = clampedLabelX + (lbl.side === "right" ? 5 : -5);
@@ -1292,9 +1296,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             let subtextRendered = false;
             let subW = 0;
             if (lbl.subtext && baseRadius > 100) {
-              ctx.font = `400 10px ${FONT_MONO}`;
+              ctx.font = `400 10px ${t.fontMono}`;
               subW = ctx.measureText(lbl.subtext).width;
-              ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? FONT_SANS : FONT_MONO}`;
+              ctx.font = `${fontWeight} ${fontSize}px ${isFeat ? t.fontSans : t.fontMono}`;
             }
 
             const fullW = ctx.measureText(lbl.text).width;
@@ -1327,7 +1331,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
             if (canShowSub && lbl.subtext) {
               subtextRendered = true;
-              ctx.font = `400 10px ${FONT_MONO}`;
+              ctx.font = `400 10px ${t.fontMono}`;
               ctx.fillStyle = t.textMuted;
               const subX =
                 lbl.side === "right" ? textX + renderedW + 5 : textX - renderedW - 5;
@@ -1357,11 +1361,19 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
           const compactHub = innerFeatureFloor < 78 || gcInnerEdgeR < 58;
           const maxCenterW = Math.max(
-            78,
-            Math.min(innerFeatureFloor * 1.56, gcInnerEdgeR * 1.92)
+            84,
+            Math.min(innerFeatureFloor * 1.72, gcInnerEdgeR * 1.94)
           );
-          const titleSize = Math.max(11.5, Math.min(18, baseRadius * 0.11));
-          ctx.font = `${pub ? 700 : 600} ${titleSize}px ${FONT_SANS}`;
+          let titleSize = Math.max(11.5, Math.min(18, baseRadius * 0.11));
+          ctx.font = `${pub ? 700 : 600} ${titleSize}px ${t.fontSans}`;
+          if (ctx.measureText(p.construct.name).width > maxCenterW && titleSize > 11) {
+            const fitted = Math.max(
+              10.5,
+              titleSize * (maxCenterW / Math.max(1, ctx.measureText(p.construct.name).width))
+            );
+            titleSize = Math.min(titleSize, fitted);
+            ctx.font = `${pub ? 700 : 600} ${titleSize}px ${t.fontSans}`;
+          }
           ctx.fillStyle = t.textPrimary;
           const titleY = compactHub ? cy - 8 : pub ? cy - 12 : cy - 18;
           ctx.fillText(
@@ -1371,7 +1383,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           );
 
           const subFontSize = Math.max(10.5, titleSize * 0.72);
-          ctx.font = `500 ${subFontSize}px ${FONT_MONO}`;
+          ctx.font = `500 ${subFontSize}px ${t.fontMono}`;
           ctx.fillStyle = t.textSecondary;
 
           if (pub) {
@@ -1384,7 +1396,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               cy + 7
             );
             if (!compactHub) {
-              ctx.font = `400 10.5px ${FONT_MONO}`;
+              ctx.font = `400 10.5px ${t.fontMono}`;
               ctx.fillStyle = t.textMuted;
               ctx.fillText(`${p.gcPercent.toFixed(1)}% GC`, cx, cy + 22);
             }
@@ -1411,7 +1423,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
             // Topology pill badge
             const badgeText = p.construct.topology === "circular" ? "CIRCULAR" : "LINEAR";
-            ctx.font = `600 10px ${FONT_MONO}`;
+            ctx.font = `600 10px ${t.fontMono}`;
             const badgeW = ctx.measureText(badgeText).width + 14;
             const badgeY = cy + 16;
             traceRoundedRect(ctx, cx - badgeW / 2, badgeY, badgeW, 17, 8.5);
@@ -1429,7 +1441,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
                 ? `✓ VERIFIED ${p.verification.coveragePercent.toFixed(0)}%`
                 : `▲ ${p.verification.variants.length} VARIANT${p.verification.variants.length === 1 ? "" : "S"}`;
               const vColor = p.verification.passed ? t.verificationOk : t.verificationErr;
-              ctx.font = `600 10px ${FONT_MONO}`;
+              ctx.font = `600 10px ${t.fontMono}`;
               const vw = ctx.measureText(vText).width + 14;
               const vy = badgeY + 21;
               traceRoundedRect(ctx, cx - vw / 2, vy, vw, 17, 8.5);
@@ -1459,7 +1471,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             const dispEnd = norm.end === 0 ? len : norm.end;
             const selText = `${dispStart.toLocaleString()}..${dispEnd.toLocaleString()} · ${formatBp(norm.length)}${norm.wrapsOrigin ? " (origin wrap)" : ""}`;
             ctx.save();
-            ctx.font = `500 11px ${FONT_MONO}`;
+            ctx.font = `500 11px ${t.fontMono}`;
             const maxPillW = Math.max(120, width - 28);
             const clippedSelText = truncateTextWithEllipsis(ctx, selText, maxPillW - 26);
             const tw = ctx.measureText(clippedSelText).width;
@@ -1668,8 +1680,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       }
     }, [drawFrame]);
 
-    // Multi-monitor Retina <-> 1x sharpness listener
+    // Multi-monitor Retina <-> 1x sharpness listener & offline font readiness
     useDevicePixelRatio(scheduleRender);
+    useCanvasFontReady(scheduleRender);
 
     // Reset camera + clear hover/drag + play 280ms entrance reveal on construct switch
     useEffect(() => {
@@ -1719,6 +1732,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       selectedFeatureId,
       selectedCutSiteKey,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       showEnzymes,
       uniqueCuttersOnly,
@@ -1796,6 +1810,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             overridePub: true,
             overrideTheme: getCanvasTheme("light", {
               colorBlindSafe: propsRef.current.colorBlindSafe,
+              fontPreset: propsRef.current.theme.fontPreset,
             }),
           });
           return offscreen.toDataURL("image/png");

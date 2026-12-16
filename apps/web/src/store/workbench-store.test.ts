@@ -195,7 +195,25 @@ describe("workbench-store reliability & data integrity", () => {
     expect(beforeIds.has(activeAfterRename!)).toBe(false);
   });
 
-  it("separates UI prefs key from durable documents key", () => {
+  it("separates UI prefs key from durable documents key and updates fontPreset", () => {
     expect(PREFS_KEY).not.toBe(STORAGE_KEY);
+    const store = useWorkbenchStore.getState();
+    expect(store.fontPreset).toBe("native");
+
+    store.setFontPreset("plex");
+    expect(useWorkbenchStore.getState().fontPreset).toBe("plex");
+    if (typeof document !== "undefined") {
+      expect(document.documentElement.dataset.fontPreset).toBe("plex");
+    }
+    if (typeof window !== "undefined") {
+      const saved = JSON.parse(window.localStorage.getItem(PREFS_KEY) || "{}") as {
+        fontPreset?: string;
+      };
+      expect(saved.fontPreset).toBe("plex");
+    }
+
+    // Restore default
+    store.setFontPreset("native");
+    expect(useWorkbenchStore.getState().fontPreset).toBe("native");
   });
 });

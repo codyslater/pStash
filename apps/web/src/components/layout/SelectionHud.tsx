@@ -261,8 +261,8 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       <footer
         className={`relative min-h-10 h-auto py-1 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-xs backdrop-blur-md cg-hud-rise transition-colors ${
           isDark
-            ? "bg-[#12151E]/95 border-indigo-500/30 text-slate-100"
-            : "bg-indigo-50/95 border-indigo-200 text-slate-900"
+            ? "bg-[#11141D]/95 border-white/[0.09] text-slate-100"
+            : "bg-[#F8FAFC]/95 border-slate-200/90 text-slate-900"
         }`}
       >
         {/* Inline Base Edit + Live CDS Frameshift Warning Popover */}
@@ -668,15 +668,15 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             onClick={openEditBases}
             aria-pressed={editingBases}
             title="Edit selected bases with live CDS frameshift & stop-codon check"
-            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
+            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
               editingBases
-                ? "bg-cyan-700 text-white"
+                ? "bg-indigo-600 text-white"
                 : isDark
-                  ? "bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/25"
-                  : "bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-300"
+                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+                  : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
             }`}
           >
-            <Pencil className="w-3 h-3" />
+            <Pencil className={`w-3 h-3 ${editingBases ? "text-white" : isDark ? "text-cyan-400" : "text-cyan-700"}`} />
             Edit
           </button>
 
@@ -686,13 +686,13 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               onClick={() => rotateActiveOrigin(selection.start)}
               aria-label="Set Origin"
               title={`Set plasmid origin (bp 1) to bp ${metrics.displayStart}`}
-              className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
+              className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
                 isDark
-                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
+                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
                   : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
               }`}
             >
-              <RotateCw className={`w-3 h-3 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+              <RotateCw className={`w-3 h-3 ${isDark ? "text-slate-300" : "text-slate-600"}`} />
               Origin
             </button>
           )}
@@ -705,13 +705,15 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               setAddingFeature((v) => !v);
             }}
             aria-pressed={addingFeature}
-            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer ${
-              isDark
-                ? "bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/25"
-                : "bg-indigo-100 hover:bg-indigo-200/80 text-indigo-800 border border-indigo-300"
+            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+              addingFeature
+                ? "bg-indigo-600 text-white"
+                : isDark
+                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+                  : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
             }`}
           >
-            <BookmarkPlus className="w-3 h-3" />
+            <BookmarkPlus className={`w-3 h-3 ${addingFeature ? "text-white" : isDark ? "text-indigo-400" : "text-indigo-600"}`} />
             Feature
           </button>
 
@@ -721,11 +723,11 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             title="Site-Directed Mutagenesis (SDM)"
             className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
-                ? "bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/25"
-                : "bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300"
+                ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
             }`}
           >
-            <FlaskConical className="w-3 h-3" />
+            <FlaskConical className={`w-3 h-3 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
             SDM
           </button>
 

@@ -6,7 +6,7 @@
  * ref-backed zero-lag trackpad scrolling + distance-clamped smooth jump glide.
  *
  * Tracks:
- * - 5'->3' top strand & 3'->5' complementary bottom strand in crisp 13px JetBrains Mono
+ * - 5'->3' top strand & 3'->5' complementary bottom strand in crisp 13px monospace
  * - Coordinate ruler every 10 bp + tabular-nums left gutter
  * - CDS-aligned, 3-frame, or 6-frame amino acid translation (handles row-wrapped codons)
  * - Restriction enzyme cleavage glyphs with split row-wrapping brackets & deduplicated pills
@@ -34,8 +34,7 @@ import type {
 } from "@crackgene/bio-core";
 import {
   type CanvasThemeMode,
-  FONT_MONO,
-  FONT_SANS,
+  type FontPreset,
   drawCanvasTooltip,
   getCanvasTheme,
   getContrastTextColor,
@@ -44,6 +43,8 @@ import {
   snapHairline,
   traceRoundedRect,
   truncateTextWithEllipsis,
+  useCanvasFontPreset,
+  useCanvasFontReady,
   useDevicePixelRatio,
   withAlpha,
 } from "./theme";
@@ -114,6 +115,7 @@ export interface SequenceCanvasProps {
   selection?: SequenceSelection | null;
   selectedFeatureId?: string | null;
   theme?: CanvasThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   tracks?: Partial<SequenceTrackVisibility>;
   basesPerRow?: number;
@@ -237,6 +239,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       selection = null,
       selectedFeatureId = null,
       theme: themeMode = "dark",
+      fontPreset,
       colorBlindSafe = false,
       tracks: tracksProp,
       basesPerRow: basesPerRowProp,
@@ -321,9 +324,10 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       [tracksProp]
     );
 
+    const activeFontPreset = useCanvasFontPreset(fontPreset);
     const theme = useMemo(
-      () => getCanvasTheme(themeMode, { colorBlindSafe }),
-      [themeMode, colorBlindSafe]
+      () => getCanvasTheme(themeMode, { colorBlindSafe, fontPreset: activeFontPreset }),
+      [themeMode, colorBlindSafe, activeFontPreset]
     );
     const seq = construct.sequence;
     const seqLength = seq.length;
@@ -745,7 +749,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         ctx.stroke();
 
         if (p.seqLength === 0) {
-          ctx.font = `500 13px ${FONT_SANS}`;
+          ctx.font = `500 13px ${t.fontSans}`;
           ctx.fillStyle = t.textMuted;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
@@ -791,7 +795,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const bpToRowX = (col: number) =>
           colToPixelX(col, m.gutterWidth, m.charWidth, m.groupSize, m.groupGapPx);
 
-        const codonFont = `600 ${p.tracks.aminoAcidFormat === "3-letter" ? 10.5 : 10.5}px ${FONT_MONO}`;
+        const codonFont = `600 ${p.tracks.aminoAcidFormat === "3-letter" ? 10.5 : 10.5}px ${t.fontMono}`;
 
         // Render ONLY the visible virtual rows!
         for (let row = metrics.startRow; row <= metrics.endRow; row++) {
@@ -825,7 +829,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           }
 
           // Left gutter 1-indexed coordinate (tabular-nums)
-          ctx.font = `500 11px ${FONT_MONO}`;
+          ctx.font = `500 11px ${t.fontMono}`;
           ctx.fillStyle = t.textMuted;
           ctx.textAlign = "right";
           ctx.textBaseline = "middle";
@@ -836,7 +840,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           );
 
           // 5' / 3' strand markers in gutter (>=10.5px readable!)
-          ctx.font = `600 10.5px ${FONT_MONO}`;
+          ctx.font = `600 10.5px ${t.fontMono}`;
           ctx.fillStyle = t.textMuted;
           ctx.fillText("5'", m.gutterWidth - 16, rowTop + m.rulerY + 7);
           if (p.tracks.complement) {
@@ -844,7 +848,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           }
 
           // 1. Coordinate ruler ticks every 10 bp
-          ctx.font = `400 10.5px ${FONT_MONO}`;
+          ctx.font = `400 10.5px ${t.fontMono}`;
           ctx.textAlign = "left";
           ctx.textBaseline = "bottom";
           ctx.fillStyle = t.textMuted;
@@ -890,9 +894,9 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
             );
           }
 
-          // 4. Top Strand (5' -> 3') & Bottom Strand (3' -> 5') in crisp 13px JetBrains Mono
+          // 4. Top Strand (5' -> 3') & Bottom Strand (3' -> 5') in crisp 13px monospace
           // Uses precomputed `t.basesComplement` (0.85 opacity) — zero per-frame withAlpha() allocations!
-          ctx.font = `600 13px ${FONT_MONO}`;
+          ctx.font = `600 13px ${t.fontMono}`;
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           const topBaseMidY = rowTop + m.topStrandY + 9.5;
@@ -916,7 +920,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
           // Second pass: complement strand (clean 0.85 precomputed colors, no fillStyle ping-pong)
           if (p.tracks.complement) {
-            ctx.font = `500 13px ${FONT_MONO}`;
+            ctx.font = `500 13px ${t.fontMono}`;
             for (let col = 0; col < rowLen; col++) {
               const bp = rowStartBp + col;
               const comp = complementBase(p.seq[bp]);
@@ -1072,7 +1076,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 site.recognitionStart >= rowStartBp && site.recognitionStart < rowEndBp;
               if (isPillRow) {
                 const label = isBlocked ? `${site.enzymeName}*` : site.enzymeName;
-                ctx.font = `${isUnique ? 600 : 500} 10.5px ${FONT_MONO}`;
+                ctx.font = `${isUnique ? 600 : 500} 10.5px ${t.fontMono}`;
                 const pillW = ctx.measureText(label).width + 10;
                 const pillX = Math.max(m.gutterWidth, Math.max(lastPillEndX + 4, recX1));
                 const pillY = rowTop + m.enzymeY + 2;
@@ -1214,7 +1218,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                     ];
 
               frames.forEach((fr, laneIdx) => {
-                ctx.font = `500 10.5px ${FONT_MONO}`;
+                ctx.font = `500 10.5px ${t.fontMono}`;
                 ctx.fillStyle = t.textMuted;
                 ctx.textAlign = "right";
                 ctx.fillText(
@@ -1299,7 +1303,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               }
 
               if (w >= 28) {
-                ctx.font = `600 10.5px ${FONT_SANS}`;
+                ctx.font = `600 10.5px ${t.fontSans}`;
                 ctx.fillStyle = getContrastTextColor(color);
                 ctx.textAlign = "left";
                 ctx.textBaseline = "middle";
@@ -1384,7 +1388,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 ctx.fill();
               }
 
-              ctx.font = `${isHovered ? 600 : 500} 10.5px ${FONT_MONO}`;
+              ctx.font = `${isHovered ? 600 : 500} 10.5px ${t.fontMono}`;
               ctx.fillStyle = color;
               ctx.textAlign = "left";
               ctx.textBaseline = "bottom";
@@ -1440,7 +1444,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 ctx.stroke();
 
                 if (laneIdx === 0 || sCol === 0) {
-                  ctx.font = `500 10.5px ${FONT_MONO}`;
+                  ctx.font = `500 10.5px ${t.fontMono}`;
                   ctx.fillStyle = rec.passed ? t.verificationOk : t.verificationWarn;
                   ctx.textAlign = "left";
                   ctx.textBaseline = "middle";
@@ -1468,7 +1472,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                       : t.mismatchFill;
                 ctx.fillStyle = vColor;
                 ctx.fillRect(vx, y, m.charWidth, h);
-                ctx.font = `700 10.5px ${FONT_MONO}`;
+                ctx.font = `700 10.5px ${t.fontMono}`;
                 ctx.fillStyle = getContrastTextColor(vColor);
                 ctx.textAlign = "center";
                 ctx.textBaseline = "middle";
@@ -1631,6 +1635,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     }, [drawFrame]);
 
     useDevicePixelRatio(scheduleRender);
+    useCanvasFontReady(scheduleRender);
 
     useEffect(() => {
       scheduleRender();
@@ -1642,6 +1647,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       selection,
       selectedFeatureId,
       themeMode,
+      activeFontPreset,
       colorBlindSafe,
       tracks,
       basesPerRowProp,

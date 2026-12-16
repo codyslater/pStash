@@ -57,8 +57,13 @@ import {
 } from "@crackgene/bio-core/fixtures";
 import {
   DEFAULT_SEQUENCE_TRACKS,
+  type FontPreset,
   type SequenceTrackVisibility,
+  getCanvasFonts,
+  resolveFontPreset,
 } from "../canvas";
+
+export type { FontPreset };
 
 export type ViewMode = "split" | "map" | "sequence";
 export type MapMode = "circular" | "linear";
@@ -460,6 +465,7 @@ interface PersistedDocumentsSnapshot {
 
 interface PersistedPrefsSnapshot {
   theme?: ThemeMode;
+  fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
   defaultPolymerase?: PolymeraseId;
   viewMode?: ViewMode;
@@ -595,6 +601,7 @@ function writePrefsNow(state: WorkbenchState): void {
   try {
     const prefs: PersistedPrefsSnapshot = {
       theme: state.theme,
+      fontPreset: state.fontPreset,
       colorBlindSafe: state.colorBlindSafe,
       defaultPolymerase: state.defaultPolymerase,
       viewMode: state.viewMode,
@@ -661,6 +668,11 @@ function systemPrefersReducedMotion(): boolean {
   }
 }
 
+function applyFontPreset(preset: FontPreset): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.fontPreset = resolveFontPreset(preset);
+}
+
 function applyThemeClass(theme: ThemeMode, animate = false): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -719,6 +731,7 @@ export interface WorkbenchState {
   viewMode: ViewMode;
   mapMode: MapMode;
   theme: ThemeMode;
+  fontPreset: FontPreset;
   colorBlindSafe: boolean;
   publicationMode: boolean;
   lastSyncPulseAt: number;
@@ -778,6 +791,7 @@ export interface WorkbenchState {
   setMapMode: (mode: MapMode) => void;
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setFontPreset: (preset: FontPreset) => void;
   setColorBlindSafe: (enabled: boolean) => void;
   togglePublicationMode: () => void;
   setDefaultPolymerase: (pol: PolymeraseId) => void;
@@ -932,8 +946,10 @@ const initialActiveEnzymes: string[] = hasPersistedEnzymes
   : DEFAULT_ACTIVE_ENZYMES;
 
 const initialTheme: ThemeMode = persistedPrefs.theme === "light" ? "light" : "dark";
+const initialFontPreset: FontPreset = resolveFontPreset(persistedPrefs.fontPreset);
 const initialQuickStartDismissed = Boolean(persistedPrefs.quickStartDismissed);
 applyThemeClass(initialTheme);
+applyFontPreset(initialFontPreset);
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   constructs: initialConstructs,
@@ -958,6 +974,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       : "split",
   mapMode: persistedPrefs.mapMode === "linear" ? "linear" : "circular",
   theme: initialTheme,
+  fontPreset: initialFontPreset,
   colorBlindSafe: Boolean(persistedPrefs.colorBlindSafe),
   publicationMode: false,
   lastSyncPulseAt: 0,
@@ -1140,6 +1157,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
     applyThemeClass(next, true);
     set({ theme: next });
+    writePrefsNow(get());
+  },
+
+  setFontPreset: (preset) => {
+    const next = resolveFontPreset(preset);
+    applyFontPreset(next);
+    set({ fontPreset: next });
     writePrefsNow(get());
   },
 
@@ -2135,16 +2159,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       if (format === "svg") {
         const svgTheme = publicationMode ? "light" : theme === "light" ? "light" : "dark";
+        const { fontSans, fontMono } = getCanvasFonts(get().fontPreset);
         const svg =
           construct.topology === "circular" && get().mapMode === "circular"
             ? exportCircularMapSvg(construct, {
                 theme: svgTheme,
                 enzymes: activeEnzymes,
+                fontSans,
+                fontMono,
                 ...(publicationMode ? { maxEnzymes: 10, showScaleBar: true } : {}),
               })
             : exportLinearMapSvg(construct, {
                 theme: svgTheme,
                 enzymes: activeEnzymes,
+                fontSans,
+                fontMono,
                 ...(publicationMode ? { maxEnzymes: 10, showScaleBar: true } : {}),
               });
         triggerDownload(svg, `${safeName}.svg`, "image/svg+xml;charset=utf-8");
@@ -2640,8 +2669,12 @@ if (typeof window !== "undefined") {
         if (prefs.theme === "dark" || prefs.theme === "light") {
           applyThemeClass(prefs.theme, false);
         }
+        if (prefs.fontPreset) {
+          applyFontPreset(prefs.fontPreset);
+        }
         useWorkbenchStore.setState((prev) => ({
           theme: prefs.theme === "light" ? "light" : prefs.theme === "dark" ? "dark" : prev.theme,
+          fontPreset: prefs.fontPreset ? resolveFontPreset(prefs.fontPreset) : prev.fontPreset,
           colorBlindSafe:
             typeof prefs.colorBlindSafe === "boolean"
               ? prefs.colorBlindSafe

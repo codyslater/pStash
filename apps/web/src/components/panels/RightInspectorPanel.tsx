@@ -120,9 +120,13 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
       return (
         <span
           className={`absolute top-1 right-1 rounded-full px-1 py-0 text-[10.5px] leading-tight font-mono tabular-nums ${
-            p.isDark
-              ? "bg-cyan-500/20 text-cyan-200"
-              : "bg-cyan-100 text-cyan-800"
+            activeTab === tabId
+              ? p.isDark
+                ? "bg-cyan-500/20 text-cyan-200"
+                : "bg-cyan-100 text-cyan-800"
+              : p.isDark
+                ? "bg-white/[0.08] text-slate-300"
+                : "bg-slate-200/90 text-slate-700"
           }`}
         >
           {activeEnzymes.length}
@@ -244,13 +248,13 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
                 title={label}
                 onClick={() => onTabChange(id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-md px-1 py-1.5 text-[10.5px] leading-tight font-medium transition-all cursor-pointer ${
+                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-md px-1 py-1.5 text-[10.5px] leading-tight font-medium tracking-[-0.01em] transition-all cursor-pointer ${
                   isActive
                     ? p.isDark
-                      ? "bg-[#1A1E2B] text-white shadow-xs ring-1 ring-white/15"
-                      : "bg-white text-indigo-800 shadow-2xs ring-1 ring-slate-200"
+                      ? "bg-[#1A1E2B] text-white shadow-2xs ring-1 ring-white/12"
+                      : "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/90"
                     : p.isDark
-                      ? "text-slate-300 hover:bg-white/[0.04] hover:text-white"
+                      ? "text-slate-400 hover:bg-white/[0.04] hover:text-slate-100"
                       : "text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
                 }`}
               >

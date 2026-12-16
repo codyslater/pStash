@@ -268,6 +268,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   const viewMode = useWorkbenchStore((s) => s.viewMode);
   const mapMode = useWorkbenchStore((s) => s.mapMode);
   const theme = useWorkbenchStore((s) => s.theme);
+  const fontPreset = useWorkbenchStore((s) => s.fontPreset);
   const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
   const selection = useWorkbenchStore((s) => s.selection);
   const selectedFeatureId = useWorkbenchStore((s) => s.selectedFeatureId);
@@ -1188,6 +1189,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 selection={selection}
                 selectedFeatureId={selectedFeatureId}
                 theme={theme}
+                fontPreset={fontPreset}
                 colorBlindSafe={colorBlindSafe}
                 showZoomControls={false}
                 showEnzymes
@@ -1219,6 +1221,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 selection={selection}
                 selectedFeatureId={selectedFeatureId}
                 theme={theme}
+                fontPreset={fontPreset}
                 colorBlindSafe={colorBlindSafe}
                 showEnzymes
                 uniqueCuttersOnly={uniqueCuttersOnly}
@@ -1421,6 +1424,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               selection={selection}
               selectedFeatureId={selectedFeatureId}
               theme={theme}
+              fontPreset={fontPreset}
               colorBlindSafe={colorBlindSafe}
               tracks={{
                 ...sequenceTracks,
