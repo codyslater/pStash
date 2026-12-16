@@ -184,12 +184,17 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Sidebar pointer-resize handler with pointer capture & cancel cleanup
+  // Sidebar pointer-resize handler with rAF coalescing, pointer capture & persist-on-release (M3)
   const startSidebarResize = useCallback(
     (side: "left" | "right", e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
       const targetEl = e.currentTarget;
       const pointerId = e.pointerId;
+      const viewportWidth = window.innerWidth;
+      let pendingWidth: number | null = null;
+      let latestWidth = side === "left" ? e.clientX : viewportWidth - e.clientX;
+      let rafId = 0;
+
       try {
         targetEl.setPointerCapture(pointerId);
       } catch {
@@ -198,14 +203,33 @@ export function App() {
       setResizingPane(side);
 
       const onMove = (ev: PointerEvent) => {
-        if (side === "left") {
-          setLeftSidebarWidth(ev.clientX);
-        } else {
-          setRightInspectorWidth(window.innerWidth - ev.clientX);
+        pendingWidth = side === "left" ? ev.clientX : viewportWidth - ev.clientX;
+        latestWidth = pendingWidth;
+        if (rafId === 0) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            if (pendingWidth !== null) {
+              if (side === "left") {
+                setLeftSidebarWidth(pendingWidth, false);
+              } else {
+                setRightInspectorWidth(pendingWidth, false);
+              }
+              pendingWidth = null;
+            }
+          });
         }
       };
 
       const cleanup = () => {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (side === "left") {
+          setLeftSidebarWidth(latestWidth, true);
+        } else {
+          setRightInspectorWidth(latestWidth, true);
+        }
         setResizingPane(null);
         try {
           if (targetEl.hasPointerCapture(pointerId)) {

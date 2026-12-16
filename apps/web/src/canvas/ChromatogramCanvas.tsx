@@ -44,7 +44,13 @@ import {
   withAlpha,
 } from "./theme";
 import { complementBase, reverseComplement } from "./geometry";
-import { computeFrameDtSec, damp, easeOutQuart, prefersReducedMotion } from "./motion";
+import {
+  computeFrameDtSec,
+  damp,
+  easeOutQuart,
+  normalizeWheelDelta,
+  prefersReducedMotion,
+} from "./motion";
 
 /** Structural mixed-peak / heterozygous base marker rendered on the chromatogram. */
 export interface ChromatogramMixedPeak {
@@ -1146,11 +1152,12 @@ export const ChromatogramCanvas = forwardRef<
       const rect = canvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
 
+      const { dx, dy } = normalizeWheelDelta(e);
       if (e.ctrlKey || e.metaKey) {
-        const factor = Math.exp(-e.deltaY * 0.008);
+        const factor = Math.exp(-dy * 0.008);
         zoomBy(factor, mx);
       } else {
-        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
         cameraRef.current.targetSampleStart += delta * cameraRef.current.targetSamplesPerPx * 1.1;
         scheduleRender();
       }
@@ -1183,13 +1190,15 @@ export const ChromatogramCanvas = forwardRef<
       const totalSamples = propsRef.current.traceStats.totalSamples;
       const cam = cameraRef.current;
       const viewSpanSamples = (width - LEFT_GUTTER_W) * cam.targetSamplesPerPx;
-      cam.targetSampleStart = Math.max(
+      const nextSample = Math.max(
         0,
         Math.min(
           Math.max(0, totalSamples - viewSpanSamples * 0.6),
           frac * totalSamples - viewSpanSamples * 0.5
         )
       );
+      cam.sampleStart = nextSample;
+      cam.targetSampleStart = nextSample;
       scheduleRender();
     },
     [scheduleRender]
@@ -1244,8 +1253,10 @@ export const ChromatogramCanvas = forwardRef<
       if (drag.mode === "pan") {
         const dx = x - drag.startX;
         if (Math.abs(dx) > 3) drag.moved = true;
-        cameraRef.current.targetSampleStart =
-          drag.startSample - dx * cameraRef.current.samplesPerPx;
+        // 1:1 direct pointer tracking during captured drag (M1)
+        const nextSample = drag.startSample - dx * cameraRef.current.samplesPerPx;
+        cameraRef.current.sampleStart = nextSample;
+        cameraRef.current.targetSampleStart = nextSample;
         canvas.style.cursor = "grabbing";
         scheduleRender();
         return;
@@ -1299,6 +1310,71 @@ export const ChromatogramCanvas = forwardRef<
     [findNearestBase, scheduleRender]
   );
 
+  // Shared drag cancellation recovery across pointercancel, lostpointercapture, and blur (H4)
+  const cancelActiveDrag = useCallback(
+    (e?: React.PointerEvent<HTMLCanvasElement> | FocusEvent) => {
+      const drag = dragRef.current;
+      if (drag.mode === "none") return;
+      drag.mode = "none";
+      drag.moved = false;
+      const canvas = canvasRef.current;
+      if (
+        canvas &&
+        e &&
+        "pointerId" in e &&
+        typeof e.pointerId === "number" &&
+        canvas.hasPointerCapture(e.pointerId)
+      ) {
+        try {
+          canvas.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      }
+      scheduleRender();
+    },
+    [scheduleRender]
+  );
+
+  useEffect(() => {
+    const onBlur = () => cancelActiveDrag();
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [cancelActiveDrag]);
+
+  // Keyboard navigation for ChromatogramCanvas (M11)
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+      const cam = cameraRef.current;
+      const viewSpan = Math.max(100, (sizeRef.current.width - LEFT_GUTTER_W) * cam.targetSamplesPerPx);
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        cam.targetSampleStart = Math.max(0, cam.targetSampleStart - viewSpan * 0.25);
+        scheduleRender();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        cam.targetSampleStart += viewSpan * 0.25;
+        scheduleRender();
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomBy(1.35);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomBy(1 / 1.35);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetView();
+      } else if (e.key === "n" || e.key === "N") {
+        e.preventDefault();
+        jumpToMismatchAt(activeMismatchIdx + 1);
+      } else if (e.key === "p" || e.key === "P") {
+        e.preventDefault();
+        jumpToMismatchAt(activeMismatchIdx - 1);
+      }
+    },
+    [activeMismatchIdx, jumpToMismatchAt, resetView, scheduleRender, zoomBy]
+  );
+
   const handlePointerLeave = useCallback(() => {
     if (dragRef.current.mode === "none" && hoverRef.current !== null) {
       hoverRef.current = null;
@@ -1321,14 +1397,18 @@ export const ChromatogramCanvas = forwardRef<
     >
       <canvas
         ref={canvasRef}
-        role="img"
+        role="application"
+        tabIndex={0}
         className="block h-full w-full touch-none"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={cancelActiveDrag}
+        onLostPointerCapture={cancelActiveDrag}
         onPointerLeave={handlePointerLeave}
+        onKeyDown={handleKeyDown}
         onDoubleClick={resetView}
-        aria-label={`Sanger chromatogram for ${trace.fileName}, ${trace.sequence.length} bases, ${mismatchList.length} mismatches`}
+        aria-label={`Sanger chromatogram for ${trace.fileName}, ${trace.sequence.length} bases, ${mismatchList.length} mismatches. Use arrow keys to pan, plus/minus/zero to zoom, and N/P for mismatches.`}
       />
 
       {/* Optional Top-Right Jump-to-Mismatch & Zoom/Gain Controls (VerificationPanel passes showOverlayControls={false}) */}

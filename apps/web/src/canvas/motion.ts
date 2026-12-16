@@ -112,3 +112,76 @@ export function easeOutQuart(t: number): number {
   const c = Math.max(0, Math.min(1, t));
   return 1 - Math.pow(1 - c, 4);
 }
+
+// ---------------------------------------------------------------------------
+// Stable Wheel Gesture Normalization & Burst Classifier (M2)
+// ---------------------------------------------------------------------------
+
+export type WheelBurstMode = "trackpad" | "discrete";
+
+export interface NormalizedWheelEvent {
+  dx: number;
+  dy: number;
+  isPinchZoom: boolean;
+  mode: WheelBurstMode;
+}
+
+export interface WheelGestureClassifier {
+  classify(
+    e: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey">,
+    nowMs?: number
+  ): NormalizedWheelEvent;
+  reset(): void;
+}
+
+/**
+ * Normalizes DOM_DELTA_PIXEL / LINE / PAGE wheel deltas into CSS pixels.
+ */
+export function normalizeWheelDelta(
+  e: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode">
+): { dx: number; dy: number } {
+  const scale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 480 : 1;
+  return {
+    dx: e.deltaX * scale,
+    dy: e.deltaY * scale,
+  };
+}
+
+/**
+ * Classifies a wheel gesture burst once (trackpad vs discrete mouse wheel) and locks
+ * that interpretation until 160ms of idle time, preventing mid-gesture mode flips when
+ * trackpad velocity crosses 40px/event (M2).
+ */
+export function createWheelGestureClassifier(burstTimeoutMs = 160): WheelGestureClassifier {
+  let activeMode: WheelBurstMode | null = null;
+  let lastEventMs = -Infinity;
+
+  return {
+    classify(e, nowMs = typeof performance !== "undefined" ? performance.now() : Date.now()) {
+      const { dx, dy } = normalizeWheelDelta(e);
+      const isPinchZoom = Boolean(e.ctrlKey || e.metaKey);
+
+      if (nowMs - lastEventMs > burstTimeoutMs || activeMode === null) {
+        if (e.deltaMode !== 0) {
+          activeMode = "discrete";
+        } else if (Math.abs(dx) > 0 || Math.abs(dy) < 40) {
+          activeMode = "trackpad";
+        } else {
+          activeMode = "discrete";
+        }
+      }
+      lastEventMs = nowMs;
+
+      return {
+        dx,
+        dy,
+        isPinchZoom,
+        mode: activeMode,
+      };
+    },
+    reset() {
+      activeMode = null;
+      lastEventMs = -Infinity;
+    },
+  };
+}

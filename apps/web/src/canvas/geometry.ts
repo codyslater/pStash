@@ -770,6 +770,41 @@ export function computeBasesPerRow(
 }
 
 /**
+ * Preserves the top visible base coordinate and its fractional row offset whenever
+ * `basesPerRow` or `rowHeight` changes (pane resize or track toggle), preventing large
+ * coordinate jumps during layout changes (H3).
+ */
+export function recomputeAnchoredScrollTop(
+  prevScrollTop: number,
+  prevBasesPerRow: number,
+  prevRowHeight: number,
+  nextBasesPerRow: number,
+  nextRowHeight: number,
+  seqLength: number,
+  viewportHeight: number
+): number {
+  const safePrevBpr = Math.max(1, prevBasesPerRow);
+  const safeNextBpr = Math.max(1, nextBasesPerRow);
+  const safePrevRowH = Math.max(1, prevRowHeight);
+  const safeNextRowH = Math.max(1, nextRowHeight);
+  if (seqLength <= 0 || prevScrollTop <= 0) return 0;
+
+  const totalNextRows = Math.ceil(seqLength / safeNextBpr);
+  const nextMaxScroll = Math.max(0, totalNextRows * safeNextRowH - Math.max(0, viewportHeight));
+  if (safePrevBpr === safeNextBpr && safePrevRowH === safeNextRowH) {
+    return Math.max(0, Math.min(nextMaxScroll, prevScrollTop));
+  }
+
+  const prevFloatRow = prevScrollTop / safePrevRowH;
+  const prevWholeRow = Math.floor(prevFloatRow);
+  const prevFrac = prevFloatRow - prevWholeRow;
+  const anchorBp = Math.min(Math.max(0, seqLength - 1), prevWholeRow * safePrevBpr);
+  const nextRow = Math.floor(anchorBp / safeNextBpr);
+  const nextScroll = (nextRow + prevFrac) * safeNextRowH;
+  return Math.max(0, Math.min(nextMaxScroll, nextScroll));
+}
+
+/**
  * Computes the exact slice of rows to render for a virtualized SequenceCanvas.
  */
 export function computeVirtualRowMetrics(

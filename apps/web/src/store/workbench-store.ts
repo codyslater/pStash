@@ -800,9 +800,9 @@ export interface WorkbenchState {
 
   setLeftSidebarOpen: (open: boolean) => void;
   setRightInspectorOpen: (open: boolean) => void;
-  setLeftSidebarWidth: (width: number) => void;
-  setRightInspectorWidth: (width: number) => void;
-  setTerminalHeight: (height: number) => void;
+  setLeftSidebarWidth: (width: number, persist?: boolean) => void;
+  setRightInspectorWidth: (width: number, persist?: boolean) => void;
+  setTerminalHeight: (height: number, persist?: boolean) => void;
   setRightInspectorTab: (tab: InspectorTab) => void;
   setSidebarTab: (tab: SidebarTab) => void;
   setTerminalOpen: (open: boolean) => void;
@@ -1207,20 +1207,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ rightInspectorOpen });
     writePrefsNow(get());
   },
-  setLeftSidebarWidth: (width) => {
+  setLeftSidebarWidth: (width, persist = true) => {
     const clamped = clampNumber(width, 220, 440, DEFAULT_LEFT_SIDEBAR_WIDTH);
     set({ leftSidebarWidth: clamped });
-    writePrefsNow(get());
+    if (persist) writePrefsNow(get());
   },
-  setRightInspectorWidth: (width) => {
+  setRightInspectorWidth: (width, persist = true) => {
     const clamped = clampNumber(width, 280, 560, DEFAULT_RIGHT_INSPECTOR_WIDTH);
     set({ rightInspectorWidth: clamped });
-    writePrefsNow(get());
+    if (persist) writePrefsNow(get());
   },
-  setTerminalHeight: (height) => {
+  setTerminalHeight: (height, persist = true) => {
     const clamped = clampNumber(height, 140, 520, DEFAULT_TERMINAL_HEIGHT);
     set({ terminalHeight: clamped });
-    writePrefsNow(get());
+    if (persist) writePrefsNow(get());
   },
   setRightInspectorTab: (rightInspectorTab) => {
     set({ rightInspectorTab, rightInspectorOpen: true });

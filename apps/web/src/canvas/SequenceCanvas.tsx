@@ -64,12 +64,14 @@ import {
   normalizeCircularRange,
   packIntervalsIntoLanes,
   pixelXToCol,
+  recomputeAnchoredScrollTop,
   reverseComplement,
   rowColToBp,
   translateCodon,
 } from "./geometry";
 import {
   computeFrameDtSec,
+  createWheelGestureClassifier,
   damp,
   easeOutQuart,
   prefersReducedMotion,
@@ -283,7 +285,17 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     const scrollbarHoveredRef = useRef<boolean>(false);
     const lastHoverBpRef = useRef<number | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
-    const lastSelectionEmitTsRef = useRef<number>(0);
+    const pendingSelectionRef = useRef<{ hasPending: boolean; sel: SequenceSelection | null }>({
+      hasPending: false,
+      sel: null,
+    });
+    const selectionEmitRafRef = useRef<number | null>(null);
+    const wheelClassifierRef = useRef(createWheelGestureClassifier());
+    const lastLayoutRef = useRef<{
+      constructId: string;
+      basesPerRow: number;
+      rowHeight: number;
+    } | null>(null);
 
     const featureHitsRef = useRef<RectHitTarget<Feature>[]>([]);
     const enzymeHitsRef = useRef<RectHitTarget<CutSite>[]>([]);
@@ -597,11 +609,27 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       onContextMenuCanvas,
     };
 
+    // Frame-coalesced selection sync during drag + immediate commit on release (M4)
     const emitThrottledSelection = useCallback((sel: SequenceSelection | null, immediate = false) => {
-      const now = performance.now();
-      if (immediate || now - lastSelectionEmitTsRef.current >= 33) {
-        lastSelectionEmitTsRef.current = now;
+      if (immediate) {
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
+        pendingSelectionRef.current = { hasPending: false, sel: null };
         propsRef.current.onSelectionChange?.(sel);
+        return;
+      }
+      pendingSelectionRef.current = { hasPending: true, sel };
+      if (selectionEmitRafRef.current === null) {
+        selectionEmitRafRef.current = requestAnimationFrame(() => {
+          selectionEmitRafRef.current = null;
+          if (pendingSelectionRef.current.hasPending) {
+            const next = pendingSelectionRef.current.sel;
+            pendingSelectionRef.current = { hasPending: false, sel: null };
+            propsRef.current.onSelectionChange?.(next);
+          }
+        });
       }
     }, []);
 
@@ -665,16 +693,24 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           }
           if (autoVel !== 0) {
             sc.glideActive = false;
+            const prevTop = sc.scrollTop;
             const nextTop = Math.max(0, Math.min(maxScroll, sc.scrollTop + autoVel * dt));
             sc.scrollTop = nextTop;
             sc.targetScrollTop = nextTop;
             const curBp = pointToBp(drag.lastPointerX, drag.lastPointerY);
             const s = Math.min(drag.anchorBp, curBp);
             const en = Math.min(p.seqLength, Math.max(drag.anchorBp, curBp) + 1);
+            const prevSel = activeSelectionRef.current;
             const nextSel: SequenceSelection = { start: s, end: en, wrapsOrigin: false };
-            activeSelectionRef.current = nextSel;
-            emitThrottledSelection(nextSel, false);
-            needsAnotherFrame = true;
+            const selChanged =
+              !prevSel || prevSel.start !== nextSel.start || prevSel.end !== nextSel.end;
+            if (selChanged) {
+              activeSelectionRef.current = nextSel;
+              emitThrottledSelection(nextSel, false);
+            }
+            if (Math.abs(nextTop - prevTop) > 0.01 || selChanged) {
+              needsAnotherFrame = true;
+            }
           }
         }
 
@@ -1637,7 +1673,47 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     useDevicePixelRatio(scheduleRender);
     useCanvasFontReady(scheduleRender);
 
+    // Preserve top visible base coordinate across pane width & track height changes (H3)
+    const syncAnchoredScroll = useCallback(
+      (nextWidth: number, nextHeight: number, nextRowHeight: number) => {
+        if (nextWidth <= 0 || nextHeight <= 0) return;
+        const nextBpr = getBasesPerRow(nextWidth);
+        const constructId = propsRef.current.construct.id;
+        const prev = lastLayoutRef.current;
+        if (
+          prev &&
+          prev.constructId === constructId &&
+          (prev.basesPerRow !== nextBpr || prev.rowHeight !== nextRowHeight)
+        ) {
+          const sc = scrollRef.current;
+          const anchored = recomputeAnchoredScrollTop(
+            sc.scrollTop,
+            prev.basesPerRow,
+            prev.rowHeight,
+            nextBpr,
+            nextRowHeight,
+            propsRef.current.seqLength,
+            nextHeight
+          );
+          sc.scrollTop = anchored;
+          sc.targetScrollTop = anchored;
+          sc.glideActive = false;
+        }
+        lastLayoutRef.current = {
+          constructId,
+          basesPerRow: nextBpr,
+          rowHeight: nextRowHeight,
+        };
+      },
+      [getBasesPerRow]
+    );
+
     useEffect(() => {
+      syncAnchoredScroll(
+        sizeRef.current.width,
+        sizeRef.current.height,
+        rowMetrics.rowHeight
+      );
       scheduleRender();
     }, [
       construct,
@@ -1651,6 +1727,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       colorBlindSafe,
       tracks,
       basesPerRowProp,
+      rowMetrics.rowHeight,
+      syncAnchoredScroll,
       scheduleRender,
     ]);
 
@@ -1661,6 +1739,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const rect = container.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           sizeRef.current = { width: rect.width, height: rect.height };
+          syncAnchoredScroll(rect.width, rect.height, propsRef.current.rowMetrics.rowHeight);
           scheduleRender();
         }
       };
@@ -1673,8 +1752,12 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           cancelAnimationFrame(rafIdRef.current);
           rafIdRef.current = null;
         }
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
       };
-    }, [scheduleRender]);
+    }, [scheduleRender, syncAnchoredScroll]);
 
     // Distance-clamped smooth scrollToPosition glide + 600ms target row/base highlight pulse
     const scrollToPosition = useCallback(
@@ -1762,13 +1845,13 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const totalRows = Math.ceil(propsRef.current.seqLength / basesPerRow);
         const maxScroll = Math.max(0, totalRows * propsRef.current.rowMetrics.rowHeight - height);
 
-        const isSmoothTrackpad = e.deltaMode === 0 && Math.abs(e.deltaY) < 40;
-        if (isSmoothTrackpad || prefersReducedMotion()) {
-          const next = Math.max(0, Math.min(maxScroll, sc.scrollTop + e.deltaY));
+        const w = wheelClassifierRef.current.classify(e);
+        if (w.mode === "trackpad" || prefersReducedMotion()) {
+          const next = Math.max(0, Math.min(maxScroll, sc.scrollTop + w.dy));
           sc.scrollTop = next;
           sc.targetScrollTop = next;
         } else {
-          const deltaPx = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaY;
+          const deltaPx = e.deltaMode === 1 ? e.deltaY * 32 : w.dy;
           sc.targetScrollTop = Math.max(0, Math.min(maxScroll, sc.targetScrollTop + deltaPx));
         }
         scheduleRender();
@@ -2011,6 +2094,42 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       [emitThrottledSelection, scheduleRender]
     );
 
+    // Shared drag cancellation recovery across pointercancel, lostpointercapture, and blur (H4)
+    const cancelActiveDrag = useCallback(
+      (e?: React.PointerEvent<HTMLCanvasElement> | FocusEvent) => {
+        const drag = dragRef.current;
+        if (drag.mode === "none") return;
+        const wasSelecting = drag.mode === "select" && drag.moved;
+        drag.mode = "none";
+        drag.moved = false;
+        const canvas = canvasRef.current;
+        if (
+          canvas &&
+          e &&
+          "pointerId" in e &&
+          typeof e.pointerId === "number" &&
+          canvas.hasPointerCapture(e.pointerId)
+        ) {
+          try {
+            canvas.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        if (wasSelecting) {
+          emitThrottledSelection(activeSelectionRef.current, true);
+        }
+        scheduleRender();
+      },
+      [emitThrottledSelection, scheduleRender]
+    );
+
+    useEffect(() => {
+      const onBlur = () => cancelActiveDrag();
+      window.addEventListener("blur", onBlur);
+      return () => window.removeEventListener("blur", onBlur);
+    }, [cancelActiveDrag]);
+
     const handlePointerLeave = useCallback(() => {
       if (dragRef.current.mode === "none") {
         const needsUpdate = hoverRef.current !== null || scrollbarHoveredRef.current;
@@ -2105,6 +2224,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={cancelActiveDrag}
+          onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}

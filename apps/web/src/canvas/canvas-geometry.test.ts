@@ -27,10 +27,15 @@ import {
   packIntervalsIntoLanes,
   pixelXToCol,
   polarToCartesian,
+  recomputeAnchoredScrollTop,
   reverseComplement,
   rowColToBp,
   translateCodon,
 } from "./geometry";
+import {
+  createWheelGestureClassifier,
+  normalizeWheelDelta,
+} from "./motion";
 import {
   DARK_THEME,
   FONT_MONO,
@@ -453,9 +458,10 @@ describe("LOD culling, hit-testing, and sequence helpers", () => {
     expect(DARK_THEME.bgElevated).toBe("#12151E");
     expect(DARK_THEME.textMuted).toBe("#8B9BB2");
     expect(LIGHT_THEME.textMuted).toBe("#526071");
-    expect(LIGHT_THEME.bases.A).toBe("#047857");
+    expect(LIGHT_THEME.bases.A).toBe("#046C4E");
     expect(DARK_THEME.mismatchFill).toBe("#E11D48");
     expect(DARK_THEME.basesComplement.A).toContain("0.850");
+    expect(LIGHT_THEME.basesComplement.A).toBe("#065F46");
 
     // Color-blind-safe Okabe-Ito themes
     const darkCb = getCanvasTheme("dark", { colorBlindSafe: true });
@@ -539,5 +545,93 @@ describe("LOD culling, hit-testing, and sequence helpers", () => {
     const pt = polarToCartesian(200, 200, 148, -HALF_PI + 0.01);
     const hit = hitTestCircularArcs(pt.x, pt.y, 200, 200, 10_000, targets);
     expect(hit?.data).toBe("RBS");
+  });
+
+  it("preserves visible base coordinate across sequence pane width & track height resizes (H3)", () => {
+    // Reproduce 391px (20 bp/row) -> 392px (30 bp/row) boundary at row 100 (bp 2,000 / 1-based 2,001)
+    const seqLen = 10_000;
+    const rowH = 100;
+    const prevScrollTop = 100 * rowH; // row 100 -> bp 2,000
+    const nextScrollTop = recomputeAnchoredScrollTop(
+      prevScrollTop,
+      20,
+      rowH,
+      30,
+      rowH,
+      seqLen,
+      500
+    );
+    const nextRow = Math.floor(nextScrollTop / rowH);
+    const rowStartBp = nextRow * 30;
+    const rowEndBp = rowStartBp + 30;
+    expect(2000).toBeGreaterThanOrEqual(rowStartBp);
+    expect(2000).toBeLessThan(rowEndBp);
+
+    // Fractional row offset & track height change preserve vertical phase
+    const trackChanged = recomputeAnchoredScrollTop(
+      100.5 * 100,
+      20,
+      100,
+      20,
+      140,
+      seqLen,
+      500
+    );
+    expect(trackChanged).toBeCloseTo(100.5 * 140, 3);
+  });
+
+  it("locks wheel gesture classification per burst and normalizes deltaMode (M2)", () => {
+    expect(normalizeWheelDelta({ deltaX: 0, deltaY: 3, deltaMode: 1 })).toEqual({
+      dx: 0,
+      dy: 48,
+    });
+    expect(normalizeWheelDelta({ deltaX: 0, deltaY: 1, deltaMode: 2 })).toEqual({
+      dx: 0,
+      dy: 480,
+    });
+
+    const classifier = createWheelGestureClassifier(160);
+    // Trackpad flick starts small (12px), then accelerates past 40px within same burst -> stays trackpad!
+    const first = classifier.classify(
+      { deltaX: 0, deltaY: 12, deltaMode: 0, ctrlKey: false, metaKey: false },
+      1000
+    );
+    const fast = classifier.classify(
+      { deltaX: 0, deltaY: 64, deltaMode: 0, ctrlKey: false, metaKey: false },
+      1030
+    );
+    expect(first.mode).toBe("trackpad");
+    expect(fast.mode).toBe("trackpad");
+
+    // After 200ms idle, a discrete mouse wheel notch (deltaY=100) classifies as discrete
+    const notch = classifier.classify(
+      { deltaX: 0, deltaY: 100, deltaMode: 0, ctrlKey: false, metaKey: false },
+      1300
+    );
+    expect(notch.mode).toBe("discrete");
+  });
+
+  it("guarantees >=4.5:1 WCAG AA contrast for light-mode bases & complement under selection (M8)", () => {
+    const contrastRatio = (fgHex: string, bgHex: string) => {
+      const l1 = getRelativeLuminance(fgHex);
+      const l2 = getRelativeLuminance(bgHex);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const lightSelectionBg = "#EAE9FC"; // rgba(79, 70, 229, 0.12) over #FFFFFF
+    const themes = [
+      getCanvasTheme("light", { colorBlindSafe: false }),
+      getCanvasTheme("light", { colorBlindSafe: true }),
+    ];
+    for (const theme of themes) {
+      for (const ch of ["A", "C", "G", "T", "U", "N"] as const) {
+        expect(contrastRatio(theme.bases[ch], "#FFFFFF")).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(theme.bases[ch], lightSelectionBg)).toBeGreaterThanOrEqual(4.5);
+        expect(theme.basesComplement[ch]).toMatch(/^#[0-9A-Fa-f]{6}$/);
+        expect(contrastRatio(theme.basesComplement[ch], "#FFFFFF")).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(theme.basesComplement[ch], lightSelectionBg)).toBeGreaterThanOrEqual(
+          4.5
+        );
+      }
+    }
   });
 });

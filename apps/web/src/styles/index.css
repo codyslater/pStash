@@ -329,13 +329,21 @@ html.light {
   transition-duration: 65ms;
 }
 
-/* Scoped smooth Dark <-> Light crossfade (applied ONLY during theme switch when motion is allowed) */
+/* Scoped smooth Dark <-> Light crossfade on principal chrome surfaces (preserves transform transitions) */
 @media (prefers-reduced-motion: no-preference) {
   html.cg-theme-transitioning,
-  html.cg-theme-transitioning *:not(canvas),
-  html.cg-theme-transitioning *::before,
-  html.cg-theme-transitioning *::after {
-    transition: background-color 150ms ease, border-color 150ms ease, color 140ms ease !important;
+  html.cg-theme-transitioning body,
+  html.cg-theme-transitioning header,
+  html.cg-theme-transitioning footer,
+  html.cg-theme-transitioning aside,
+  html.cg-theme-transitioning nav,
+  html.cg-theme-transitioning main,
+  html.cg-theme-transitioning section,
+  html.cg-theme-transitioning [role="dialog"],
+  html.cg-theme-transitioning [role="menu"] {
+    transition-property: background-color, border-color, color;
+    transition-duration: 140ms;
+    transition-timing-function: ease;
   }
 }
 

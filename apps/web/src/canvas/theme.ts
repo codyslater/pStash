@@ -23,6 +23,13 @@ export interface FontPresetDefinition {
   monoLabel: string;
 }
 
+const IS_MAC_PLATFORM =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+const IS_WIN_PLATFORM =
+  typeof navigator !== "undefined" &&
+  /Win/i.test(navigator.platform || navigator.userAgent || "");
+
 export const FONT_PRESETS: Record<FontPreset, FontPresetDefinition> = {
   native: {
     id: "native",
@@ -31,8 +38,8 @@ export const FONT_PRESETS: Record<FontPreset, FontPresetDefinition> = {
     description: "SF Pro + SF Mono on macOS · Segoe UI + Cascadia on Windows",
     sans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif',
     mono: '"SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace',
-    sansLabel: "SF Pro",
-    monoLabel: "SF Mono",
+    sansLabel: IS_MAC_PLATFORM ? "SF Pro" : IS_WIN_PLATFORM ? "Segoe UI" : "System Sans",
+    monoLabel: IS_MAC_PLATFORM ? "SF Mono" : IS_WIN_PLATFORM ? "Cascadia Mono" : "System Mono",
   },
   plex: {
     id: "plex",
@@ -364,12 +371,22 @@ const DARK_BASES: Record<BaseChannel | "U" | "N", string> = {
 };
 
 const LIGHT_BASES: Record<BaseChannel | "U" | "N", string> = {
-  A: "#047857", // Deep Emerald (5.48:1 on white)
-  C: "#2563EB", // Deep Blue
-  G: "#B45309", // Deep Amber
-  T: "#E11D48", // Deep Rose
-  U: "#E11D48",
-  N: "#526071",
+  A: "#046C4E", // Deep Emerald (>=5.1:1 on white & light selection)
+  C: "#1D4ED8", // Deep Blue (>=5.9:1 on white & light selection)
+  G: "#92400E", // Deep Amber (>=6.0:1 on white & light selection)
+  T: "#BE123C", // Deep Rose (>=5.3:1 on white & light selection)
+  U: "#BE123C",
+  N: "#475569",
+};
+
+// Dedicated opaque complement-strand colors so light-mode contrast stays >=4.5:1 even under selection (M8)
+const LIGHT_BASES_COMPLEMENT: Record<BaseChannel | "U" | "N", string> = {
+  A: "#065F46",
+  C: "#1E40AF",
+  G: "#78350F",
+  T: "#9F1239",
+  U: "#9F1239",
+  N: "#475569",
 };
 
 const CB_DARK_BASES: Record<BaseChannel | "U" | "N", string> = {
@@ -382,12 +399,21 @@ const CB_DARK_BASES: Record<BaseChannel | "U" | "N", string> = {
 };
 
 const CB_LIGHT_BASES: Record<BaseChannel | "U" | "N", string> = {
-  A: "#007259", // Deep bluish-green (Deut/Prot ΔE > 22)
-  C: "#0060B0", // Deep Okabe-Ito blue
+  A: "#007259", // Deep bluish-green (>=4.9:1 on white & light selection)
+  C: "#0060B0", // Deep Okabe-Ito blue (>=5.4:1 on white & light selection)
   G: "#334155", // Classic Sanger slate
-  T: "#C84B00", // Deep vermilion-orange
-  U: "#C84B00",
-  N: "#526071",
+  T: "#AE3F00", // Deep vermilion-orange (>=5.0:1 on white & light selection)
+  U: "#AE3F00",
+  N: "#475569",
+};
+
+const CB_LIGHT_BASES_COMPLEMENT: Record<BaseChannel | "U" | "N", string> = {
+  A: "#005C47",
+  C: "#004D8F",
+  G: "#334155",
+  T: "#9A3400",
+  U: "#9A3400",
+  N: "#475569",
 };
 
 export const DARK_THEME: CanvasTheme = {
@@ -507,7 +533,7 @@ export const LIGHT_THEME: CanvasTheme = {
   tooltipText: "#F8FAFC",
   tooltipMuted: "#CBD5E1",
   bases: LIGHT_BASES,
-  basesComplement: precomputeComplementBases(LIGHT_BASES, 0.85),
+  basesComplement: LIGHT_BASES_COMPLEMENT,
   baseBg: {
     A: "rgba(4, 120, 87, 0.08)",
     C: "rgba(37, 99, 235, 0.08)",
@@ -578,7 +604,7 @@ export const LIGHT_CB_THEME: CanvasTheme = {
   crisprMid: "#B45309",
   crisprLow: "#C84B00",
   bases: CB_LIGHT_BASES,
-  basesComplement: precomputeComplementBases(CB_LIGHT_BASES, 0.85),
+  basesComplement: CB_LIGHT_BASES_COMPLEMENT,
   baseBg: {
     A: "rgba(0, 114, 89, 0.09)",
     C: "rgba(0, 96, 176, 0.09)",
@@ -835,7 +861,7 @@ export function useCanvasFontPreset(
     }
 
     let cancelled = false;
-    const fontSet = document.fonts;
+    const fontSet = onFontsChange ? document.fonts : undefined;
     const handleFontsLoaded = () => {
       if (!cancelled) onFontsChange?.();
     };

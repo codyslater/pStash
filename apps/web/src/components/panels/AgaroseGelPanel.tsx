@@ -29,7 +29,9 @@ import {
   type AgaroseGelCanvasHandle,
   type GelBandHit,
   type GelDyePreset,
+  getCanvasFonts,
 } from "../../canvas";
+import { useWorkbenchStore } from "../../store/workbench-store";
 import type { InspectorPanelProps } from "./types";
 import {
   downloadDataUrl,
@@ -320,10 +322,13 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
 
   const handleExportSvg = () => {
     if (!simulation) return;
+    const { fontSans, fontMono } = getCanvasFonts(useWorkbenchStore.getState().fontPreset);
     const svg = exportGelSvg(simulation, {
       theme,
       title: `${construct.name} — Virtual Agarose Gel`,
       showLadderLabels: true,
+      fontSans,
+      fontMono,
     });
     const safeName = construct.name.replace(/[^a-zA-Z0-9_-]/g, "_");
     downloadTextFile(svg, `${safeName}_gel.svg`, "image/svg+xml;charset=utf-8");

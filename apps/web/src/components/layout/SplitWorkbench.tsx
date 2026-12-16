@@ -335,6 +335,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
     ? (verificationReports[construct.id] ?? null)
     : null;
 
+  // Memoize effective sequence track config so SequenceCanvas doesn't churn draw/observers on every parent render
+  const effectiveSequenceTracks = useMemo(
+    () => ({
+      ...sequenceTracks,
+      uniqueCuttersOnly: sequenceTracks.uniqueCuttersOnly || uniqueCuttersOnly,
+    }),
+    [sequenceTracks, uniqueCuttersOnly],
+  );
+
   // Track container width to enforce >= 280px min split pane widths
   useEffect(() => {
     const el = containerRef.current;
@@ -469,14 +478,38 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       const container = containerRef.current;
       if (!container) return;
 
+      // Cache container rect once on drag start & coalesce updates to 1 rAF per frame (M3)
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) {
+        setDraggingSplit(false);
+        return;
+      }
+      let pendingRatio: number | null = null;
+      let rafId = 0;
+
       const onMove = (ev: PointerEvent) => {
-        const rect = container.getBoundingClientRect();
-        if (rect.width <= 0) return;
         const ratio = (ev.clientX - rect.left) / rect.width;
-        setSplitRatio(clampRatioToMinPane(ratio, rect.width));
+        pendingRatio = clampRatioToMinPane(ratio, rect.width);
+        if (rafId === 0) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            if (pendingRatio !== null) {
+              setSplitRatio(pendingRatio);
+              pendingRatio = null;
+            }
+          });
+        }
       };
 
       const cleanup = () => {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (pendingRatio !== null) {
+          setSplitRatio(pendingRatio);
+          pendingRatio = null;
+        }
         setDraggingSplit(false);
         try {
           if (targetEl.hasPointerCapture(pointerId)) {
@@ -1303,21 +1336,21 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
             setCanvasMenu({ x: e.clientX, y: e.clientY, hit: null, source: "sequence" });
           }}
         >
-          {/* Compact Sequence Track Toggle Bar */}
+          {/* Compact Sequence Track Toggle Bar — scrollable tracks + always-reachable pinned Find (M10) */}
           <div
-            className={`h-8 shrink-0 px-2.5 flex items-center justify-between gap-2 border-b text-[11px] overflow-x-auto no-scrollbar ${
+            className={`h-8 shrink-0 px-2.5 flex items-center justify-between gap-2 border-b text-[11px] ${
               isDark
                 ? "bg-[#10131C]/80 border-white/[0.07] text-slate-400"
                 : "bg-slate-50/90 border-slate-200 text-slate-600"
             }`}
           >
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto no-scrollbar">
               <button
                 type="button"
                 aria-pressed={sequenceTracks.translation !== "none"}
                 onClick={cycleTranslationMode}
                 title="Cycle Amino Acid Translation Track"
-                className={`px-2 py-0.5 rounded font-medium transition-colors cursor-pointer ${
+                className={`px-2 py-0.5 rounded font-medium shrink-0 transition-colors cursor-pointer ${
                   sequenceTracks.translation !== "none"
                     ? isDark
                       ? "bg-indigo-500/20 text-indigo-300"
@@ -1342,7 +1375,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                     })
                   }
                   title="Toggle 1-letter / 3-letter Amino Acid Codes"
-                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] transition-colors cursor-pointer ${
+                  className={`px-1.5 py-0.5 rounded font-mono text-[11px] shrink-0 transition-colors cursor-pointer ${
                     isDark
                       ? "bg-white/[0.06] text-slate-200 hover:bg-white/10"
                       : "bg-slate-200/80 text-slate-800 hover:bg-slate-300/70"
@@ -1370,7 +1403,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                     type="button"
                     aria-pressed={active}
                     onClick={() => updateSequenceTracks({ [key]: !active })}
-                    className={`px-1.5 py-0.5 rounded font-medium transition-colors cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded font-medium shrink-0 transition-colors cursor-pointer ${
                       active
                         ? isDark
                           ? "bg-white/[0.09] text-slate-100"
@@ -1384,35 +1417,37 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                   </button>
                 );
               })}
+            </div>
 
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 aria-label="Find in construct"
                 aria-pressed={findBarOpen}
                 onClick={() => setFindBarOpen(!findBarOpen)}
                 title="Find in Construct (Cmd+F / Ctrl+F)"
-                className={`ml-0.5 px-1.5 py-0.5 rounded font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+                className={`px-1.5 py-0.5 rounded font-medium flex items-center gap-1 transition-colors cursor-pointer ${
                   findBarOpen
                     ? isDark
                       ? "bg-cyan-500/20 text-cyan-300"
                       : "bg-cyan-100 text-cyan-800 border border-cyan-300"
                     : isDark
-                      ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                      : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                      ? "text-slate-300 hover:bg-white/[0.06] hover:text-slate-100"
+                      : "text-slate-700 hover:bg-slate-200/70 hover:text-slate-900"
                 }`}
               >
                 <Search className="w-3 h-3" />
                 <span>Find</span>
               </button>
-            </div>
 
-            <span
-              className={`cg-mono-num text-[11px] shrink-0 hidden sm:inline ${
-                isDark ? "text-slate-400" : "text-slate-600"
-              }`}
-            >
-              {construct.sequence.length.toLocaleString()} bp
-            </span>
+              <span
+                className={`cg-mono-num text-[11px] shrink-0 hidden xl:inline ${
+                  isDark ? "text-slate-400" : "text-slate-600"
+                }`}
+              >
+                {construct.sequence.length.toLocaleString()} bp
+              </span>
+            </div>
           </div>
 
           <div className="flex-1 min-h-0 w-full">
@@ -1426,11 +1461,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               theme={theme}
               fontPreset={fontPreset}
               colorBlindSafe={colorBlindSafe}
-              tracks={{
-                ...sequenceTracks,
-                uniqueCuttersOnly:
-                  sequenceTracks.uniqueCuttersOnly || uniqueCuttersOnly,
-              }}
+              tracks={effectiveSequenceTracks}
               className="w-full h-full"
               onSelectionChange={setSelection}
               onFeatureClick={handleFeatureClick}

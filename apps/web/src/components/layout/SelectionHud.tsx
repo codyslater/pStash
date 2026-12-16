@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -75,18 +75,46 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const editActiveSequence = useWorkbenchStore((s) => s.editActiveSequence);
 
   const [addingFeature, setAddingFeature] = useState(false);
+  const [featureTargetKey, setFeatureTargetKey] = useState<string | null>(null);
   const [featureName, setFeatureName] = useState("");
   const [featureType, setFeatureType] = useState<FeatureType>("misc_feature");
   const [featureStrand, setFeatureStrand] = useState<1 | -1>(1);
 
-  // Inline Base Edit popover state
+  // Inline Base Edit popover state (strictly bound to construct + selection snapshot — H2)
   const [editingBases, setEditingBases] = useState(false);
+  const [editTargetKey, setEditTargetKey] = useState<string | null>(null);
   const [editMode, setEditMode] = useState<"replace" | "insert" | "delete">("replace");
   const [editSeqInput, setEditSeqInput] = useState("");
 
   // More overflow menu
   const [moreOpen, setMoreOpen] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
+
+  const selectionTargetKey =
+    construct && selection
+      ? `${construct.id}:${construct.sequence.length}:${selection.start}:${selection.end}:${selection.wrapsOrigin ? 1 : 0}`
+      : null;
+
+  // Invalidate any open base-edit or feature draft whenever construct, sequence length,
+  // or selection coordinates change so a draft can never apply to an unintended target (H2).
+  useEffect(() => {
+    if (editingBases && editTargetKey !== selectionTargetKey) {
+      setEditingBases(false);
+      setEditTargetKey(null);
+      setEditSeqInput("");
+    }
+    if (addingFeature && featureTargetKey !== selectionTargetKey) {
+      setAddingFeature(false);
+      setFeatureTargetKey(null);
+      setFeatureName("");
+    }
+  }, [
+    selectionTargetKey,
+    editingBases,
+    editTargetKey,
+    addingFeature,
+    featureTargetKey,
+  ]);
 
   useEffect(() => {
     if (!moreOpen) return;
@@ -111,6 +139,8 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
   const isDark = theme === "dark";
 
+  const deferredSelection = useDeferredValue(selection);
+
   const metrics = useMemo(() => {
     if (!construct || !selection) return null;
     const seqLen = construct.sequence.length;
@@ -129,7 +159,6 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       bpLen <= 200
         ? calculateTm(selectedSeq, { polymerase: defaultPolymerase })
         : null;
-    const aa = translateDna(selectedSeq, { frame: 0 });
     const aaCount = Math.floor(bpLen / 3);
 
     return {
@@ -139,10 +168,24 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       displayEnd: selection.end === 0 ? seqLen : selection.end,
       gc,
       tm: tmResult ? tmResult.tm : null,
-      aa,
       aaCount,
     };
   }, [construct, selection, defaultPolymerase]);
+
+  // Defer tooltip translation so live selection drags never stall translating large slices (M4)
+  const deferredAaPreview = useMemo(() => {
+    if (!construct || !deferredSelection) return "";
+    const seqLen = construct.sequence.length;
+    if (seqLen === 0) return "";
+    const wraps = deferredSelection.wrapsOrigin ?? deferredSelection.start > deferredSelection.end;
+    const raw = wraps
+      ? sliceCircular(construct.sequence, deferredSelection.start, deferredSelection.end)
+      : construct.sequence.slice(deferredSelection.start, deferredSelection.end);
+    if (raw.length < 3) return "";
+    const capped = raw.slice(0, 240);
+    const aa = translateDna(capped, { frame: 0 });
+    return raw.length > 240 ? `${aa}…` : aa;
+  }, [construct, deferredSelection]);
 
   const overallGc = useMemo(() => {
     if (!construct || construct.sequence.length === 0) return 0;
@@ -162,17 +205,26 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   }, [editingBases, construct, selection, editMode, cleanedEdit.sequence]);
 
   const openEditBases = () => {
-    if (!metrics) return;
+    if (!metrics || !selectionTargetKey) return;
     setAddingFeature(false);
+    setFeatureTargetKey(null);
     setMoreOpen(false);
     setEditMode("replace");
     setEditSeqInput(metrics.bpLen <= 120 ? metrics.selectedSeq : "");
-    setEditingBases((v) => !v);
+    setEditingBases((v) => {
+      const next = !v;
+      setEditTargetKey(next ? selectionTargetKey : null);
+      return next;
+    });
   };
 
   const handleConfirmBaseEdit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!construct || !selection) return;
+    if (!construct || !selection || !selectionTargetKey || editTargetKey !== selectionTargetKey) {
+      setEditingBases(false);
+      setEditTargetKey(null);
+      return;
+    }
     const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
     if (wraps) {
       addToast({
@@ -185,6 +237,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
     if (editMode !== "delete" && cleanedEdit.sequence.length === 0) return;
     editActiveSequence(editMode, selection.start, selection.end, editSeqInput);
     setEditingBases(false);
+    setEditTargetKey(null);
     setEditSeqInput("");
   };
 
@@ -219,7 +272,17 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
   const handleConfirmAddFeature = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!construct || !selection || !featureName.trim()) return;
+    if (
+      !construct ||
+      !selection ||
+      !featureName.trim() ||
+      !selectionTargetKey ||
+      featureTargetKey !== selectionTargetKey
+    ) {
+      setAddingFeature(false);
+      setFeatureTargetKey(null);
+      return;
+    }
     const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
     const segments = wraps
       ? [
@@ -244,6 +307,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
     setFeatureName("");
     setFeatureStrand(1);
     setAddingFeature(false);
+    setFeatureTargetKey(null);
     addToast({
       kind: "success",
       title: `Annotated ${newFeat.name} (${featureStrand === 1 ? "+1" : "−1"})`,
@@ -259,7 +323,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
     return (
       <footer
-        className={`relative min-h-10 h-auto py-1 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-xs backdrop-blur-md cg-hud-rise transition-colors ${
+        className={`relative min-h-9 h-auto py-1 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-1.5 text-xs backdrop-blur-md cg-hud-rise transition-colors ${
           isDark
             ? "bg-[#11141D]/95 border-white/[0.09] text-slate-100"
             : "bg-[#F8FAFC]/95 border-slate-200/90 text-slate-900"
@@ -276,9 +340,10 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 e.preventDefault();
                 e.stopPropagation();
                 setEditingBases(false);
+                setEditTargetKey(null);
               }
             }}
-            className={`absolute bottom-11 right-3 z-30 w-[348px] max-w-[92vw] space-y-2 p-3 rounded-xl border shadow-2xl cg-modal-in ${
+            className={`absolute bottom-full mb-1.5 right-3 z-30 w-[348px] max-w-[92vw] space-y-2 p-3 rounded-xl border shadow-2xl cg-modal-in ${
               isDark
                 ? "bg-[#1A1E2B] border-white/15 text-slate-100"
                 : "bg-white border-slate-300 text-slate-900"
@@ -473,7 +538,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 setAddingFeature(false);
               }
             }}
-            className={`absolute bottom-11 left-3 z-30 flex flex-wrap items-center gap-1.5 p-2 rounded-xl border shadow-xl cg-modal-in max-w-[92vw] ${
+            className={`absolute bottom-full mb-1.5 left-3 z-30 flex flex-wrap items-center gap-1.5 p-2 rounded-xl border shadow-xl cg-modal-in max-w-[92vw] ${
               isDark
                 ? "bg-[#1A1E2B] border-white/15 text-slate-100"
                 : "bg-white border-slate-300 text-slate-900"
@@ -617,7 +682,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             <>
               <span className={`hidden md:inline ${isDark ? "text-slate-500" : "text-slate-400"}`}>·</span>
               <span
-                title={metrics.aa}
+                title={deferredAaPreview}
                 className={`shrink-0 hidden md:inline ${
                   isDark ? "text-slate-300" : "text-slate-700"
                 }`}
@@ -701,8 +766,13 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             type="button"
             onClick={() => {
               setEditingBases(false);
+              setEditTargetKey(null);
               setMoreOpen(false);
-              setAddingFeature((v) => !v);
+              setAddingFeature((v) => {
+                const next = !v;
+                setFeatureTargetKey(next ? selectionTargetKey : null);
+                return next;
+              });
             }}
             aria-pressed={addingFeature}
             className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
@@ -766,7 +836,8 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                   role="menuitem"
                   onClick={() => {
                     setMoreOpen(false);
-                    void copyToClipboard(metrics.aa, `${metrics.aaCount} aa translation`);
+                    const aa = translateDna(metrics.selectedSeq, { frame: 0 });
+                    void copyToClipboard(aa, `${metrics.aaCount} aa translation`);
                   }}
                   className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
                     isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
@@ -854,10 +925,10 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
     );
   }
 
-  // Idle Subtle Status Bar
+  // Idle Subtle Status Bar (matches active HUD min-height to eliminate vertical canvas jump)
   return (
     <footer
-      className={`min-h-7 h-auto py-0.5 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-[11px] select-none transition-colors ${
+      className={`min-h-9 h-auto py-1 shrink-0 px-3 border-t flex flex-wrap items-center justify-between gap-2 text-[11px] select-none transition-colors ${
         isDark
           ? "bg-[#10131C] border-white/[0.07] text-slate-400"
           : "bg-[#F8FAFC] border-slate-200 text-slate-600"

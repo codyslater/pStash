@@ -38,11 +38,14 @@ import {
   type ContextMenuItem,
   VerificationStatusIcon,
   formatShortcut,
-  getTauriInvoke,
   isTauriEnvironment,
 } from "../common";
 
 const isTauriEnv = isTauriEnvironment();
+const isMacTauri =
+  isTauriEnv &&
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
 const LinearDnaIcon: React.FC<{ className?: string }> = ({ className = "w-3.5 h-3.5" }) => (
   <svg viewBox="0 0 16 16" className={className} fill="none" aria-hidden="true">
@@ -115,6 +118,7 @@ export const TitleBar: React.FC = () => {
 
   const exportMenuRef = useRef<HTMLDivElement>(null);
   const helpMenuRef = useRef<HTMLDivElement>(null);
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (!exportMenuOpen && !helpMenuOpen) return;
@@ -237,31 +241,11 @@ export const TitleBar: React.FC = () => {
       ]
     : [];
 
-  const handleHeaderMouseDown = (e: React.MouseEvent<HTMLElement>) => {
-    if (!isTauriEnv || e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (
-      target?.closest(
-        'button, input, select, textarea, a, [role="tab"], [role="menu"], [role="menuitem"], [data-no-drag-interactive]',
-      )
-    ) {
-      return;
-    }
-    const invoke = getTauriInvoke();
-    if (!invoke) return;
-    if (e.detail === 2) {
-      void invoke("plugin:window|toggle_maximize").catch(() => {});
-    } else {
-      void invoke("plugin:window|start_dragging").catch(() => {});
-    }
-  };
-
   return (
     <header
       data-tauri-drag-region
-      onMouseDown={handleHeaderMouseDown}
       className={`h-11 shrink-0 flex items-center gap-1.5 border-b px-2.5 select-none transition-colors ${
-        isTauriEnv ? "pl-[76px]" : "pl-2.5"
+        isMacTauri ? "pl-[76px]" : "pl-2.5"
       } ${
         isDark
           ? "bg-[#10131C]/95 border-white/[0.07] text-slate-200"
@@ -309,16 +293,14 @@ export const TitleBar: React.FC = () => {
         </button>
       </div>
 
-      {/* Center-Left: Keyboard-Accessible Construct Tablist + Native Drag Region */}
-      <div
-        data-tauri-drag-region
-        className="flex-1 min-w-0 h-full flex items-center gap-1 overflow-x-auto no-scrollbar py-1"
-      >
-        <div
-          role="tablist"
-          aria-label="Open constructs"
-          className="flex items-center gap-1 min-w-0"
-        >
+      {/* Center-Left: Keyboard-Accessible Construct Tablist + Non-Scrolling Native Drag Spacer (M5) */}
+      <div className="flex-1 min-w-0 h-full flex items-center gap-1">
+        <div className="min-w-0 max-w-full flex items-center gap-1 overflow-x-auto no-scrollbar py-1">
+          <div
+            role="tablist"
+            aria-label="Open constructs"
+            className="flex items-center gap-1 min-w-0"
+          >
           {openTabs.map((construct, tabIdx) => {
             const isActive = construct.id === activeConstructId;
             const isDirty = dirtyConstructIds.includes(construct.id) && persistenceStatus !== "saved";
@@ -367,6 +349,9 @@ export const TitleBar: React.FC = () => {
                   />
                 ) : (
                   <button
+                    ref={(el) => {
+                      tabButtonRefs.current[tabIdx] = el;
+                    }}
                     type="button"
                     role="tab"
                     aria-selected={isActive}
@@ -379,13 +364,35 @@ export const TitleBar: React.FC = () => {
                     onKeyDown={(e) => {
                       if (e.key === "ArrowRight") {
                         e.preventDefault();
-                        const next = openTabs[(tabIdx + 1) % openTabs.length];
-                        if (next) selectConstruct(next.id);
+                        const nextIdx = (tabIdx + 1) % openTabs.length;
+                        const next = openTabs[nextIdx];
+                        if (next) {
+                          selectConstruct(next.id);
+                          tabButtonRefs.current[nextIdx]?.focus();
+                        }
                       } else if (e.key === "ArrowLeft") {
                         e.preventDefault();
-                        const prev =
-                          openTabs[(tabIdx - 1 + openTabs.length) % openTabs.length];
-                        if (prev) selectConstruct(prev.id);
+                        const prevIdx = (tabIdx - 1 + openTabs.length) % openTabs.length;
+                        const prev = openTabs[prevIdx];
+                        if (prev) {
+                          selectConstruct(prev.id);
+                          tabButtonRefs.current[prevIdx]?.focus();
+                        }
+                      } else if (e.key === "Home") {
+                        e.preventDefault();
+                        const first = openTabs[0];
+                        if (first) {
+                          selectConstruct(first.id);
+                          tabButtonRefs.current[0]?.focus();
+                        }
+                      } else if (e.key === "End") {
+                        e.preventDefault();
+                        const lastIdx = openTabs.length - 1;
+                        const last = openTabs[lastIdx];
+                        if (last) {
+                          selectConstruct(last.id);
+                          tabButtonRefs.current[lastIdx]?.focus();
+                        }
                       } else if (e.key === "F2") {
                         e.preventDefault();
                         setRenamingId(construct.id);
@@ -457,22 +464,23 @@ export const TitleBar: React.FC = () => {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setNewConstructOpen(true)}
-          aria-label="New Construct"
-          title="New Construct (paste DNA/FASTA or import)"
-          className={`p-1 rounded-md shrink-0 transition-colors cursor-pointer ${
-            isDark
-              ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-              : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
-          }`}
-        >
-          <Plus className="w-3.5 h-3.5" />
-        </button>
+          <button
+            type="button"
+            onClick={() => setNewConstructOpen(true)}
+            aria-label="New Construct"
+            title="New Construct (paste DNA/FASTA or import)"
+            className={`p-1 rounded-md shrink-0 transition-colors cursor-pointer ${
+              isDark
+                ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
+                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+            }`}
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
 
-        {/* Dedicated native macOS / Tauri drag spacer filling remaining tab strip */}
-        <div data-tauri-drag-region className="flex-1 min-w-[24px] h-full" />
+        {/* Dedicated non-scrolling native Tauri drag spacer filling remaining tab strip */}
+        <div data-tauri-drag-region className="flex-1 min-w-[28px] h-full" />
       </div>
 
       {/* Right Controls */}

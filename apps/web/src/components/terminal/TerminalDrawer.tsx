@@ -124,6 +124,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const flipActiveConstruct = useWorkbenchStore((s) => s.flipActiveConstruct);
 
   const [tab, setTab] = useState<TerminalTab>("repl");
+  const [shellEverOpened, setShellEverOpened] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [resizing, setResizing] = useState(false);
   const [input, setInput] = useState("");
@@ -154,16 +155,76 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const xtermHostRef = useRef<HTMLDivElement>(null);
   const xtermMountedRef = useRef(false);
-  const xtermInstanceRef = useRef<{ options: { fontFamily?: string } } | null>(null);
-
-  useEffect(() => {
-    if (xtermInstanceRef.current) {
-      xtermInstanceRef.current.options.fontFamily = getCanvasFonts(fontPreset).fontMono;
-    }
-  }, [fontPreset]);
+  const xtermInstanceRef = useRef<{
+    options: {
+      fontFamily?: string;
+      theme?: {
+        background?: string;
+        foreground?: string;
+        cursor?: string;
+        selectionBackground?: string;
+      };
+    };
+    focus?: () => void;
+  } | null>(null);
+  const xtermRefitRef = useRef<(() => void) | null>(null);
 
   const isDark = theme === "dark";
   const isTauri = isTauriEnvironment();
+
+  const buildXtermTheme = useCallback(
+    (dark: boolean) =>
+      dark
+        ? {
+            background: "#0B0D12",
+            foreground: "#E2E8F0",
+            cursor: "#22D3EE",
+            selectionBackground: "rgba(99, 102, 241, 0.35)",
+          }
+        : {
+            background: "#F8FAFC",
+            foreground: "#0F172A",
+            cursor: "#4F46E5",
+            selectionBackground: "rgba(99, 102, 241, 0.25)",
+          },
+    [],
+  );
+
+  useEffect(() => {
+    if (isOpen && tab === "shell") {
+      setShellEverOpened(true);
+    }
+  }, [isOpen, tab]);
+
+  // Update xterm typography in place and refit once font faces settle (M7)
+  useEffect(() => {
+    if (!xtermInstanceRef.current) return;
+    xtermInstanceRef.current.options.fontFamily = getCanvasFonts(fontPreset).fontMono;
+    xtermRefitRef.current?.();
+    let active = true;
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    if (fonts?.ready) {
+      void fonts.ready.then(() => {
+        if (active) xtermRefitRef.current?.();
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [fontPreset]);
+
+  // Update xterm theme in place without tearing down the PTY session (H1)
+  useEffect(() => {
+    if (!xtermInstanceRef.current) return;
+    xtermInstanceRef.current.options.theme = buildXtermTheme(isDark);
+  }, [isDark, buildXtermTheme]);
+
+  // Refit xterm grid when shell becomes visible again or drawer expand state changes (M7)
+  useEffect(() => {
+    if (isOpen && tab === "shell") {
+      xtermRefitRef.current?.();
+    }
+  }, [isOpen, tab, expanded]);
 
   // Dynamic clickable example chips tailored to the currently open construct
   const dynamicChips = useMemo(() => {
@@ -207,14 +268,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   }, [isOpen, tab]);
 
-  // Mount xterm.js lazily when Shell tab is opened; wire REAL Tauri PTY when in Desktop!
+  // Mount xterm.js lazily once Shell tab is first opened; keep PTY alive across
+  // theme switches, tab changes, and drawer hide/show until unmount (H1 + M7).
   useEffect(() => {
-    if (
-      !isOpen ||
-      tab !== "shell" ||
-      !xtermHostRef.current ||
-      xtermMountedRef.current
-    ) {
+    if (!shellEverOpened || !xtermHostRef.current || xtermMountedRef.current) {
       return;
     }
 
@@ -227,30 +284,22 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           import("@xterm/xterm"),
           import("@xterm/addon-fit"),
         ]);
-        if (disposed || !xtermHostRef.current) return;
+        const hostEl = xtermHostRef.current;
+        if (disposed || !hostEl) return;
 
+        const initialThemeDark = useWorkbenchStore.getState().theme === "dark";
         const term = new Terminal({
           cursorBlink: true,
           fontSize: 12,
           fontFamily: getCanvasFonts(useWorkbenchStore.getState().fontPreset).fontMono,
-          theme: isDark
-            ? {
-                background: "#0B0D12",
-                foreground: "#E2E8F0",
-                cursor: "#22D3EE",
-                selectionBackground: "rgba(99, 102, 241, 0.35)",
-              }
-            : {
-                background: "#F8FAFC",
-                foreground: "#0F172A",
-                cursor: "#4F46E5",
-                selectionBackground: "rgba(99, 102, 241, 0.25)",
-              },
+          theme: buildXtermTheme(initialThemeDark),
         });
         const fitAddon = new FitAddon();
         term.loadAddon(fitAddon);
-        term.open(xtermHostRef.current);
-        fitAddon.fit();
+        term.open(hostEl);
+        if (hostEl.clientWidth > 0 && hostEl.clientHeight > 0) {
+          fitAddon.fit();
+        }
         xtermMountedRef.current = true;
         xtermInstanceRef.current = term;
 
@@ -259,6 +308,39 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         let unlistenData: (() => void) | null = null;
         let unlistenExit: (() => void) | null = null;
         let ptyConnected = false;
+        let lastSentCols = term.cols || 100;
+        let lastSentRows = term.rows || 20;
+        let refitRaf = 0;
+
+        const scheduleRefit = () => {
+          if (disposed || refitRaf !== 0) return;
+          refitRaf = requestAnimationFrame(() => {
+            refitRaf = 0;
+            if (disposed) return;
+            const host = xtermHostRef.current;
+            if (!host || host.clientWidth === 0 || host.clientHeight === 0) return;
+            try {
+              fitAddon.fit();
+              if (
+                ptyConnected &&
+                activeSessionId &&
+                invoke &&
+                (term.cols !== lastSentCols || term.rows !== lastSentRows)
+              ) {
+                lastSentCols = term.cols;
+                lastSentRows = term.rows;
+                void invoke("pty_resize", {
+                  sessionId: activeSessionId,
+                  cols: term.cols,
+                  rows: term.rows,
+                }).catch(() => {});
+              }
+            } catch {
+              // ignore
+            }
+          });
+        };
+        xtermRefitRef.current = scheduleRefit;
 
         if (isTauri && invoke) {
           try {
@@ -274,10 +356,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             if (disposed) {
               void invoke("pty_kill", { sessionId: spawned.sessionId }).catch(() => {});
               term.dispose();
+              xtermInstanceRef.current = null;
+              xtermRefitRef.current = null;
               xtermMountedRef.current = false;
               return;
             }
             activeSessionId = spawned.sessionId;
+            lastSentCols = spawned.cols || term.cols || 100;
+            lastSentRows = spawned.rows || term.rows || 20;
             ptyConnected = true;
 
             const win = window as unknown as {
@@ -312,6 +398,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 }
               });
             }
+            scheduleRefit();
           } catch (err) {
             term.writeln(
               `\x1b[33m[PTY fallback]\x1b[0m Could not attach native shell: ${
@@ -370,24 +457,17 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           }
         });
 
-        const onResize = () => {
-          try {
-            fitAddon.fit();
-            if (ptyConnected && activeSessionId && invoke) {
-              void invoke("pty_resize", {
-                sessionId: activeSessionId,
-                cols: term.cols,
-                rows: term.rows,
-              }).catch(() => {});
-            }
-          } catch {
-            // ignore
-          }
-        };
-        window.addEventListener("resize", onResize);
+        window.addEventListener("resize", scheduleRefit);
+        const resizeObs =
+          typeof ResizeObserver !== "undefined"
+            ? new ResizeObserver(() => scheduleRefit())
+            : null;
+        resizeObs?.observe(hostEl);
 
         cleanupFn = () => {
-          window.removeEventListener("resize", onResize);
+          if (refitRaf !== 0) cancelAnimationFrame(refitRaf);
+          resizeObs?.disconnect();
+          window.removeEventListener("resize", scheduleRefit);
           dataDisp.dispose();
           unlistenData?.();
           unlistenExit?.();
@@ -396,6 +476,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           }
           term.dispose();
           xtermInstanceRef.current = null;
+          xtermRefitRef.current = null;
           xtermMountedRef.current = false;
         };
       } catch {
@@ -407,9 +488,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       disposed = true;
       cleanupFn?.();
     };
-  }, [isOpen, tab, isDark, isTauri]);
+  }, [shellEverOpened, isTauri, buildXtermTheme]);
 
-  // Top-border drag handle to resize drawer smoothly
+  // Top-border drag handle to resize drawer smoothly (rAF-coalesced, persist on release — M3)
   const handleResizePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       e.preventDefault();
@@ -417,6 +498,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const pointerId = e.pointerId;
       const startY = e.clientY;
       const startH = expanded ? 360 : terminalHeight;
+      const maxH = Math.min(520, Math.floor(window.innerHeight * 0.55));
+      let pendingH: number | null = null;
+      let latestH = startH;
+      let rafId = 0;
+
       try {
         targetEl.setPointerCapture(pointerId);
       } catch {
@@ -427,11 +513,25 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       const onMove = (ev: PointerEvent) => {
         const delta = startY - ev.clientY;
-        const maxH = Math.min(520, Math.floor(window.innerHeight * 0.55));
-        setTerminalHeight(Math.max(140, Math.min(maxH, startH + delta)));
+        pendingH = Math.max(140, Math.min(maxH, startH + delta));
+        latestH = pendingH;
+        if (rafId === 0) {
+          rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            if (pendingH !== null) {
+              setTerminalHeight(pendingH, false);
+              pendingH = null;
+            }
+          });
+        }
       };
 
       const cleanup = () => {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        setTerminalHeight(latestH, true);
         setResizing(false);
         try {
           if (targetEl.hasPointerCapture(pointerId)) {
@@ -1078,7 +1178,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   };
 
-  if (!isOpen) return null;
+  if (!isOpen && !shellEverOpened) return null;
 
   const heightStyle = expanded
     ? { height: "min(360px, 45vh)" }
@@ -1087,14 +1187,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   return (
     <section
       aria-label="Bio Console and Shell Drawer"
-      style={heightStyle}
-      className={`shrink-0 border-t flex flex-col cg-drawer-up ${
-        resizing ? "select-none" : "transition-[height] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
-      } ${
-        isDark
-          ? "bg-[#0B0D12] border-white/[0.1] text-slate-200"
-          : "bg-slate-50 border-slate-300 text-slate-800"
-      }`}
+      aria-hidden={!isOpen || undefined}
+      style={isOpen ? heightStyle : undefined}
+      className={
+        !isOpen
+          ? "hidden"
+          : `shrink-0 border-t flex flex-col cg-drawer-up ${
+              resizing
+                ? "select-none"
+                : "transition-[height] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            } ${
+              isDark
+                ? "bg-[#0B0D12] border-white/[0.1] text-slate-200"
+                : "bg-slate-50 border-slate-300 text-slate-800"
+            }`
+      }
     >
       {/* Draggable Top Resize Handle */}
       <div
@@ -1255,7 +1362,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       </div>
 
       {/* Bio REPL Body */}
-      {tab === "repl" ? (
+      {tab === "repl" && (
         <div role="tabpanel" className="flex-1 min-h-0 flex flex-col font-mono text-xs">
           <div
             ref={scrollRef}
@@ -1364,9 +1471,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             />
           </div>
         </div>
-      ) : (
-        /* Shell PTY (xterm.js) + Quick-Copy CLI Cheat Sheet */
-        <div role="tabpanel" className="flex-1 min-h-0 flex overflow-hidden">
+      )}
+
+      {/* Shell PTY (xterm.js) + Quick-Copy CLI Cheat Sheet — kept mounted once opened so PTY survives tab/drawer switches */}
+      {shellEverOpened && (
+        <div
+          role="tabpanel"
+          aria-hidden={tab !== "shell" || undefined}
+          className={tab === "shell" ? "flex-1 min-h-0 flex overflow-hidden" : "hidden"}
+        >
           <div ref={xtermHostRef} className="flex-1 min-w-0 h-full overflow-hidden" />
           <div
             className={`w-76 shrink-0 border-l p-2.5 overflow-y-auto hidden md:block ${

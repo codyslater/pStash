@@ -71,6 +71,7 @@ import {
 import {
   type SpringValue,
   computeFrameDtSec,
+  createWheelGestureClassifier,
   damp,
   easeOutCubic,
   easeOutQuart,
@@ -250,7 +251,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     const hoverRef = useRef<CircularCanvasHit | null>(null);
     const lastNotifiedFeatureIdRef = useRef<string | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
-    const lastSelectionEmitTsRef = useRef<number>(0);
+    const pendingSelectionRef = useRef<{ hasPending: boolean; sel: SequenceSelection | null }>({
+      hasPending: false,
+      sel: null,
+    });
+    const selectionEmitRafRef = useRef<number | null>(null);
+    const wheelClassifierRef = useRef(createWheelGestureClassifier());
     const rafIdRef = useRef<number | null>(null);
     const lastFrameTsRef = useRef<number>(0);
     const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
@@ -1767,6 +1773,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           cancelAnimationFrame(rafIdRef.current);
           rafIdRef.current = null;
         }
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
       };
     }, [scheduleRender]);
 
@@ -1888,12 +1898,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const my = e.clientY - rect.top;
         const cam = cameraRef.current;
 
-        const isPinchZoom = e.ctrlKey || e.metaKey;
-        const isMouseWheel =
-          e.deltaMode !== 0 || (e.deltaX === 0 && Math.abs(e.deltaY) >= 40);
-
-        if (isPinchZoom || isMouseWheel) {
-          const factor = Math.exp(-e.deltaY * (isPinchZoom ? 0.0085 : 0.0022));
+        const w = wheelClassifierRef.current.classify(e);
+        if (w.isPinchZoom || w.mode === "discrete") {
+          const factor = Math.exp(-w.dy * (w.isPinchZoom ? 0.0085 : 0.0022));
           const nextZoom = Math.max(0.55, Math.min(6, cam.targetZoom * factor));
           const ratio = nextZoom / cam.targetZoom;
           const cx = sizeRef.current.width / 2 + cam.targetPanX;
@@ -1906,8 +1913,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           cam.targetPanY = clamped.y;
           cam.targetZoom = nextZoom;
         } else {
-          // Smooth MacBook two-finger trackpad pan
-          const clamped = clampPan(cam.targetPanX - e.deltaX, cam.targetPanY - e.deltaY);
+          // Direct zero-lag two-finger trackpad pan (M1 + M2)
+          const clamped = clampPan(cam.panX - w.dx, cam.panY - w.dy);
+          cam.panX = clamped.x;
+          cam.panY = clamped.y;
           cam.targetPanX = clamped.x;
           cam.targetPanY = clamped.y;
         }
@@ -1918,11 +1927,27 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       return () => canvas.removeEventListener("wheel", onWheel);
     }, [clampPan, scheduleRender]);
 
+    // Frame-coalesced selection sync during drag + immediate commit on release (M4)
     const emitThrottledSelection = useCallback((sel: SequenceSelection | null, immediate = false) => {
-      const now = performance.now();
-      if (immediate || now - lastSelectionEmitTsRef.current >= 33) {
-        lastSelectionEmitTsRef.current = now;
+      if (immediate) {
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
+        pendingSelectionRef.current = { hasPending: false, sel: null };
         propsRef.current.onSelectionChange?.(sel);
+        return;
+      }
+      pendingSelectionRef.current = { hasPending: true, sel };
+      if (selectionEmitRafRef.current === null) {
+        selectionEmitRafRef.current = requestAnimationFrame(() => {
+          selectionEmitRafRef.current = null;
+          if (pendingSelectionRef.current.hasPending) {
+            const next = pendingSelectionRef.current.sel;
+            pendingSelectionRef.current = { hasPending: false, sel: null };
+            propsRef.current.onSelectionChange?.(next);
+          }
+        });
       }
     }, []);
 
@@ -2011,6 +2036,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           const dy = y - drag.startY;
           if (Math.hypot(dx, dy) > 3) drag.moved = true;
           const clamped = clampPan(drag.startPanX + dx, drag.startPanY + dy);
+          // 1:1 direct pointer tracking during captured drag (no trailing lag — M1)
+          cameraRef.current.panX = clamped.x;
+          cameraRef.current.panY = clamped.y;
           cameraRef.current.targetPanX = clamped.x;
           cameraRef.current.targetPanY = clamped.y;
           canvas.style.cursor = "grabbing";
@@ -2169,6 +2197,46 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       [emitThrottledSelection, hitTestPoint, scheduleRender]
     );
 
+    // Shared drag cancellation recovery across pointercancel, lostpointercapture, and blur (H4)
+    const cancelActiveDrag = useCallback(
+      (e?: React.PointerEvent<HTMLCanvasElement> | FocusEvent) => {
+        const drag = dragRef.current;
+        if (drag.mode === "none") return;
+        const wasSelectionDrag =
+          drag.moved &&
+          (drag.mode === "select" ||
+            drag.mode === "resize-start" ||
+            drag.mode === "resize-end");
+        drag.mode = "none";
+        drag.moved = false;
+        const canvas = canvasRef.current;
+        if (
+          canvas &&
+          e &&
+          "pointerId" in e &&
+          typeof e.pointerId === "number" &&
+          canvas.hasPointerCapture(e.pointerId)
+        ) {
+          try {
+            canvas.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        if (wasSelectionDrag) {
+          emitThrottledSelection(activeSelectionRef.current, true);
+        }
+        scheduleRender();
+      },
+      [emitThrottledSelection, scheduleRender]
+    );
+
+    useEffect(() => {
+      const onBlur = () => cancelActiveDrag();
+      window.addEventListener("blur", onBlur);
+      return () => window.removeEventListener("blur", onBlur);
+    }, [cancelActiveDrag]);
+
     const handlePointerLeave = useCallback(() => {
       if (dragRef.current.mode === "none") {
         const hadTooltip = getHoverSignature(hoverRef.current) !== null;
@@ -2231,6 +2299,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={cancelActiveDrag}
+          onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}

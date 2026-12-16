@@ -273,6 +273,7 @@ export const SettingsModal: React.FC = () => {
   const [httpError, setHttpError] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const fontRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const titleId = useId();
 
   useModalFocusTrap(isOpen && !confirmResetOpen, dialogRef, () => setOpen(false));
@@ -808,15 +809,38 @@ export const SettingsModal: React.FC = () => {
                       aria-label="Typography font preset"
                       className="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
                     >
-                      {FONT_PRESET_LIST.map((preset) => {
+                      {FONT_PRESET_LIST.map((preset, idx) => {
                         const selected = fontPreset === preset.id;
                         return (
                           <button
                             key={preset.id}
+                            ref={(el) => {
+                              fontRadioRefs.current[idx] = el;
+                            }}
                             type="button"
                             role="radio"
                             aria-checked={selected}
+                            tabIndex={selected ? 0 : -1}
                             onClick={() => setFontPreset(preset.id)}
+                            onKeyDown={(e) => {
+                              let nextIdx: number | null = null;
+                              if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                                nextIdx = (idx + 1) % FONT_PRESET_LIST.length;
+                              } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                                nextIdx =
+                                  (idx - 1 + FONT_PRESET_LIST.length) %
+                                  FONT_PRESET_LIST.length;
+                              } else if (e.key === "Home") {
+                                nextIdx = 0;
+                              } else if (e.key === "End") {
+                                nextIdx = FONT_PRESET_LIST.length - 1;
+                              }
+                              if (nextIdx !== null) {
+                                e.preventDefault();
+                                setFontPreset(FONT_PRESET_LIST[nextIdx].id);
+                                fontRadioRefs.current[nextIdx]?.focus();
+                              }
+                            }}
                             className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
                               selected
                                 ? isDark

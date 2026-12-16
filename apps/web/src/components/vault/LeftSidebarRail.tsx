@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React, { useId, useRef } from "react";
 import { BookOpen, Dna, FlaskConical } from "lucide-react";
 import type { LeftSidebarRailProps, SidebarTab } from "./types";
 import { getRailTheme } from "./themeClasses";
@@ -36,6 +36,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
 }) => {
   const t = getRailTheme(theme);
   const idPrefix = useId();
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const tabs: ReadonlyArray<{
     id: SidebarTab;
@@ -67,6 +68,9 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
             return (
               <button
                 key={id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
                 id={tabId}
                 type="button"
                 role="tab"
@@ -77,10 +81,23 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === "ArrowRight") {
                     e.preventDefault();
-                    onTabChange(tabs[(idx + 1) % tabs.length].id);
+                    const nextIdx = (idx + 1) % tabs.length;
+                    onTabChange(tabs[nextIdx].id);
+                    tabRefs.current[nextIdx]?.focus();
                   } else if (e.key === "ArrowLeft") {
                     e.preventDefault();
-                    onTabChange(tabs[(idx - 1 + tabs.length) % tabs.length].id);
+                    const prevIdx = (idx - 1 + tabs.length) % tabs.length;
+                    onTabChange(tabs[prevIdx].id);
+                    tabRefs.current[prevIdx]?.focus();
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    onTabChange(tabs[0].id);
+                    tabRefs.current[0]?.focus();
+                  } else if (e.key === "End") {
+                    e.preventDefault();
+                    const lastIdx = tabs.length - 1;
+                    onTabChange(tabs[lastIdx].id);
+                    tabRefs.current[lastIdx]?.focus();
                   }
                 }}
                 className={`flex items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium tracking-[-0.01em] transition-all cursor-pointer ${

@@ -988,6 +988,94 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       [findBandAt]
     );
 
+    // Keyboard band explorer across lanes and bands (M11)
+    const handleKeyDown = useCallback(
+      (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+        const rects = bandRectsRef.current;
+        if (rects.length === 0) return;
+
+        if (e.key === "Escape") {
+          hoverRef.current = null;
+          if (lastHoverKeyRef.current !== null) {
+            lastHoverKeyRef.current = null;
+            propsRef.current.onBandHover?.(null);
+          }
+          scheduleRender();
+          return;
+        }
+
+        if (e.key === "Enter" || e.key === " ") {
+          if (hoverRef.current?.hit) {
+            e.preventDefault();
+            propsRef.current.onBandClick?.(hoverRef.current.hit);
+          }
+          return;
+        }
+
+        if (
+          e.key !== "ArrowLeft" &&
+          e.key !== "ArrowRight" &&
+          e.key !== "ArrowUp" &&
+          e.key !== "ArrowDown"
+        ) {
+          return;
+        }
+        e.preventDefault();
+
+        // Group rendered band rects by laneId preserving visual order
+        const laneIds: string[] = [];
+        const byLane = new Map<string, typeof rects>();
+        for (const r of rects) {
+          let list = byLane.get(r.hit.laneId);
+          if (!list) {
+            list = [];
+            byLane.set(r.hit.laneId, list);
+            laneIds.push(r.hit.laneId);
+          }
+          list.push(r);
+        }
+        if (laneIds.length === 0) return;
+
+        const curHit = hoverRef.current?.hit;
+        let laneIdx = curHit ? laneIds.indexOf(curHit.laneId) : 0;
+        if (laneIdx < 0) laneIdx = 0;
+        let laneList = byLane.get(laneIds[laneIdx])!;
+        let bandPos = curHit
+          ? laneList.findIndex((r) => r.hit.bandIndex === curHit.bandIndex)
+          : -1;
+
+        if (e.key === "ArrowRight") {
+          laneIdx = (laneIdx + 1) % laneIds.length;
+          laneList = byLane.get(laneIds[laneIdx])!;
+          bandPos = Math.min(Math.max(0, bandPos), laneList.length - 1);
+        } else if (e.key === "ArrowLeft") {
+          laneIdx = (laneIdx - 1 + laneIds.length) % laneIds.length;
+          laneList = byLane.get(laneIds[laneIdx])!;
+          bandPos = Math.min(Math.max(0, bandPos), laneList.length - 1);
+        } else if (e.key === "ArrowDown") {
+          bandPos = bandPos < 0 ? 0 : (bandPos + 1) % laneList.length;
+        } else if (e.key === "ArrowUp") {
+          bandPos = bandPos <= 0 ? laneList.length - 1 : bandPos - 1;
+        }
+
+        const target = laneList[Math.max(0, Math.min(laneList.length - 1, bandPos))];
+        if (target) {
+          hoverRef.current = {
+            hit: target.hit,
+            x: target.x + target.w / 2,
+            y: target.y + target.h / 2,
+          };
+          const key = `${target.hit.laneId}:${target.hit.bandIndex}`;
+          if (key !== lastHoverKeyRef.current) {
+            lastHoverKeyRef.current = key;
+            propsRef.current.onBandHover?.(target.hit);
+          }
+          scheduleRender();
+        }
+      },
+      [scheduleRender]
+    );
+
     const handlePointerLeave = useCallback(() => {
       const hadHover = hoverRef.current !== null;
       hoverRef.current = null;
@@ -1008,12 +1096,14 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
       >
         <canvas
           ref={canvasRef}
-          role="img"
+          role="application"
+          tabIndex={0}
           className="block h-full w-full"
           onPointerMove={handlePointerMove}
           onPointerDown={handlePointerDown}
           onPointerLeave={handlePointerLeave}
-          aria-label={`Virtual ${simulation.agarosePercent}% agarose gel simulation with ${simulation.lanes.length} lanes`}
+          onKeyDown={handleKeyDown}
+          aria-label={`Virtual ${simulation.agarosePercent}% agarose gel simulation with ${simulation.lanes.length} lanes. Use arrow keys to inspect bands and Enter to select.`}
         />
       </div>
     );

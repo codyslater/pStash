@@ -76,14 +76,25 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+    const cols = 4;
+    if (e.key === "ArrowRight") {
       e.preventDefault();
       const nextIdx = (idx + 1) % INSPECTOR_TABS.length;
       onTabChange(INSPECTOR_TABS[nextIdx].id);
       tabRefs.current[nextIdx]?.focus();
-    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+    } else if (e.key === "ArrowLeft") {
       e.preventDefault();
       const prevIdx = (idx - 1 + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
+      onTabChange(INSPECTOR_TABS[prevIdx].id);
+      tabRefs.current[prevIdx]?.focus();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const nextIdx = (idx + cols) % INSPECTOR_TABS.length;
+      onTabChange(INSPECTOR_TABS[nextIdx].id);
+      tabRefs.current[nextIdx]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prevIdx = (idx - cols + INSPECTOR_TABS.length) % INSPECTOR_TABS.length;
       onTabChange(INSPECTOR_TABS[prevIdx].id);
       tabRefs.current[prevIdx]?.focus();
     } else if (e.key === "Home") {
@@ -248,14 +259,14 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
                 title={label}
                 onClick={() => onTabChange(id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-md px-1 py-1.5 text-[10.5px] leading-tight font-medium tracking-[-0.01em] transition-all cursor-pointer ${
+                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-md px-1 py-1.5 text-[11px] leading-tight font-medium tracking-[-0.01em] transition-all cursor-pointer ${
                   isActive
                     ? p.isDark
-                      ? "bg-[#1A1E2B] text-white shadow-2xs ring-1 ring-white/12"
-                      : "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/90"
+                      ? "bg-[#1A1E2B] text-white shadow-2xs ring-1 ring-white/15"
+                      : "bg-white text-indigo-700 shadow-xs ring-1 ring-slate-300"
                     : p.isDark
                       ? "text-slate-400 hover:bg-white/[0.04] hover:text-slate-100"
-                      : "text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
+                      : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
                 }`}
               >
                 <Icon

@@ -51,6 +51,7 @@ import {
 import {
   type SpringValue,
   computeFrameDtSec,
+  createWheelGestureClassifier,
   damp,
   stepSpring,
 } from "./motion";
@@ -193,7 +194,16 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     const rafIdRef = useRef<number | null>(null);
     const lastFrameTsRef = useRef<number>(0);
     const hoverSpringsRef = useRef<Map<string, SpringValue>>(new Map());
-    const lastSelectionEmitTsRef = useRef<number>(0);
+    const pendingSelectionRef = useRef<{ hasPending: boolean; sel: SequenceSelection | null }>({
+      hasPending: false,
+      sel: null,
+    });
+    const selectionEmitRafRef = useRef<number | null>(null);
+    const wheelClassifierRef = useRef(createWheelGestureClassifier());
+    const wheelAxisLockRef = useRef<{ axis: "zoom" | "pan" | null; lastMs: number }>({
+      axis: null,
+      lastMs: -Infinity,
+    });
 
     const activeFontPreset = useCanvasFontPreset(fontPreset);
     const seqLength = Math.max(1, construct.sequence.length);
@@ -370,11 +380,27 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       []
     );
 
+    // Frame-coalesced selection sync during drag + immediate commit on release (M4)
     const emitThrottledSelection = useCallback((sel: SequenceSelection | null, immediate = false) => {
-      const now = performance.now();
-      if (immediate || now - lastSelectionEmitTsRef.current >= 33) {
-        lastSelectionEmitTsRef.current = now;
+      if (immediate) {
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
+        pendingSelectionRef.current = { hasPending: false, sel: null };
         propsRef.current.onSelectionChange?.(sel);
+        return;
+      }
+      pendingSelectionRef.current = { hasPending: true, sel };
+      if (selectionEmitRafRef.current === null) {
+        selectionEmitRafRef.current = requestAnimationFrame(() => {
+          selectionEmitRafRef.current = null;
+          if (pendingSelectionRef.current.hasPending) {
+            const next = pendingSelectionRef.current.sel;
+            pendingSelectionRef.current = { hasPending: false, sel: null };
+            propsRef.current.onSelectionChange?.(next);
+          }
+        });
       }
     }, []);
 
@@ -982,16 +1008,24 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         const cam = cameraRef.current;
         const len = propsRef.current.seqLength;
 
-        if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+        const w = wheelClassifierRef.current.classify(e);
+        const nowMs = performance.now();
+        if (nowMs - wheelAxisLockRef.current.lastMs > 160 || wheelAxisLockRef.current.axis === null) {
+          wheelAxisLockRef.current.axis =
+            w.isPinchZoom || Math.abs(w.dy) >= Math.abs(w.dx) ? "zoom" : "pan";
+        }
+        wheelAxisLockRef.current.lastMs = nowMs;
+
+        if (w.isPinchZoom || wheelAxisLockRef.current.axis === "zoom") {
           const anchor = xToBp(mx, sizeRef.current.width, cam, true);
-          const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.009 : 0.0028));
+          const factor = Math.exp(-w.dy * (w.isPinchZoom ? 0.009 : 0.0028));
           applyZoom(factor, anchor);
         } else {
-          const span = cam.targetEnd - cam.targetStart;
+          const span = cam.viewEnd - cam.viewStart;
           const deltaBp =
-            (e.deltaX / Math.max(1, sizeRef.current.width - padLeft - padRight)) * span;
-          let nextStart = cam.targetStart + deltaBp;
-          let nextEnd = cam.targetEnd + deltaBp;
+            (w.dx / Math.max(1, sizeRef.current.width - padLeft - padRight)) * span;
+          let nextStart = cam.viewStart + deltaBp;
+          let nextEnd = cam.viewEnd + deltaBp;
           if (nextStart < 0) {
             nextEnd -= nextStart;
             nextStart = 0;
@@ -1000,13 +1034,23 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             nextStart -= nextEnd - len;
             nextEnd = len;
           }
-          cam.targetStart = Math.max(0, nextStart);
-          cam.targetEnd = Math.min(len, nextEnd);
+          const clampedStart = Math.max(0, nextStart);
+          const clampedEnd = Math.min(len, nextEnd);
+          cam.viewStart = clampedStart;
+          cam.viewEnd = clampedEnd;
+          cam.targetStart = clampedStart;
+          cam.targetEnd = clampedEnd;
           scheduleRender();
         }
       };
       canvas.addEventListener("wheel", onWheel, { passive: false });
-      return () => canvas.removeEventListener("wheel", onWheel);
+      return () => {
+        canvas.removeEventListener("wheel", onWheel);
+        if (selectionEmitRafRef.current !== null) {
+          cancelAnimationFrame(selectionEmitRafRef.current);
+          selectionEmitRafRef.current = null;
+        }
+      };
     }, [applyZoom, scheduleRender, xToBp]);
 
     const handlePointerDown = useCallback(
@@ -1129,6 +1173,9 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             const span = drag.origViewEnd - drag.origViewStart;
             const deltaBp = ((drag.startX - x) / Math.max(1, width - padLeft - padRight)) * span;
             const clampedStart = Math.max(0, Math.min(len - span, drag.origViewStart + deltaBp));
+            // 1:1 direct pointer tracking during captured drag (M1)
+            cam.viewStart = clampedStart;
+            cam.viewEnd = clampedStart + span;
             cam.targetStart = clampedStart;
             cam.targetEnd = clampedStart + span;
             canvas.style.cursor = "grabbing";
@@ -1292,6 +1339,69 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       [emitThrottledSelection, scheduleRender]
     );
 
+    // Shared drag cancellation recovery across pointercancel, lostpointercapture, and blur (H4)
+    const cancelActiveDrag = useCallback(
+      (e?: React.PointerEvent<HTMLCanvasElement> | FocusEvent) => {
+        const drag = dragRef.current;
+        if (drag.mode === "none") return;
+        const wasSelectionDrag = drag.moved && drag.mode !== "pan";
+        drag.mode = "none";
+        drag.moved = false;
+        const canvas = canvasRef.current;
+        if (
+          canvas &&
+          e &&
+          "pointerId" in e &&
+          typeof e.pointerId === "number" &&
+          canvas.hasPointerCapture(e.pointerId)
+        ) {
+          try {
+            canvas.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        if (wasSelectionDrag) {
+          emitThrottledSelection(activeSelectionRef.current, true);
+        }
+        scheduleRender();
+      },
+      [emitThrottledSelection, scheduleRender]
+    );
+
+    useEffect(() => {
+      const onBlur = () => cancelActiveDrag();
+      window.addEventListener("blur", onBlur);
+      return () => window.removeEventListener("blur", onBlur);
+    }, [cancelActiveDrag]);
+
+    // Keyboard navigation for LinearMapCanvas (M11)
+    const handleKeyDown = useCallback(
+      (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+        const cam = cameraRef.current;
+        const len = propsRef.current.seqLength;
+        const span = cam.targetEnd - cam.targetStart;
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          applyZoom(1.35);
+        } else if (e.key === "-" || e.key === "_") {
+          e.preventDefault();
+          applyZoom(1 / 1.35);
+        } else if (e.key === "0") {
+          e.preventDefault();
+          resetView();
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+          e.preventDefault();
+          const step = Math.max(10, span * 0.15) * (e.key === "ArrowRight" ? 1 : -1);
+          const nextStart = Math.max(0, Math.min(Math.max(0, len - span), cam.targetStart + step));
+          cam.targetStart = nextStart;
+          cam.targetEnd = Math.min(len, nextStart + span);
+          scheduleRender();
+        }
+      },
+      [applyZoom, resetView, scheduleRender]
+    );
+
     const handlePointerLeave = useCallback(() => {
       if (dragRef.current.mode === "none") {
         const hadHover = hoverRef.current !== null;
@@ -1336,15 +1446,19 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       >
         <canvas
           ref={canvasRef}
-          role="img"
+          role="application"
+          tabIndex={0}
           className="block h-full w-full touch-none"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={cancelActiveDrag}
+          onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}
+          onKeyDown={handleKeyDown}
           onDoubleClick={resetView}
-          aria-label={`Linear map overview of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features`}
+          aria-label={`Linear map overview of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features. Use arrow keys to pan and plus, minus, or zero to zoom.`}
         />
       </div>
     );
