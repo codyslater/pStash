@@ -33,6 +33,7 @@ import {
   searchWorkspace,
 } from "@pstash/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
+import { createIntegrationTransport } from "../../lib/ai-client";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
 import { formatShortcut, useModalFocusTrap } from "../common";
 
@@ -198,11 +199,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         url = `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${encodeURIComponent(acc)}&rettype=gbwithparts&retmode=text`;
       }
 
-      const res = await fetch(url);
+      const transport = createIntegrationTransport();
+      const res = await transport({
+        url,
+        method: "GET",
+        headers: { Accept: "text/plain, */*" },
+      });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status} fetching ${label}`);
       }
-      const text = await res.text();
+      const text = res.text;
       const parsed = parseMultipleConstructs(text, filename);
       if (parsed.length === 0) {
         throw new Error(`No sequence records returned for ${label}`);
@@ -426,24 +432,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           const targetId = activeConstruct.id;
           const expectedRev = constructRevisions[targetId] ?? 1;
           setOpen(false);
-          const result = await runAutoAnnotateAsync(activeConstruct, customFeatures);
-          if (result.newFeatures.length > 0) {
-            const committed = updateConstructIfRevision(
-              result.construct,
-              expectedRev,
-              `Auto-annotate (+${result.newFeatures.length})`,
-            );
-            if (committed) {
+          try {
+            const result = await runAutoAnnotateAsync(activeConstruct, customFeatures);
+            if (result.newFeatures.length > 0) {
+              const committed = updateConstructIfRevision(
+                result.construct,
+                expectedRev,
+                `Auto-annotate (+${result.newFeatures.length})`,
+              );
+              if (committed) {
+                addToast({
+                  kind: "success",
+                  title: `Auto-annotated +${result.newFeatures.length} features`,
+                  description: result.newFeatures.map((f) => f.name).slice(0, 4).join(", "),
+                });
+              }
+            } else {
               addToast({
-                kind: "success",
-                title: `Auto-annotated +${result.newFeatures.length} features`,
-                description: result.newFeatures.map((f) => f.name).slice(0, 4).join(", "),
+                kind: "info",
+                title: "No additional canonical features found",
               });
             }
-          } else {
+          } catch (err) {
             addToast({
-              kind: "info",
-              title: "No additional canonical features found",
+              kind: "error",
+              title: "Auto-annotate failed",
+              description: err instanceof Error ? err.message : String(err),
             });
           }
         },
@@ -796,7 +810,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           keywords: `${feat.name} ${feat.type} ${feat.notes ?? ""}`,
           onSelect: () => {
             setSelectedFeatureId(feat.id);
-            selectRange(seg.start, endSeg.end, false, true);
+            selectRange(seg.start, endSeg.end, seg.start > endSeg.end, true);
             setOpen(false);
           },
         });
@@ -826,7 +840,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           icon: <Scissors className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
           keywords: `${site.enzymeName} ${site.recognitionSeq} enzyme cut`,
           onSelect: () => {
-            selectRange(site.recognitionStart, site.recognitionEnd, false, true);
+            selectRange(
+              site.recognitionStart,
+              site.recognitionEnd,
+              site.recognitionStart > site.recognitionEnd,
+              true,
+            );
             setOpen(false);
           },
         });

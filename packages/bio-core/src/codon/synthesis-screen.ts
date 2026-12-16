@@ -16,7 +16,7 @@
 import type { Construct, Feature, TargetOrganism } from "../types/index";
 import { findRestrictionSites } from "../enzymes/digest";
 import { gcContent, reverseComplement } from "../sequence/iupac";
-import { replaceRange } from "../sequence/operations";
+import { replaceRange, sliceCircular } from "../sequence/operations";
 import { analyzeHairpin } from "../thermodynamics/secondary-structure";
 import { optimizeCodons } from "./optimizer";
 import { createBioProposal, type BioProposal } from "../ai/bio-compiler";
@@ -74,6 +74,7 @@ export function screenForSynthesis(
 ): SynthesisScreenReport {
   const seq = (typeof input === "string" ? input : input.sequence)
     .toUpperCase()
+    .replace(/U/g, "T")
     .replace(/[^ACGTN]/g, "");
   const len = seq.length;
   const issues: SynthesisIssue[] = [];
@@ -149,42 +150,49 @@ export function screenForSynthesis(
     }
   }
 
-  // 3. Direct & Inverted Repeats (>= minRepeat bp)
+  // 3. Direct & Inverted Repeats (>= minRepeat bp), scanning every single-base offset (i += 1)
   if (len >= minRepeat * 2) {
     const seen = new Map<string, number>();
     let repeatFlags = 0;
-    for (let i = 0; i <= len - minRepeat && repeatFlags < 8; i += 2) {
+    let lastFlagEnd = -1;
+    for (let i = 0; i <= len - minRepeat && repeatFlags < 8; i += 1) {
       const kmer = seq.slice(i, i + minRepeat);
       if (kmer.includes("N")) continue;
       const prev = seen.get(kmer);
       if (prev !== undefined && i - prev >= minRepeat) {
-        issues.push({
-          id: `syn-drep-${prev}-${i}`,
-          kind: "direct_repeat",
-          severity: "error",
-          start: i,
-          end: i + minRepeat,
-          title: `${minRepeat} bp direct repeat (bp ${prev + 1} & ${i + 1})`,
-          details: "Long direct repeats cause homologous recombination and synthesis assembly mispriming.",
-          penalty: 18,
-        });
-        repeatFlags++;
+        if (i >= lastFlagEnd) {
+          issues.push({
+            id: `syn-drep-${prev}-${i}`,
+            kind: "direct_repeat",
+            severity: "error",
+            start: i,
+            end: i + minRepeat,
+            title: `${minRepeat} bp direct repeat (bp ${prev + 1} & ${i + 1})`,
+            details: "Long direct repeats cause homologous recombination and synthesis assembly mispriming.",
+            penalty: 18,
+          });
+          repeatFlags++;
+          lastFlagEnd = i + minRepeat;
+        }
         continue;
       }
       const rc = reverseComplement(kmer);
       const prevRc = seen.get(rc);
       if (prevRc !== undefined && i - prevRc >= minRepeat) {
-        issues.push({
-          id: `syn-irep-${prevRc}-${i}`,
-          kind: "inverted_repeat",
-          severity: "error",
-          start: i,
-          end: i + minRepeat,
-          title: `${minRepeat} bp inverted repeat / stem-loop (bp ${prevRc + 1} & ${i + 1})`,
-          details: "Inverted repeats form stable hairpins that block oligo synthesis and PCR.",
-          penalty: 20,
-        });
-        repeatFlags++;
+        if (i >= lastFlagEnd) {
+          issues.push({
+            id: `syn-irep-${prevRc}-${i}`,
+            kind: "inverted_repeat",
+            severity: "error",
+            start: i,
+            end: i + minRepeat,
+            title: `${minRepeat} bp inverted repeat / stem-loop (bp ${prevRc + 1} & ${i + 1})`,
+            details: "Inverted repeats form stable hairpins that block oligo synthesis and PCR.",
+            penalty: 20,
+          });
+          repeatFlags++;
+          lastFlagEnd = i + minRepeat;
+        }
       }
       if (prev === undefined) seen.set(kmer, i);
     }
@@ -299,7 +307,13 @@ export function makeSynthesizable(
   }
 
   const seg = targetFeat.segments[0];
-  const rawSlice = construct.sequence.slice(seg.start, seg.end);
+  const isOriginWrapping = construct.topology === "circular" && seg.start > seg.end;
+  const rawSlice = isOriginWrapping
+    ? sliceCircular(construct.sequence, seg.start, seg.end, construct.topology)
+    : construct.sequence.slice(seg.start, seg.end);
+  if (rawSlice.length < 3) {
+    throw new Error(`Coding feature ${targetFeat.name} has an invalid or empty sequence span.`);
+  }
   const codingDna = targetFeat.strand === -1 ? reverseComplement(rawSlice) : rawSlice;
   const beforeReport = screenForSynthesis(codingDna, { forbiddenEnzymes: forbidden });
 
@@ -335,7 +349,25 @@ export function makeSynthesizable(
     targetFeat.strand === -1
       ? reverseComplement(bestOpt.optimizedSequence)
       : bestOpt.optimizedSequence;
-  const updatedConstruct = replaceRange(construct, seg.start, seg.end, replacement);
+  let updatedConstruct: Construct;
+  if (isOriginWrapping) {
+    // Preserve exact circular length & all feature/primer coordinates by replacing tail [seg.start, n) and head [0, seg.end)
+    const seqLen = construct.sequence.length;
+    const tailLen = seqLen - seg.start;
+    const expectedLen = tailLen + seg.end;
+    const padded =
+      replacement.length === expectedLen
+        ? replacement
+        : replacement.slice(0, expectedLen).padEnd(expectedLen, "A");
+    const tailPart = padded.slice(0, tailLen);
+    const headPart = padded.slice(tailLen);
+    updatedConstruct = {
+      ...construct,
+      sequence: headPart + construct.sequence.slice(seg.end, seg.start) + tailPart,
+    };
+  } else {
+    updatedConstruct = replaceRange(construct, seg.start, seg.end, replacement);
+  }
 
   const proposal = createBioProposal({
     title: `Make ${targetFeat.name} Twist/IDT-Synthesizable (${beforeReport.manufacturabilityScore} → ${bestReport.manufacturabilityScore}/100)`,

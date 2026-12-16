@@ -60,12 +60,16 @@ import {
   quantifyAmpliconNgs,
   reverseComplement,
   rowsToGoogleSheetsTsv,
+  sliceCircular,
   translateDna,
 } from "@pstash/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { useModalFocusTrap } from "../common";
 import { RnaArcCanvas } from "../../canvas/RnaArcCanvas";
-import { Protein3DViewer } from "../panels/Protein3DViewer";
+import {
+  Protein3DViewer,
+  type Protein3DStructureSummary,
+} from "../panels/Protein3DViewer";
 
 export type Wave2StudioTab = "editing" | "quant" | "qpcr" | "structure" | "assays";
 
@@ -311,6 +315,48 @@ function buildDemoViralConstruct(kind: "aav" | "lentivirus"): Construct {
   return c;
 }
 
+function extractFeatureDna(
+  sequence: string,
+  feature: Construct["features"][number],
+): string {
+  if (!sequence || feature.segments.length === 0) return "";
+  const seqLen = sequence.length;
+  const raw = feature.segments
+    .map((seg) => {
+      const s = Math.max(0, Math.min(seqLen, seg.start));
+      const e = Math.max(0, Math.min(seqLen, seg.end));
+      if (s > e) {
+        return sliceCircular(sequence, s, e);
+      }
+      return sequence.slice(s, e);
+    })
+    .join("");
+  return feature.strand === -1 ? reverseComplement(raw) : raw;
+}
+
+function doesStructureMatchAntibody(
+  structure: Protein3DStructureSummary | null,
+  antibodySeqRaw: string,
+): boolean {
+  if (!structure || structure.source === "demo") return false;
+  const cleanAb = antibodySeqRaw.replace(/[^A-Z]/gi, "").toUpperCase();
+  if (cleanAb.length < 30) return false;
+  const probeLen = Math.min(24, cleanAb.length);
+  const probes = [
+    cleanAb.slice(0, probeLen),
+    cleanAb.slice(Math.floor((cleanAb.length - probeLen) / 2), Math.floor((cleanAb.length - probeLen) / 2) + probeLen),
+    cleanAb.slice(cleanAb.length - probeLen),
+  ];
+  for (const chainSeq of Object.values(structure.chainSequences)) {
+    const cleanChain = chainSeq.toUpperCase();
+    if (cleanChain.length < 24) continue;
+    if (probes.some((p) => cleanChain.includes(p))) return true;
+    const chainProbe = cleanChain.slice(0, Math.min(24, cleanChain.length));
+    if (cleanAb.includes(chainProbe)) return true;
+  }
+  return false;
+}
+
 function extractPrimaryProteinFromConstruct(construct: Construct | null): string {
   if (!construct) return DEMO_TRASTUZUMAB_VH;
   if (construct.moleculeType === "protein") return construct.sequence;
@@ -318,10 +364,7 @@ function extractPrimaryProteinFromConstruct(construct: Construct | null): string
     (f) => (f.type === "CDS" || f.type === "reporter" || f.type === "gene") && f.segments.length > 0,
   );
   if (cds) {
-    const s = cds.segments[0].start;
-    const e = cds.segments[cds.segments.length - 1].end;
-    const raw = construct.sequence.slice(s, e);
-    const dna = cds.strand === -1 ? reverseComplement(raw) : raw;
+    const dna = extractFeatureDna(construct.sequence, cds);
     const aa = translateDna(dna, { stopAtFirstStop: true });
     if (aa.length >= 30) return aa;
   }
@@ -506,10 +549,20 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   const [qpcrSpanExon, setQpcrSpanExon] = useState<boolean>(false);
   const [qpcrExonBp1, setQpcrExonBp1] = useState<number>(250);
 
+  const selectionWraps = Boolean(
+    selection && (selection.wrapsOrigin ?? selection.start > selection.end),
+  );
+  const selectionBpLen =
+    selection && activeConstruct
+      ? selectionWraps
+        ? activeConstruct.sequence.length - selection.start + selection.end
+        : Math.max(0, selection.end - selection.start)
+      : 0;
+
   const qpcrAssays = useMemo(() => {
     if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
     const range =
-      qpcrUseSelection && selection && selection.end - selection.start >= qpcrMinAmp
+      qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= qpcrMinAmp
         ? { targetStart: selection.start, targetEnd: selection.end }
         : {};
     return designQpcrAssays(activeConstruct, {
@@ -524,6 +577,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     activeConstruct,
     qpcrUseSelection,
     selection,
+    selectionWraps,
+    selectionBpLen,
     qpcrMinAmp,
     qpcrMaxAmp,
     qpcrTargetTm,
@@ -534,18 +589,25 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   const lampSets = useMemo(() => {
     if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
     const range =
-      qpcrUseSelection && selection && selection.end - selection.start >= 210
+      qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= 210
         ? { targetStart: selection.start, targetEnd: selection.end }
         : {};
     return designLampPrimers(activeConstruct, { ...range, maxSets: 4 });
-  }, [activeConstruct, qpcrUseSelection, selection]);
+  }, [activeConstruct, qpcrUseSelection, selection, selectionWraps, selectionBpLen]);
 
   // --------------------------------------------------------------------------
   // Tab 4: 3D · Antibody · Viral · RNA state
   // --------------------------------------------------------------------------
   const [structureSubTab, setStructureSubTab] = useState<"3d_ab" | "viral" | "rna_ivt">("3d_ab");
   const [antibodyInput, setAntibodyInput] = useState<string>(DEMO_TRASTUZUMAB_VH);
-  const [selected3dResidue, setSelected3dResidue] = useState<number | null>(null);
+  const [loaded3dStructure, setLoaded3dStructure] =
+    useState<Protein3DStructureSummary | null>(null);
+  const [selected3dResidue, setSelected3dResidue] = useState<{
+    resSeq: number;
+    aa1?: string;
+    resName?: string;
+    chain?: string;
+  } | null>(null);
   const [viralDemoMode, setViralDemoMode] = useState<"active" | "demo_aav" | "demo_lenti">("active");
 
   const [rnaInput, setRnaInput] = useState<string>(
@@ -559,8 +621,11 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     if (!isOpen || !activeConstruct) return;
     if (activeConstruct.moleculeType !== "protein") {
       const slice =
-        selection && selection.end - selection.start >= 18
-          ? activeConstruct.sequence.slice(selection.start, Math.min(selection.end, selection.start + 180))
+        selection && selectionBpLen >= 18
+          ? (selectionWraps
+              ? sliceCircular(activeConstruct.sequence, selection.start, selection.end)
+              : activeConstruct.sequence.slice(selection.start, selection.end)
+            ).slice(0, 180)
           : activeConstruct.sequence.slice(0, Math.min(120, activeConstruct.sequence.length));
       if (slice.length >= 12) {
         setRnaInput(slice.toUpperCase().replace(/T/g, "U"));
@@ -569,13 +634,19 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   }, [isOpen, activeConstruct?.id]);
 
   const antibodyResult = useMemo(() => analyzeAntibody(antibodyInput), [antibodyInput]);
+  const structureMatchesAntibody = useMemo(
+    () => doesStructureMatchAntibody(loaded3dStructure, antibodyInput),
+    [loaded3dStructure, antibodyInput],
+  );
   const highlightedResidues3D = useMemo(() => {
-    const res = antibodyResult.liabilities.map((l) => l.residueStart1);
-    if (selected3dResidue !== null && !res.includes(selected3dResidue)) {
-      res.push(selected3dResidue);
+    const res: number[] = structureMatchesAntibody
+      ? antibodyResult.liabilities.map((l) => l.residueStart1)
+      : [];
+    if (selected3dResidue !== null && !res.includes(selected3dResidue.resSeq)) {
+      res.push(selected3dResidue.resSeq);
     }
-    return res.length > 0 ? res : [65, 66, 67]; // default highlight GFP chromophore S65-Y66-G67 on demo
-  }, [antibodyResult.liabilities, selected3dResidue]);
+    return res;
+  }, [structureMatchesAntibody, antibodyResult.liabilities, selected3dResidue]);
 
   const viralTargetConstruct = useMemo(() => {
     if (viralDemoMode === "demo_aav") return buildDemoViralConstruct("aav");
@@ -597,11 +668,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
               (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
             );
             if (cds) {
-              const raw = activeConstruct.sequence.slice(
-                cds.segments[0].start,
-                cds.segments[cds.segments.length - 1].end,
-              );
-              return cds.strand === -1 ? reverseComplement(raw) : raw;
+              const dna = extractFeatureDna(activeConstruct.sequence, cds);
+              if (dna.length > 0) return dna;
             }
             return rnaInput;
           })()
@@ -795,7 +863,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                 </span>
                 {selection && (
                   <span className="ml-2 font-mono text-indigo-400">
-                    Selection: {selection.start + 1}..{selection.end} ({selection.end - selection.start} bp)
+                    Selection: {selection.start + 1}..{selection.end} ({selectionBpLen.toLocaleString()} bp
+                    {selectionWraps ? ", wraps origin" : ""})
                   </span>
                 )}
               </p>
@@ -1719,8 +1788,23 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                             className="hidden"
                             onChange={async (e) => {
                               const f = e.target.files?.[0];
-                              if (f) setNgsFastqText(await f.text());
                               e.target.value = "";
+                              if (!f) return;
+                              try {
+                                const text = await f.text();
+                                setNgsFastqText(text);
+                                addToast({
+                                  kind: "success",
+                                  title: `Loaded ${f.name}`,
+                                  description: `${text.length.toLocaleString()} characters`,
+                                });
+                              } catch (err) {
+                                addToast({
+                                  kind: "error",
+                                  title: `Failed to read ${f.name}`,
+                                  description: err instanceof Error ? err.message : String(err),
+                                });
+                              }
                             }}
                           />
                         </label>
@@ -2206,11 +2290,20 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     <Protein3DViewer
                       theme={theme}
                       highlightResidues1Based={highlightedResidues3D}
-                      onSelectResidue={(res) => {
-                        setSelected3dResidue(res);
+                      onStructureChange={(summary) => {
+                        setLoaded3dStructure(summary);
+                        setSelected3dResidue(null);
+                      }}
+                      onSelectResidue={(res, meta) => {
+                        setSelected3dResidue({
+                          resSeq: res,
+                          aa1: meta?.aa1,
+                          resName: meta?.resName,
+                          chain: meta?.chain,
+                        });
                         addToast({
                           kind: "info",
-                          title: `Selected 3D Residue #${res}`,
+                          title: `Selected 3D Residue #${res}${meta?.aa1 ? ` (${meta.aa1})` : ""}`,
                           description: "Highlighted on Cα backbone ribbon",
                         });
                       }}
@@ -2220,11 +2313,17 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       <div className={`rounded-lg border px-3 py-1.5 text-xs ${cardBg}`}>
                         Clicked 3D residue:{" "}
                         <strong className="font-mono text-indigo-400">
-                          aa {selected3dResidue}
-                          {antibodyInput[selected3dResidue - 1]
-                            ? ` (${antibodyInput[selected3dResidue - 1]})`
-                            : ""}
+                          {selected3dResidue.resName
+                            ? `${selected3dResidue.resName} ${selected3dResidue.resSeq}${
+                                selected3dResidue.aa1 ? ` (${selected3dResidue.aa1})` : ""
+                              }${selected3dResidue.chain ? ` · Chain ${selected3dResidue.chain}` : ""}`
+                            : `aa ${selected3dResidue.resSeq}`}
                         </strong>
+                        {structureMatchesAntibody && antibodyInput[selected3dResidue.resSeq - 1] && (
+                          <span className={`ml-2 font-mono text-[11px] ${mutedText}`}>
+                            · Antibody seq pos {selected3dResidue.resSeq} ({antibodyInput[selected3dResidue.resSeq - 1]})
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -2316,7 +2415,10 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     {/* Liabilities Table */}
                     <div className="space-y-1.5">
                       <div className={`text-[10px] font-semibold uppercase ${mutedText}`}>
-                        Developability Liabilities ({antibodyResult.liabilities.length}) — click to highlight in 3D
+                        Developability Liabilities ({antibodyResult.liabilities.length}) —{" "}
+                        {structureMatchesAntibody
+                          ? "click to highlight in 3D"
+                          : "load matching antibody PDB to map onto 3D"}
                       </div>
                       {antibodyResult.liabilities.length === 0 ? (
                         <div className="flex items-center gap-1.5 text-xs text-emerald-400">
@@ -2325,11 +2427,22 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         </div>
                       ) : (
                         <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-                          {antibodyResult.liabilities.map((l) => (
+                          {antibodyResult.liabilities.map((l, idx) => (
                             <button
-                              key={l.id}
+                              key={`${l.id}-${idx}`}
                               type="button"
-                              onClick={() => setSelected3dResidue(l.residueStart1)}
+                              onClick={() => {
+                                if (!structureMatchesAntibody) {
+                                  addToast({
+                                    kind: "info",
+                                    title: "3D model does not match antibody sequence",
+                                    description:
+                                      "Fetch or drop a .pdb structure matching this antibody sequence to highlight liability residues in 3D.",
+                                  });
+                                  return;
+                                }
+                                setSelected3dResidue({ resSeq: l.residueStart1 });
+                              }}
                               className={`w-full rounded-lg border p-2 text-left text-[11px] transition ${
                                 isDark
                                   ? "border-slate-800 bg-slate-950/70 hover:border-pink-500/50"
@@ -2612,8 +2725,23 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                           className="hidden"
                           onChange={async (e) => {
                             const f = e.target.files?.[0];
-                            if (f) setPlateText(await f.text());
                             e.target.value = "";
+                            if (!f) return;
+                            try {
+                              const text = await f.text();
+                              setPlateText(text);
+                              addToast({
+                                kind: "success",
+                                title: `Loaded ${f.name}`,
+                                description: "Plate reader table updated",
+                              });
+                            } catch (err) {
+                              addToast({
+                                kind: "error",
+                                title: `Failed to read ${f.name}`,
+                                description: err instanceof Error ? err.message : String(err),
+                              });
+                            }
                           }}
                         />
                       </label>
@@ -2713,8 +2841,9 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                                       key={c}
                                       onMouseEnter={() => w && setHoveredWell({ well: w.well, value: w.value })}
                                       onMouseLeave={() => setHoveredWell(null)}
-                                      className="flex aspect-square items-center justify-center rounded-full border border-black/15 font-mono text-[8px] font-semibold transition hover:scale-110"
+                                      className="flex aspect-square items-center justify-center rounded-full border border-black/15 font-mono font-semibold transition hover:scale-110"
                                       style={{
+                                        fontSize: "9px",
                                         backgroundColor: w
                                           ? heatColor(norm, isDark)
                                           : isDark
@@ -2844,7 +2973,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                             const yTop = yOf(r.foldChange);
                             const yBase = yOf(0);
                             return (
-                              <g key={r.sampleName}>
+                              <g key={`${r.sampleName}-${i}`}>
                                 <rect
                                   x={cx - barW / 2}
                                   y={yTop}
@@ -2906,8 +3035,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/40">
-                          {ddCtResults.map((r) => (
-                            <tr key={r.sampleName}>
+                          {ddCtResults.map((r, idx) => (
+                            <tr key={`${r.sampleName}-${idx}`}>
                               <td className="py-1.5 font-sans font-semibold">
                                 {r.sampleName}
                                 {r.highVarianceFlag && (

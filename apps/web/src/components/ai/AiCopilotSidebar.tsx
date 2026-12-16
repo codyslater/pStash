@@ -126,13 +126,13 @@ export const AiCopilotSidebar: React.FC = () => {
   );
   const diagSummary = useMemo(
     () =>
-      activeConstruct
+      isOpen && activeConstruct
         ? diagnoseConstruct(activeConstruct, {
             verificationReport: verificationReports[activeConstruct.id] ?? null,
             vaultConstructs: constructs,
           })
         : null,
-    [activeConstruct, verificationReports, constructs],
+    [isOpen, activeConstruct, verificationReports, constructs],
   );
 
   if (!isOpen) return null;
@@ -232,10 +232,27 @@ export const AiCopilotSidebar: React.FC = () => {
       }
       const report = triageLabDrop(inputs, constructs);
       setTriageReport(report);
+      const summaryParts: string[] = [];
+      if (report.colonies.length > 0) {
+        summaryParts.push(`${report.cleanCount} clean`, `${report.mutantCount} mutant`);
+      }
+      if (report.gelImageNames.length > 0) {
+        summaryParts.push(`${report.gelImageNames.length} gel photo(s) attached`);
+      }
+      if (report.extracted.extractedOligos.length > 0) {
+        summaryParts.push(`${report.extracted.extractedOligos.length} oligo(s) extracted`);
+      }
       addToast({
         kind: "success",
         title: `Triaged ${report.totalFiles} wet-lab file(s)`,
-        description: `${report.cleanCount} clean · ${report.mutantCount} mutant · ${report.extracted.extractedOligos.length} oligos extracted`,
+        description:
+          summaryParts.length > 0 ? summaryParts.join(" · ") : "Parsed protocol notes",
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Wet-lab triage failed",
+        description: err instanceof Error ? err.message : String(err),
       });
     } finally {
       setTriageBusy(false);
@@ -452,7 +469,7 @@ export const AiCopilotSidebar: React.FC = () => {
       addToast({
         kind: "info",
         title: "Google OAuth token not set",
-        description: "Configure your Google Access Token in Settings → AI Agents & Integrations (or use Local Google Drive Sync).",
+        description: "Configure your Google Access Token in Settings → AI & Integrations (or use Local Google Drive Sync).",
       });
       return;
     }
@@ -1033,7 +1050,11 @@ export const AiCopilotSidebar: React.FC = () => {
             <div className="space-y-2.5 pt-1">
               <div className="flex items-center justify-between">
                 <span className="font-semibold">
-                  Triage Results ({triageReport.cleanCount}/{triageReport.colonies.length} Clean)
+                  {triageReport.colonies.length > 0
+                    ? `Triage Results (${triageReport.cleanCount}/${triageReport.colonies.length} Clean)`
+                    : triageReport.gelImageNames.length > 0
+                      ? `Triage Results (${triageReport.gelImageNames.length} Gel Photo${triageReport.gelImageNames.length === 1 ? "" : "s"})`
+                      : `Triage Results (${triageReport.totalFiles} File${triageReport.totalFiles === 1 ? "" : "s"})`}
                 </span>
                 <div className="flex gap-1">
                   <button
@@ -1065,9 +1086,9 @@ export const AiCopilotSidebar: React.FC = () => {
                 </div>
               </div>
 
-              {triageReport.colonies.map((c) => (
+              {triageReport.colonies.map((c, idx) => (
                 <div
-                  key={c.fileName}
+                  key={`${c.fileName}-${idx}`}
                   className={`p-2 rounded border space-y-0.5 ${
                     c.verdict === "clean" || c.verdict === "silent_only"
                       ? isDark
@@ -1086,14 +1107,50 @@ export const AiCopilotSidebar: React.FC = () => {
                 </div>
               ))}
 
+              {triageReport.gelImageNames.length > 0 && (
+                <div
+                  className={`p-2.5 rounded border space-y-1.5 ${
+                    isDark
+                      ? "border-sky-500/30 bg-sky-500/10"
+                      : "border-sky-200 bg-sky-50"
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-semibold text-[11px]">
+                    <span>
+                      Attached Gel Photos ({triageReport.gelImageNames.length})
+                    </span>
+                    <span className="uppercase text-[10px] font-bold opacity-80">
+                      Visual Evidence
+                    </span>
+                  </div>
+                  <ul className="space-y-1">
+                    {triageReport.gelImageNames.map((name, idx) => (
+                      <li
+                        key={`${name}-${idx}`}
+                        className={`px-2 py-1 rounded border font-mono text-[10px] truncate ${
+                          isDark
+                            ? "border-slate-800 bg-slate-900/70"
+                            : "border-sky-200/80 bg-white"
+                        }`}
+                      >
+                        {name}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="text-[11px] opacity-80 leading-snug">
+                    Gel images are logged as visual evidence in the ELN report. For simulated restriction digest bands, open the Gel tab in the right inspector.
+                  </p>
+                </div>
+              )}
+
               {triageReport.extracted.extractedOligos.length > 0 && (
                 <div className="space-y-1">
                   <div className="text-[11px] font-semibold">
                     Extracted Oligos ({triageReport.extracted.extractedOligos.length})
                   </div>
-                  {triageReport.extracted.extractedOligos.slice(0, 8).map((o) => (
+                  {triageReport.extracted.extractedOligos.slice(0, 8).map((o, idx) => (
                     <div
-                      key={o.sequence}
+                      key={`${o.name}-${o.sequence}-${idx}`}
                       className={`flex items-center justify-between gap-2 px-2 py-1 rounded border font-mono text-[10px] ${
                         isDark ? "border-slate-800 bg-slate-900" : "border-slate-200 bg-white"
                       }`}

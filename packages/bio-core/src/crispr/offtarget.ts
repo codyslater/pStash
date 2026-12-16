@@ -212,6 +212,7 @@ export function computeMitHitScore(
   spacerLength = 20,
   pamClass: "canonical" | "nag" | "other" = "canonical",
   bulgeType: "none" | "dna" | "rna" = "none",
+  pamSide: "3_prime" | "5_prime" = "3_prime",
 ): number {
   const n = mismatchPositions.length;
   const pamFactor =
@@ -229,7 +230,9 @@ export function computeMitHitScore(
 
   for (let i = 0; i < n; i++) {
     const pos = mismatchPositions[i];
-    const mapped = pos >= shift ? Math.min(19, pos - shift) : 0;
+    // For 5'-PAM enzymes (e.g. Cas12a), PAM-proximal seed is at low pos -> reverse onto Hsu 3'-PAM weight vector
+    const effPos = pamSide === "5_prime" ? spacerLength - 1 - pos : pos;
+    const mapped = effPos >= shift ? Math.min(19, effPos - shift) : 0;
     t1 *= 1.0 - MIT_POSITION_WEIGHTS[mapped];
     if (mapped < minP) minP = mapped;
     if (mapped > maxP) maxP = mapped;
@@ -322,13 +325,75 @@ export function getCfdPamScore(
         if (casEnzyme === "xCas9" && upper[1] === "G") return 0.35;
       }
     }
-    if (casEnzyme === "xCas9" && upper.length >= 2 && upper[1] === "G") {
-      return 0.35;
+    if (casEnzyme === "xCas9" && upper.length === 2) {
+      const score = CFD_PAM_SCORES[upper];
+      if (score !== undefined && score > 0) return score;
+      if (upper[1] === "G") return 0.35;
     }
     return 0;
   }
   const spec = CAS_ENZYMES[casEnzyme];
   return spec && iupacMatches(spec.pam, upper) ? 1.0 : 0.0;
+}
+
+/**
+ * Compute single off-target hit CFD score in [0, 1] from gapped/aligned guide & target strings
+ * so 1-bp DNA/RNA bulge hits score their true aligned mismatches (not 0 or shifted mismatches),
+ * and 5'-PAM enzymes (e.g. Cas12a) orient their seed penalty toward the 5' PAM.
+ */
+export function computeAlignedCfdHitScore(
+  alignedGuide: string,
+  alignedTarget: string,
+  targetPam: string,
+  casEnzyme: CasEnzymeType = "SpCas9",
+  bulgeType: "none" | "dna" | "rna" = "none",
+  pamSide?: "3_prime" | "5_prime",
+): number {
+  const g = alignedGuide.trim().toUpperCase().replace(/U/g, "T");
+  const t = alignedTarget.trim().toUpperCase().replace(/U/g, "T");
+  if (g.length !== t.length || g.length === 0) return 0;
+
+  let score = getCfdPamScore(targetPam, casEnzyme);
+  if (score === 0) return 0;
+
+  if (bulgeType !== "none") {
+    score *= 0.25;
+  }
+
+  let guideLen = 0;
+  for (let i = 0; i < g.length; i++) {
+    if (g[i] !== "-") guideLen++;
+  }
+  if (guideLen === 0) return 0;
+
+  const effPamSide = pamSide ?? CAS_ENZYMES[casEnzyme]?.pamSide ?? "3_prime";
+  const is5PrimePam = effPamSide === "5_prime";
+  const shift = Math.max(0, guideLen - 20);
+
+  let guideIdx = 0;
+  for (let i = 0; i < g.length; i++) {
+    const gc = g[i];
+    const tc = t[i];
+    if (gc === "-") continue; // DNA bulge gap in guide
+    const p = guideIdx;
+    guideIdx++;
+    if (tc === "-") continue; // RNA bulge gap in target
+    if (gc !== tc) {
+      const rBase = gc === "T" ? "U" : gc;
+      const dBase = DNA_COMPLEMENT[tc];
+      if (!dBase) {
+        score *= 0.1;
+        continue;
+      }
+      const key = `r${rBase}:d${dBase}`;
+      const row = CFD_MISMATCH_TABLE[key];
+      const effPos = is5PrimePam ? guideLen - 1 - p : p;
+      const mappedPos = effPos >= shift ? Math.min(19, effPos - shift) : 0;
+      score *= row ? row[mappedPos] : 0.1;
+    }
+  }
+
+  return Math.max(0, Math.min(1, score));
 }
 
 /**
@@ -340,35 +405,16 @@ export function computeCfdHitScore(
   targetPam: string,
   casEnzyme: CasEnzymeType = "SpCas9",
   bulgeType: "none" | "dna" | "rna" = "none",
+  pamSide?: "3_prime" | "5_prime",
 ): number {
-  const g = guideSpacer.trim().toUpperCase().replace(/U/g, "T");
-  const t = targetSpacer.trim().toUpperCase().replace(/U/g, "T");
-  if (g.length !== t.length || g.length === 0) return 0;
-
-  let score = getCfdPamScore(targetPam, casEnzyme);
-  if (score === 0) return 0;
-
-  if (bulgeType !== "none") {
-    score *= 0.25;
-  }
-
-  const shift = Math.max(0, g.length - 20);
-  for (let p = 0; p < g.length; p++) {
-    if (g[p] !== t[p]) {
-      const rBase = g[p] === "T" ? "U" : g[p];
-      const dBase = DNA_COMPLEMENT[t[p]];
-      if (!dBase) {
-        score *= 0.1;
-        continue;
-      }
-      const key = `r${rBase}:d${dBase}`;
-      const row = CFD_MISMATCH_TABLE[key];
-      const mappedPos = p >= shift ? Math.min(19, p - shift) : 0;
-      score *= row ? row[mappedPos] : 0.1;
-    }
-  }
-
-  return Math.max(0, Math.min(1, score));
+  return computeAlignedCfdHitScore(
+    guideSpacer,
+    targetSpacer,
+    targetPam,
+    casEnzyme,
+    bulgeType,
+    pamSide,
+  );
 }
 
 /**
@@ -832,13 +878,22 @@ function detect1bpBulgeTs(
   guide: string,
   target: string,
   maxMmWithBulge: number,
-): { mismatches: number; bulgeType: "dna" | "rna"; bulgePos: number; mmPositions: number[] } | null {
+): {
+  mismatches: number;
+  bulgeType: "dna" | "rna";
+  bulgePos: number;
+  mmPositions: number[];
+  alignedGuide: string;
+  alignedTarget: string;
+} | null {
   const L = guide.length;
   let best: {
     mismatches: number;
     bulgeType: "dna" | "rna";
     bulgePos: number;
     mmPositions: number[];
+    alignedGuide: string;
+    alignedTarget: string;
   } | null = null;
 
   for (let b = 1; b < L - 1; b++) {
@@ -861,7 +916,14 @@ function detect1bpBulgeTs(
       }
     }
     if (mm <= maxMmWithBulge && (!best || mm < best.mismatches)) {
-      best = { mismatches: mm, bulgeType: "rna", bulgePos: b, mmPositions: mmPos };
+      best = {
+        mismatches: mm,
+        bulgeType: "rna",
+        bulgePos: b,
+        mmPositions: mmPos,
+        alignedGuide: guide,
+        alignedTarget: `${target.slice(1, b + 1)}-${target.slice(b + 1)}`,
+      };
     }
   }
 
@@ -885,7 +947,14 @@ function detect1bpBulgeTs(
       }
     }
     if (mm <= maxMmWithBulge && (!best || mm < best.mismatches)) {
-      best = { mismatches: mm, bulgeType: "dna", bulgePos: b, mmPositions: mmPos };
+      best = {
+        mismatches: mm,
+        bulgeType: "dna",
+        bulgePos: b,
+        mmPositions: mmPos,
+        alignedGuide: `${guide.slice(0, b + 1)}-${guide.slice(b + 1)}`,
+        alignedTarget: `-${target}`,
+      };
     }
   }
 
@@ -1014,6 +1083,8 @@ function screenSitesWithSeedIndex(
       let finalMmPos = mmPositions;
       let bulgeType: "none" | "dna" | "rna" = "none";
       let bulgePos: number | null = null;
+      let alignedGuide = guideSpacer;
+      let alignedTarget = site.spacer;
 
       if (mm > maxMm) {
         if (!allowBulge) continue;
@@ -1023,6 +1094,8 @@ function screenSitesWithSeedIndex(
         finalMmPos = bulge.mmPositions;
         bulgeType = bulge.bulgeType;
         bulgePos = bulge.bulgePos;
+        alignedGuide = bulge.alignedGuide;
+        alignedTarget = bulge.alignedTarget;
       }
 
       if (!ex && finalMm === 0 && bulgeType === "none" && site.pamClass === "canonical") {
@@ -1030,8 +1103,16 @@ function screenSitesWithSeedIndex(
         if (exactCanonicalSeen === 1) continue;
       }
 
-      const mitScore = computeMitHitScore(finalMmPos, L, site.pamClass, bulgeType);
-      const cfdScore = computeCfdHitScore(guideSpacer, site.spacer, site.pam, cas, bulgeType);
+      const casSpec = CAS_ENZYMES[cas] ?? spec;
+      const mitScore = computeMitHitScore(finalMmPos, L, site.pamClass, bulgeType, casSpec.pamSide);
+      const cfdScore = computeAlignedCfdHitScore(
+        alignedGuide,
+        alignedTarget,
+        site.pam,
+        cas,
+        bulgeType,
+        casSpec.pamSide,
+      );
 
       hits.push({
         chromosome: site.chr,
@@ -1356,7 +1437,7 @@ function parseGGGenomeGuideReport(
   const results = Array.isArray(payload.results) ? payload.results : [];
 
   const seen = new Set<string>();
-  const hits: OffTargetHit[] = [];
+  const scoredHits: Array<{ hit: OffTargetHit; pamClass: "canonical" | "nag" | "other" }> = [];
 
   for (const r of results) {
     if (
@@ -1384,8 +1465,12 @@ function parseGGGenomeGuideReport(
     let pamClass: "canonical" | "nag" | "other" = "canonical";
 
     if (isCas13) {
-      // Cas13 targets single-stranded RNA; extract 3' PFS base for display if present
-      if (strand === 1) {
+      if (isTranscriptomeDb) {
+        // RefSeq spliced mRNAs are stored 5'->3' sense; antisense crRNA spacer only hybridizes "-" strand hits,
+        // and the target mRNA's 3' PFS lies immediately downstream at snippet[matchEnd].
+        if (strand !== -1) continue;
+        pam = snippet.slice(matchEnd, matchEnd + 1) || "N";
+      } else if (strand === 1) {
         pam = snippet.slice(matchEnd, matchEnd + 1) || "N";
       } else {
         const up = snippet.slice(Math.max(0, matchStart - 1), matchStart);
@@ -1444,26 +1529,39 @@ function parseGGGenomeGuideReport(
     let bulgePosition: number | null = null;
     const mismatchPositions: number[] = [];
     let targetSpacer = "";
+    let alignedGuideForCfd = cleanSpacer;
+    let alignedTargetForCfd = "";
 
     if (ins === 0 && del === 0) {
       targetSpacer = orientedSbjct.replace(/-/g, "");
       if (targetSpacer.length !== cleanSpacer.length) continue;
+      alignedTargetForCfd = targetSpacer;
       for (let i = 0; i < cleanSpacer.length; i++) {
         if (cleanSpacer[i] !== targetSpacer[i]) {
           mismatchPositions.push(i);
         }
       }
     } else {
-      // Single-base bulge: `del === 1` in query (extra base in target DNA -> DNA bulge);
-      // `ins === 1` in query (extra base in guide RNA -> RNA bulge).
-      bulgeType = del === 1 ? "dna" : "rna";
+      // GGGenome semantics:
+      // - `del === 1` = deletion in subject (gap `-` in sbjct, extra base in guide) -> RNA bulge
+      // - `ins === 1` = insertion in subject (gap `-` in query, extra base in DNA target) -> DNA bulge
+      if (orientedSbjct.includes("-") && !orientedQuery.includes("-")) {
+        bulgeType = "rna";
+      } else if (orientedQuery.includes("-") && !orientedSbjct.includes("-")) {
+        bulgeType = "dna";
+      } else {
+        bulgeType = del === 1 ? "rna" : "dna";
+      }
       const alnLen = Math.min(orientedQuery.length, orientedSbjct.length);
+      alignedGuideForCfd = orientedQuery.slice(0, alnLen);
+      alignedTargetForCfd = orientedSbjct.slice(0, alnLen);
       let guideIdx = 0;
       for (let i = 0; i < alnLen; i++) {
-        const qc = orientedQuery[i];
-        const sc = orientedSbjct[i];
+        const qc = alignedGuideForCfd[i];
+        const sc = alignedTargetForCfd[i];
         if (qc === "-") {
           bulgePosition = guideIdx;
+          if (sc !== "-") targetSpacer += sc;
           continue;
         }
         if (sc === "-") {
@@ -1493,53 +1591,61 @@ function parseGGGenomeGuideReport(
       cleanSpacer.length,
       pamClass,
       bulgeType,
+      spec.pamSide,
     );
     const cfdScore = isCas13
       ? mitScore
-      : computeCfdHitScore(
-          cleanSpacer,
-          targetSpacer.length === cleanSpacer.length
-            ? targetSpacer
-            : cleanSpacer,
+      : computeAlignedCfdHitScore(
+          alignedGuideForCfd,
+          alignedTargetForCfd,
           pam,
           casEnzyme,
           bulgeType,
+          spec.pamSide,
         );
 
-    hits.push({
-      chromosome,
-      position: pos0,
-      strand,
-      spacer: targetSpacer,
-      pam,
-      mismatches: mismatchPositions.length,
-      mismatchPositions,
-      bulgeType,
-      bulgePosition,
-      mitScore,
-      cfdScore,
-      regionClass: isTranscriptomeDb ? "EXONIC" : "INTERGENIC",
-      ...(gene ? { gene } : {}),
+    scoredHits.push({
+      pamClass,
+      hit: {
+        chromosome,
+        position: pos0,
+        strand,
+        spacer: targetSpacer,
+        pam,
+        mismatches: mismatchPositions.length,
+        mismatchPositions,
+        bulgeType,
+        bulgePosition,
+        mitScore,
+        cfdScore,
+        regionClass: isTranscriptomeDb ? "EXONIC" : "INTERGENIC",
+        ...(gene ? { gene } : {}),
+      },
     });
   }
 
-  hits.sort((a, b) => {
-    if (a.mismatches !== b.mismatches) return a.mismatches - b.mismatches;
-    if (b.cfdScore !== a.cfdScore) return b.cfdScore - a.cfdScore;
-    return a.chromosome.localeCompare(b.chromosome) || a.position - b.position;
+  scoredHits.sort((a, b) => {
+    if (a.hit.mismatches !== b.hit.mismatches) return a.hit.mismatches - b.hit.mismatches;
+    if (b.hit.cfdScore !== a.hit.cfdScore) return b.hit.cfdScore - a.hit.cfdScore;
+    return a.hit.chromosome.localeCompare(b.hit.chromosome) || a.hit.position - b.hit.position;
   });
 
-  // Note: If the target gene itself is in the genome, there may be 1 exact (0-MM) on-target match.
+  // Note: If the target gene itself is in the genome, there may be 1 exact (0-MM) canonical on-target match.
   // Subtract at most one exact canonical hit from off-target aggregate specificity so a unique
-  // genomic guide scores 100.0 rather than 50.0.
+  // genomic guide scores 100.0 rather than 50.0 (never subtracting a non-canonical NAG hit).
   let skippedOnTarget = false;
   const offTargetHits: OffTargetHit[] = [];
-  for (const h of hits) {
-    if (!skippedOnTarget && h.mismatches === 0 && h.bulgeType === "none") {
+  for (const entry of scoredHits) {
+    if (
+      !skippedOnTarget &&
+      entry.pamClass === "canonical" &&
+      entry.hit.mismatches === 0 &&
+      entry.hit.bulgeType === "none"
+    ) {
       skippedOnTarget = true;
       continue;
     }
-    offTargetHits.push(h);
+    offTargetHits.push(entry.hit);
   }
 
   const mitSpecificity = computeMitSpecificityScore(

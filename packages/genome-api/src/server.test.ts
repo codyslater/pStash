@@ -52,9 +52,33 @@ describe("@pstash/genome-api HTTP microservice", () => {
     });
     activeServers.push(srv);
 
-    const optRes = await fetch(`${srv.url}/v1/offtargets`, { method: "OPTIONS" });
-    expect(optRes.status).toBe(204);
-    expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
+    // Must not emit wildcard Access-Control-Allow-Origin: *
+    const optNoOrigin = await fetch(`${srv.url}/v1/offtargets`, { method: "OPTIONS" });
+    expect(optNoOrigin.status).toBe(204);
+    expect(optNoOrigin.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Loopback and Tauri origins are reflected cleanly
+    const optLocal = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:5173" },
+    });
+    expect(optLocal.status).toBe(204);
+    expect(optLocal.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+
+    const optTauri = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "OPTIONS",
+      headers: { Origin: "tauri://localhost" },
+    });
+    expect(optTauri.status).toBe(204);
+    expect(optTauri.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+
+    // Cross-origin attacker rejected with 403
+    const optEvil = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(optEvil.status).toBe(403);
+    expect(optEvil.headers.get("access-control-allow-origin")).toBeNull();
 
     const health = await fetch(`${srv.url}/health`);
     expect(health.status).toBe(200);
@@ -62,18 +86,21 @@ describe("@pstash/genome-api HTTP microservice", () => {
       ok: boolean;
       genomesCount: number;
       backend: string;
+      genomesDir?: string;
     };
     expect(healthJson.ok).toBe(true);
     expect(healthJson.genomesCount).toBe(1);
     expect(healthJson.backend).toBe("fasta_fallback");
+    expect(healthJson.genomesDir).toBeUndefined();
 
     const genomesRes = await fetch(`${srv.url}/v1/genomes`);
     const genomesJson = (await genomesRes.json()) as {
-      genomes: Array<{ id: string; source: string }>;
+      genomes: Array<{ id: string; source: string; path?: string }>;
     };
     expect(genomesJson.genomes).toHaveLength(1);
     expect(genomesJson.genomes[0].id).toBe("sacCer3");
     expect(genomesJson.genomes[0].source).toBe("fasta");
+    expect(genomesJson.genomes[0].path).toBeUndefined();
 
     const qRes = await fetch(`${srv.url}/v1/offtargets`, {
       method: "POST",
@@ -127,12 +154,24 @@ describe("@pstash/genome-api HTTP microservice", () => {
     });
     expect(badReq.status).toBe(400);
 
+    // Invalid spacers (too short, non-ACGTU, flag-like injection) rejected with 400
+    for (const badSpacer of ["--help", "ACGT", "GAGTCCGAGCAGAAGAAGAA;rm", "A".repeat(40)]) {
+      const badSpacerRes = await fetch(`${srv.url}/v1/offtargets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ genomeId: "hg38", guides: [{ spacer: badSpacer }] }),
+      });
+      expect(badSpacerRes.status).toBe(400);
+    }
+
     const missingGenome = await fetch(`${srv.url}/v1/offtargets`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ genomeId: "nonexistent", guides: [{ spacer }] }),
     });
     expect(missingGenome.status).toBe(404);
+    const missingJson = (await missingGenome.json()) as { error: string };
+    expect(missingJson.error).not.toContain(genomesDir);
   });
 
   it("delegates to pstash-offtarget binary when .pvgenome index is present", async () => {

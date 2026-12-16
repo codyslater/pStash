@@ -50,6 +50,59 @@ export interface AmpliconNgsResult {
   topAlleles: TopAlleleEntry[];
 }
 
+function extractHdrWindow(
+  ref: string,
+  hdr: string | undefined,
+  winStart: number,
+  winEnd: number,
+): string | null {
+  if (!hdr || hdr.length < 10) return null;
+  const candidates = [hdr, reverseComplement(hdr)];
+
+  // 1. Anchor upstream/downstream flanks around [winStart, winEnd) so arbitrary HDR insertions & deletions match
+  for (const cand of candidates) {
+    for (const k of [14, 12, 10, 8]) {
+      if (winStart < k || ref.length - winEnd < k) continue;
+      const leftAnchor = ref.slice(winStart - k, winStart);
+      const rightAnchor = ref.slice(winEnd, winEnd + k);
+      const lIdx = cand.indexOf(leftAnchor);
+      if (lIdx === -1) continue;
+      const hdrWinStart = lIdx + k;
+      const rIdx = cand.indexOf(rightAnchor, hdrWinStart);
+      if (rIdx !== -1 && rIdx >= hdrWinStart) {
+        return cand.slice(hdrWinStart, rIdx);
+      }
+    }
+  }
+
+  // 2. Fallback: align HDR amplicon to reference and extract exact [winStart, winEnd) allele
+  const aln = alignPairwise(ref, hdr, {
+    mode: "semi_global",
+    autoOrient: true,
+    circularReference: false,
+    bandWidth: Math.max(40, Math.abs(hdr.length - ref.length) + 20),
+  });
+  if (aln.identityPercent >= 50 && aln.refStart <= winStart && aln.refEnd >= winEnd) {
+    let refCursor = aln.refStart;
+    let out = "";
+    for (let i = 0; i < aln.alignedRef.length; i++) {
+      const rCh = aln.alignedRef[i];
+      const qCh = aln.alignedRead[i];
+      if (rCh !== "-") {
+        if (refCursor >= winStart && refCursor < winEnd && qCh !== "-") {
+          out += qCh;
+        }
+        refCursor++;
+      } else if (refCursor > winStart && refCursor < winEnd && qCh !== "-") {
+        out += qCh;
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  return hdr.length >= winEnd ? hdr.slice(winStart, winEnd) : null;
+}
+
 /**
  * Quantify CRISPR editing outcomes from FASTQ text or pre-parsed read strings.
  */
@@ -57,9 +110,9 @@ export function quantifyAmpliconNgs(
   fastqTextOrReads: string | ReadonlyArray<string>,
   options: AmpliconNgsOptions,
 ): AmpliconNgsResult {
-  const ref = options.referenceAmplicon.toUpperCase().replace(/[^ACGT]/g, "");
+  const ref = options.referenceAmplicon.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
   const spacer = options.guideSpacer.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
-  const hdr = options.hdrAmplicon?.toUpperCase().replace(/[^ACGT]/g, "");
+  const hdr = options.hdrAmplicon?.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
   const radius = options.quantWindowRadius ?? 10;
   const maxReads = options.maxReads ?? 2000;
 
@@ -70,11 +123,33 @@ export function quantifyAmpliconNgs(
       reads = parseFastq(trimmed)
         .slice(0, maxReads)
         .map((r) => r.sequence.toUpperCase());
+    } else if (trimmed.startsWith(">")) {
+      // Multi-line FASTA parser: concatenate wrapped sequence lines per record
+      reads = [];
+      let chunks: string[] = [];
+      for (const rawLine of trimmed.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith(">")) {
+          if (chunks.length > 0) {
+            const seq = chunks.join("").replace(/[^A-Za-z]/g, "").toUpperCase();
+            if (seq.length >= 20) reads.push(seq);
+            chunks = [];
+            if (reads.length >= maxReads) break;
+          }
+        } else {
+          chunks.push(line);
+        }
+      }
+      if (chunks.length > 0 && reads.length < maxReads) {
+        const seq = chunks.join("").replace(/[^A-Za-z]/g, "").toUpperCase();
+        if (seq.length >= 20) reads.push(seq);
+      }
     } else {
       reads = trimmed
         .split(/\r?\n/)
         .map((l) => l.trim().toUpperCase())
-        .filter((l) => l.length >= 20 && !l.startsWith(">"))
+        .filter((l) => l.length >= 20)
         .slice(0, maxReads);
     }
   } else {
@@ -97,7 +172,8 @@ export function quantifyAmpliconNgs(
   const winStart = Math.max(0, cutSiteIndex - radius);
   const winEnd = Math.min(ref.length, cutSiteIndex + radius);
   const refWindow = ref.slice(winStart, winEnd);
-  const hdrWindow = hdr && hdr.length >= winEnd ? hdr.slice(winStart, winEnd) : null;
+  const hdrWindow = extractHdrWindow(ref, hdr, winStart, winEnd);
+  const bandWidth = Math.max(40, hdr ? Math.abs(hdr.length - ref.length) + 20 : 40);
 
   // Base-editing counts across spacer positions
   const posCounts = Array.from({ length: spacer.length }, () => ({
@@ -122,9 +198,11 @@ export function quantifyAmpliconNgs(
       mode: "semi_global",
       autoOrient: true,
       circularReference: false,
-      bandWidth: 40,
+      bandWidth,
     });
     if (aln.identityPercent < 65) continue;
+    // Skip reads that do not span the full quantification window [winStart, winEnd)
+    if (aln.refStart > winStart || aln.refEnd < winEnd) continue;
     aligned++;
 
     // Extract aligned read slice overlapping quantification window & spacer positions
@@ -139,7 +217,7 @@ export function quantifyAmpliconNgs(
       const qCh = aln.alignedRead[k];
 
       if (rCh !== "-") {
-        // Record spacer base-editing frequency
+        // Record spacer base-editing frequency (do not tally ambiguous 'N' as deletion)
         if (spacerStart !== -1 && refCursor >= spacerStart && refCursor < spacerStart + spacer.length) {
           const spIdx =
             spacerStrand === 1
@@ -153,22 +231,32 @@ export function quantifyAmpliconNgs(
                 : reverseComplement(qCh);
           const bucket = posCounts[spIdx];
           if (bucket) {
-            bucket.total++;
-            if (mappedBase === "A") bucket.A++;
-            else if (mappedBase === "C") bucket.C++;
-            else if (mappedBase === "G") bucket.G++;
-            else if (mappedBase === "T") bucket.T++;
-            else bucket.del++;
+            if (mappedBase === "A") {
+              bucket.total++;
+              bucket.A++;
+            } else if (mappedBase === "C") {
+              bucket.total++;
+              bucket.C++;
+            } else if (mappedBase === "G") {
+              bucket.total++;
+              bucket.G++;
+            } else if (mappedBase === "T") {
+              bucket.total++;
+              bucket.T++;
+            } else if (mappedBase === "-") {
+              bucket.total++;
+              bucket.del++;
+            }
           }
         }
 
         if (refCursor >= winStart && refCursor < winEnd) {
           winReadChars += qCh;
           if (qCh === "-") delInWin++;
-          else if (qCh !== rCh) subInWin++;
+          else if (qCh !== rCh && qCh !== "N") subInWin++;
         }
         refCursor++;
-      } else if (refCursor >= winStart && refCursor <= winEnd) {
+      } else if (refCursor > winStart && refCursor < winEnd) {
         winReadChars += qCh;
         insInWin++;
       }

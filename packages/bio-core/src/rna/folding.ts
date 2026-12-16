@@ -111,7 +111,10 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
   const INF = 1e6;
   const W = new Float32Array(n * n);
   const V = new Float32Array(n * n).fill(INF);
-  const choice = new Int16Array(n * n); // -1 unpaired left, -2 unpaired right, -3 paired, >=0 bifurcation k
+  // W-table choice: -1 unpaired left, -2 unpaired right, -3 paired (enter V), >=0 bifurcation k
+  const choice = new Int16Array(n * n);
+  // V-table choice: 0 hairpin (empty interior), 1 stacked on V[i+1,j-1], 2 enclosed non-empty W[i+1,j-1]
+  const vChoice = new Int8Array(n * n);
 
   const idx = (i: number, j: number) => i * n + j;
 
@@ -128,21 +131,31 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
         const hairpinPenalty =
           loopLen === 3 ? 5.4 : loopLen === 4 ? 5.6 : loopLen <= 6 ? 5.7 : 5.7 + 1.05 * Math.log(loopLen / 6);
         let bestV = hairpinPenalty + (PAIR_INIT_ENERGY[pKey] ?? -0.5);
+        let bestVc = 0;
 
         // Stacked pair (i,j) enclosing (i+1, j-1)
         const innerV = V[idx(i + 1, j - 1)];
         if (innerV < INF / 2) {
           const innerKey = seq[i + 1] + seq[j - 1];
           const stack = STACK_ENERGY[`${pKey}:${innerKey}`] ?? -1.0;
-          if (innerV + stack < bestV) bestV = innerV + stack;
+          if (innerV + stack < bestV) {
+            bestV = innerV + stack;
+            bestVc = 1;
+          }
         }
 
-        // Bulge / internal loop or multiloop enclosed by (i,j)
+        // Bulge / internal loop or multiloop enclosed by (i,j) — ONLY valid when interior has enclosed pairs (innerW < 0)
         const innerW = W[idx(i + 1, j - 1)];
-        const enclose = innerW + (PAIR_INIT_ENERGY[pKey] ?? -0.5) + 1.4;
-        if (enclose < bestV) bestV = enclose;
+        if (innerW < 0) {
+          const enclose = innerW + (PAIR_INIT_ENERGY[pKey] ?? -0.5) + 1.4;
+          if (enclose < bestV) {
+            bestV = enclose;
+            bestVc = 2;
+          }
+        }
 
         V[idx(i, j)] = bestV;
+        vChoice[idx(i, j)] = bestVc;
       }
 
       let bestW = W[idx(i + 1, j)];
@@ -171,23 +184,34 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
     }
   }
 
-  // Traceback pairs
+  // Two-state traceback ("W" vs "V") so traced base pairs always match the DP MFE exactly
   const pairs: RnaBasePair[] = [];
-  const stack: Array<[number, number]> = [[0, n - 1]];
+  const stack: Array<["W" | "V", number, number]> = [["W", 0, n - 1]];
   while (stack.length > 0) {
-    const [i, j] = stack.pop()!;
+    const [state, i, j] = stack.pop()!;
     if (j - i <= MIN_LOOP) continue;
-    const c = choice[idx(i, j)];
-    if (c === -1) {
-      stack.push([i + 1, j]);
-    } else if (c === -2) {
-      stack.push([i, j - 1]);
-    } else if (c === -3) {
+    if (state === "V") {
       pairs.push({ i, j, pair: seq[i] + seq[j] });
-      stack.push([i + 1, j - 1]);
-    } else if (c >= i && c < j) {
-      stack.push([i, c]);
-      stack.push([c + 1, j]);
+      const vc = vChoice[idx(i, j)];
+      if (vc === 1) {
+        stack.push(["V", i + 1, j - 1]);
+      } else if (vc === 2) {
+        stack.push(["W", i + 1, j - 1]);
+      }
+      // vc === 0 is a hairpin loop with empty unpaired interior
+    } else {
+      if (W[idx(i, j)] >= 0) continue;
+      const c = choice[idx(i, j)];
+      if (c === -1) {
+        stack.push(["W", i + 1, j]);
+      } else if (c === -2) {
+        stack.push(["W", i, j - 1]);
+      } else if (c === -3) {
+        stack.push(["V", i, j]);
+      } else if (c >= i && c < j) {
+        stack.push(["W", i, c]);
+        stack.push(["W", c + 1, j]);
+      }
     }
   }
 
@@ -231,8 +255,8 @@ export interface MrnaIvtOptimizationResult {
   fullIvtTranscript: string;
 }
 
-const STANDARD_5UTR_HBA1 = "ACAUUUGCUUCUGACACAACUGUGUUCACUAGCAACCUCAAACAGACACC";
-const STANDARD_3UTR_HBB = "GCUCGCUUUCUUGCUGUCCAAUUUCUAUUAAAGGUUCCUUUGUUCCCUAAGUCCAACUACUAAACUGGGGGAUAUUAUGAAGGGCCUUGAGCAUCUGGAUUCUGCCUAAUAAAAAACAUUUAUUUUCAUUGC";
+const STANDARD_5UTR_HBB = "ACAUUUGCUUCUGACACAACUGUGUUCACUAGCAACCUCAAACAGACACC";
+const STANDARD_3UTR_HBB = "GCUCGCUUUCUUGCUGUCCAAUUUCUAUUAAAGGUUCCUUUGUUCCCUAAGUCCAACUACUAAACUGGGGGAUAUUAUGAAGGGCCUUGAGCAUCUGGAUUCUGCCUAAUAAAAAACAUUUAUUUUCAUUGCAA";
 
 /**
  * Uridine-deplete a coding sequence for N1-methylpseudouridine IVT mRNA therapeutics
@@ -286,9 +310,9 @@ export function optimizeMrnaIvt(
     proteinSequence: protein,
     originalUridinePercent: pctU(origRna),
     optimizedUridinePercent: pctU(optRna),
-    utr5Preset: "HBA1 5′ UTR (50 nt)",
-    utr3Preset: "HBB 3′ UTR (132 nt)",
+    utr5Preset: `HBB 5′ UTR (${STANDARD_5UTR_HBB.length} nt)`,
+    utr3Preset: `HBB 3′ UTR (${STANDARD_3UTR_HBB.length} nt)`,
     polyALength,
-    fullIvtTranscript: `${STANDARD_5UTR_HBA1}${optRna}${STANDARD_3UTR_HBB}${"A".repeat(polyALength)}`,
+    fullIvtTranscript: `${STANDARD_5UTR_HBB}${optRna}${STANDARD_3UTR_HBB}${"A".repeat(polyALength)}`,
   };
 }

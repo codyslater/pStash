@@ -230,8 +230,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
       title: "pStash Molecular Biology MCP & Actions API",
       version: MCP_SERVER_VERSION,
       summary: "Deterministic DNA cloning, plasmid inspection, virtual digests, and sequencing verification.",
-      description:
-        "pStash Streamable HTTP Model Context Protocol (MCP) server exposing 27 deterministic, Zod-validated molecular biology tools powered by @pstash/bio-core. Connect ChatGPT Work / Web Connectors directly to `/mcp` or inspect capabilities via `/health` and `/openapi.json`.",
+      description: `pStash Streamable HTTP Model Context Protocol (MCP) server exposing ${ALL_TOOL_NAMES.length} deterministic, Zod-validated molecular biology tools powered by @pstash/bio-core. Connect ChatGPT Work / Web Connectors directly to \`/mcp\` or inspect capabilities via \`/health\` and \`/openapi.json\`.`,
       license: {
         name: "MIT",
       },
@@ -243,7 +242,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
       },
     ],
     tags: [
-      { name: "MCP", description: "Streamable HTTP Model Context Protocol endpoint (27 tools, 3 resources, 2 prompts)" },
+      { name: "MCP", description: `Streamable HTTP Model Context Protocol endpoint (${ALL_TOOL_NAMES.length} tools, 3 resources, 2 prompts)` },
       { name: "Inspect", description: "Plasmid topology, GC%, auto-annotation, ORF, and motif inspection" },
       { name: "Digest", description: "REBASE restriction mapping, in-silico digests, and Ferguson-plot agarose gels" },
       { name: "Cloning", description: "Golden Gate, Gibson/HiFi, restriction/ligation, PCR, SDM, and domestication" },
@@ -273,8 +272,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
           operationId: "callMcpJsonRpc",
           tags: ["MCP", "Inspect", "Digest", "Cloning", "Verify"],
           summary: "Execute Streamable HTTP MCP JSON-RPC requests (initialize, tools/list, tools/call)",
-          description:
-            "Primary Model Context Protocol Streamable HTTP endpoint. Supports `initialize`, `tools/list`, `tools/call` across all 27 pStash tools (construct_get, construct_create, construct_auto_annotate, construct_simulate_digest, construct_simulate_gel, clone_golden_gate, clone_gibson_assembly, clone_restriction_ligation, sequence_domesticate, pcr_design_primers, mutagenesis_design, verify_sanger_ab1, verify_whole_plasmid, crispr_design_guides, codon_optimize, construct_diff, etc.), `resources/list`, and `prompts/list`.",
+          description: `Primary Model Context Protocol Streamable HTTP endpoint. Supports \`initialize\`, \`tools/list\`, \`tools/call\` across all ${ALL_TOOL_NAMES.length} pStash tools (construct_get, construct_create, construct_auto_annotate, construct_simulate_digest, construct_simulate_gel, clone_golden_gate, clone_gibson_assembly, clone_restriction_ligation, sequence_domesticate, pcr_design_primers, mutagenesis_design, verify_sanger_ab1, verify_whole_plasmid, crispr_design_guides, codon_optimize, construct_diff, etc.), \`resources/list\`, and \`prompts/list\`.`,
           security: [{ BearerAuth: [] }, {}],
           parameters: [
             {
@@ -292,7 +290,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
                 schema: { $ref: "#/components/schemas/McpJsonRpcRequest" },
                 examples: {
                   listTools: {
-                    summary: "List all 27 pStash MCP tools",
+                    summary: `List all ${ALL_TOOL_NAMES.length} pStash MCP tools`,
                     value: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
                   },
                   inspectConstruct: {
@@ -449,7 +447,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
         PStashToolName: {
           type: "string",
           enum: [...ALL_TOOL_NAMES],
-          description: "All 27 deterministic molecular biology tools exposed by pStash MCP.",
+          description: `All ${ALL_TOOL_NAMES.length} deterministic molecular biology tools exposed by pStash MCP.`,
         },
         McpJsonRpcRequest: {
           type: "object",

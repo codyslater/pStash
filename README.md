@@ -10,23 +10,23 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6D28D9?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/jameshyojaelee/pStash/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-0D9488?style=flat-square" alt="macOS and Windows Desktop" /></a>
   <a href="docs/FORMAT_SPEC.md"><img src="https://img.shields.io/badge/Formats-25%2B-4F46E5?style=flat-square" alt="25+ Bio Formats" /></a>
-  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-35%20Tools-059669?style=flat-square" alt="35-Tool MCP Server" /></a>
+  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-50%20Tools-059669?style=flat-square" alt="50-Tool MCP Server" /></a>
 </p>
 
 <br />
 
 <p>
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.0_aarch64.dmg">
-    <img src="docs/assets/btn-macos.svg" alt="Download for macOS" height="54" />
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_universal.dmg">
+    <img src="docs/assets/btn-macos.svg" alt="Download for macOS (Apple Silicon & Intel)" height="54" />
   </a>
   &nbsp;
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.0_x64-setup.exe">
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64-setup.exe">
     <img src="docs/assets/btn-windows.svg" alt="Download for Windows" height="54" />
   </a>
 </p>
 <p>
   <a href="#cli--ai-agents">
-    <img src="docs/assets/btn-cli.svg" alt="CLI & 35-Tool MCP Server" height="48" />
+    <img src="docs/assets/btn-cli.svg" alt="CLI & 50-Tool MCP Server" height="48" />
   </a>
   &nbsp;
   <a href="#run-locally">
@@ -34,7 +34,15 @@
   </a>
 </p>
 
-<br />
+</div>
+
+> [!NOTE]
+> **macOS First-Launch Note:** Open-source desktop builds are currently unsigned. After dragging `pStash.app` to `/Applications`, if macOS Gatekeeper says *"pStash is damaged and can't be opened"*, remove the quarantine attribute once in Terminal:
+> ```bash
+> xattr -cr /Applications/pStash.app
+> ```
+
+<div align="center">
 
 <a href="https://github.com/jameshyojaelee/pStash/releases/latest">
   <img src="docs/assets/pstash-hero.webp" alt="pStash Launch Demo" width="900" />
@@ -47,7 +55,7 @@
 - **Plasmid Maps & Sequence Editor** — Retina circular/linear maps, 6-frame translation, Dark & Light print SVG export.
 - **Lossless 25+ Format Codecs** — Full Read/Write for SnapGene `.dna`/`.rna`/`.prot`, GenBank, ApE, FASTA, plus `.ab1` & Nanopore FASTQ.
 - **In-Silico Cloning & QC** — Potapov Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger/Nanopore verification & virtual gels.
-- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 35-tool MCP server with live canvas sync.
+- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 50-tool MCP server with live canvas sync.
 
 ---
 
@@ -61,7 +69,7 @@
 
 ## Run Locally
 
-**Desktop App:** Direct downloads — [**macOS Apple Silicon (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.0_aarch64.dmg) · [**Windows x64 (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.0_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.0_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
+**Desktop App:** Direct downloads — [**macOS Universal — Apple Silicon + Intel (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_universal.dmg) · [**Windows x64 Setup (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
 
 **Web Workbench:**
 ```bash
@@ -73,6 +81,7 @@ npm install && npm run dev:web
 
 **CLI & MCP Server (Claude Code, Codex, Antigravity):**
 ```bash
+git clone https://github.com/jameshyojaelee/pStash.git && cd pStash && npm install
 npm run build:mcp && npm run build:cli && npm link --workspace=@pstash/cli
 pstash install-agent all --vault .
 ```
@@ -91,13 +100,19 @@ npm run typecheck && npm test
 ```
 
 - `packages/bio-data` — REBASE enzymes, Potapov matrices, codon tables, DNA ladders
-- `packages/bio-core` — Codecs, digests, gels, thermodynamics, cloning, verification, CRISPR
-- `packages/mcp-server` — 35-tool STDIO/HTTP MCP server + live WebSocket bridge
+- `packages/bio-core` — Codecs, digests, gels, thermodynamics, cloning, verification, CRISPR/Cas13, Bio-Compiler & assays
+- `packages/crispr-index` — Rust FM-index builder & whole-genome CRISPR off-target screener
+- `packages/genome-api` — Local whole-genome off-target & reference sequence HTTP service
+- `packages/lims-core` — Local-first LIMS registry, freezer/plate inventory & liquid-handler worklist engine
+- `packages/mcp-server` — 50-tool STDIO/HTTP MCP server + live WebSocket bridge
 - `packages/cli` — `pstash` CLI (`--json`, `--sync`, `git-init`, `install-agent`)
+- `packages/plugin-sdk` — Official Plugin & Bio-Pack SDK for custom enzymes, feature packs & exporters
+- `packages/sync-client` — Real-time collaborative vault sync client
+- `packages/sync-server` — Self-hostable team sync & OAuth collaboration server
 - `apps/web` & `apps/desktop` — React 19 studio UI & Tauri v2 desktop shell
 
 </details>
 
 ---
 
-**Docs:** [File Formats](docs/FORMAT_SPEC.md) · [AI Agents & MCP](docs/AGENT_INTEGRATION.md) · [Migrating from SnapGene / Benchling](docs/MIGRATION_GUIDE.md) · **License:** [MIT](LICENSE)
+**Docs:** [Changelog](CHANGELOG.md) · [File Formats](docs/FORMAT_SPEC.md) · [AI Agents & MCP](docs/AGENT_INTEGRATION.md) · [Migrating from SnapGene / Benchling](docs/MIGRATION_GUIDE.md) · **License:** [MIT](LICENSE)

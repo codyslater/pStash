@@ -1,10 +1,8 @@
 cask "pstash" do
-  arch arm: "aarch64", intel: "x64"
-
-  version "0.1.0"
+  version "0.1.1"
   sha256 :no_check
 
-  url "https://github.com/jameshyojaelee/pStash/releases/download/v#{version}/pStash_#{version}_#{arch}.dmg"
+  url "https://github.com/jameshyojaelee/pStash/releases/download/v#{version}/pStash_#{version}_universal.dmg"
   name "pStash"
   desc "Local-first, AI-native molecular biology, cloning & LIMS IDE"
   homepage "https://github.com/jameshyojaelee/pStash"
@@ -12,6 +10,12 @@ cask "pstash" do
   depends_on macos: ">= :monterey"
 
   app "pStash.app"
+
+  caveats <<~EOS
+    Open-source pStash desktop builds are currently unsigned.
+    If macOS Gatekeeper reports that pStash is damaged or cannot be opened, clear the quarantine flag once:
+      xattr -cr /Applications/pStash.app
+  EOS
 
   zap trash: [
     "~/Library/Application Support/org.pstash.app",

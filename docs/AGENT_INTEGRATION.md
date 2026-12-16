@@ -5,7 +5,7 @@ pStash is built from the ground up as an **AI-agent-native molecular biology pla
 pStash solves this by exposing its deterministic `@pstash/bio-core` engine through **three complementary interfaces**:
 
 1. **First-class `pstash` CLI** (`--json`, `--sync`, `pstash install-agent`, `pstash init-agent`, `pstash git-init`) — fast, composable, zero-context-bloat shell pipelines.
-2. **27-Tool `pstash-mcp` STDIO & Streamable HTTP Server** (plus 3 Vault Resources, 2 Guided Prompts, `/health`, and OpenAPI 3.1.0 `/openapi.json`) — typed, Zod-validated Model Context Protocol tools for local agents and ChatGPT Work / Web Connectors.
+2. **50-Tool `pstash-mcp` STDIO & Streamable HTTP Server** (plus 4 Resources, 2 Guided Prompts, `/health`, and OpenAPI 3.1.0 `/openapi.json`) — typed, Zod-validated Model Context Protocol tools for local agents and ChatGPT Work / Web Connectors.
 3. **Live Canvas WebSocket Bridge (`ws://127.0.0.1:47821`)** — non-blocking real-time sync so constructs created or verified by an agent appear immediately in pStash Desktop.
 
 ---
@@ -95,7 +95,7 @@ pstash-mcp --http --port 47822 --host 127.0.0.1 --vault ~/LabVault --token "$PST
 
 Endpoints exposed by the HTTP server:
 - `POST` / `GET` / `DELETE /mcp` — Official `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` with `Mcp-Session-Id` session management (30-min idle TTL, 64 concurrent session cap), strict localhost-only `Origin` / `Host` validation (no wildcard `*` CORS), and Bearer token authentication (`401` on unauthorized calls; auto-generated and required automatically when binding non-loopback or passing `--auth`).
-- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.1.0", transport: "streamable-http", tools: 27, mcpEndpoint: "/mcp" }`).
+- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.1.0", transport: "streamable-http", tools: 50, mcpEndpoint: "/mcp" }`).
 - `GET /openapi.json` — OpenAPI 3.1.0 schema documenting pStash's cloning, inspection, digest, and verification capabilities.
 
 2. **Expose an HTTPS URL** for ChatGPT Work / Web Connectors:
@@ -175,7 +175,7 @@ Or manually add `pstash` to your Claude Desktop / Cowork config file:
 }
 ```
 
-Restart Claude Desktop / Cowork. You will see all **27 pStash tools**, **3 vault resources**, and **2 cloning/verification prompts** registered under the `pstash` server.
+Restart Claude Desktop / Cowork. You will see all **50 pStash tools**, **4 resources**, and **2 cloning/verification prompts** registered under the `pstash` server.
 
 ---
 
@@ -296,11 +296,11 @@ From then on, `git diff` and `git log -p` show clean, human- and agent-readable 
 
 ---
 
-## 5. Complete 27-Tool `pstash-mcp` Reference
+## 5. Complete 50-Tool `pstash-mcp` Reference
 
-All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
+All 50 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
 
-### Vault & Construct Management (6 tools)
+### Vault & Construct Management (7 tools)
 | Tool | Purpose |
 | :--- | :--- |
 | `vault_list_constructs` | List `.pstash.json`, `.dna`, `.gb`, `.ape`, `.fa`, `.embl`, `.gff3` constructs with folder, tag, and text filters. |
@@ -309,8 +309,9 @@ All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | `construct_edit_sequence` | Circular-aware feature-preserving `insert`, `delete`, `replace`, or `rotate_origin`. |
 | `construct_search_motif` | IUPAC, regex, or 6-frame translated protein motif search with circular wrap-around and mismatch tolerance. |
 | `construct_export` | Export to `.dna`, `.rna`, `.prot`, `.gb`, `.ape`, `.fa`, `.embl`, `.gff3`, `.pstash.json`, or Light/Dark publication `.svg`. |
+| `construct_export_pdf` | Generate a multi-page vector PDF 1.4 plasmid map, feature table, and primer specification packet. |
 
-### Annotation, Digests, Gels & Protein Analysis (6 tools)
+### Annotation, Digests, Gels & Protein Analysis (8 tools)
 | Tool | Purpose |
 | :--- | :--- |
 | `construct_auto_annotate` | Auto-annotate against built-in common plasmid features plus migrated custom vault features. |
@@ -319,13 +320,17 @@ All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | `construct_simulate_digest` | Multi-enzyme in-silico digest returning fragment coordinates, overhang sequences, and GC%. |
 | `construct_simulate_gel` | Multi-lane Ferguson-plot agarose gel simulation (0.5–3.0% agarose, commercial ladders, supercoiled/nicked DNA). |
 | `protein_analyze` | Molecular weight (kDa), isoelectric point (pI), extinction coefficient ($\varepsilon_{280}$), GRAVY hydropathy, and instability index. |
+| `protein_analyze_digest` | Kyte-Doolittle hydropathy, TM helices, Chou-Fasman secondary structure, pH 2–12 titration curve, and virtual SDS-PAGE protease digest. |
+| `protein_analyze_antibody` | VH/VL/VHH FR1–4 & CDR1–3 boundary calling and chemical developability liability screening (deamidation, oxidation, glycosylation, unpaired Cys). |
 
-### Cloning, Assembly & Thermodynamics (9 tools)
+### Cloning, Assembly & Thermodynamics (11 tools)
 | Tool | Purpose |
 | :--- | :--- |
 | `clone_restriction_ligation` | Directional or single-enzyme restriction cloning with compatible overhang validation & history DAG. |
 | `clone_gibson_assembly` | Multi-part seamless Gibson / NEBuilder HiFi assembly with overlap $T_m$ optimization and tailed primers. |
 | `clone_golden_gate` | Multi-part Type IIS Golden Gate (`BsaI`/`BsmBI`/`BbsI`/`Esp3I`/`SapI`/`PaqCI`) with Potapov fidelity scoring & auto-domestication. |
+| `clone_gateway` | Gateway BP Clonase (`attB`×`attP`→`attL`) and LR / MultiSite LR Clonase (`attL`×`attR`→`attB`) simulation with `ccdB` check & `attB` primers. |
+| `clone_topo_ta` | TOPO TA, Zero Blunt TOPO, Directional TOPO (`5'-CACC`), and TA ligation with diagnostic digest ranking. |
 | `sequence_domesticate` | Codon-aware silent elimination of internal restriction sites with 100% protein identity assertion. |
 | `pcr_design_primers` | Q5/Phusion/Taq calibrated primer design with GC clamp, hairpin, and dimer screening. |
 | `pcr_amplify` | Circular-aware in-silico PCR simulator supporting non-annealing 5' tails. |
@@ -333,21 +338,52 @@ All 27 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | `clone_combinatorial_batch` | Cartesian multi-slot library assembly (e.g., 4×4 constructs) with 96-well IDT plate layout (`A1`–`H12`). |
 | `oligo_thermodynamics` | Nearest-neighbor SantaLucia + Owczarzy $T_m$, pair $T_a$, self-hairpin $\Delta G$, and hetero-dimer check. |
 
-### Verification, CRISPR, Codon Optimization, Diff & Migration (6 tools)
+### Verification, CRISPR, Codon Optimization, Diff & Migration (7 tools)
 | Tool | Purpose |
 | :--- | :--- |
 | `verify_sanger_ab1` | Mott quality trimming + circular auto-oriented alignment + CDS variant impact classification (silent/missense/nonsense/frameshift). |
 | `verify_whole_plasmid` | Plasmidsaurus rotated/RC consensus FASTA and raw Nanopore FASTQ pileup verification with depth stats. |
-| `crispr_design_guides` | SpCas9, SaCas9, Cas12a, SpRY, xCas9 guide ranking (Doench Rule Set 2), base-editing windows, and cloning oligos. |
+| `crispr_design_guides` | DNA-targeting (SpCas9, SaCas9, Cas12a, SpRY, xCas9) & RNA-targeting Cas13 (`RfxCas13d`/CasRx, `LwaCas13a`, `PspCas13b`) guide ranking, base-editing windows, cloning oligos, and IVT crRNA. |
+| `crispr_design_prime_editing` | Ranked Prime Editing pegRNAs with $T_m$-matched PBS, RT template, optional `tevopreQ1`/`mpknot` epegRNA motif, PE3 ngRNA, and `BsaI` cloning oligos. |
 | `codon_optimize` | Multi-organism (`ecoli`, `human`, `mouse`, `yeast`, `cho`, `insect`) optimization avoiding forbidden sites with 100% protein identity. |
 | `construct_diff` | Circular-origin-aligned DNA, CDS amino acid, feature, and primer semantic diff. |
 | `vault_migrate_import` | Batch import legacy SnapGene, Benchling, ApE, or Geneious files/ZIPs into the active vault. |
 
-### MCP Resources (3) & Prompts (2)
+### LIMS Registry, Spatial Inventory & Lab Automation (4 tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `lims_registry_search` | Search registered plasmids (`PLM`), oligos (`OLG`), strains (`STR`), cell lines (`CLN`), and samples (`SMP`) in the local-first LIMS database. |
+| `lims_registry_register` | Register a vault construct into pStash LIMS with canonical circular-rotation-invariant sequence deduplication. |
+| `lims_inventory_locate` | Query freezers, racks, 9×9 cryo boxes, 96/384-well plates, sample containers, and low-stock volume alerts. |
+| `lims_export_worklist` | Export Beckman Echo CSV (2.5 nL quantized), Opentrons OT-2/Flex Python API v2 scripts, Hamilton/Tecan CSV, or Zebra ZPL II thermal barcode labels. |
+
+### Live UI Bridge, Bio-Compiler & Workspace Integrations (8 tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `ui_get_active_context` | Query the running pStash Desktop canvas for active construct, highlighted nt/AA range, overlapping features, diagnostics, and pending Bio-Proposals. |
+| `ui_focus_range` | Navigate the live pStash Desktop canvas to a construct and 0-indexed nucleotide range, switching view mode or inspector tab. |
+| `ui_add_callout` | Place an interactive visual callout pin on the live pStash Desktop canvas highlighting a nucleotide range with explanation and severity. |
+| `construct_diagnose` | Deterministic Bio-Compiler diagnostics: CDS frameshifts, premature stop codons, internal Type IIS sites, GC traps, unannotated constructs, and exact circular duplicates. |
+| `construct_propose_edit` | Verify a sequence edit via the deterministic Bio-Compiler and send a reviewable Bio-Diff Proposal to pStash Desktop instead of overwriting disk silently. |
+| `cloning_compose_plan` | End-to-end natural-language cloning plan (Golden Gate, Gibson, Restriction, TOPO) with tag fusion, domestication, freezer oligo deduplication, diagnostic gel, and Bio-Compiler checks. |
+| `notion_sync` | Push constructs or ELN Markdown notes to Notion pages/databases, search shared targets, or pull Notion lab notes with automatic DNA/primer/Addgene extraction. |
+| `google_workspace_sync` | Upload/list constructs in Google Drive, create/append Plasmid & Oligo Google Sheets, create/pull Google Docs protocols, or generate Google Slides summary decks. |
+
+### Public Bio-DBs, Local BLAST, Synthesis, RNA Folding & Plate Assays (5 tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `db_fetch_public_sequence` | Fetch annotated sequences from Addgene (`#ID`), NCBI GenBank/RefSeq, UniProt, Ensembl (exon/intron/CDS), or iGEM Registry into the vault. |
+| `sequence_blast_local` | Fast circular-aware local seed-and-extend BLAST across all vault constructs with bit-scores, E-values, % identity, and gapped HSP alignments. |
+| `construct_synthesis_screen` | Manufacturability screening (repeats, homopolymers, extreme GC windows, terminal hairpins, forbidden Type IIS sites) with 0–100 complexity score and vendor verdicts. |
+| `rna_fold_mfe` | Turner nearest-neighbor minimum free energy (MFE) RNA secondary structure, dot-bracket notation, and base pairs for sgRNAs, pegRNAs, shRNAs, riboswitches, or 5'-UTRs. |
+| `assay_analyze_plate` | Parse 96/384-well plate matrices and run deterministic Livak $2^{-\Delta\Delta C_t}$ qPCR, 4-Parameter Logistic $\text{IC}_{50}/\text{EC}_{50}$ regression, or $\text{OD}_{600}$ doubling-time analysis. |
+
+### MCP Resources (4) & Prompts (2)
 - **Resources:**
   - `pstash://vault/constructs` — Live JSON index of all constructs in the vault.
   - `pstash://vault/oligos` — Saved vault oligo/primer library.
   - `pstash://vault/preferences` — Active vault preferences, custom feature count, and enzyme sets.
+  - `pstash://ui/active-context` — Real-time snapshot of the open pStash Desktop canvas (active construct, highlighted nt/AA range, overlapping features, diagnostics summary, and pending Bio-Proposals).
 - **Prompts:**
   - `design_golden_gate_cloning` — Guided Golden Gate + domestication + digest-verification workflow.
   - `verify_sequencing_run` — Guided Sanger `.ab1` or Nanopore verification + plain-English reporting workflow.

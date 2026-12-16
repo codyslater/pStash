@@ -3,6 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jameshyojaelee/pStash.git"
+  },
+  "homepage": "https://github.com/jameshyojaelee/pStash#readme",
+  "bugs": {
+    "url": "https://github.com/jameshyojaelee/pStash/issues"
+  },
   "type": "module",
   "dependencies": {
     "@pstash/bio-core": "0.1.0",

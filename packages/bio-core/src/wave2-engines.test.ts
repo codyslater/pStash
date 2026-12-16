@@ -41,7 +41,8 @@ describe("Wave 2 — Cas13 RNA, Prime Editing, ICE/TIDE, Amplicon NGS, qPCR/LAMP
     expect(casRx.guides[0].spacer.length).toBe(23);
     expect(casRx.guides[0].cas13.fullCrRna).toContain("AACCCCUACCAACUGGUCGGGGUUUGAAAC");
     expect(casRx.guides[0].cas13.pXR003Oligos.forward.startsWith("AAAC")).toBe(true);
-    expect(casRx.guides[0].cas13.pLentiRNAGuideOligos.forward.startsWith("CACC")).toBe(true);
+    expect(casRx.guides[0].cas13.pLentiRNAGuideOligos.forward.startsWith("AAAC")).toBe(true);
+    expect(casRx.guides[0].cas13.pLentiRNAGuideOligos.reverse.startsWith("AAAA")).toBe(true);
     expect(casRx.guides[0].cas13.drIntegrityScore).toBeGreaterThan(0);
 
     // 2. Unified designCrisprGuides routes Cas13a & Cas13b cleanly on DNA plasmid

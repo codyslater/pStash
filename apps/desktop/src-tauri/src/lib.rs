@@ -10,6 +10,7 @@ pub mod pty_terminal;
 use agent_setup::HttpMcpManager;
 use fs_vault::ApprovedVaultScope;
 use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
+use migration_probe::ApprovedReadScope;
 use pty_terminal::PtyManager;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -206,6 +207,7 @@ pub fn run() {
         .manage(PtyManager::new())
         .manage(HttpMcpManager::new())
         .manage(ApprovedVaultScope::new())
+        .manage(ApprovedReadScope::new())
         .manage(bridge_state)
         .manage(PendingOpenFiles::default())
         .setup(move |app| {
@@ -229,6 +231,7 @@ pub fn run() {
 
             // Queue & emit any CLI argv files passed on launch
             if !cli_files.is_empty() {
+                app.state::<ApprovedReadScope>().approve_paths(&cli_files);
                 app.state::<PendingOpenFiles>().push_paths(cli_files.clone());
                 let _ = app.emit("pstash://open-files", &cli_files);
             }
@@ -280,6 +283,7 @@ pub fn run() {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             if !paths.is_empty() {
+                app_handle.state::<ApprovedReadScope>().approve_paths(&paths);
                 app_handle.state::<PendingOpenFiles>().push_paths(paths.clone());
                 let _ = app_handle.emit("pstash://open-files", &paths);
                 if let Some(window) = app_handle.get_webview_window("main") {

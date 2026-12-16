@@ -22,7 +22,6 @@ import {
   PstashSyncClient,
   type PresenceEntry,
 } from "@pstash/sync-client";
-import type { Construct } from "@pstash/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { useModalFocusTrap } from "../common";
 
@@ -199,54 +198,11 @@ function saveCollabPrefs(prefs: CollabPrefs): void {
   }
 }
 
-function buildSeedComments(constructs: Construct[]): PinnedSequenceComment[] {
-  const first = constructs[0];
-  if (!first || first.sequence.length === 0) return [];
-  const firstFeature = first.features[0];
-  const featSeg = firstFeature?.segments?.[0];
-  const start = featSeg ? Math.max(0, featSeg.start) : 0;
-  const end = featSeg
-    ? Math.min(first.sequence.length, Math.max(featSeg.start + 1, featSeg.end))
-    : Math.min(first.sequence.length, 60);
-
-  return [
-    {
-      id: `cmt-seed-${first.id}`,
-      constructId: first.id,
-      constructName: first.name,
-      start,
-      end,
-      author: "Dr. Maya Lin",
-      body: `Please verify reading frame & junction across ${firstFeature ? firstFeature.name : "this region"} before ordering oligos @alex.patel`,
-      mentions: ["alex.patel"],
-      resolved: false,
-      createdAt: new Date(Date.now() - 1000 * 60 * 18).toISOString(),
-      replies: [
-        {
-          id: `rep-seed-${first.id}`,
-          author: "Alex Patel",
-          body: "Checked in silico — Tm is balanced at 61.4°C with zero secondary hairpins @maya.lin",
-          mentions: ["maya.lin"],
-          createdAt: new Date(Date.now() - 1000 * 60 * 7).toISOString(),
-        },
-      ],
-    },
-  ];
-}
-
-function loadComments(constructs: Construct[]): PinnedSequenceComment[] {
-  if (typeof window === "undefined") return buildSeedComments(constructs);
+function loadComments(): PinnedSequenceComment[] {
+  if (typeof window === "undefined") return [];
   try {
     const raw = window.localStorage.getItem(COMMENTS_STORAGE_KEY);
-    if (raw === null) {
-      const seeded = buildSeedComments(constructs);
-      try {
-        window.localStorage.setItem(COMMENTS_STORAGE_KEY, JSON.stringify(seeded));
-      } catch {
-        // Ignore storage write errors
-      }
-      return seeded;
-    }
+    if (raw === null) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
@@ -301,7 +257,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
   const [livePresence, setLivePresence] = useState<PresenceEntry[]>([]);
 
   const [comments, setComments] = useState<PinnedSequenceComment[]>(() =>
-    loadComments(constructs),
+    loadComments(),
   );
   const [scopeFilter, setScopeFilter] = useState<"active" | "all">("active");
   const [statusFilter, setStatusFilter] = useState<"open" | "resolved" | "all">("open");
@@ -439,7 +395,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
       setConnectionState("disconnected");
       addToast({
         kind: "warning",
-        title: "Sync server unreachable — staying in Local Preview mode",
+        title: "Sync server unreachable — staying in local session",
         description: msg,
       });
     }
@@ -476,40 +432,8 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
       return [selfEntry, ...mapped];
     }
 
-    // Clean local preview peers when offline
-    const seqLen = activeConstruct?.sequence.length ?? 2000;
-    const f0 = activeConstruct?.features[0]?.segments?.[0];
-    const f1 = activeConstruct?.features[1]?.segments?.[0];
-    const previewPeers: RoomMemberView[] = [
-      {
-        id: "preview-maya",
-        displayName: "Dr. Maya Lin",
-        handle: "maya.lin",
-        roleLabel: "Preview · PI Review",
-        color: "#0EA5E9",
-        isPreview: true,
-        cursorBp: f0 ? f0.start : Math.min(120, Math.max(0, seqLen - 1)),
-        selection: f0
-          ? { start: f0.start, end: Math.min(seqLen, f0.end) }
-          : { start: 0, end: Math.min(seqLen, 80) },
-        lastSeenAt: new Date(Date.now() - 45_000).toISOString(),
-      },
-      {
-        id: "preview-alex",
-        displayName: "Alex Patel",
-        handle: "alex.patel",
-        roleLabel: "Preview · Cloning Bench",
-        color: "#10B981",
-        isPreview: true,
-        cursorBp: f1 ? f1.start : Math.min(450, Math.max(0, seqLen - 1)),
-        selection: f1
-          ? { start: f1.start, end: Math.min(seqLen, f1.end) }
-          : { start: Math.min(300, seqLen), end: Math.min(seqLen, 390) },
-        lastSeenAt: new Date(Date.now() - 120_000).toISOString(),
-      },
-    ];
-    return [selfEntry, ...previewPeers];
-  }, [prefs.displayName, connectionState, livePresence, selection, activeConstruct]);
+    return [selfEntry];
+  }, [prefs.displayName, connectionState, livePresence, selection]);
 
   const handleJumpToBp = useCallback(
     (constructId: string, start: number, end: number) => {
@@ -708,7 +632,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
       };
     }
     return {
-      label: "Local Preview Mode",
+      label: "Local session · Connect to sync",
       cls: isDark
         ? "bg-slate-800 text-slate-300 border-white/[0.1]"
         : "bg-slate-100 text-slate-700 border-slate-200",
@@ -754,7 +678,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
                 </span>
               </div>
               <p className={`text-[11px] ${mutedText}`}>
-                Real-time CRDT presence via @pstash/sync-client · Sequence review threads persisted locally
+                Real-time collaborator presence · Sequence review threads saved locally
               </p>
             </div>
           </div>
@@ -837,7 +761,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
               <div className="space-y-2">
                 <div>
                   <label className={`block text-[10px] font-medium mb-1 ${mutedText}`}>
-                    WebSocket URL (@pstash/sync-server)
+                    Sync Server WebSocket URL
                   </label>
                   <input
                     type="text"
@@ -913,8 +837,7 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
                 >
                   <WifiOff className="h-3.5 w-3.5 shrink-0 mt-0.5 text-slate-400" />
                   <span>
-                    Offline local preview mode is active. Comments still persist under{" "}
-                    <code className="font-mono text-[10px]">pstash.comments.v1</code>.
+                    Local session active. Comments are saved locally in this browser and sync when connected.
                   </span>
                 </div>
               )}
@@ -1070,26 +993,35 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
                   />
                 </div>
                 <div className="col-span-2 flex flex-wrap items-center gap-1">
-                  <span className={`text-[10px] mr-0.5 flex items-center gap-0.5 ${mutedText}`}>
-                    <AtSign className="h-3 w-3" />
-                    Mention:
-                  </span>
-                  {roomMembers
-                    .filter((m) => !m.isSelf)
-                    .map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => handleInsertMention(m.handle)}
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                          isDark
-                            ? "bg-white/[0.06] text-slate-300 hover:bg-indigo-500/25 hover:text-indigo-200"
-                            : "bg-slate-200/80 text-slate-700 hover:bg-indigo-100 hover:text-indigo-700"
-                        }`}
-                      >
-                        @{m.handle}
-                      </button>
-                    ))}
+                  {roomMembers.some((m) => !m.isSelf) ? (
+                    <>
+                      <span className={`text-[10px] mr-0.5 flex items-center gap-0.5 ${mutedText}`}>
+                        <AtSign className="h-3 w-3" />
+                        Mention:
+                      </span>
+                      {roomMembers
+                        .filter((m) => !m.isSelf)
+                        .map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => handleInsertMention(m.handle)}
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                              isDark
+                                ? "bg-white/[0.06] text-slate-300 hover:bg-indigo-500/25 hover:text-indigo-200"
+                                : "bg-slate-200/80 text-slate-700 hover:bg-indigo-100 hover:text-indigo-700"
+                            }`}
+                          >
+                            @{m.handle}
+                          </button>
+                        ))}
+                    </>
+                  ) : (
+                    <span className={`text-[10px] flex items-center gap-1 ${mutedText}`}>
+                      <AtSign className="h-3 w-3" />
+                      Connect to sync to quick-mention teammates
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -1181,7 +1113,11 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
                   }`}
                 >
                   <MessageSquare className="h-7 w-7 mb-2 opacity-50" />
-                  <p className="text-xs font-medium">No sequence comments match this filter</p>
+                  <p className="text-xs font-medium">
+                    {comments.length === 0
+                      ? "No comments yet — pin a comment on the active selection"
+                      : "No sequence comments match this filter"}
+                  </p>
                   <p className="text-[11px] mt-0.5">
                     Select bases on the map or sequence view and pin a review comment above.
                   </p>
@@ -1353,7 +1289,9 @@ export const MultiplayerPresenceBar: React.FC<MultiplayerPresenceBarProps> = ({
                           </button>
                           {comment.mentions.length > 0 && (
                             <span className={`text-[10px] font-mono ${mutedText}`}>
-                              Notified: {comment.mentions.map((m) => `@${m}`).join(", ")}
+                              {connectionState === "connected"
+                                ? `Mentioned: ${comment.mentions.map((m) => `@${m}`).join(", ")}`
+                                : `Mentioned: ${comment.mentions.map((m) => `@${m}`).join(", ")} (local comment)`}
                             </span>
                           )}
                         </div>

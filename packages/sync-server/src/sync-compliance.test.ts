@@ -25,7 +25,7 @@ import {
   materializeDocument,
   type CrdtOperation,
 } from "./crdt/doc-engine";
-import { PstashSyncServer } from "./server";
+import { createSyncServerFromEnv, PstashSyncServer } from "./server";
 
 const JWT_SECRET = "pstash-test-jwt-secret-32bytes-minimum!";
 const ORG_A = "11111111-1111-4111-8111-111111111111";
@@ -415,12 +415,17 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
     );
     expect(putResp.status).toBe(201);
 
-    // Download & verify digest
+    // Download & verify digest and security headers
     const getResp = await fetch(`${baseUrl}/v1/blobs/${expectedDigest}`, {
       headers: { authorization: `Bearer ${viewerToken}` },
     });
     expect(getResp.status).toBe(200);
     expect(getResp.headers.get("x-content-sha256")).toBe(expectedDigest);
+    expect(getResp.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(getResp.headers.get("content-disposition")).toBe("attachment");
+    expect(getResp.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; sandbox",
+    );
     const downloaded = Buffer.from(await getResp.arrayBuffer());
     expect(downloaded.equals(ab1Payload)).toBe(true);
 
@@ -668,5 +673,78 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
     // Restore so any subsequent checks remain clean
     rawChain[0].reasonForChange = originalReason;
     expect(verifyAuditChain(rawChain).valid).toBe(true);
+  });
+
+  it("blocks prototype pollution CRDT keys and enforces secure startup defaults", async () => {
+    // 1. HTTP push rejects __proto__, constructor, and prototype in field keys, blockId, and block fields
+    for (const badBody of [
+      `{"docId":"proto-test","clientId":"c1","operations":[{"type":"set_field","key":"__proto__","value":{"polluted":true},"stamp":{"lamport":1,"wallTimeMs":1000,"clientId":"c1"}}]}`,
+      `{"docId":"proto-test","clientId":"c1","operations":[{"type":"set_field","key":"constructor","value":"bad","stamp":{"lamport":1,"wallTimeMs":1000,"clientId":"c1"}}]}`,
+      `{"docId":"proto-test","clientId":"c1","operations":[{"type":"insert_block","blockId":"prototype","afterId":null,"kind":"step","fields":{"text":"ok"},"stamp":{"lamport":1,"wallTimeMs":1000,"clientId":"c1"}}]}`,
+      `{"docId":"proto-test","clientId":"c1","operations":[{"type":"insert_block","blockId":"blk-1","afterId":null,"kind":"step","fields":{"__proto__":{"polluted":true}},"stamp":{"lamport":1,"wallTimeMs":1000,"clientId":"c1"}}]}`,
+      `{"docId":"proto-test","clientId":"c1","operations":[{"type":"update_block_field","blockId":"blk-1","key":"prototype","value":"bad","stamp":{"lamport":1,"wallTimeMs":1000,"clientId":"c1"}}]}`,
+    ]) {
+      const resp = await fetch(`${baseUrl}/v1/sync/push`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: badBody,
+      });
+      expect(resp.status).toBe(400);
+    }
+
+    // 2. Direct CRDT engine also throws on forbidden keys
+    const doc = createEmptyDocument({
+      docId: "proto-direct",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      docType: "eln_entry",
+    });
+    expect(() =>
+      applyCrdtOperations(doc, [
+        {
+          type: "set_field",
+          key: "__proto__",
+          value: "x",
+          stamp: { lamport: 1, wallTimeMs: 1, clientId: "c1" },
+        },
+      ]),
+    ).toThrow(/Forbidden CRDT/);
+
+    // 3. Startup defaults to 127.0.0.1 and refuses weak/unset JWT secret on 0.0.0.0 or production
+    const prevHost = process.env.PSTASH_SYNC_HOST;
+    const prevSecret = process.env.PSTASH_JWT_SECRET;
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      delete process.env.PSTASH_SYNC_HOST;
+      delete process.env.PSTASH_JWT_SECRET;
+      process.env.NODE_ENV = "development";
+      const localSrv = createSyncServerFromEnv();
+      expect(localSrv.host).toBe("127.0.0.1");
+
+      // Non-loopback without strong secret must throw
+      process.env.PSTASH_SYNC_HOST = "0.0.0.0";
+      expect(() => createSyncServerFromEnv()).toThrow(/PSTASH_JWT_SECRET/);
+
+      // Short secret (<32 chars) in production must throw even on loopback
+      process.env.PSTASH_SYNC_HOST = "127.0.0.1";
+      process.env.NODE_ENV = "production";
+      process.env.PSTASH_JWT_SECRET = "too-short-secret";
+      expect(() => createSyncServerFromEnv()).toThrow(/PSTASH_JWT_SECRET/);
+
+      // Strong secret (>=32 chars) succeeds
+      process.env.PSTASH_JWT_SECRET = "a".repeat(32);
+      const prodSrv = createSyncServerFromEnv();
+      expect(prodSrv.host).toBe("127.0.0.1");
+    } finally {
+      if (prevHost === undefined) delete process.env.PSTASH_SYNC_HOST;
+      else process.env.PSTASH_SYNC_HOST = prevHost;
+      if (prevSecret === undefined) delete process.env.PSTASH_JWT_SECRET;
+      else process.env.PSTASH_JWT_SECRET = prevSecret;
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
   });
 });

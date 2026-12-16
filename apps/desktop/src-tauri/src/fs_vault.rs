@@ -261,6 +261,14 @@ fn collect_entries(
             continue;
         }
 
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+
         let metadata = match entry.metadata() {
             Ok(m) => m,
             Err(_) => continue,
@@ -305,6 +313,7 @@ fn collect_entries(
 pub async fn vault_pick_folder(
     app: AppHandle,
     scope: State<'_, ApprovedVaultScope>,
+    read_scope: State<'_, crate::migration_probe::ApprovedReadScope>,
 ) -> Result<Option<String>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -321,6 +330,7 @@ pub async fn vault_pick_folder(
 
     if let Some(ref dir) = picked {
         scope.set_root(dir.clone());
+        read_scope.approve_path(dir);
     }
 
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
@@ -592,13 +602,27 @@ mod tests {
             vault_read_file_scoped(&scope, traversal.to_string_lossy().into_owned()).is_err()
         );
 
-        // Symlink escape inside approved vault is also blocked
+        // Symlink escape inside approved vault is also blocked for both reads and dir listing
         #[cfg(unix)]
         {
             let link_path = vault_dir.join("symlink_out.txt");
+            let link_dir = vault_dir.join("symlink_out_dir");
             std::os::unix::fs::symlink(&outside_file, &link_path).expect("symlink");
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).expect("symlink dir");
             assert!(
                 vault_read_file_scoped(&scope, link_path.to_string_lossy().into_owned()).is_err()
+            );
+            let entries = vault_read_dir_scoped(
+                &scope,
+                vault_dir.to_string_lossy().into_owned(),
+                Some(true),
+            )
+            .expect("dir scan should skip symlinks");
+            assert!(
+                !entries.iter().any(|e| e.name == "symlink_out.txt"
+                    || e.name == "symlink_out_dir"
+                    || e.name == "secret.txt"),
+                "collect_entries must skip symlinks"
             );
         }
 

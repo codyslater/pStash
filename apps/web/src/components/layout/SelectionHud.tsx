@@ -700,7 +700,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           <button
             type="button"
             onClick={() => void copyToClipboard(metrics.selectedSeq, `${metrics.bpLen} bp DNA`)}
-            className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+            className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
                 : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
@@ -719,7 +719,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               )
             }
             title={`Copy Reverse Complement (${formatShortcut("C", { alt: true, shift: true })})`}
-            className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+            className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
                 : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
@@ -734,7 +734,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             onClick={openEditBases}
             aria-pressed={editingBases}
             title="Edit selected bases with live CDS frameshift & stop-codon check"
-            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+            className={`cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
               editingBases
                 ? "bg-indigo-600 text-white"
                 : isDark
@@ -752,7 +752,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               onClick={() => rotateActiveOrigin(selection.start)}
               aria-label="Set Origin"
               title={`Set plasmid origin (bp 1) to bp ${metrics.displayStart}`}
-              className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+              className={`cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
                 isDark
                   ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
                   : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
@@ -776,7 +776,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               });
             }}
             aria-pressed={addingFeature}
-            className={`cg-press h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+            className={`cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
               addingFeature
                 ? "bg-indigo-600 text-white"
                 : isDark
@@ -792,7 +792,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             type="button"
             onClick={() => setInlineAiOpen(true)}
             title={`Inline Bio-AI Edit (${formatShortcut("J", { mod: true })})`}
-            className="cg-press h-6 px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer bg-indigo-600 hover:bg-indigo-500 text-white"
+            className="cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer bg-indigo-600 hover:bg-indigo-500 text-white"
           >
             <Sparkles className="w-3 h-3" />
             AI Edit
@@ -802,7 +802,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             type="button"
             onClick={() => openWizard("pcr_sdm", "sdm")}
             title="Site-Directed Mutagenesis (SDM)"
-            className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+            className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
                 : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
@@ -820,7 +820,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               aria-haspopup="menu"
               aria-expanded={moreOpen}
               aria-label="More selection actions"
-              className={`h-6 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+              className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
                 moreOpen
                   ? "bg-indigo-600 text-white"
                   : isDark

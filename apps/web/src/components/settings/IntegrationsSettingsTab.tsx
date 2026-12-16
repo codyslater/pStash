@@ -44,6 +44,7 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   const [testingGoogle, setTestingGoogle] = useState(false);
   const [oauthBusy, setOauthBusy] = useState<"google" | "notion" | null>(null);
   const [googleClientId, setGoogleClientId] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [localDrives, setLocalDrives] = useState<LocalDriveFolder[]>([]);
 
   const cardClass = isDark
@@ -141,7 +142,13 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
     setOauthBusy("google");
     try {
       const res = await invoke<{ accessToken: string }>("oauth_pkce_login", {
-        req: { provider: "google", clientId: googleClientId.trim() },
+        req: {
+          provider: "google",
+          clientId: googleClientId.trim(),
+          ...(googleClientSecret.trim()
+            ? { clientSecret: googleClientSecret.trim() }
+            : {}),
+        },
       });
       setGoogleConfig({ accessToken: res.accessToken });
       addToast({ kind: "success", title: "Signed in with Google Workspace (PKCE)" });
@@ -447,22 +454,36 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
             <code className="font-mono">documents</code>). Without a token, pStash exports instant
             Google-Sheets TSV &amp; Docs-ready HTML.
           </p>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={googleClientId}
-              onChange={(e) => setGoogleClientId(e.target.value)}
-              placeholder="Google Desktop OAuth Client ID (optional for 1-click PKCE browser sign-in)"
-              className={inputClass}
-            />
-            <button
-              type="button"
-              disabled={oauthBusy !== null}
-              onClick={() => void handleGoogleOAuthPkce()}
-              className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              {oauthBusy === "google" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Sign in (PKCE)"}
-            </button>
+          <div className="space-y-2">
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={googleClientId}
+                onChange={(e) => setGoogleClientId(e.target.value)}
+                placeholder="Google Desktop OAuth Client ID (optional for 1-click PKCE browser sign-in)"
+                className={inputClass}
+              />
+              <button
+                type="button"
+                disabled={oauthBusy !== null}
+                onClick={() => void handleGoogleOAuthPkce()}
+                className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {oauthBusy === "google" ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Sign in (PKCE)"}
+              </button>
+            </div>
+            <div>
+              <label className={`block text-[11px] mb-1 ${mutedText}`}>
+                Google OAuth Client Secret (Desktop OAuth)
+              </label>
+              <input
+                type="password"
+                value={googleClientSecret}
+                onChange={(e) => setGoogleClientSecret(e.target.value)}
+                placeholder="Optional (required by Google Desktop OAuth clients for token exchange)"
+                className={inputClass}
+              />
+            </div>
           </div>
           <div className="flex gap-2">
             <input

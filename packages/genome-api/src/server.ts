@@ -57,11 +57,54 @@ export interface GenomeApiServerInstance {
 }
 
 const PVGENOME_MAGIC = "PVGENOM1";
+const SPACER_REGEX = /^[ACGTU]{15,35}$/i;
+const BINARY_QUERY_TIMEOUT_MS = 30_000;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const ENZYME_BY_ID: Record<number, string> = {
   0: "SpCas9",
   1: "SaCas9",
   2: "Cas12a",
 };
+
+function isAllowedDefaultOrigin(origin: string): boolean {
+  const lower = origin.trim().toLowerCase();
+  if (
+    lower === "tauri://localhost" ||
+    lower === "https://tauri.localhost" ||
+    lower === "http://tauri.localhost"
+  ) {
+    return true;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function resolveCorsOrigin(
+  requestOrigin: string | undefined,
+  configuredOrigin: string | undefined,
+): { allowed: boolean; headerOrigin?: string } {
+  if (configuredOrigin === "*") {
+    return { allowed: true, headerOrigin: "*" };
+  }
+  if (!requestOrigin) {
+    return { allowed: true, headerOrigin: undefined };
+  }
+  const trimmed = requestOrigin.trim();
+  if (configuredOrigin && trimmed === configuredOrigin.trim()) {
+    return { allowed: true, headerOrigin: trimmed };
+  }
+  if (isAllowedDefaultOrigin(trimmed)) {
+    return { allowed: true, headerOrigin: trimmed };
+  }
+  return { allowed: false };
+}
 
 function sanitizeGenomeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]/g, "");
@@ -185,16 +228,20 @@ function sendJson(
   res: ServerResponse,
   status: number,
   body: unknown,
-  corsOrigin: string,
+  corsOrigin?: string,
 ): void {
   const payload = JSON.stringify(body);
-  res.writeHead(status, {
+  const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": corsOrigin,
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Cache-Control": "no-store",
-  });
+    Vary: "Origin",
+  };
+  if (corsOrigin) {
+    headers["Access-Control-Allow-Origin"] = corsOrigin;
+  }
+  res.writeHead(status, headers);
   res.end(payload);
 }
 
@@ -266,7 +313,13 @@ function validateOffTargetPayload(
 
   const guides: OffTargetRequestPayload["guides"] = raw.guides.map((g, idx) => {
     if (typeof g === "string") {
-      return { spacer: g };
+      const spacer = g.trim();
+      if (!SPACER_REGEX.test(spacer)) {
+        throw new Error(
+          `Guide at index ${idx} has invalid spacer (expected 15-35 ACGTU bases)`,
+        );
+      }
+      return { spacer };
     }
     if (!g || typeof g !== "object") {
       throw new Error(`Invalid guide entry at index ${idx}`);
@@ -275,9 +328,15 @@ function validateOffTargetPayload(
     if (typeof obj.spacer !== "string" || !obj.spacer.trim()) {
       throw new Error(`Guide at index ${idx} is missing a 'spacer' string`);
     }
+    const spacer = obj.spacer.trim();
+    if (!SPACER_REGEX.test(spacer)) {
+      throw new Error(
+        `Guide at index ${idx} has invalid spacer (expected 15-35 ACGTU bases)`,
+      );
+    }
     return {
       ...(typeof obj.id === "string" ? { id: obj.id } : {}),
-      spacer: obj.spacer.trim(),
+      spacer,
       ...(typeof obj.casEnzyme === "string"
         ? { casEnzyme: obj.casEnzyme as CasEnzymeType }
         : {}),
@@ -328,6 +387,7 @@ async function runBinaryQuery(
 
   const { stdout } = await execFileAsync(binaryPath, args, {
     maxBuffer: 16 * 1024 * 1024,
+    timeout: BINARY_QUERY_TIMEOUT_MS,
   });
   const parsed = JSON.parse(stdout) as {
     ok?: boolean;
@@ -354,19 +414,37 @@ export async function createGenomeApiServer(
     path.join(os.homedir(), ".pstash", "genomes");
   const binaryPath = resolveOfftargetBinary(options.binaryPath);
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const corsOrigin = options.corsOrigin ?? "*";
+  const configuredCorsOrigin = options.corsOrigin;
 
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     const urlPath = (req.url ?? "/").split("?")[0];
+    const rawOrigin = Array.isArray(req.headers.origin)
+      ? req.headers.origin[0]
+      : req.headers.origin;
+    const cors = resolveCorsOrigin(rawOrigin, configuredCorsOrigin);
+
+    if (!cors.allowed) {
+      sendJson(res, 403, {
+        ok: false,
+        error: `Origin "${rawOrigin}" is not permitted.`,
+      });
+      return;
+    }
+
+    const corsOrigin = cors.headerOrigin;
 
     if (method === "OPTIONS") {
-      res.writeHead(204, {
-        "Access-Control-Allow-Origin": corsOrigin,
+      const optHeaders: Record<string, string> = {
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Access-Control-Max-Age": "86400",
-      });
+        Vary: "Origin",
+      };
+      if (corsOrigin) {
+        optHeaders["Access-Control-Allow-Origin"] = corsOrigin;
+      }
+      res.writeHead(204, optHeaders);
       res.end();
       return;
     }
@@ -381,7 +459,6 @@ export async function createGenomeApiServer(
           service: "pstash-genome-api",
           version: "0.1.0",
           backend: binaryPath ? "binary" : "fasta_fallback",
-          genomesDir,
           genomesCount: genomes.length,
         },
         corsOrigin,
@@ -390,7 +467,7 @@ export async function createGenomeApiServer(
     }
 
     if (method === "GET" && urlPath === "/v1/genomes") {
-      const genomes = scanGenomesDir(genomesDir);
+      const genomes = scanGenomesDir(genomesDir).map(({ path: _path, ...rest }) => rest);
       sendJson(res, 200, { ok: true, genomes }, corsOrigin);
       return;
     }
@@ -520,7 +597,7 @@ export async function createGenomeApiServer(
           404,
           {
             ok: false,
-            error: `Genome '${payload.genomeId}' is not installed in '${genomesDir}' and no inline fastaText was provided.`,
+            error: `Genome '${payload.genomeId}' is not installed and no inline fastaText was provided.`,
           },
           corsOrigin,
         );

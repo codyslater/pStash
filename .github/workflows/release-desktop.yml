@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.1)"
         required: false
-        default: "v0.1.0"
+        default: "v0.1.1"
       prerelease:
         description: "Mark GitHub Release as prerelease"
         type: boolean
@@ -55,17 +55,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Universal (.dmg + .app + updater)
+          - label: macOS Universal (.dmg + .app)
             os: macos-latest
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             tauri_args: "--target universal-apple-darwin --bundles app,dmg"
             platform_key: macos
-          - label: Windows x64 (.msi + .exe + updater)
+          - label: Windows x64 (.msi + .exe)
             os: windows-latest
             rust_targets: ""
             tauri_args: "--bundles msi,nsis"
             platform_key: windows
-          - label: Linux x64 (.AppImage + .deb + updater)
+          - label: Linux x64 (.AppImage + .deb)
             os: ubuntu-latest
             rust_targets: ""
             tauri_args: "--bundles appimage,deb"
@@ -147,7 +147,7 @@ jobs:
             Write-Host "WINDOWS_CERTIFICATE not configured; skipping Authenticode PFX import"
           }
 
-      - name: Build signed Tauri v2 bundles & generate updater latest.json
+      - name: Build signed Tauri v2 bundles & upload to GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -166,16 +166,20 @@ jobs:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
           releaseName: "pStash ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
           releaseBody: |
-            Signed & notarized desktop installers for **pStash** (macOS Universal `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`) and Tauri v2 auto-updater manifest (`latest.json`).
+            Signed & notarized desktop installers for **pStash** (macOS Universal `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`).
             Includes 21 CFR Part 11 IQ/OQ/PQ validation report.
+            See [`CHANGELOG.md`](https://github.com/jameshyojaelee/pStash/blob/main/CHANGELOG.md) for details.
           releaseDraft: true
           prerelease: ${{ inputs.prerelease || false }}
-          includeUpdaterJson: true
+          # Disabled until tauri-plugin-updater + updater public key are configured in tauri.conf.json
+          includeUpdaterJson: false
           args: ${{ matrix.tauri_args }}
 
-      - name: Notarize & staple macOS DMG with notarytool (when Apple credentials present)
+      - name: Notarize, staple, and re-upload macOS DMG (when Apple credentials present)
         if: matrix.platform_key == 'macos'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -190,6 +194,8 @@ jobs:
                 --wait
               xcrun stapler staple "$DMG_FILE"
               xcrun stapler validate "$DMG_FILE"
+              # Re-upload the stapled DMG with --clobber so it replaces the unstapled DMG uploaded by tauri-action
+              gh release upload "$RELEASE_TAG" "$DMG_FILE" --clobber
             fi
           fi
 

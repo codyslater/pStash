@@ -239,20 +239,23 @@ function buildSinglePegDesign(ctx: {
   const localNick = ctx.strand === 1 ? ctx.nickPos : refSeq.length - ctx.nickPos;
   if (localNick < 18 || localNick + 25 > editedSeq.length) return null;
 
-  // 1. Optimize PBS (9-16 nt upstream of nick, targeting ~40°C Tm)
+  // 1. Optimize PBS (9-16 nt upstream of nick, targeting ~40°C Tm under Taq/physiological salt)
   let bestPbsLen = ctx.pbsLengthOverride ?? 13;
   let bestPbsTm = 0;
   let bestPbsDna = "";
-  if (ctx.pbsLengthOverride) {
+  if (ctx.pbsLengthOverride !== undefined) {
+    const reqLen = Math.max(1, Math.floor(ctx.pbsLengthOverride));
+    if (reqLen > localNick) return null;
+    bestPbsLen = reqLen;
     const slice = refSeq.slice(localNick - bestPbsLen, localNick);
     bestPbsDna = reverseComplement(slice);
-    bestPbsTm = calculateTm(bestPbsDna).tm;
+    bestPbsTm = calculateTm(bestPbsDna, { polymerase: "taq" }).tm;
   } else {
     let bestDelta = Infinity;
     for (let L = 10; L <= 15; L++) {
       if (localNick - L < 0) continue;
       const cand = reverseComplement(refSeq.slice(localNick - L, localNick));
-      const tm = calculateTm(cand).tm;
+      const tm = calculateTm(cand, { polymerase: "taq" }).tm;
       const delta = Math.abs(tm - 40);
       if (delta < bestDelta) {
         bestDelta = delta;
@@ -293,35 +296,46 @@ function buildSinglePegDesign(ctx: {
 
   const fullPegRna = `${ctx.spacer}${PEGRNA_SCAFFOLD}${extension3Prime}${motifTail}`.replace(/T/g, "U");
 
-  // 4. Find PE3 opposite-strand nicking guide 40–100 bp away
+  // 4. Find PE3 opposite-strand nicking guide with nick distance strictly in [40, 100] bp
   const origSeq = ctx.origSeqForPe3 ?? refSeq;
   let pe3NickGuide: PrimeEditingDesign["pe3NickGuide"];
   if (ctx.strand === 1) {
-    // Opposite strand is -1: look for CCN 40..100 bp downstream of nickPos
-    for (let pos = ctx.nickPos + 40; pos <= Math.min(origSeq.length - 23, ctx.nickPos + 100); pos++) {
+    // Opposite strand is -1: PAM is at [pos, pos+3), nick is at pos + 6 -> dist = pos + 6 - ctx.nickPos in [40, 100]
+    const minPos = Math.max(0, ctx.nickPos + 40 - 6);
+    const maxPos = Math.min(origSeq.length - 23, ctx.nickPos + 100 - 6);
+    for (let pos = minPos; pos <= maxPos; pos++) {
       const pamRc = reverseComplement(origSeq.slice(pos, pos + 3));
       if (iupacMatches("NGG", pamRc)) {
+        const nickPosition = pos + 6;
+        const dist = nickPosition - ctx.nickPos;
+        if (dist < 40 || dist > 100) continue;
         const sp = reverseComplement(origSeq.slice(pos + 3, pos + 23));
         pe3NickGuide = {
           spacer: sp,
           pam: pamRc,
-          nickPosition: pos + 6,
-          distanceFromPegNick: pos + 6 - ctx.nickPos,
+          nickPosition,
+          distanceFromPegNick: dist,
         };
         break;
       }
     }
   } else {
-    // Opposite strand is +1: look for NGG 40..100 bp upstream of nickPos
-    for (let pos = Math.max(0, ctx.nickPos - 100); pos <= Math.max(0, ctx.nickPos - 40); pos++) {
+    // Opposite strand is +1: spacer is [pos, pos+20), PAM [pos+20, pos+23), nick is at pos + 17
+    // dist = ctx.nickPos - (pos + 17) in [40, 100] <=> pos in [ctx.nickPos - 117, ctx.nickPos - 57]
+    const minPos = Math.max(0, ctx.nickPos - 117);
+    const maxPos = Math.min(origSeq.length - 23, ctx.nickPos - 57);
+    for (let pos = minPos; pos <= maxPos; pos++) {
       const pam = origSeq.slice(pos + 20, pos + 23);
       if (pam.length === 3 && iupacMatches("NGG", pam)) {
+        const nickPosition = pos + 17;
+        const dist = ctx.nickPos - nickPosition;
+        if (dist < 40 || dist > 100) continue;
         const sp = origSeq.slice(pos, pos + 20);
         pe3NickGuide = {
           spacer: sp,
           pam,
-          nickPosition: pos + 17,
-          distanceFromPegNick: ctx.nickPos - (pos + 17),
+          nickPosition,
+          distanceFromPegNick: dist,
         };
         break;
       }
@@ -346,13 +360,16 @@ function buildSinglePegDesign(ctx: {
   }
   if (pe3NickGuide) score += 5;
 
-  // Standard pU6-pegRNA-GG-acceptor (Addgene #132777) BsaI overhangs
+  // Standard pU6-pegRNA-GG-acceptor (Addgene #132777) BsaI overhangs; include epegLinker + epegMotif (DNA alphabet) when enabled
   const spacerForOligo = ctx.spacer.startsWith("G") ? ctx.spacer : `G${ctx.spacer}`;
+  const motifTailDna = motifTail.replace(/U/g, "T");
+  const extensionForOligo =
+    ctx.epegMotif !== "none" ? `${extension3Prime}${motifTailDna}` : extension3Prime;
   const cloningOligos = {
     spacerForward: `CACC${spacerForOligo}GTTTT`,
     spacerReverse: `CTCTAAAAC${reverseComplement(spacerForOligo)}`,
-    extensionForward: `GTGC${extension3Prime}`,
-    extensionReverse: `AAAA${reverseComplement(extension3Prime)}`,
+    extensionForward: `GTGC${extensionForOligo}`,
+    extensionReverse: `AAAA${reverseComplement(extensionForOligo)}`,
   };
 
   return {

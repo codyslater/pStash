@@ -286,6 +286,8 @@ describe("Wave 1 — Public Bio-DBs, Local BLAST, Phylogenetics, Synthesis & Ben
       finalVolumePerStepUl: 100,
     });
     expect(dil[3].concentration).toBeCloseTo(0.1, 4);
+    expect(dil[1].transferFromPrevUl).toBeCloseTo(10, 2);
+    expect(dil[1].diluentUl).toBeCloseTo(90, 2);
 
     const idt = exportCommercialVendorOrder(
       [{ name: "P1", sequence: "ATGGTGAGCAAGGGCGAG", length: 18, scale: "25nm", purification: "STD" }],

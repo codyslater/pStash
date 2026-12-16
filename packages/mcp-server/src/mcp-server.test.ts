@@ -918,4 +918,32 @@ describe("@pstash/mcp-server Security & Hardening Regression Suite", () => {
     bridge.emitConstructOpened("/tmp/test.dna", "test-id", false);
     expect(bridge.getRecentEvents()).toHaveLength(1);
   });
+
+  it("blocks path traversal in construct_export_pdf while permitting in-vault PDF exports", async () => {
+    const escapedPdf = path.resolve(vaultDir, "../../outside.pdf");
+    const traversalRes = await secureClient.callTool({
+      name: "construct_export_pdf",
+      arguments: { construct: "Vectors/Existing.dna", outputPath: "../../outside.pdf" },
+    });
+    expect(traversalRes.isError).toBe(true);
+    expect(fs.existsSync(escapedPdf)).toBe(false);
+
+    const outsideAbsPdf = path.join(outsideDir, "escaped.pdf");
+    const absRes = await secureClient.callTool({
+      name: "construct_export_pdf",
+      arguments: { construct: "Vectors/Existing.dna", outputPath: outsideAbsPdf },
+    });
+    expect(absRes.isError).toBe(true);
+    expect(fs.existsSync(outsideAbsPdf)).toBe(false);
+
+    // Valid vault-relative PDF export succeeds
+    const validRes = await callJsonTool<{ ok: boolean; savedPath?: string; byteLength: number }>(
+      secureClient,
+      "construct_export_pdf",
+      { construct: "Vectors/Existing.dna", outputPath: "reports/existing.pdf" },
+    );
+    expect(validRes.ok).toBe(true);
+    expect(validRes.byteLength).toBeGreaterThan(100);
+    expect(fs.existsSync(path.join(vaultDir, "reports", "existing.pdf"))).toBe(true);
+  });
 });

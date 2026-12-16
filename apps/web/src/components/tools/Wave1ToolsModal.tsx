@@ -179,8 +179,13 @@ function downloadTextFile(content: string, fileName: string, mimeType: string): 
 
 function extractFeatureSequence(sequence: string, feature: Feature): string {
   if (feature.segments.length === 0) return "";
+  const seqLen = sequence.length;
   const raw = feature.segments
-    .map((s) => sequence.slice(Math.max(0, s.start), Math.min(sequence.length, s.end)))
+    .map((s) => {
+      const start = Math.max(0, Math.min(seqLen, s.start));
+      const end = Math.max(0, Math.min(seqLen, s.end));
+      return start > end ? sliceCircular(sequence, start, end) : sequence.slice(start, end);
+    })
     .join("");
   return feature.strand === -1 ? reverseComplement(raw) : raw;
 }
@@ -311,7 +316,7 @@ export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
   const [msaSourceMode, setMsaSourceMode] = useState<"cds" | "constructs" | "custom">("cds");
   const [selectedMsaIds, setSelectedMsaIds] = useState<string[]>([]);
   const [customMsaFasta, setCustomMsaFasta] = useState(
-    ">eGFP_WT\nATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTGTCCGGCGAG\n>eGFP_Y66H\nATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTGTCCGGCGAG\n>mCherry_like\nATGGTGAGCAAGGGCGAGGAGGATAACATGGCCATCATCAAGGAGTTCATGCGCTTCAAGGTGCACATGGAGGGCTCCGTGAACGGCCACGAGTTCGAG",
+    ">eGFP_WT\nATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTGTCCGGCGAGGGCGAGGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACCCTCGTGACCACCCTGACCTATGGCGTGCAGTGCTTC\n>eGFP_Y66H\nATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGACGGCGACGTAAACGGCCACAAGTTCAGCGTGTCCGGCGAGGGCGAGGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACCCTCGTGACCACCCTGACCCATGGCGTGCAGTGCTTC\n>mCherry_like\nATGGTGAGCAAGGGCGAGGAGGATAACATGGCCATCATCAAGGAGTTCATGCGCTTCAAGGTGCACATGGAGGGCTCCGTGAACGGCCACGAGTTCGAGATCGAGGGCGAGGGCGAGGGCCGCCCCTACGAGGGCACCCAGACCGCCAAGCTGAAGGTGACCAAGGGTGGCCCCCTGCCCTTCGCCTGGGACATCCTGTCCCCTCAGTTCATGTAC",
   );
   const [msaTrimLong, setMsaTrimLong] = useState(true);
   const [msaAlphabet, setMsaAlphabet] = useState<"auto" | "dna" | "rna" | "protein">("auto");
@@ -800,12 +805,16 @@ export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Bioinformatics & Bench Tools"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
         ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Bioinformatics & Bench Tools"
+        tabIndex={-1}
         className={`w-full max-w-5xl h-[86vh] rounded-xl border shadow-2xl flex flex-col overflow-hidden ${
           isDark
             ? "bg-[#11151E] border-slate-700/80 text-slate-100"
@@ -3066,7 +3075,7 @@ export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
         >
           <div className="flex items-center gap-1.5">
             <Dna className="w-3.5 h-3.5 text-indigo-400" />
-            <span>pStash Wave 1 Bioinformatics Suite · Offline-first + Tauri CORS-free proxy</span>
+            <span>pStash Bioinformatics Studio · Offline-first + Tauri CORS-free proxy</span>
           </div>
           <button
             type="button"

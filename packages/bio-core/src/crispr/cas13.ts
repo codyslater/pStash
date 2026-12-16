@@ -36,6 +36,7 @@ export interface Cas13GuideMetadata {
   pfsContext: string;
   pXR003Oligos: { forward: string; reverse: string };
   pLentiRNAGuideOligos: { forward: string; reverse: string };
+  pC0043Oligos?: { forward: string; reverse: string };
 }
 
 export interface Cas13Guide extends CrisprGuide {
@@ -64,22 +65,29 @@ function resolveSenseTarget(
 ): {
   senseDna: string;
   offsetStart: number;
+  targetEnd: number;
+  senseCoords: number[];
   strand: 1 | -1;
   targetName: string;
 } {
   const fullDna = toDna(construct.sequence);
+  const n = fullDna.length;
   if (construct.moleculeType === "RNA") {
     const start = Math.max(0, options.targetStart ?? 0);
-    const end = Math.min(fullDna.length, options.targetEnd ?? fullDna.length);
+    const end = Math.min(n, options.targetEnd ?? n);
+    const senseCoords: number[] = [];
+    for (let i = start; i < end; i++) senseCoords.push(i);
     return {
       senseDna: fullDna.slice(start, end),
       offsetStart: start,
+      targetEnd: end,
+      senseCoords,
       strand: 1,
       targetName: construct.name,
     };
   }
 
-  // On DNA constructs, resolve target CDS feature (strand-aware!) or explicit range
+  // On DNA constructs, resolve target CDS feature (strand-aware, spliced multi-exon & circular-wrap safe) or explicit range
   let targetFeat: Feature | undefined;
   if (options.targetFeatureName) {
     targetFeat = construct.features.find(
@@ -89,7 +97,11 @@ function resolveSenseTarget(
     targetFeat = construct.features.find(
       (f) =>
         (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
-        f.segments.some((s) => s.start <= options.targetStart! && s.end >= options.targetEnd!),
+        f.segments.some((s) =>
+          s.start <= s.end
+            ? s.start <= options.targetStart! && s.end >= options.targetEnd!
+            : options.targetStart! >= s.start || options.targetEnd! <= s.end,
+        ),
     );
   } else {
     targetFeat = construct.features.find(
@@ -97,27 +109,57 @@ function resolveSenseTarget(
     );
   }
 
-  if (targetFeat && targetFeat.segments.length > 0) {
-    const start = Math.max(options.targetStart ?? targetFeat.segments[0].start, targetFeat.segments[0].start);
-    const end = Math.min(
-      options.targetEnd ?? targetFeat.segments[targetFeat.segments.length - 1].end,
-      targetFeat.segments[targetFeat.segments.length - 1].end,
-    );
-    const raw = fullDna.slice(start, end);
+  if (targetFeat && targetFeat.segments.length > 0 && n > 0) {
+    // Concatenate all exon segments without slicing across introns, handling circular origin wrap-around (seg.start > seg.end)
+    let coordMap: number[] = [];
+    for (const seg of targetFeat.segments) {
+      if (construct.topology === "circular" && seg.start > seg.end) {
+        const s0 = ((seg.start % n) + n) % n;
+        const e0 = ((seg.end % n) + n) % n;
+        for (let i = s0; i < n; i++) coordMap.push(i);
+        for (let i = 0; i < e0; i++) coordMap.push(i);
+      } else {
+        const s0 = Math.max(0, Math.min(n, seg.start));
+        const e0 = Math.max(s0, Math.min(n, seg.end));
+        for (let i = s0; i < e0; i++) coordMap.push(i);
+      }
+    }
+
+    if (options.targetStart !== undefined || options.targetEnd !== undefined) {
+      const lo = options.targetStart ?? 0;
+      const hi = options.targetEnd ?? n;
+      coordMap = coordMap.filter((idx) => idx >= lo && idx < hi);
+    }
+
+    const rawChars: string[] = new Array(coordMap.length);
+    for (let i = 0; i < coordMap.length; i++) rawChars[i] = fullDna[coordMap[i]];
+    const raw = rawChars.join("");
     const strand: 1 | -1 = targetFeat.strand === -1 ? -1 : 1;
+    const senseCoords = strand === -1 ? [...coordMap].reverse() : coordMap;
+    const offsetStart = coordMap.length > 0 ? coordMap[0] : (targetFeat.segments[0].start ?? 0);
+    const targetEnd =
+      coordMap.length > 0
+        ? coordMap[coordMap.length - 1] + 1
+        : (targetFeat.segments[targetFeat.segments.length - 1].end ?? n);
     return {
       senseDna: strand === -1 ? reverseComplement(raw) : raw,
-      offsetStart: start,
+      offsetStart,
+      targetEnd,
+      senseCoords,
       strand,
       targetName: targetFeat.name,
     };
   }
 
   const start = Math.max(0, options.targetStart ?? 0);
-  const end = Math.min(fullDna.length, options.targetEnd ?? fullDna.length);
+  const end = Math.min(n, options.targetEnd ?? n);
+  const senseCoords: number[] = [];
+  for (let i = start; i < end; i++) senseCoords.push(i);
   return {
     senseDna: fullDna.slice(start, end),
     offsetStart: start,
+    targetEnd: end,
+    senseCoords,
     strand: 1,
     targetName: construct.name,
   };
@@ -128,25 +170,50 @@ function checkPfs(
   pos: number,
   spacerLen: number,
   enzyme: Cas13EnzymeType,
-): { ok: boolean; pfsLabel: string } {
+): { ok: boolean; pfsLabel: string; pfsBonus: number; pfsOptimal: boolean } {
   const spec = CAS_ENZYMES[enzyme];
-  const fivePrimeBase = pos > 0 ? senseDna[pos - 1] : "N";
+  const fivePrimeBase = pos > 0 ? senseDna[pos - 1] : "";
   const threePrimeSeq = senseDna.slice(pos + spacerLen, pos + spacerLen + 3);
 
   if (enzyme === "RfxCas13d") {
-    return { ok: true, pfsLabel: "PFS-free" };
+    return { ok: true, pfsLabel: "PFS-free", pfsBonus: 0, pfsOptimal: true };
   }
   if (enzyme === "LwaCas13a") {
     const pfs3 = threePrimeSeq[0] ?? "";
-    if (!pfs3 || !iupacMatches("H", pfs3)) return { ok: false, pfsLabel: "" };
-    return { ok: true, pfsLabel: `3′ ${toRna(pfs3)} (H)` };
+    const isH = Boolean(pfs3 && iupacMatches("H", pfs3));
+    // Mammalian LwaCas13a is largely PFS-independent; 3' H is a soft scoring bonus rather than a hard filter
+    return {
+      ok: true,
+      pfsLabel: isH
+        ? `3′ ${toRna(pfs3)} (preferred H)`
+        : pfs3
+          ? `3′ ${toRna(pfs3)} (non-H · mammalian-active)`
+          : "3′ end",
+      pfsBonus: isH ? 4 : 0,
+      pfsOptimal: isH,
+    };
   }
-  // PspCas13b: 5' D (A/G/U) and 3' NAN or NNA
-  if (pos < 1 || threePrimeSeq.length < 3) return { ok: false, pfsLabel: "" };
-  const ok5 = iupacMatches(spec.pfs5Prime ?? "D", fivePrimeBase);
-  const ok3 = iupacMatches("NAN", threePrimeSeq) || iupacMatches("NNA", threePrimeSeq);
-  if (!ok5 || !ok3) return { ok: false, pfsLabel: "" };
-  return { ok: true, pfsLabel: `5′ ${toRna(fivePrimeBase)} / 3′ ${toRna(threePrimeSeq)}` };
+  // PspCas13b: bacterial 5' D + 3' NAN/NNA is a soft scoring bonus; mammalian targeting is PFS-independent
+  const ok5 = Boolean(fivePrimeBase && iupacMatches(spec.pfs5Prime ?? "D", fivePrimeBase));
+  const ok3 =
+    threePrimeSeq.length >= 3 &&
+    (iupacMatches("NAN", threePrimeSeq) || iupacMatches("NNA", threePrimeSeq));
+  const lbl5 = fivePrimeBase ? toRna(fivePrimeBase) : "—";
+  const lbl3 = threePrimeSeq ? toRna(threePrimeSeq) : "—";
+  if (ok5 && ok3) {
+    return {
+      ok: true,
+      pfsLabel: `5′ ${lbl5} / 3′ ${lbl3} (preferred PFS)`,
+      pfsBonus: 5,
+      pfsOptimal: true,
+    };
+  }
+  return {
+    ok: true,
+    pfsLabel: `5′ ${lbl5} / 3′ ${lbl3} (mammalian PFS-independent)`,
+    pfsBonus: ok5 || ok3 ? 1.5 : 0,
+    pfsOptimal: false,
+  };
 }
 
 /**
@@ -253,7 +320,7 @@ export function designCas13Guides(
   const excludePolyT = options.excludePolyT ?? true;
   const maxGuides = options.maxGuides ?? 25;
 
-  const { senseDna, offsetStart, strand, targetName } = resolveSenseTarget(construct, options);
+  const { senseDna, offsetStart, targetEnd, senseCoords, strand, targetName } = resolveSenseTarget(construct, options);
   const warnings: string[] = [];
 
   if (senseDna.length < spacerLen + 4) {
@@ -261,7 +328,7 @@ export function designCas13Guides(
       constructId: construct.id,
       casEnzyme: enzyme,
       targetStart: offsetStart,
-      targetEnd: offsetStart + senseDna.length,
+      targetEnd,
       totalCandidatesScanned: 0,
       guides: [],
       warnings: [`Target sequence (${senseDna.length} nt) is shorter than ${enzyme} spacer length (${spacerLen} nt).`],
@@ -277,7 +344,11 @@ export function designCas13Guides(
 
   const pXR003 = CRISPR_CLONING_VECTORS.pXR003_BbsI;
   const pLenti = CRISPR_CLONING_VECTORS.pLentiRNAGuide_BsmBI;
-  const vectorChoice = options.cloningVector ?? (spec.defaultCloningAdapters?.vector as CrisprOptions["cloningVector"]) ?? "pXR003_BbsI";
+  const pC0043 = CRISPR_CLONING_VECTORS.pC0043_BbsI;
+  const vectorChoice =
+    options.cloningVector ??
+    (spec.defaultCloningAdapters?.vector as CrisprOptions["cloningVector"]) ??
+    (enzyme === "PspCas13b" ? "pC0043_BbsI" : "pXR003_BbsI");
 
   // Sample positions cleanly on very long transcripts to keep latency < 80 ms
   const step = senseDna.length > 2500 ? Math.max(1, Math.floor(senseDna.length / 800)) : 1;
@@ -303,14 +374,22 @@ export function designCas13Guides(
     const targetWindow = senseDna.slice(winStart, winEnd);
 
     const scored = scoreCas13Guide(guideDna, targetWindow, enzyme);
+    const onTargetWithPfs = Math.max(
+      1,
+      Math.min(99, Math.round((scored.onTargetScore + pfs.pfsBonus) * 10) / 10),
+    );
     const kmerHits = kmerCounts.get(targetSliceDna.slice(0, 16)) ?? 1;
     const specificityScore = kmerHits <= 1 ? 100 : Math.max(20, 100 - (kmerHits - 1) * 28);
 
     const constructStart =
       strand === 1
-        ? offsetStart + pos
-        : Math.max(0, offsetStart + senseDna.length - (pos + spacerLen));
-    const constructEnd = constructStart + spacerLen;
+        ? (senseCoords[pos] ?? offsetStart + pos)
+        : (senseCoords[pos + spacerLen - 1] ?? Math.max(0, offsetStart + senseDna.length - (pos + spacerLen)));
+    const constructEnd =
+      strand === 1
+        ? ((senseCoords[pos + spacerLen - 1] ?? constructStart + spacerLen - 1) + 1)
+        : ((senseCoords[pos] ?? constructStart + spacerLen - 1) + 1);
+    const midCoord = senseCoords[pos + Math.floor(spacerLen / 2)] ?? constructStart + Math.floor(spacerLen / 2);
 
     const pXR003Oligos = {
       forward: `${pXR003.forwardPrefix}${guideDna}`,
@@ -320,30 +399,36 @@ export function designCas13Guides(
       forward: `${pLenti.forwardPrefix}${guideDna}`,
       reverse: `${pLenti.reversePrefix}${reverseComplement(guideDna)}`,
     };
+    const pC0043Oligos = {
+      forward: `${pC0043.forwardPrefix}${guideDna}`,
+      reverse: `${pC0043.reversePrefix}${reverseComplement(guideDna)}`,
+    };
 
     const chosenOligos =
       vectorChoice === "none"
         ? undefined
-        : vectorChoice === "pLentiRNAGuide_BsmBI"
-          ? { vector: pLenti.name, ...pLentiRNAGuideOligos }
-          : { vector: pXR003.name, ...pXR003Oligos };
+        : vectorChoice === "pC0043_BbsI"
+          ? { vector: pC0043.name, ...pC0043Oligos }
+          : vectorChoice === "pLentiRNAGuide_BsmBI"
+            ? { vector: pLenti.name, ...pLentiRNAGuideOligos }
+            : { vector: pXR003.name, ...pXR003Oligos };
 
     candidates.push({
-      id: `cas13-${enzyme}-${constructStart}`,
+      id: `cas13-${enzyme}-${constructStart}-${pos}`,
       spacer: guideDna,
       pam: pfs.pfsLabel,
       casEnzyme: enzyme,
       start: constructStart,
       end: constructEnd,
       strand,
-      cutPosition: constructStart + Math.floor(spacerLen / 2),
-      onTargetScore: scored.onTargetScore,
+      cutPosition: midCoord,
+      onTargetScore: onTargetWithPfs,
       specificityScore,
       gcPercent: gc,
       hasPolyT: scored.hasPolyT,
       selfComplementarityScore: scored.selfCompScore,
       cloningOligos: chosenOligos,
-      notes: `Targets ${targetName} sense mRNA · DR ${scored.drIntegrityScore}% · Access ${scored.targetAccessibilityScore}% · Seed ${scored.seedScore}%`,
+      notes: `Targets ${targetName} sense mRNA · DR ${scored.drIntegrityScore}% · Access ${scored.targetAccessibilityScore}% · Seed ${scored.seedScore}%${enzyme !== "RfxCas13d" ? ` · PFS: ${pfs.pfsLabel}` : ""}`,
       cas13: {
         targetMrna: toRna(targetSliceDna),
         guideRnaSpacer: toRna(guideDna),
@@ -355,6 +440,7 @@ export function designCas13Guides(
         pfsContext: pfs.pfsLabel,
         pXR003Oligos,
         pLentiRNAGuideOligos,
+        pC0043Oligos,
       },
     });
   }
@@ -366,7 +452,7 @@ export function designCas13Guides(
     constructId: construct.id,
     casEnzyme: enzyme,
     targetStart: offsetStart,
-    targetEnd: offsetStart + senseDna.length,
+    targetEnd,
     totalCandidatesScanned: scanned,
     guides: top,
     warnings,

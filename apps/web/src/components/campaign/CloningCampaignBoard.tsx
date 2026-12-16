@@ -743,8 +743,7 @@ export const CloningCampaignBoard: React.FC<CloningCampaignBoardProps> = ({
                 )}
               </div>
               <p className={`text-[11px] ${mutedText}`}>
-                7-stage wet-lab pipeline · Auto-advances Sanger-verified constructs · Saved to{" "}
-                <code className="font-mono text-[10px]">pstash.campaign.v1</code>
+                7-stage wet-lab pipeline · Auto-advances Sanger-verified constructs · Saved locally
               </p>
             </div>
           </div>

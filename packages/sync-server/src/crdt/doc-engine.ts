@@ -109,16 +109,41 @@ export interface PresenceEntry {
   lastSeenAt: string;
 }
 
+export const FORBIDDEN_CRDT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+export function assertSafeCrdtKey(key: string, label = "key"): void {
+  if (FORBIDDEN_CRDT_KEYS.has(key)) {
+    throw new Error(`Forbidden CRDT ${label}: "${key}"`);
+  }
+}
+
+function createNullProtoRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
 export function incrementClock(clock: VectorClock, clientId: string): VectorClock {
-  return {
-    ...clock,
-    [clientId]: (clock[clientId] ?? 0) + 1,
-  };
+  assertSafeCrdtKey(clientId, "clientId");
+  const next = createNullProtoRecord<number>();
+  for (const [k, v] of Object.entries(clock)) {
+    assertSafeCrdtKey(k, "vectorClock key");
+    next[k] = v;
+  }
+  next[clientId] = (next[clientId] ?? 0) + 1;
+  return next;
 }
 
 export function mergeVectorClocks(a: VectorClock, b: VectorClock): VectorClock {
-  const merged: VectorClock = { ...a };
+  const merged = createNullProtoRecord<number>();
+  for (const [k, v] of Object.entries(a)) {
+    assertSafeCrdtKey(k, "vectorClock key");
+    merged[k] = v;
+  }
   for (const [clientId, count] of Object.entries(b)) {
+    assertSafeCrdtKey(clientId, "vectorClock key");
     merged[clientId] = Math.max(merged[clientId] ?? 0, count);
   }
   return merged;
@@ -173,10 +198,10 @@ export function createEmptyDocument(params: {
     orgId: params.orgId,
     workspaceId: params.workspaceId,
     docType: params.docType,
-    vectorClock: {},
+    vectorClock: createNullProtoRecord<number>(),
     maxLamport: 0,
-    fields: {},
-    blocks: {},
+    fields: createNullProtoRecord<LwwRegister<unknown>>(),
+    blocks: createNullProtoRecord<CrdtBlockState>(),
   };
 }
 
@@ -189,18 +214,25 @@ export function applyCrdtOperations(
   incomingClock?: VectorClock,
 ): CrdtDocumentState {
   for (const op of operations) {
+    assertSafeCrdtKey(op.stamp.clientId, "clientId");
     doc.maxLamport = Math.max(doc.maxLamport, op.stamp.lamport);
-    doc.vectorClock = {
-      ...doc.vectorClock,
-      [op.stamp.clientId]: Math.max(
-        doc.vectorClock[op.stamp.clientId] ?? 0,
-        op.stamp.lamport,
-      ),
-    };
+    const nextClock = createNullProtoRecord<number>();
+    for (const [k, v] of Object.entries(doc.vectorClock)) {
+      assertSafeCrdtKey(k, "vectorClock key");
+      nextClock[k] = v;
+    }
+    nextClock[op.stamp.clientId] = Math.max(
+      nextClock[op.stamp.clientId] ?? 0,
+      op.stamp.lamport,
+    );
+    doc.vectorClock = nextClock;
 
     switch (op.type) {
       case "set_field": {
-        const existing = doc.fields[op.key];
+        assertSafeCrdtKey(op.key, "field key");
+        const existing = Object.prototype.hasOwnProperty.call(doc.fields, op.key)
+          ? doc.fields[op.key]
+          : undefined;
         if (lwwWins(op.stamp, existing?.stamp)) {
           doc.fields[op.key] = {
             value: structuredClone(op.value),
@@ -211,7 +243,16 @@ export function applyCrdtOperations(
       }
 
       case "insert_block": {
-        let block = doc.blocks[op.blockId];
+        assertSafeCrdtKey(op.blockId, "blockId");
+        if (op.afterId !== null) {
+          assertSafeCrdtKey(op.afterId, "afterId");
+        }
+        for (const k of Object.keys(op.fields)) {
+          assertSafeCrdtKey(k, "block field key");
+        }
+        let block = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
         if (!block) {
           block = {
             blockId: op.blockId,
@@ -219,7 +260,7 @@ export function applyCrdtOperations(
             kind: op.kind,
             createdAt: { ...op.stamp },
             deleted: false,
-            fields: {},
+            fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
         } else if (compareStamps(op.stamp, block.createdAt) < 0) {
@@ -228,7 +269,9 @@ export function applyCrdtOperations(
           block.kind = op.kind;
         }
         for (const [k, v] of Object.entries(op.fields)) {
-          const existing = block.fields[k];
+          const existing = Object.prototype.hasOwnProperty.call(block.fields, k)
+            ? block.fields[k]
+            : undefined;
           if (lwwWins(op.stamp, existing?.stamp)) {
             block.fields[k] = {
               value: structuredClone(v),
@@ -240,7 +283,11 @@ export function applyCrdtOperations(
       }
 
       case "update_block_field": {
-        let block = doc.blocks[op.blockId];
+        assertSafeCrdtKey(op.blockId, "blockId");
+        assertSafeCrdtKey(op.key, "block field key");
+        let block = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
         if (!block) {
           // Out-of-order delivery: create tombstone/placeholder shell until insert arrives
           block = {
@@ -249,11 +296,13 @@ export function applyCrdtOperations(
             kind: "unknown",
             createdAt: { ...op.stamp },
             deleted: false,
-            fields: {},
+            fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
         }
-        const existing = block.fields[op.key];
+        const existing = Object.prototype.hasOwnProperty.call(block.fields, op.key)
+          ? block.fields[op.key]
+          : undefined;
         if (lwwWins(op.stamp, existing?.stamp)) {
           block.fields[op.key] = {
             value: structuredClone(op.value),
@@ -264,7 +313,10 @@ export function applyCrdtOperations(
       }
 
       case "delete_block": {
-        let block = doc.blocks[op.blockId];
+        assertSafeCrdtKey(op.blockId, "blockId");
+        let block = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
         if (!block) {
           block = {
             blockId: op.blockId,
@@ -273,7 +325,7 @@ export function applyCrdtOperations(
             createdAt: { ...op.stamp },
             deleted: true,
             deletedAt: { ...op.stamp },
-            fields: {},
+            fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
         } else if (!block.deleted || lwwWins(op.stamp, block.deletedAt)) {
@@ -300,6 +352,7 @@ export function applyCrdtOperations(
 export function materializeDocument(doc: CrdtDocumentState): MaterializedDocument {
   const fields: Record<string, unknown> = {};
   for (const key of Object.keys(doc.fields).sort()) {
+    if (FORBIDDEN_CRDT_KEYS.has(key)) continue;
     fields[key] = structuredClone(doc.fields[key].value);
   }
 
@@ -309,7 +362,9 @@ export function materializeDocument(doc: CrdtDocumentState): MaterializedDocumen
 
   for (const blk of allBlocks) {
     const parentKey =
-      blk.afterId && doc.blocks[blk.afterId] ? blk.afterId : rootKey;
+      blk.afterId && Object.prototype.hasOwnProperty.call(doc.blocks, blk.afterId)
+        ? blk.afterId
+        : rootKey;
     const list = childrenByParent.get(parentKey) ?? [];
     list.push(blk);
     childrenByParent.set(parentKey, list);
@@ -335,6 +390,7 @@ export function materializeDocument(doc: CrdtDocumentState): MaterializedDocumen
       if (!child.deleted) {
         const blkFields: Record<string, unknown> = {};
         for (const k of Object.keys(child.fields).sort()) {
+          if (FORBIDDEN_CRDT_KEYS.has(k)) continue;
           blkFields[k] = structuredClone(child.fields[k].value);
         }
         ordered.push({
@@ -350,12 +406,18 @@ export function materializeDocument(doc: CrdtDocumentState): MaterializedDocumen
 
   dfs(rootKey);
 
+  const vectorClock: VectorClock = {};
+  for (const k of Object.keys(doc.vectorClock)) {
+    if (FORBIDDEN_CRDT_KEYS.has(k)) continue;
+    vectorClock[k] = doc.vectorClock[k];
+  }
+
   return {
     docId: doc.docId,
     orgId: doc.orgId,
     workspaceId: doc.workspaceId,
     docType: doc.docType,
-    vectorClock: { ...doc.vectorClock },
+    vectorClock,
     fields,
     blocks: ordered,
   };

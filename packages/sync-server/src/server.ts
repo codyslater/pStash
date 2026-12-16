@@ -40,6 +40,7 @@ import {
 import {
   CrdtDocumentEngine,
   detectThreeWaySequenceConflicts,
+  FORBIDDEN_CRDT_KEYS,
   materializeDocument,
   type CrdtDocType,
   type CrdtOperation,
@@ -83,37 +84,128 @@ interface WsClientMeta {
   rooms: Set<string>;
 }
 
+const DEV_INSECURE_JWT_SECRET = "pstash-dev-insecure-secret-change-me";
+const MIN_JWT_SECRET_LENGTH = 32;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
+}
+
+function assertStartupJwtSecurity(
+  host: string,
+  jwtHmacSecret: string | undefined,
+  jwksUri: string | undefined,
+): void {
+  const isProd = process.env.NODE_ENV === "production";
+  const isNonLoopback = !isLoopbackHost(host);
+  if (!isProd && !isNonLoopback) {
+    return;
+  }
+  if (jwksUri && jwksUri.trim().length > 0 && !jwtHmacSecret) {
+    return;
+  }
+  const secret = jwtHmacSecret?.trim() ?? "";
+  if (
+    secret.length < MIN_JWT_SECRET_LENGTH ||
+    secret === DEV_INSECURE_JWT_SECRET
+  ) {
+    throw new Error(
+      `Refusing to start pStash sync-server on host "${host}" (NODE_ENV=${process.env.NODE_ENV ?? "unset"}): PSTASH_JWT_SECRET must be set to a strong secret of at least ${MIN_JWT_SECRET_LENGTH} characters.`,
+    );
+  }
+}
+
+function hasForbiddenOwnKey(obj: unknown): string | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return null;
+  }
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_CRDT_KEYS.has(key)) {
+      return key;
+    }
+  }
+  return null;
+}
+
+const SafeCrdtKeySchema = z
+  .string()
+  .min(1)
+  .refine((k) => !FORBIDDEN_CRDT_KEYS.has(k), {
+    message: 'Forbidden CRDT key ("__proto__", "constructor", or "prototype")',
+  });
+
+const SafeFieldsRecordSchema = z.custom<Record<string, unknown>>(
+  (val) => {
+    if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+    return hasForbiddenOwnKey(val) === null;
+  },
+  {
+    message:
+      'Fields must be a JSON object without forbidden keys ("__proto__", "constructor", "prototype")',
+  },
+).transform((val) => {
+  const safe = Object.create(null) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(val)) {
+    safe[k] = v;
+  }
+  return safe;
+});
+
+const SafeVectorClockSchema = z
+  .custom<Record<string, number>>(
+    (val) => {
+      if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+      if (hasForbiddenOwnKey(val) !== null) return false;
+      for (const v of Object.values(val as Record<string, unknown>)) {
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return false;
+      }
+      return true;
+    },
+    {
+      message:
+        "vectorClock must be a map of safe clientId keys to non-negative integers",
+    },
+  )
+  .transform((val) => {
+    const safe = Object.create(null) as Record<string, number>;
+    for (const [k, v] of Object.entries(val)) {
+      safe[k] = v;
+    }
+    return safe;
+  });
+
 const LamportStampSchema = z.object({
   lamport: z.number().int().nonnegative(),
   wallTimeMs: z.number().nonnegative(),
-  clientId: z.string().min(1),
+  clientId: SafeCrdtKeySchema,
 });
 
 const CrdtOperationSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("set_field"),
-    key: z.string().min(1),
+    key: SafeCrdtKeySchema,
     value: z.unknown(),
     stamp: LamportStampSchema,
   }),
   z.object({
     type: z.literal("insert_block"),
-    blockId: z.string().min(1),
-    afterId: z.string().nullable(),
+    blockId: SafeCrdtKeySchema,
+    afterId: SafeCrdtKeySchema.nullable(),
     kind: z.string().min(1),
-    fields: z.record(z.unknown()),
+    fields: SafeFieldsRecordSchema,
     stamp: LamportStampSchema,
   }),
   z.object({
     type: z.literal("update_block_field"),
-    blockId: z.string().min(1),
-    key: z.string().min(1),
+    blockId: SafeCrdtKeySchema,
+    key: SafeCrdtKeySchema,
     value: z.unknown(),
     stamp: LamportStampSchema,
   }),
   z.object({
     type: z.literal("delete_block"),
-    blockId: z.string().min(1),
+    blockId: SafeCrdtKeySchema,
     stamp: LamportStampSchema,
   }),
 ]);
@@ -125,8 +217,8 @@ const SyncPushSchema = z.object({
   docType: z
     .enum(["eln_entry", "construct_metadata", "construct_sequence"])
     .optional(),
-  clientId: z.string().min(1),
-  vectorClock: z.record(z.number().int().nonnegative()).optional(),
+  clientId: SafeCrdtKeySchema,
+  vectorClock: SafeVectorClockSchema.optional(),
   operations: z.array(CrdtOperationSchema).min(1),
   reasonForChange: z.string().min(1).default("crdt_sync_push"),
 });
@@ -225,13 +317,18 @@ export class PstashSyncServer {
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 0;
 
-    this.tokenVerifier = new TokenVerifier(
-      options.authConfig ?? {
-        jwtHmacSecret:
-          process.env.PSTASH_JWT_SECRET ?? "pstash-dev-insecure-secret-change-me",
-        apiTokenStore: new ScopedApiTokenStore(),
-      },
+    const authConfig: AuthVerifierConfig = options.authConfig ?? {
+      jwtHmacSecret:
+        process.env.PSTASH_JWT_SECRET ?? DEV_INSECURE_JWT_SECRET,
+      apiTokenStore: new ScopedApiTokenStore(),
+    };
+    assertStartupJwtSecurity(
+      this.host,
+      authConfig.jwtHmacSecret,
+      authConfig.jwksUri,
     );
+
+    this.tokenVerifier = new TokenVerifier(authConfig);
 
     this.blobStore =
       options.blobStore ??
@@ -738,6 +835,9 @@ export class PstashSyncServer {
             "content-length": String(headMeta.byteLength),
             etag: `"${headMeta.sha256}"`,
             "x-content-sha256": headMeta.sha256,
+            "x-content-type-options": "nosniff",
+            "content-disposition": "attachment",
+            "content-security-policy": "default-src 'none'; sandbox",
           });
           res.end();
           return;
@@ -752,6 +852,9 @@ export class PstashSyncServer {
           "content-length": String(result.data.byteLength),
           etag: `"${result.metadata.sha256}"`,
           "x-content-sha256": result.metadata.sha256,
+          "x-content-type-options": "nosniff",
+          "content-disposition": "attachment",
+          "content-security-policy": "default-src 'none'; sandbox",
         });
         res.end(result.data);
         return;
@@ -969,9 +1072,13 @@ export class PstashSyncServer {
 }
 
 export function createSyncServerFromEnv(): PstashSyncServer {
-  const host = process.env.PSTASH_SYNC_HOST ?? "0.0.0.0";
+  const host = process.env.PSTASH_SYNC_HOST ?? "127.0.0.1";
   const port = Number(process.env.PSTASH_SYNC_PORT ?? "8787");
   const blobBackend = process.env.PSTASH_BLOB_BACKEND ?? "local";
+  const envJwtSecret = process.env.PSTASH_JWT_SECRET?.trim();
+  const jwksUri = process.env.PSTASH_JWKS_URI?.trim() || undefined;
+
+  assertStartupJwtSecurity(host, envJwtSecret, jwksUri);
 
   const blobStore: BlobStore =
     blobBackend === "s3"
@@ -992,8 +1099,10 @@ export function createSyncServerFromEnv(): PstashSyncServer {
     blobStore,
     authConfig: {
       jwtHmacSecret:
-        process.env.PSTASH_JWT_SECRET ?? "pstash-dev-insecure-secret-change-me",
-      jwksUri: process.env.PSTASH_JWKS_URI,
+        envJwtSecret && envJwtSecret.length > 0
+          ? envJwtSecret
+          : DEV_INSECURE_JWT_SECRET,
+      jwksUri,
       issuer: process.env.PSTASH_JWT_ISSUER,
       audience: process.env.PSTASH_JWT_AUDIENCE,
       apiTokenStore: new ScopedApiTokenStore(),

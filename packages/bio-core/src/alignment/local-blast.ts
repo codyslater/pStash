@@ -66,6 +66,295 @@ export interface LocalBlastResult {
   hits: BlastHspHit[];
 }
 
+// ---------------------------------------------------------------------------
+// Standard NCBI BLOSUM62 Matrix (Henikoff & Henikoff 1992) & Protein Local SW
+// ---------------------------------------------------------------------------
+
+const BLOSUM62_ALPHABET = "ARNDCQEGHILKMFPSTWYV";
+const BLOSUM62_INDEX: Readonly<Record<string, number>> = Object.fromEntries(
+  [...BLOSUM62_ALPHABET].map((aa, i) => [aa, i]),
+);
+
+const BLOSUM62_MATRIX: readonly (readonly number[])[] = [
+  // A   R   N   D   C   Q   E   G   H   I   L   K   M   F   P   S   T   W   Y   V
+  [  4, -1, -2, -2,  0, -1, -1,  0, -2, -1, -1, -1, -1, -2, -1,  1,  0, -3, -2,  0], // A
+  [ -1,  5,  0, -2, -3,  1,  0, -2,  0, -3, -2,  2, -1, -3, -2, -1, -1, -3, -2, -3], // R
+  [ -2,  0,  6,  1, -3,  0,  0,  0,  1, -3, -3,  0, -2, -3, -2,  1,  0, -4, -2, -3], // N
+  [ -2, -2,  1,  6, -3,  0,  2, -1, -1, -3, -4, -1, -3, -3, -1,  0, -1, -4, -3, -3], // D
+  [  0, -3, -3, -3,  9, -3, -4, -3, -3, -1, -1, -3, -1, -2, -3, -1, -1, -2, -2, -1], // C
+  [ -1,  1,  0,  0, -3,  5,  2, -2,  0, -3, -2,  1,  0, -3, -1,  0, -1, -2, -1, -2], // Q
+  [ -1,  0,  0,  2, -4,  2,  5, -2,  0, -3, -3,  1, -2, -3, -1,  0, -1, -3, -2, -2], // E
+  [  0, -2,  0, -1, -3, -2, -2,  6, -2, -4, -4, -2, -3, -3, -2,  0, -2, -2, -3, -3], // G
+  [ -2,  0,  1, -1, -3,  0,  0, -2,  8, -3, -3, -1, -2, -1, -2, -1, -2, -2,  2, -3], // H
+  [ -1, -3, -3, -3, -1, -3, -3, -4, -3,  4,  2, -3,  1,  0, -3, -2, -1, -3, -1,  3], // I
+  [ -1, -2, -3, -4, -1, -2, -3, -4, -3,  2,  4, -2,  2,  0, -3, -2, -1, -2, -1,  1], // L
+  [ -1,  2,  0, -1, -3,  1,  1, -2, -1, -3, -2,  5, -1, -3, -1,  0, -1, -3, -2, -2], // K
+  [ -1, -1, -2, -3, -1,  0, -2, -3, -2,  1,  2, -1,  5,  0, -2, -1, -1, -1, -1,  1], // M
+  [ -2, -3, -3, -3, -2, -3, -3, -3, -1,  0,  0, -3,  0,  6, -4, -2, -2,  1,  3, -1], // F
+  [ -1, -2, -2, -1, -3, -1, -1, -2, -2, -3, -3, -1, -2, -4,  7, -1, -1, -4, -3, -2], // P
+  [  1, -1,  1,  0, -1,  0,  0,  0, -1, -2, -2,  0, -1, -2, -1,  4,  1, -3, -2, -2], // S
+  [  0, -1,  0, -1, -1, -1, -1, -2, -2, -1, -1, -1, -1, -2, -1,  1,  5, -2, -2,  0], // T
+  [ -3, -3, -4, -4, -2, -2, -3, -2, -2, -3, -2, -3, -1,  1, -4, -3, -2, 11,  2, -3], // W
+  [ -2, -2, -2, -3, -2, -1, -2, -3,  2, -1, -1, -2, -1,  3, -3, -2, -2,  2,  7, -1], // Y
+  [  0, -3, -3, -3, -1, -2, -2, -3, -3,  3,  1, -2,  1, -1, -2, -2,  0, -3, -1,  4], // V
+];
+
+export function getBlosum62Score(a: string, b: string): number {
+  if (a === "*" && b === "*") return 1;
+  if (a === "*" || b === "*") return -4;
+  const ia = BLOSUM62_INDEX[a];
+  const ib = BLOSUM62_INDEX[b];
+  if (ia !== undefined && ib !== undefined) {
+    return BLOSUM62_MATRIX[ia][ib];
+  }
+  return -1; // ambiguous residue (X, B, Z, U, O)
+}
+
+interface LocalAlignmentOutput {
+  score: number;
+  refStart: number;
+  refEnd: number;
+  readStart: number;
+  readEnd: number;
+  alignedRef: string;
+  alignedRead: string;
+  matchLine: string;
+  matches: number;
+  mismatches: number;
+  insertions: number;
+  deletions: number;
+  identityPercent: number;
+}
+
+/**
+ * Affine-gap Smith-Waterman local protein alignment using standard NCBI BLOSUM62
+ * (default gap open = -11, gap extend = -1 -> gap of length k costs 11 + k).
+ */
+function alignProteinBlosum62(
+  ref: string,
+  query: string,
+  gapOpen = 11,
+  gapExtend = 1,
+): LocalAlignmentOutput {
+  const m = ref.length;
+  const n = query.length;
+  if (m === 0 || n === 0) {
+    return {
+      score: 0,
+      refStart: 0,
+      refEnd: 0,
+      readStart: 0,
+      readEnd: 0,
+      alignedRef: "",
+      alignedRead: "",
+      matchLine: "",
+      matches: 0,
+      mismatches: 0,
+      insertions: 0,
+      deletions: 0,
+      identityPercent: 0,
+    };
+  }
+
+  const cols = n + 1;
+  const NEG_INF = -1e8;
+  // H: best local score ending at (i,j); E: gap in query (consume ref); F: gap in ref (consume query)
+  const H = new Int32Array((m + 1) * cols);
+  const E = new Int32Array((m + 1) * cols).fill(NEG_INF);
+  const F = new Int32Array((m + 1) * cols).fill(NEG_INF);
+  // Trace state for H: 0=stop, 1=diag(from H/E/F), 2=from E (del in query), 3=from F (ins in query)
+  // Bit-packed: bits 0..1 = H src, bit 2 = E extended from E (1) vs opened from H (0), bit 3 = F extended from F (1) vs opened from H (0)
+  const trace = new Uint8Array((m + 1) * cols);
+
+  let bestScore = 0;
+  let bestI = 0;
+  let bestJ = 0;
+
+  for (let i = 1; i <= m; i++) {
+    const rCh = ref[i - 1];
+    const rowOff = i * cols;
+    const prevRowOff = (i - 1) * cols;
+    for (let j = 1; j <= n; j++) {
+      const qCh = query[j - 1];
+      const idx = rowOff + j;
+      const upIdx = prevRowOff + j;
+      const leftIdx = rowOff + (j - 1);
+      const diagIdx = prevRowOff + (j - 1);
+
+      // E[i,j]: gap in query (move vertically from i-1, j)
+      const eOpen = H[upIdx] - gapOpen - gapExtend;
+      const eExt = E[upIdx] - gapExtend;
+      let eVal: number;
+      let eFromExt = 0;
+      if (eExt >= eOpen) {
+        eVal = eExt;
+        eFromExt = 1;
+      } else {
+        eVal = eOpen;
+      }
+      E[idx] = eVal;
+
+      // F[i,j]: gap in ref (move horizontally from i, j-1)
+      const fOpen = H[leftIdx] - gapOpen - gapExtend;
+      const fExt = F[leftIdx] - gapExtend;
+      let fVal: number;
+      let fFromExt = 0;
+      if (fExt >= fOpen) {
+        fVal = fExt;
+        fFromExt = 1;
+      } else {
+        fVal = fOpen;
+      }
+      F[idx] = fVal;
+
+      const diagVal = H[diagIdx] + getBlosum62Score(rCh, qCh);
+      let hVal = 0;
+      let hSrc = 0;
+      if (diagVal > hVal) {
+        hVal = diagVal;
+        hSrc = 1;
+      }
+      if (eVal > hVal) {
+        hVal = eVal;
+        hSrc = 2;
+      }
+      if (fVal > hVal) {
+        hVal = fVal;
+        hSrc = 3;
+      }
+
+      H[idx] = hVal;
+      trace[idx] = hSrc | (eFromExt << 2) | (fFromExt << 3);
+
+      if (hVal > bestScore) {
+        bestScore = hVal;
+        bestI = i;
+        bestJ = j;
+      }
+    }
+  }
+
+  if (bestScore <= 0) {
+    return {
+      score: 0,
+      refStart: 0,
+      refEnd: 0,
+      readStart: 0,
+      readEnd: 0,
+      alignedRef: "",
+      alignedRead: "",
+      matchLine: "",
+      matches: 0,
+      mismatches: 0,
+      insertions: 0,
+      deletions: 0,
+      identityPercent: 0,
+    };
+  }
+
+  const aRef: string[] = [];
+  const aRead: string[] = [];
+  const aMatch: string[] = [];
+  let matches = 0;
+  let mismatches = 0;
+  let insertions = 0;
+  let deletions = 0;
+
+  let i = bestI;
+  let j = bestJ;
+  let state: "H" | "E" | "F" = "H";
+
+  while (i > 0 && j > 0) {
+    const idx = i * cols + j;
+    const t = trace[idx];
+    if (state === "H") {
+      const hSrc = t & 0x3;
+      if (hSrc === 0 || H[idx] <= 0) break;
+      if (hSrc === 1) {
+        const rCh = ref[i - 1];
+        const qCh = query[j - 1];
+        aRef.push(rCh);
+        aRead.push(qCh);
+        if (rCh === qCh) {
+          aMatch.push("|");
+          matches++;
+        } else {
+          aMatch.push(getBlosum62Score(rCh, qCh) > 0 ? "+" : " ");
+          mismatches++;
+        }
+        i--;
+        j--;
+      } else if (hSrc === 2) {
+        state = "E";
+      } else {
+        state = "F";
+      }
+    } else if (state === "E") {
+      // Gap in query (consume ref[i-1])
+      aRef.push(ref[i - 1]);
+      aRead.push("-");
+      aMatch.push(" ");
+      deletions++;
+      const ext = (t >> 2) & 1;
+      i--;
+      if (!ext) state = "H";
+    } else {
+      // Gap in ref (consume query[j-1])
+      aRef.push("-");
+      aRead.push(query[j - 1]);
+      aMatch.push(" ");
+      insertions++;
+      const ext = (t >> 3) & 1;
+      j--;
+      if (!ext) state = "H";
+    }
+  }
+
+  aRef.reverse();
+  aRead.reverse();
+  aMatch.reverse();
+  const alnLen = aRef.length;
+
+  return {
+    score: bestScore,
+    refStart: i,
+    refEnd: bestI,
+    readStart: j,
+    readEnd: bestJ,
+    alignedRef: aRef.join(""),
+    alignedRead: aRead.join(""),
+    matchLine: aMatch.join(""),
+    matches,
+    mismatches,
+    insertions,
+    deletions,
+    identityPercent: alnLen > 0 ? (matches / alnLen) * 100 : 0,
+  };
+}
+
+/**
+ * Infer whether a query string is nucleotide (`blastn`) or protein (`blastp`).
+ * Amino-acid strings containing ambiguous DNA letters (D/R/K/V/M/S/W/Y/H) are classified as `blastp`
+ * unless canonical A/C/G/T/U/N bases represent >= 90% of the sequence and no protein-only residues appear.
+ */
+export function detectBlastProgram(rawQuery: string): BlastProgram {
+  const clean = rawQuery.toUpperCase().replace(/[^A-Z*]/g, "");
+  if (clean.length === 0) return "blastn";
+  if (/[EFILPQZ*]/.test(clean)) return "blastp";
+  if (/^[ACGTUN]+$/.test(clean)) return "blastn";
+  // Allow degenerate IUPAC DNA only if >= 90% of characters are canonical A/C/G/T/U/N
+  let canonicalNuc = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === "A" || ch === "C" || ch === "G" || ch === "T" || ch === "U" || ch === "N") {
+      canonicalNuc++;
+    }
+  }
+  return canonicalNuc / clean.length >= 0.9 && /^[ACGTUNRYWSMKBDHV]+$/.test(clean)
+    ? "blastn"
+    : "blastp";
+}
+
 function computeKarlinAltschul(
   rawScore: number,
   queryLen: number,
@@ -135,10 +424,10 @@ export function runLocalBlast(
 ): LocalBlastResult {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const cleanQuery = rawQuery.toUpperCase().replace(/[^A-Z*]/g, "");
-  const isNucQuery = /^[ACGTUNRYWSMKBDHV]+$/.test(cleanQuery);
-  const program: BlastProgram = options.program ?? (isNucQuery ? "blastn" : "blastp");
+  const program: BlastProgram = options.program ?? detectBlastProgram(cleanQuery);
   const isProtein = program !== "blastn";
-  const wordSize = options.wordSize ?? (isProtein ? 3 : Math.min(11, Math.max(7, cleanQuery.length)));
+  const normalizedQuery = program === "blastp" ? cleanQuery : cleanQuery.replace(/U/g, "T");
+  const wordSize = options.wordSize ?? (isProtein ? 3 : Math.min(11, Math.max(7, normalizedQuery.length)));
   const maxEValue = options.maxEValue ?? 10;
   const minIdentity = options.minIdentityPercent ?? 50;
   const maxHits = options.maxHits ?? 25;
@@ -152,10 +441,10 @@ export function runLocalBlast(
   const dbSize = eligibleSubjects.reduce((acc, s) => acc + s.sequence.length, 0);
   const hits: BlastHspHit[] = [];
 
-  if (cleanQuery.length < wordSize || eligibleSubjects.length === 0) {
+  if (normalizedQuery.length < wordSize || eligibleSubjects.length === 0) {
     return {
       program,
-      queryLength: cleanQuery.length,
+      queryLength: normalizedQuery.length,
       databaseSize: dbSize,
       subjectsScanned: eligibleSubjects.length,
       elapsedMs: 0,
@@ -167,26 +456,28 @@ export function runLocalBlast(
   const queryVariants: Array<{ seq: string; strand: 1 | -1; frame?: number }> =
     program === "blastn"
       ? [
-          { seq: cleanQuery, strand: 1 },
-          { seq: reverseComplement(cleanQuery), strand: -1 },
+          { seq: normalizedQuery, strand: 1 },
+          { seq: reverseComplement(normalizedQuery), strand: -1 },
         ]
       : program === "blastx"
         ? [0, 1, 2].flatMap((f) => [
-            { seq: translateDna(cleanQuery, { frame: f as 0 | 1 | 2 }), strand: 1 as const, frame: f + 1 },
+            { seq: translateDna(normalizedQuery, { frame: f as 0 | 1 | 2 }), strand: 1 as const, frame: f + 1 },
             {
-              seq: translateDna(reverseComplement(cleanQuery), { frame: f as 0 | 1 | 2 }),
+              seq: translateDna(reverseComplement(normalizedQuery), { frame: f as 0 | 1 | 2 }),
               strand: -1 as const,
               frame: -(f + 1),
             },
           ])
-        : [{ seq: cleanQuery, strand: 1 }];
+        : [{ seq: normalizedQuery, strand: 1 }];
 
   for (const subj of eligibleSubjects) {
-    const rawSubj = subj.sequence.toUpperCase();
+    const rawSubj = isProtein
+      ? subj.sequence.toUpperCase()
+      : subj.sequence.toUpperCase().replace(/U/g, "T");
     // Handle circular wrap-around by extending subject up to queryLen
     const wrapPad =
       subj.topology === "circular" && !isProtein
-        ? Math.min(rawSubj.length, cleanQuery.length)
+        ? Math.min(rawSubj.length, normalizedQuery.length)
         : 0;
     const searchSubj = wrapPad > 0 ? rawSubj + rawSubj.slice(0, wrapPad) : rawSubj;
 
@@ -204,15 +495,17 @@ export function runLocalBlast(
         const subjSlice = searchSubj.slice(sWinStart, sWinEnd);
         if (subjSlice.length < wordSize) continue;
 
-        const aln = alignPairwise(subjSlice, qv.seq, {
-          mode: "local",
-          autoOrient: false,
-          circularReference: false,
-          matchScore: isProtein ? 4 : 2,
-          mismatchPenalty: isProtein ? -2 : -3,
-          gapOpenPenalty: -5,
-          gapExtendPenalty: -2,
-        });
+        const aln: LocalAlignmentOutput = isProtein
+          ? alignProteinBlosum62(subjSlice, qv.seq)
+          : alignPairwise(subjSlice, qv.seq, {
+              mode: "local",
+              autoOrient: false,
+              circularReference: false,
+              matchScore: 2,
+              mismatchPenalty: -3,
+              gapOpenPenalty: -5,
+              gapExtendPenalty: -2,
+            });
 
         const alnLen = aln.alignedRef.length;
         if (alnLen < wordSize || aln.identityPercent < minIdentity) continue;
@@ -227,6 +520,26 @@ export function runLocalBlast(
 
         const subjectStart = (sWinStart + aln.refStart) % rawSubj.length;
         const subjectEnd = (sWinStart + aln.refEnd) % rawSubj.length || rawSubj.length;
+
+        // Map query coordinates back to original forward query orientation
+        let queryStart: number;
+        let queryEnd: number;
+        if (program === "blastn") {
+          const qLen = normalizedQuery.length;
+          queryStart = qv.strand === -1 ? qLen - aln.readEnd : aln.readStart;
+          queryEnd = qv.strand === -1 ? qLen - aln.readStart : aln.readEnd;
+        } else if (program === "blastx") {
+          const qLen = normalizedQuery.length;
+          const frameOffset = Math.max(0, Math.abs(qv.frame ?? 1) - 1);
+          const dnaStart = frameOffset + aln.readStart * 3;
+          const dnaEnd = frameOffset + aln.readEnd * 3;
+          queryStart = qv.strand === -1 ? Math.max(0, qLen - dnaEnd) : dnaStart;
+          queryEnd = qv.strand === -1 ? Math.max(0, qLen - dnaStart) : Math.min(qLen, dnaEnd);
+        } else {
+          queryStart = aln.readStart;
+          queryEnd = aln.readEnd;
+        }
+
         const qCov = Math.min(
           100,
           Math.round(((aln.readEnd - aln.readStart) / Math.max(1, qv.seq.length)) * 1000) / 10,
@@ -239,8 +552,8 @@ export function runLocalBlast(
           program,
           strand: qv.strand,
           frame: qv.frame,
-          queryStart: aln.readStart,
-          queryEnd: aln.readEnd,
+          queryStart,
+          queryEnd,
           subjectStart,
           subjectEnd,
           alignmentLength: alnLen,

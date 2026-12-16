@@ -222,4 +222,50 @@ describe("vault helpers & LeftSidebarRail rendering", () => {
     expect(html).toContain("MissingPlasmid");
     expect(html).toContain("Insert Plasmid");
   });
+
+  it("allows only https:, http:, and mailto: schemes in LabNotesPanel markdown links", () => {
+    const constructs = makeFixtureConstructs();
+    const notes: LabNote[] = [
+      {
+        id: "n-links",
+        title: "Link Validation",
+        content:
+          "[Addgene](https://www.addgene.org/42230/) · [Lab](http://example.org/proto) · [Email](mailto:pi@lab.org) · [XSS](javascript:alert(1)) · [Data](data:text/html,hi)",
+        tags: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LeftSidebarRail
+        activeTab="notes"
+        onTabChange={noop}
+        constructs={constructs}
+        activeConstructId={constructs[0].id}
+        oligos={[]}
+        notes={notes}
+        activeNoteId="n-links"
+        theme="dark"
+        onSelectConstruct={noop}
+        onImportFiles={noop}
+        onCreateConstruct={noop}
+        onDeleteConstruct={noop}
+        onExportConstruct={noop}
+        onOpenMigrationWizard={noop}
+        onAddOligo={noop}
+        onDeleteOligo={noop}
+        onSelectNote={noop}
+        onCreateNote={noop}
+        onUpdateNote={noop}
+        onDeleteNote={noop}
+        onOpenConstructByName={noop}
+      />,
+    );
+
+    expect(html).toContain('href="https://www.addgene.org/42230/"');
+    expect(html).toContain('href="http://example.org/proto"');
+    expect(html).toContain('href="mailto:pi@lab.org"');
+    expect(html).not.toContain("href=\"javascript:");
+    expect(html).not.toContain("href=\"data:");
+  });
 });

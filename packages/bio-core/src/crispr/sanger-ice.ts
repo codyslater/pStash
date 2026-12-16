@@ -95,26 +95,72 @@ function solveNnls(A: number[][], b: number[], iterations = 250): number[] {
     for (let j = 0; j < i; j++) G[i][j] = G[j][i];
   }
 
-  // Lipschitz step size from max row sum of |G|
-  let maxRowSum = 1e-6;
-  for (let i = 0; i < k; i++) {
-    let s = 0;
-    for (let j = 0; j < k; j++) s += Math.abs(G[i][j]);
-    if (s > maxRowSum) maxRowSum = s;
-  }
-  const lr = 1 / maxRowSum;
-
   const x = new Array<number>(k).fill(0);
   x[0] = 1; // initialize at WT
 
+  // Exact cyclic coordinate descent (Gauss-Seidel NNLS): converges rapidly even for collinear WT vs HDR columns
   for (let iter = 0; iter < iterations; iter++) {
+    let maxDelta = 0;
     for (let i = 0; i < k; i++) {
+      const diag = G[i][i];
+      if (diag <= 1e-12) continue;
       let grad = -c[i];
       for (let j = 0; j < k; j++) grad += G[i][j] * x[j];
-      x[i] = Math.max(0, x[i] - lr * grad);
+      const next = Math.max(0, x[i] - grad / diag);
+      const d = Math.abs(next - x[i]);
+      if (d > maxDelta) maxDelta = d;
+      x[i] = next;
     }
+    if (maxDelta < 1e-7) break;
   }
   return x;
+}
+
+function alignHdrWindowToControl(
+  ctrlSeq: string,
+  hdrRaw: string,
+  cutIdxCtrl: number,
+  winStartCtrl: number,
+  effWin: number,
+): string | null {
+  const hdrClean = hdrRaw.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
+  if (hdrClean.length < 10) return null;
+
+  const candidates = [hdrClean, reverseComplement(hdrClean)];
+  for (const hdrSeq of candidates) {
+    for (const k of [16, 14, 12, 10]) {
+      if (cutIdxCtrl < k + 2 || hdrSeq.length < k) continue;
+      for (let aEnd = cutIdxCtrl - 2; aEnd >= k; aEnd -= 2) {
+        const aStart = aEnd - k;
+        const kmer = ctrlSeq.slice(aStart, aEnd);
+        const hPos = hdrSeq.indexOf(kmer);
+        if (hPos === -1) continue;
+        const hdrWinStart = winStartCtrl + (hPos - aStart);
+        if (hdrWinStart < 0 || hdrWinStart >= hdrSeq.length) continue;
+
+        let winSeq = hdrSeq.slice(hdrWinStart, hdrWinStart + effWin);
+        // If ssODN ends before effWin, extend seamlessly using downstream WT control sequence
+        if (winSeq.length < effWin) {
+          for (const rk of [14, 12, 10]) {
+            if (hdrSeq.length < rk) continue;
+            const tailKmer = hdrSeq.slice(hdrSeq.length - rk);
+            const ctrlTailPos = ctrlSeq.indexOf(tailKmer, Math.max(0, cutIdxCtrl - 5));
+            if (ctrlTailPos !== -1) {
+              const wtCont = ctrlSeq.slice(ctrlTailPos + rk);
+              winSeq = (winSeq + wtCont).slice(0, effWin);
+              break;
+            }
+          }
+        }
+        if (winSeq.length >= effWin) {
+          return winSeq.slice(0, effWin);
+        }
+      }
+    }
+  }
+
+  // Backwards-compatible fallback when caller passes a pre-sliced window starting at winStartCtrl
+  return hdrClean.length >= effWin ? hdrClean.slice(0, effWin) : null;
 }
 
 /**
@@ -158,13 +204,14 @@ export function deconvolveSangerEditing(
     };
   }
 
-  // Align edited trace to control trace using a 15-bp anchor upstream of cut site
+  // Align edited trace to control trace using an anchor strictly upstream of cut site
   const anchorStart = Math.max(0, cutIdxCtrl - 45);
-  const anchorLen = Math.min(18, Math.max(12, cutIdxCtrl - anchorStart - 5));
-  const anchor = ctrlSeq.slice(anchorStart, anchorStart + anchorLen);
-  let editAnchorPos = editSeq.indexOf(anchor);
+  const maxSafeAnchorLen = Math.max(0, cutIdxCtrl - anchorStart - 2);
+  const anchorLen = Math.min(18, maxSafeAnchorLen);
+  const anchor = anchorLen >= 8 ? ctrlSeq.slice(anchorStart, anchorStart + anchorLen) : "";
+  let editAnchorPos = anchor.length >= 8 ? editSeq.indexOf(anchor) : -1;
   if (editAnchorPos === -1) {
-    // Fallback to same coordinate offset if trace starts identically
+    // Fallback to same coordinate offset if trace starts identically or cut is too close to start
     editAnchorPos = anchorStart;
     warnings.push("Upstream anchor had minor base-call noise; aligned by coordinate offset.");
   }
@@ -198,8 +245,10 @@ export function deconvolveSangerEditing(
     shifts.push(-k);
     shifts.push(k);
   }
-  const hdrClean = options.hdrSequence?.toUpperCase().replace(/[^ACGT]/g, "");
-  const hasHdr = Boolean(hdrClean && hdrClean.length >= effWin);
+  const hdrWindowSeq = options.hdrSequence
+    ? alignHdrWindowToControl(ctrlSeq, options.hdrSequence, cutIdxCtrl, winStartCtrl, effWin)
+    : null;
+  const hasHdr = Boolean(hdrWindowSeq && hdrWindowSeq.length >= effWin);
   if (hasHdr) shifts.push("HDR");
 
   // Assemble NNLS matrix A (4*effWin rows x shifts.length cols) and observation vector b
@@ -212,14 +261,15 @@ export function deconvolveSangerEditing(
     for (let ch = 0; ch < 4; ch++) {
       const row: number[] = [];
       for (const sh of shifts) {
-        if (sh === "HDR" && hdrClean) {
-          const base = hdrClean[p] ?? "N";
+        if (sh === "HDR" && hdrWindowSeq) {
+          const base = hdrWindowSeq[p] ?? "N";
           row.push(CHANNELS[ch] === base ? 1 : 0);
         } else if (typeof sh === "number") {
           // Deletion of d bases (sh = -d) shifts downstream control trace left by d (reads ctrl[pos + d])
           // Insertion of i bases (sh = +i) shifts downstream control trace right by i (reads ctrl[pos - i])
+          // Because inference window begins at winStartCtrl = cutIdxCtrl + 2, inserted bases occupy [0, sh - 2)
           const srcIdx = winStartCtrl + p - sh;
-          if (sh > 0 && p < sh) {
+          if (sh > 0 && p < sh - 2) {
             // Inserted bases have uniform prior across 4 channels (0.25)
             row.push(0.25);
           } else if (srcIdx >= 0 && srcIdx < ctrlFluoro.length) {

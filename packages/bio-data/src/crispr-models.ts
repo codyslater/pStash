@@ -170,9 +170,9 @@ export const CAS_ENZYMES: Record<CasEnzymeType, CasEnzymeSpec> = {
     pfs3Prime: ["NAN", "NNA"],
     baseEditingWindow: [14, 24],
     defaultCloningAdapters: {
-      vector: "pLentiRNAGuide_BsmBI",
+      vector: "pC0043_BbsI",
       forwardPrefix: "CACC",
-      reversePrefix: "AAAC",
+      reversePrefix: "CAAC",
       prependGForU6: false,
     },
   },
@@ -206,10 +206,18 @@ export const CRISPR_CLONING_VECTORS: Record<string, CrisprCloningVectorPreset> =
   },
   pLentiRNAGuide_BsmBI: {
     id: "pLentiRNAGuide_BsmBI",
-    name: "pLentiRNAGuide Cas13 (BsmBI)",
+    name: "pLentiRNAGuide Cas13 (BsmBI · Addgene #138150/#138151)",
     enzyme: "BsmBI",
+    forwardPrefix: "AAAC",
+    reversePrefix: "AAAA",
+    prependGForU6: false,
+  },
+  pC0043_BbsI: {
+    id: "pC0043_BbsI",
+    name: "pC0043 PspCas13b crRNA (BbsI · Addgene #103854)",
+    enzyme: "BbsI",
     forwardPrefix: "CACC",
-    reversePrefix: "AAAC",
+    reversePrefix: "CAAC",
     prependGForU6: false,
   },
   lentiCRISPRv2_BsmBI: {

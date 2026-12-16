@@ -417,6 +417,8 @@ export function App() {
         store.newConstructOpen ||
         store.quickStartOpen ||
         store.shortcutsOpen ||
+        store.limsOpen ||
+        Boolean(store.activeProposalId) ||
         store.wave1ToolsOpen ||
         store.wave2StudioOpen ||
         store.campaignBoardOpen ||
@@ -597,7 +599,24 @@ export function App() {
     const isTauri = isTauriEnvironment();
     const params = new URLSearchParams(window.location.search);
     const liveParam = params.get("live");
-    const wsOverride = params.get("ws");
+    const rawWsOverride = params.get("ws");
+    const wsOverride = (() => {
+      if (!rawWsOverride) return null;
+      try {
+        const parsed = new URL(rawWsOverride);
+        if (
+          parsed.protocol === "ws:" &&
+          !parsed.username &&
+          !parsed.password &&
+          (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+        ) {
+          return parsed.toString();
+        }
+      } catch {
+        // Ignore invalid or non-loopback ?ws= overrides
+      }
+      return null;
+    })();
     const liveOptIn =
       isTauri ||
       liveParam === "1" ||
@@ -1105,20 +1124,26 @@ export function App() {
       {/* Overlays & Modals */}
       <InlineAiBar />
       <BioProposalDrawer />
-      <Wave1ToolsModal
-        isOpen={wave1ToolsOpen}
-        initialTab={wave1ToolsTab}
-        onClose={closeWave1Tools}
-      />
-      <Wave2BioStudioModal
-        isOpen={wave2StudioOpen}
-        initialTab={wave2StudioTab}
-        onClose={closeWave2Studio}
-      />
-      <CloningCampaignBoard
-        isOpen={campaignBoardOpen}
-        onClose={() => setCampaignBoardOpen(false)}
-      />
+      {wave1ToolsOpen && (
+        <Wave1ToolsModal
+          isOpen={wave1ToolsOpen}
+          initialTab={wave1ToolsTab}
+          onClose={closeWave1Tools}
+        />
+      )}
+      {wave2StudioOpen && (
+        <Wave2BioStudioModal
+          isOpen={wave2StudioOpen}
+          initialTab={wave2StudioTab}
+          onClose={closeWave2Studio}
+        />
+      )}
+      {campaignBoardOpen && (
+        <CloningCampaignBoard
+          isOpen={campaignBoardOpen}
+          onClose={() => setCampaignBoardOpen(false)}
+        />
+      )}
       <MultiplayerPresenceBar
         isOpen={collabModalOpen}
         onClose={() => setCollabModalOpen(false)}

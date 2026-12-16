@@ -163,6 +163,24 @@ function PlasmidWikilinkPill({
   );
 }
 
+function sanitizeMarkdownUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === "https:" ||
+      parsed.protocol === "http:" ||
+      parsed.protocol === "mailto:"
+    ) {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Pure React inline Markdown + `[[@ConstructName]]` parser (zero dangerouslySetInnerHTML).
  */
@@ -174,7 +192,7 @@ function renderInlineMarkdown(
   keyPrefix: string,
 ): React.ReactNode[] {
   const tokenRegex =
-    /(\[\[@[^\]]+\]\]|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[[^\]]+\]\((?:https?:\/\/|mailto:)[^)]+\))/g;
+    /(\[\[@[^\]]+\]\]|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
 
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -245,11 +263,12 @@ function renderInlineMarkdown(
       );
     } else if (token.startsWith("[")) {
       const linkMatch = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
-      if (linkMatch) {
+      const safeHref = linkMatch ? sanitizeMarkdownUrl(linkMatch[2]) : null;
+      if (linkMatch && safeHref) {
         nodes.push(
           <a
             key={key}
-            href={linkMatch[2]}
+            href={safeHref}
             target="_blank"
             rel="noopener noreferrer"
             className={`underline underline-offset-2 ${

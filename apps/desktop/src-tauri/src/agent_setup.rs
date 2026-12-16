@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
+use crate::fs_vault::ApprovedVaultScope;
+
 pub const DEFAULT_HTTP_MCP_PORT: u16 = 47822;
 pub const DEFAULT_HTTP_MCP_HOST: &str = "127.0.0.1";
 const HTTP_MCP_READINESS_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -992,20 +994,43 @@ fn install_json_mcp_at(
     })
 }
 
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn toml_escape(s: &str) -> Result<String, String> {
+    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+        return Err(
+            "TOML string value must not contain CR, LF, or NUL control characters".to_string(),
+        );
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn format_codex_toml_block(command: &str, args: &[String]) -> String {
+fn validate_optional_vault_path(
+    vault_path: Option<String>,
+    vault_scope: &ApprovedVaultScope,
+) -> Result<Option<String>, String> {
+    let Some(raw) = vault_path else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err("Vault path must not contain control characters".to_string());
+    }
+    let validated = vault_scope.validate_path(Path::new(trimmed))?;
+    Ok(Some(validated.to_string_lossy().into_owned()))
+}
+
+fn format_codex_toml_block(command: &str, args: &[String]) -> Result<String, String> {
     let escaped_args: Vec<String> = args
         .iter()
-        .map(|a| format!("\"{}\"", toml_escape(a)))
-        .collect();
-    format!(
+        .map(|a| Ok(format!("\"{}\"", toml_escape(a)?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(format!(
         "[mcp_servers.pstash]\ncommand = \"{}\"\nargs = [{}]",
-        toml_escape(command),
+        toml_escape(command)?,
         escaped_args.join(", ")
-    )
+    ))
 }
 
 fn is_managed_toml_key(line: &str) -> bool {
@@ -1020,12 +1045,16 @@ fn is_managed_toml_key(line: &str) -> bool {
     false
 }
 
-fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, bool) {
-    let command_line = format!("command = \"{}\"", toml_escape(command));
+fn merge_codex_toml(
+    existing: &str,
+    command: &str,
+    args: &[String],
+) -> Result<(String, bool), String> {
+    let command_line = format!("command = \"{}\"", toml_escape(command)?);
     let escaped_args: Vec<String> = args
         .iter()
-        .map(|a| format!("\"{}\"", toml_escape(a)))
-        .collect();
+        .map(|a| Ok(format!("\"{}\"", toml_escape(a)?)))
+        .collect::<Result<Vec<_>, String>>()?;
     let args_line = format!("args = [{}]", escaped_args.join(", "));
     let lines: Vec<&str> = existing.lines().collect();
 
@@ -1102,9 +1131,9 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
         if !merged.ends_with('\n') {
             merged.push('\n');
         }
-        (merged, true)
+        Ok((merged, true))
     } else {
-        let block = format_codex_toml_block(command, args);
+        let block = format_codex_toml_block(command, args)?;
         let rejoined = cleaned.join("\n");
         let trimmed_end = rejoined.trim_end_matches(['\r', '\n']);
         let merged = if trimmed_end.is_empty() {
@@ -1112,7 +1141,7 @@ fn merge_codex_toml(existing: &str, command: &str, args: &[String]) -> (String, 
         } else {
             format!("{}\n\n{}\n", trimmed_end, block)
         };
-        (merged, removed_inline)
+        Ok((merged, removed_inline))
     }
 }
 
@@ -1130,7 +1159,7 @@ fn install_toml_mcp_at(
         String::new()
     };
 
-    let (merged, already_configured) = merge_codex_toml(&existing, command, args);
+    let (merged, already_configured) = merge_codex_toml(&existing, command, args)?;
     atomic_write(config_path, &merged)?;
 
     let message = if already_configured {
@@ -1375,13 +1404,15 @@ pub async fn detect_agent_clients(
 /// into Claude Code, Claude Desktop / Cowork, Antigravity, or OpenAI Codex off the UI thread.
 #[tauri::command]
 pub async fn install_agent_mcp(
+    vault_scope: State<'_, ApprovedVaultScope>,
     target: String,
     vault_path: Option<String>,
 ) -> Result<InstallAgentResult, String> {
+    let validated_vault = validate_optional_vault_path(vault_path, vault_scope.inner())?;
     tokio::task::spawn_blocking(move || {
         let target_id = canonical_target(&target)?;
         let home = home_dir_or_err()?;
-        let (command, args) = resolve_mcp_command_and_args(&home, vault_path.as_deref());
+        let (command, args) = resolve_mcp_command_and_args(&home, validated_vault.as_deref());
 
         match target_id {
             "claude_code" => {
@@ -1432,12 +1463,14 @@ pub fn get_http_mcp_status(http_state: State<'_, HttpMcpManager>) -> HttpMcpStat
 #[tauri::command]
 pub async fn start_http_mcp_server(
     http_state: State<'_, HttpMcpManager>,
+    vault_scope: State<'_, ApprovedVaultScope>,
     port: Option<u16>,
     vault_path: Option<String>,
 ) -> Result<HttpMcpStatus, String> {
+    let validated_vault = validate_optional_vault_path(vault_path, vault_scope.inner())?;
     let http_clone = http_state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        http_clone.start(port.unwrap_or(DEFAULT_HTTP_MCP_PORT), vault_path)
+        http_clone.start(port.unwrap_or(DEFAULT_HTTP_MCP_PORT), validated_vault)
     })
     .await
     .map_err(|e| format!("HTTP MCP start task failed: {}", e))?
@@ -1743,5 +1776,42 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
         });
         assert!(probe_http_health("127.0.0.1", port));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn toml_escape_rejects_control_chars_and_vault_path_is_scoped() {
+        assert!(toml_escape("safe/path/\"quoted\"\\ok").is_ok());
+        assert!(toml_escape("bad\n[evil]").is_err());
+        assert!(toml_escape("bad\rvalue").is_err());
+        assert!(toml_escape("bad\0nul").is_err());
+
+        let tmp = temp_test_dir("vault_scope_check");
+        let outside = temp_test_dir("vault_scope_outside");
+        let scope = ApprovedVaultScope::with_root(tmp.clone());
+
+        assert!(validate_optional_vault_path(None, &scope).unwrap().is_none());
+        assert!(validate_optional_vault_path(Some("   ".to_string()), &scope)
+            .unwrap()
+            .is_none());
+        assert!(validate_optional_vault_path(
+            Some(tmp.to_string_lossy().into_owned()),
+            &scope
+        )
+        .is_ok());
+        assert!(validate_optional_vault_path(
+            Some(outside.to_string_lossy().into_owned()),
+            &scope
+        )
+        .is_err());
+
+        let empty_scope = ApprovedVaultScope::new();
+        assert!(validate_optional_vault_path(
+            Some(tmp.to_string_lossy().into_owned()),
+            &empty_scope
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

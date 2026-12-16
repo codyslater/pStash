@@ -115,7 +115,7 @@ export interface QpcrConditionResult {
 }
 
 function mean(xs: number[]): number {
-  return xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
+  return xs.length === 0 ? Number.NaN : xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
 function stdDev(xs: number[]): number {
@@ -127,33 +127,49 @@ function stdDev(xs: number[]): number {
 
 /**
  * Compute Livak 2^(-ΔΔCt) relative gene expression with technical replicate SD outlier flags.
+ * Guards empty/non-finite Ct arrays by returning NaN (never silently treating undetermined wells as Ct=0).
  */
 export function analyzeQpcrDdCt(samples: ReadonlyArray<QpcrSampleInput>): QpcrConditionResult[] {
   if (samples.length === 0) return [];
   const control = samples.find((s) => s.isControl) ?? samples[0];
-  const controlDeltaCt = mean(control.targetCt) - mean(control.referenceCt);
+  const ctrlTarget = control.targetCt.filter((v) => Number.isFinite(v));
+  const ctrlRef = control.referenceCt.filter((v) => Number.isFinite(v));
+  const controlDeltaCt =
+    ctrlTarget.length > 0 && ctrlRef.length > 0
+      ? mean(ctrlTarget) - mean(ctrlRef)
+      : Number.NaN;
+
+  const roundOrNaN = (v: number, scale: number) =>
+    Number.isFinite(v) ? Math.round(v * scale) / scale : Number.NaN;
 
   return samples.map((s) => {
-    const mT = mean(s.targetCt);
-    const sdT = stdDev(s.targetCt);
-    const mR = mean(s.referenceCt);
-    const sdR = stdDev(s.referenceCt);
-    const dCt = mT - mR;
-    const ddCt = dCt - controlDeltaCt;
+    const validTarget = s.targetCt.filter((v) => Number.isFinite(v));
+    const validRef = s.referenceCt.filter((v) => Number.isFinite(v));
+    const mT = mean(validTarget);
+    const sdT = stdDev(validTarget);
+    const mR = mean(validRef);
+    const sdR = stdDev(validRef);
+    const hasBoth = validTarget.length > 0 && validRef.length > 0;
+    const dCt = hasBoth ? mT - mR : Number.NaN;
+    const ddCt = hasBoth && Number.isFinite(controlDeltaCt) ? dCt - controlDeltaCt : Number.NaN;
     const combinedSd = Math.sqrt(sdT ** 2 + sdR ** 2);
-    const fold = Math.pow(2, -ddCt);
+    const fold = Number.isFinite(ddCt) ? Math.pow(2, -ddCt) : Number.NaN;
     return {
       sampleName: s.sampleName,
       isControl: s === control,
-      meanTargetCt: Math.round(mT * 100) / 100,
-      targetSd: Math.round(sdT * 1000) / 1000,
-      meanReferenceCt: Math.round(mR * 100) / 100,
-      deltaCt: Math.round(dCt * 100) / 100,
-      deltaDeltaCt: Math.round(ddCt * 100) / 100,
-      foldChange: Math.round(fold * 1000) / 1000,
-      foldChangeLow: Math.round(Math.pow(2, -(ddCt + combinedSd)) * 1000) / 1000,
-      foldChangeHigh: Math.round(Math.pow(2, -(ddCt - combinedSd)) * 1000) / 1000,
-      highVarianceFlag: sdT > 0.35 || sdR > 0.35,
+      meanTargetCt: roundOrNaN(mT, 100),
+      targetSd: validTarget.length > 0 ? roundOrNaN(sdT, 1000) : Number.NaN,
+      meanReferenceCt: roundOrNaN(mR, 100),
+      deltaCt: roundOrNaN(dCt, 100),
+      deltaDeltaCt: roundOrNaN(ddCt, 100),
+      foldChange: roundOrNaN(fold, 1000),
+      foldChangeLow: Number.isFinite(ddCt)
+        ? roundOrNaN(Math.pow(2, -(ddCt + combinedSd)), 1000)
+        : Number.NaN,
+      foldChangeHigh: Number.isFinite(ddCt)
+        ? roundOrNaN(Math.pow(2, -(ddCt - combinedSd)), 1000)
+        : Number.NaN,
+      highVarianceFlag: !hasBoth || sdT > 0.35 || sdR > 0.35,
     };
   });
 }
@@ -305,12 +321,26 @@ export interface GrowthCurveResult {
  * Analyze microbial OD600 time-series growth curve for µ_max, doubling time, lag phase, and AUC.
  */
 export function analyzeGrowthCurve(points: ReadonlyArray<GrowthPoint>): GrowthCurveResult {
-  const sorted = [...points]
-    .filter((p) => Number.isFinite(p.timeHours) && p.od600 > 0)
+  // Aggregate technical replicates at identical timepoints before sliding-window µ_max & AUC
+  const byTime = new Map<number, { timeHours: number; sumOd: number; count: number }>();
+  for (const p of points) {
+    if (!Number.isFinite(p.timeHours) || !Number.isFinite(p.od600) || p.od600 <= 0) continue;
+    const key = Math.round(p.timeHours * 1e4) / 1e4;
+    const bucket = byTime.get(key);
+    if (bucket) {
+      bucket.sumOd += p.od600;
+      bucket.count++;
+    } else {
+      byTime.set(key, { timeHours: p.timeHours, sumOd: p.od600, count: 1 });
+    }
+  }
+  const sorted: GrowthPoint[] = [...byTime.values()]
+    .map((b) => ({ timeHours: b.timeHours, od600: b.sumOd / b.count }))
     .sort((a, b) => a.timeHours - b.timeHours);
+
   if (sorted.length < 3) {
     return {
-      maxOd: sorted[0]?.od600 ?? 0,
+      maxOd: sorted.length > 0 ? Math.max(...sorted.map((p) => p.od600)) : 0,
       maxGrowthRatePerHour: 0,
       doublingTimeMinutes: 0,
       lagPhaseHours: 0,
@@ -321,14 +351,14 @@ export function analyzeGrowthCurve(points: ReadonlyArray<GrowthPoint>): GrowthCu
   const maxOd = Math.max(...sorted.map((p) => p.od600));
   const initialOd = sorted[0].od600;
 
-  // Sliding 3-point log-linear slope to find maximum exponential growth rate µ_max
+  // Sliding 3-point log-linear slope to find maximum exponential growth rate µ_max (skip dt < 0.1 h)
   let maxMu = 0;
   let maxMuTime = sorted[0].timeHours;
   let maxMuLnOd = Math.log(initialOd);
 
   for (let i = 0; i <= sorted.length - 3; i++) {
     const dt = sorted[i + 2].timeHours - sorted[i].timeHours;
-    if (dt <= 0) continue;
+    if (dt < 0.1) continue;
     const mu = (Math.log(sorted[i + 2].od600) - Math.log(sorted[i].od600)) / dt;
     if (mu > maxMu) {
       maxMu = mu;

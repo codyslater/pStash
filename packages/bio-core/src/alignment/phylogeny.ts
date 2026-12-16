@@ -43,9 +43,14 @@ export function computePairwiseDistance(
   let transitions = 0;
   let transversions = 0;
 
+  const normalizeRna = model !== "poisson";
   for (let i = 0; i < len; i++) {
-    const a = seqA[i].toUpperCase();
-    const b = seqB[i].toUpperCase();
+    let a = seqA[i].toUpperCase();
+    let b = seqB[i].toUpperCase();
+    if (normalizeRna) {
+      if (a === "U") a = "T";
+      if (b === "U") b = "T";
+    }
     if (a === "-" || b === "-" || a === "N" || b === "N" || a === "X" || b === "X") {
       continue;
     }
@@ -56,7 +61,8 @@ export function computePairwiseDistance(
       else transversions++;
     }
   }
-  if (valid === 0) return 0;
+  // Non-overlapping sequence pair has maximum divergence (1.0), never identical distance (0)
+  if (valid === 0) return 1.0;
   const p = diffs / valid;
 
   if (model === "p_distance") return p;
@@ -204,8 +210,21 @@ export function buildPhylogeneticTree(
         }
       }
       const dIJ = D[bestI][bestJ];
-      const limbI = Math.max(0, 0.5 * dIJ + (rowSums[bestI] - rowSums[bestJ]) / (2 * (n - 2)));
-      const limbJ = Math.max(0, dIJ - limbI);
+      const rawI = 0.5 * dIJ + (rowSums[bestI] - rowSums[bestJ]) / (2 * (n - 2));
+      const rawJ = dIJ - rawI;
+      // Symmetric NJ limb clamping preserves limbI + limbJ = dIJ invariant to taxon ordering
+      let limbI: number;
+      let limbJ: number;
+      if (rawI < 0) {
+        limbI = 0;
+        limbJ = Math.max(0, dIJ);
+      } else if (rawJ < 0) {
+        limbJ = 0;
+        limbI = Math.max(0, dIJ);
+      } else {
+        limbI = rawI;
+        limbJ = rawJ;
+      }
       const merged: PhyloNode = {
         id: `node-${internalIdx++}`,
         branchLength: 0,

@@ -49,12 +49,13 @@ export interface CrisprOptions {
   excludePolyT?: boolean;
   /** Evaluate CBE (C->T) and ABE (A->G) base-editing windows (positions 4-8). */
   includeBaseEditing?: boolean;
-  /** Cloning vector preset for duplex oligo generation (default: "pX330_BbsI", or "pXR003_BbsI"/"pLentiRNAGuide_BsmBI" for Cas13). */
+  /** Cloning vector preset for duplex oligo generation (default: "pX330_BbsI", or "pXR003_BbsI"/"pLentiRNAGuide_BsmBI"/"pC0043_BbsI" for Cas13). */
   cloningVector?:
     | "pX330_BbsI"
     | "lentiCRISPRv2_BsmBI"
     | "pXR003_BbsI"
     | "pLentiRNAGuide_BsmBI"
+    | "pC0043_BbsI"
     | "none";
   /** Maximum ranked guides to return (default: 25). */
   maxGuides?: number;

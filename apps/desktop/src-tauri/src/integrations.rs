@@ -39,41 +39,57 @@ const ALLOWED_HTTPS_HOSTS: &[&str] = &[
 ];
 
 const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
+const ALLOWED_LOOPBACK_PORTS: &[u16] = &[11434, 47822, 47825];
 
-fn is_allowed_proxy_url(raw_url: &str) -> Result<(), String> {
+fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
     let trimmed = raw_url.trim();
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| "Proxy URL must include scheme (https:// or http://127.0.0.1)".to_string())?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host_only = host_port
-        .split('@')
-        .last()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("Invalid proxy URL '{}': {}", trimmed, e))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Proxy URL must not contain embedded credentials".to_string());
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Proxy URL is missing a host".to_string())?
         .to_ascii_lowercase();
 
-    match scheme.to_ascii_lowercase().as_str() {
+    match parsed.scheme() {
         "https" => {
-            if ALLOWED_HTTPS_HOSTS.contains(&host_only.as_str()) {
-                Ok(())
-            } else {
-                Err(format!(
+            if !ALLOWED_HTTPS_HOSTS.contains(&host.as_str()) {
+                return Err(format!(
                     "Host '{}' is not on the pStash integration allowlist",
-                    host_only
-                ))
+                    host
+                ));
+            }
+            match parsed.port() {
+                None | Some(443) => Ok(parsed),
+                Some(port) => Err(format!(
+                    "HTTPS proxy port {} is not permitted (only default 443 is allowed)",
+                    port
+                )),
             }
         }
         "http" => {
-            if ALLOWED_LOOPBACK_HOSTS.contains(&host_only.as_str()) {
-                Ok(())
-            } else {
-                Err("Plain HTTP proxy is restricted to localhost / 127.0.0.1 (Ollama)".to_string())
+            if !ALLOWED_LOOPBACK_HOSTS.contains(&host.as_str()) {
+                return Err(
+                    "Plain HTTP proxy is restricted to localhost / 127.0.0.1".to_string(),
+                );
+            }
+            match parsed.port() {
+                Some(port) if ALLOWED_LOOPBACK_PORTS.contains(&port) => Ok(parsed),
+                Some(port) => Err(format!(
+                    "Plain HTTP loopback port {} is not allowed (permitted: 11434, 47822, 47825)",
+                    port
+                )),
+                None => Err(
+                    "Plain HTTP loopback proxy requires an explicit allowed port (11434, 47822, or 47825)"
+                        .to_string(),
+                ),
             }
         }
-        _ => Err(format!("Unsupported URL scheme '{}'", scheme)),
+        scheme => Err(format!("Unsupported URL scheme '{}'", scheme)),
     }
 }
 
@@ -97,17 +113,28 @@ pub struct ApiProxyResponse {
 /// Allowlisted CORS-free HTTP relay for Notion, Google Workspace, BYOK LLMs, and local Ollama.
 #[tauri::command]
 pub async fn api_proxy_request(req: ApiProxyRequest) -> Result<ApiProxyResponse, String> {
-    is_allowed_proxy_url(&req.url)?;
+    let parsed_url = is_allowed_proxy_url(&req.url)?;
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many redirects (maximum 5 allowed)");
+        }
+        if let Err(reason) = is_allowed_proxy_url(attempt.url().as_str()) {
+            return attempt.error(format!("Blocked disallowed redirect target: {}", reason));
+        }
+        attempt.follow()
+    });
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
     let method = reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| format!("Invalid HTTP method '{}'", req.method))?;
 
-    let mut builder = client.request(method, req.url.trim());
+    let mut builder = client.request(method, parsed_url.as_str());
     if let Some(headers) = req.headers {
         for (k, v) in headers {
             builder = builder.header(k, v);
@@ -262,8 +289,18 @@ pub fn write_local_drive_files(
             return Err("Invalid subfolder name".to_string());
         }
         let d = canon_base.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&d) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to write into symlinked subfolder".to_string());
+            }
+        }
         fs::create_dir_all(&d).map_err(|e| format!("Failed to create folder: {}", e))?;
-        d
+        let canon_sub =
+            fs::canonicalize(&d).map_err(|e| format!("Subfolder not accessible: {}", e))?;
+        if !valid_roots.iter().any(|r| canon_sub.starts_with(r)) {
+            return Err("Subfolder resolved outside Google Drive root".to_string());
+        }
+        canon_sub
     } else {
         canon_base
     };
@@ -274,6 +311,14 @@ pub fn write_local_drive_files(
             return Err(format!("Unsafe file name '{}'", file.file_name));
         }
         let out_path = target_dir.join(&file.file_name);
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symlink '{}'",
+                    file.file_name
+                ));
+            }
+        }
         if let Some(b64) = file.content_base64 {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
@@ -298,12 +343,28 @@ mod tests {
     #[test]
     fn enforces_proxy_allowlist() {
         assert!(is_allowed_proxy_url("https://api.notion.com/v1/users/me").is_ok());
+        assert!(is_allowed_proxy_url("https://api.notion.com:443/v1/users/me").is_ok());
         assert!(is_allowed_proxy_url("https://www.googleapis.com/drive/v3/files").is_ok());
         assert!(is_allowed_proxy_url("https://sheets.googleapis.com/v4/spreadsheets").is_ok());
         assert!(is_allowed_proxy_url("https://api.anthropic.com/v1/messages").is_ok());
         assert!(is_allowed_proxy_url("https://gggenome.dbcls.jp/hg38/3/nogap/ACGT.json").is_ok());
         assert!(is_allowed_proxy_url("http://127.0.0.1:11434/api/chat").is_ok());
+        assert!(is_allowed_proxy_url("http://localhost:47822/health").is_ok());
+        assert!(is_allowed_proxy_url("http://127.0.0.1:47825/health").is_ok());
         assert!(is_allowed_proxy_url("https://evil.example.com/steal").is_err());
         assert!(is_allowed_proxy_url("http://api.notion.com/v1/users/me").is_err());
+    }
+
+    #[test]
+    fn rejects_ssrf_url_parsing_and_port_bypasses() {
+        assert!(is_allowed_proxy_url("https://attacker.example?@api.notion.com").is_err());
+        assert!(is_allowed_proxy_url("https://attacker.example#@api.notion.com").is_err());
+        assert!(is_allowed_proxy_url("https://user:pass@api.notion.com/v1/users/me").is_err());
+        assert!(is_allowed_proxy_url("https://user@api.notion.com/v1/users/me").is_err());
+        assert!(is_allowed_proxy_url("https://api.notion.com:8443/v1/users/me").is_err());
+        assert!(is_allowed_proxy_url("http://127.0.0.1:22/").is_err());
+        assert!(is_allowed_proxy_url("http://127.0.0.1/").is_err());
+        assert!(is_allowed_proxy_url("http://localhost:6379/").is_err());
+        assert!(is_allowed_proxy_url("file:///etc/passwd").is_err());
     }
 }

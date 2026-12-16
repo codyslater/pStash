@@ -36,12 +36,24 @@ import { createIntegrationTransport } from "../../lib/ai-client";
 
 export type Protein3DColorMode = "plddt" | "chain" | "rainbow";
 
+export interface Protein3DStructureSummary {
+  label: string;
+  source: "demo" | "alphafold" | "rcsb" | "local";
+  chains: string[];
+  chainSequences: Record<string, string>;
+  residueCount: number;
+}
+
 export interface Protein3DViewerProps {
   theme?: "dark" | "light";
   initialUniProtId?: string;
   initialPdbId?: string;
   highlightResidues1Based?: number[];
-  onSelectResidue?: (residue1Based: number) => void;
+  onSelectResidue?: (
+    residue1Based: number,
+    meta?: { aa1: string; resName: string; chain: string },
+  ) => void;
+  onStructureChange?: (summary: Protein3DStructureSummary) => void;
   height?: number;
   className?: string;
   title?: string;
@@ -369,6 +381,7 @@ export const Protein3DViewer: React.FC<Protein3DViewerProps> = ({
   initialPdbId,
   highlightResidues1Based = [],
   onSelectResidue,
+  onStructureChange,
   height = 340,
   className = "",
   title,
@@ -406,6 +419,8 @@ export const Protein3DViewer: React.FC<Protein3DViewerProps> = ({
     moved: number;
   }>({ active: false, startX: 0, startY: 0, lastX: 0, lastY: 0, moved: 0 });
   const projectedRef = useRef<ProjectedAtom[]>([]);
+  const onStructureChangeRef = useRef(onStructureChange);
+  onStructureChangeRef.current = onStructureChange;
 
   const dpr = useDevicePixelRatio();
   useCanvasFontReady(useCallback(() => setFontRev((r) => r + 1), []));
@@ -576,6 +591,28 @@ export const Protein3DViewer: React.FC<Protein3DViewerProps> = ({
       void fetchRcsbPdb(initialPdbId);
     }
   }, [initialUniProtId, initialPdbId, fetchAlphaFold, fetchRcsbPdb]);
+
+  // Notify parent whenever the displayed 3D structure changes
+  useEffect(() => {
+    const cb = onStructureChangeRef.current;
+    if (!cb) return;
+    const chainSeqs: Record<string, string[]> = {};
+    for (const atom of structure.atoms) {
+      if (!chainSeqs[atom.chain]) chainSeqs[atom.chain] = [];
+      chainSeqs[atom.chain].push(atom.aa1);
+    }
+    const chainSequences: Record<string, string> = {};
+    for (const [chain, letters] of Object.entries(chainSeqs)) {
+      chainSequences[chain] = letters.join("");
+    }
+    cb({
+      label: structure.label,
+      source: structure.source,
+      chains: structure.chains,
+      chainSequences,
+      residueCount: structure.atoms.length,
+    });
+  }, [structure]);
 
   // Determine atom color based on active colorMode
   const atomColorFor = useCallback(
@@ -940,7 +977,11 @@ export const Protein3DViewer: React.FC<Protein3DViewerProps> = ({
       const hit = hitTestResidue(e.clientX - rect.left, e.clientY - rect.top);
       if (hit) {
         setSelectedResSeq(hit.resSeq);
-        onSelectResidue?.(hit.resSeq);
+        onSelectResidue?.(hit.resSeq, {
+          aa1: hit.aa1,
+          resName: hit.resName,
+          chain: hit.chain,
+        });
       }
     }
   };

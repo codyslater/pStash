@@ -15,6 +15,12 @@ const PVGENOME_VERSION: u32 = 1;
 const NUM_SEED_PARTITIONS: usize = 5;
 const SEED_KMER_LEN: usize = 4;
 const SEED_BUCKETS: usize = 256;
+const MAX_GID_LEN: usize = 256;
+const MAX_NUM_CHROMS: u32 = 100_000;
+const MAX_NUM_GENES: u32 = 1_000_000;
+const MAX_NUM_SITES: u64 = 500_000_000;
+const MAX_NAME_LEN: usize = 1024;
+const MAX_PREALLOC_CAPACITY: usize = 1_048_576;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -646,11 +652,38 @@ fn read_header_from_reader<R: Read>(r: &mut R) -> Result<GenomeHeader, String> {
     r.read_exact(&mut meta).map_err(|e| e.to_string())?;
     let enzyme = CasEnzyme::from_u8(meta[0])?;
     let spacer_len = meta[1];
+    if spacer_len == 0 || spacer_len > 32 {
+        return Err(format!("Invalid .pvgenome spacer length {}", spacer_len));
+    }
     let include_nag = meta[2] != 0;
     let num_chroms = read_u32(r)?;
+    if num_chroms > MAX_NUM_CHROMS {
+        return Err(format!(
+            "Invalid .pvgenome num_chroms {} exceeds maximum {}",
+            num_chroms, MAX_NUM_CHROMS
+        ));
+    }
     let num_genes = read_u32(r)?;
+    if num_genes > MAX_NUM_GENES {
+        return Err(format!(
+            "Invalid .pvgenome num_genes {} exceeds maximum {}",
+            num_genes, MAX_NUM_GENES
+        ));
+    }
     let num_sites = read_u64(r)?;
+    if num_sites > MAX_NUM_SITES {
+        return Err(format!(
+            "Invalid .pvgenome num_sites {} exceeds maximum {}",
+            num_sites, MAX_NUM_SITES
+        ));
+    }
     let gid_len = read_u32(r)? as usize;
+    if gid_len > MAX_GID_LEN {
+        return Err(format!(
+            "Invalid .pvgenome genome_id length {} exceeds maximum {}",
+            gid_len, MAX_GID_LEN
+        ));
+    }
     let mut gid_bytes = vec![0u8; gid_len];
     r.read_exact(&mut gid_bytes).map_err(|e| e.to_string())?;
     let genome_id = String::from_utf8_lossy(&gid_bytes).into_owned();
@@ -672,9 +705,15 @@ fn load_pvgenome(path: &Path) -> Result<GenomeIndex, String> {
     let mut r = BufReader::new(file);
     let header = read_header_from_reader(&mut r)?;
 
-    let mut chroms = Vec::with_capacity(header.num_chroms as usize);
+    let mut chroms = Vec::with_capacity((header.num_chroms as usize).min(MAX_PREALLOC_CAPACITY));
     for _ in 0..header.num_chroms {
         let name_len = read_u16(&mut r)? as usize;
+        if name_len > MAX_NAME_LEN {
+            return Err(format!(
+                "Invalid .pvgenome chromosome name length {} exceeds maximum {}",
+                name_len, MAX_NAME_LEN
+            ));
+        }
         let mut nb = vec![0u8; name_len];
         r.read_exact(&mut nb).map_err(|e| e.to_string())?;
         let name = String::from_utf8_lossy(&nb).into_owned();
@@ -682,16 +721,23 @@ fn load_pvgenome(path: &Path) -> Result<GenomeIndex, String> {
         chroms.push(ChromInfo { name, length });
     }
 
-    let mut genes = Vec::with_capacity(header.num_genes as usize);
+    let mut genes = Vec::with_capacity((header.num_genes as usize).min(MAX_PREALLOC_CAPACITY));
     for _ in 0..header.num_genes {
         let g_len = read_u16(&mut r)? as usize;
+        if g_len > MAX_NAME_LEN {
+            return Err(format!(
+                "Invalid .pvgenome gene name length {} exceeds maximum {}",
+                g_len, MAX_NAME_LEN
+            ));
+        }
         let mut gb = vec![0u8; g_len];
         r.read_exact(&mut gb).map_err(|e| e.to_string())?;
         genes.push(String::from_utf8_lossy(&gb).into_owned());
     }
 
-    let n_sites = header.num_sites as usize;
-    let mut sites = Vec::with_capacity(n_sites);
+    let n_sites = usize::try_from(header.num_sites)
+        .map_err(|_| "Genome index site count exceeds platform address space".to_string())?;
+    let mut sites = Vec::with_capacity(n_sites.min(MAX_PREALLOC_CAPACITY));
     for _ in 0..n_sites {
         let spacer_2bit = read_u64(&mut r)?;
         let pos = read_u32(&mut r)?;
@@ -714,7 +760,7 @@ fn load_pvgenome(path: &Path) -> Result<GenomeIndex, String> {
     let mut seed_offsets_csr: [Vec<u64>; NUM_SEED_PARTITIONS] =
         std::array::from_fn(|_| Vec::with_capacity(SEED_BUCKETS + 1));
     let mut seed_entries: [Vec<u32>; NUM_SEED_PARTITIONS] =
-        std::array::from_fn(|_| Vec::with_capacity(n_sites));
+        std::array::from_fn(|_| Vec::with_capacity(n_sites.min(MAX_PREALLOC_CAPACITY)));
 
     for p in 0..NUM_SEED_PARTITIONS {
         for _ in 0..(SEED_BUCKETS + 1) {
@@ -1303,6 +1349,49 @@ fn build_and_save_pvgenome(
     })
 }
 
+fn csr_bucket_slice<'a>(
+    index: &'a GenomeIndex,
+    partition: usize,
+    bucket: usize,
+) -> Result<&'a [u32], String> {
+    let csr = index
+        .seed_offsets_csr
+        .get(partition)
+        .ok_or_else(|| format!("Corrupt genome index: missing CSR partition {}", partition))?;
+    let start_u64 = *csr.get(bucket).ok_or_else(|| {
+        format!(
+            "Corrupt genome index: CSR start bucket {} out of bounds",
+            bucket
+        )
+    })?;
+    let end_u64 = *csr.get(bucket + 1).ok_or_else(|| {
+        format!(
+            "Corrupt genome index: CSR end bucket {} out of bounds",
+            bucket + 1
+        )
+    })?;
+    if start_u64 > end_u64 {
+        return Err(format!(
+            "Corrupt genome index: inverted CSR range {}..{}",
+            start_u64, end_u64
+        ));
+    }
+    let start = usize::try_from(start_u64)
+        .map_err(|_| "Corrupt genome index: CSR start offset overflow".to_string())?;
+    let end = usize::try_from(end_u64)
+        .map_err(|_| "Corrupt genome index: CSR end offset overflow".to_string())?;
+    index
+        .seed_entries
+        .get(partition)
+        .and_then(|entries| entries.get(start..end))
+        .ok_or_else(|| {
+            format!(
+                "Corrupt genome index: CSR slice {}..{} out of bounds for partition {}",
+                start, end, partition
+            )
+        })
+}
+
 fn search_index(
     index: &GenomeIndex,
     guide_spacer: &str,
@@ -1332,9 +1421,7 @@ fn search_index(
 
     for p in 0..NUM_SEED_PARTITIONS {
         let bucket = extract_4mer_bucket(guide_2bit, seed_offsets[p]);
-        let start = index.seed_offsets_csr[p][bucket] as usize;
-        let end = index.seed_offsets_csr[p][bucket + 1] as usize;
-        for &site_idx in &index.seed_entries[p][start..end] {
+        for &site_idx in csr_bucket_slice(index, p, bucket)? {
             if seen.insert(site_idx) {
                 candidates.push(site_idx);
             }
@@ -1348,9 +1435,7 @@ fn search_index(
                 let s_off = off as isize + shift;
                 if s_off >= 0 && (s_off as usize) + SEED_KMER_LEN <= expected_len {
                     let bucket = extract_4mer_bucket(guide_2bit, s_off as usize);
-                    let start = index.seed_offsets_csr[p][bucket] as usize;
-                    let end = index.seed_offsets_csr[p][bucket + 1] as usize;
-                    for &site_idx in &index.seed_entries[p][start..end] {
+                    for &site_idx in csr_bucket_slice(index, p, bucket)? {
                         if seen.insert(site_idx) {
                             candidates.push(site_idx);
                         }
@@ -1365,7 +1450,13 @@ fn search_index(
     let mut exact_seen = 0usize;
 
     for site_idx in candidates {
-        let site = &index.sites[site_idx as usize];
+        let site = index.sites.get(site_idx as usize).ok_or_else(|| {
+            format!(
+                "Corrupt genome index: site index {} out of bounds (len {})",
+                site_idx,
+                index.sites.len()
+            )
+        })?;
         if !include_nag && site.pam_class() == PamClass::Nag {
             continue;
         }
@@ -1417,7 +1508,18 @@ fn search_index(
         } else {
             None
         };
-        let chr_name = index.chroms[site.chr_id as usize].name.clone();
+        let chr_name = index
+            .chroms
+            .get(site.chr_id as usize)
+            .ok_or_else(|| {
+                format!(
+                    "Corrupt genome index: chromosome id {} out of bounds (len {})",
+                    site.chr_id,
+                    index.chroms.len()
+                )
+            })?
+            .name
+            .clone();
 
         hits.push((
             region_class,
@@ -1653,6 +1755,7 @@ pub async fn crispr_search_offtargets(
 #[tauri::command]
 pub async fn crispr_pick_genome_file(
     app: AppHandle,
+    read_scope: tauri::State<'_, crate::migration_probe::ApprovedReadScope>,
     title: Option<String>,
     extensions: Option<Vec<String>>,
 ) -> Result<Option<String>, String> {
@@ -1676,5 +1779,132 @@ pub async fn crispr_pick_genome_file(
         .await
         .map_err(|_| "File picker dialog was cancelled unexpectedly".to_string())?;
 
+    if let Some(ref file) = picked {
+        read_scope.approve_path(file);
+    }
+
     Ok(picked.map(|p| p.to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn make_raw_header(num_chroms: u32, num_genes: u32, num_sites: u64, gid_len: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(PVGENOME_MAGIC);
+        buf.extend_from_slice(&PVGENOME_VERSION.to_le_bytes());
+        buf.extend_from_slice(&[0u8, 20u8, 1u8, 0u8]);
+        buf.extend_from_slice(&num_chroms.to_le_bytes());
+        buf.extend_from_slice(&num_genes.to_le_bytes());
+        buf.extend_from_slice(&num_sites.to_le_bytes());
+        buf.extend_from_slice(&gid_len.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn rejects_excessive_pvgenome_header_bounds() {
+        let bad_chroms = make_raw_header(MAX_NUM_CHROMS + 1, 0, 0, 4);
+        assert!(read_header_from_reader(&mut Cursor::new(bad_chroms)).is_err());
+
+        let bad_genes = make_raw_header(1, MAX_NUM_GENES + 1, 0, 4);
+        assert!(read_header_from_reader(&mut Cursor::new(bad_genes)).is_err());
+
+        let bad_sites = make_raw_header(1, 1, MAX_NUM_SITES + 1, 4);
+        assert!(read_header_from_reader(&mut Cursor::new(bad_sites)).is_err());
+
+        let bad_gid = make_raw_header(1, 1, 0, (MAX_GID_LEN + 1) as u32);
+        assert!(read_header_from_reader(&mut Cursor::new(bad_gid)).is_err());
+    }
+
+    #[test]
+    fn search_index_returns_error_on_corrupt_csr_or_site_bounds() {
+        let spacer = "GAGTCCGAGCAGAAGAAGAA";
+        let spacer_2bit = encode_spacer_2bit(spacer.as_bytes()).unwrap();
+        let bad_csr_index = GenomeIndex {
+            header: GenomeHeader {
+                genome_id: "corrupt".to_string(),
+                enzyme: CasEnzyme::SpCas9,
+                spacer_len: 20,
+                include_nag: true,
+                num_chroms: 0,
+                num_genes: 0,
+                num_sites: 0,
+            },
+            chroms: vec![],
+            genes: vec![],
+            sites: vec![],
+            seed_offsets_csr: std::array::from_fn(|_| {
+                let mut v = vec![0u64; SEED_BUCKETS + 1];
+                v[SEED_BUCKETS] = 999; // out of bounds vs empty seed_entries
+                for slot in v.iter_mut().take(SEED_BUCKETS) {
+                    *slot = 500;
+                }
+                v
+            }),
+            seed_entries: std::array::from_fn(|_| vec![]),
+        };
+        assert!(search_index(&bad_csr_index, spacer, 4, true, false, 100).is_err());
+
+        let matched_bucket = extract_4mer_bucket(spacer_2bit, 0);
+        let bad_site_idx_index = GenomeIndex {
+            header: GenomeHeader {
+                genome_id: "corrupt_site_idx".to_string(),
+                enzyme: CasEnzyme::SpCas9,
+                spacer_len: 20,
+                include_nag: true,
+                num_chroms: 0,
+                num_genes: 0,
+                num_sites: 0,
+            },
+            chroms: vec![],
+            genes: vec![],
+            sites: vec![],
+            seed_offsets_csr: std::array::from_fn(|p| {
+                let mut v = vec![0u64; SEED_BUCKETS + 1];
+                if p == 0 {
+                    for x in v.iter_mut().skip(matched_bucket + 1) {
+                        *x = 1;
+                    }
+                }
+                v
+            }),
+            seed_entries: std::array::from_fn(|p| if p == 0 { vec![999u32] } else { vec![] }),
+        };
+        assert!(search_index(&bad_site_idx_index, spacer, 4, true, false, 100).is_err());
+
+        let bad_chr_index = GenomeIndex {
+            header: GenomeHeader {
+                genome_id: "corrupt_chr".to_string(),
+                enzyme: CasEnzyme::SpCas9,
+                spacer_len: 20,
+                include_nag: true,
+                num_chroms: 0,
+                num_genes: 0,
+                num_sites: 1,
+            },
+            chroms: vec![],
+            genes: vec![],
+            sites: vec![SiteRecord {
+                spacer_2bit: spacer_2bit ^ 0x3, // 1 mismatch so not skipped as exact on-target
+                pos: 100,
+                chr_id: 99, // out of bounds
+                flags: SiteRecord::pack_flags(1, PamClass::Canonical, RegionClass::Intergenic),
+                gene_id: 0,
+                pam_2bit: encode_pam_2bit(b"AGG").unwrap(),
+            }],
+            seed_offsets_csr: std::array::from_fn(|p| {
+                let mut v = vec![0u64; SEED_BUCKETS + 1];
+                if p == 0 {
+                    for x in v.iter_mut().skip(matched_bucket + 1) {
+                        *x = 1;
+                    }
+                }
+                v
+            }),
+            seed_entries: std::array::from_fn(|p| if p == 0 { vec![0u32] } else { vec![] }),
+        };
+        assert!(search_index(&bad_chr_index, spacer, 4, true, false, 100).is_err());
+    }
 }

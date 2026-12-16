@@ -663,7 +663,7 @@ export const SettingsModal: React.FC = () => {
                     ["general", "General", <Settings key="g" className="w-3.5 h-3.5" />],
                     ["libraries", "Enzymes & Features", <Layers key="l" className="w-3.5 h-3.5" />],
                     ["agents", "CLI & AI Agents", <Bot key="a" className="w-3.5 h-3.5" />],
-                    ["integrations", "Notion & Google", <Globe key="i" className="w-3.5 h-3.5" />],
+                    ["integrations", "AI & Integrations", <Globe key="i" className="w-3.5 h-3.5" />],
                   ] as const
                 ).map(([id, label, icon]) => (
                   <button

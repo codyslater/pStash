@@ -533,7 +533,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
         setBuildingIndex(false);
         return;
       }
-      setIndexBuildStatus(`Indexing ${targetId}.pvgenome…`);
+      setIndexBuildStatus(`Indexing ${targetId} local genome index…`);
       const info = await tauriInvoke<{
         id: string;
         numSites: number;
@@ -554,7 +554,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
       setGenomeError(
         err instanceof Error
           ? err.message
-          : "Failed to build local .pvgenome index."
+          : "Failed to build local genome index."
       );
     } finally {
       setBuildingIndex(false);
@@ -993,7 +993,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                     disabled={buildingIndex}
                     onClick={() => void handleBuildLocalGenomeIndex()}
                     className="font-medium text-indigo-400 hover:underline disabled:opacity-50"
-                    title="Compile a local .pvgenome index from a FASTA file for offline sub-100ms screening"
+                    title="Compile a local genome index from a FASTA file for offline sub-100ms screening"
                   >
                     {buildingIndex ? "Indexing…" : "Build Index"}
                   </button>
@@ -1028,7 +1028,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               onBlur={() => {
                 if (minGc > maxGc) setMaxGc(minGc);
               }}
-              className={`w-11 rounded px-1 py-0.5 text-center text-[11px] ${p.input}`}
+              className={`w-14 rounded px-1 py-0.5 text-center text-[11px] ${p.input}`}
             />
             <span className={p.textMuted}>–</span>
             <input
@@ -1046,7 +1046,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               onBlur={() => {
                 if (maxGc < minGc) setMinGc(maxGc);
               }}
-              className={`w-11 rounded px-1 py-0.5 text-center text-[11px] ${p.input}`}
+              className={`w-14 rounded px-1 py-0.5 text-center text-[11px] ${p.input}`}
             />
           </div>
 
@@ -1141,7 +1141,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                     onClick={() => void handleBuildLocalGenomeIndex()}
                     className={`rounded px-2 py-0.5 text-[10px] font-medium ${p.buttonSecondary}`}
                   >
-                    {buildingIndex ? "Indexing…" : "Build Local .pvgenome Index…"}
+                    {buildingIndex ? "Indexing…" : "Build Local Genome Index…"}
                   </button>
                 )}
               <button
@@ -1322,10 +1322,10 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               {/* MIT Specificity, CFD Score & Predicted Frameshift % (Lindel) */}
               <div className="grid grid-cols-3 gap-1 font-mono text-[10px] tabular-nums">
                 <div
-                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  className={`min-w-0 rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
                   title="Hsu et al. (2013) MIT Specificity Score (0-100; higher = fewer off-targets)"
                 >
-                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                  <div className={`truncate text-[9px] uppercase ${p.textMuted}`}>
                     MIT Spec
                   </div>
                   <div
@@ -1335,10 +1335,10 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 </div>
                 <div
-                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  className={`min-w-0 rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
                   title="Doench et al. (2016) CFD Specificity Score (0-100; accounts for wobble rG:dT & PAM cleavage)"
                 >
-                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                  <div className={`truncate text-[9px] uppercase ${p.textMuted}`}>
                     CFD Score
                   </div>
                   <div
@@ -1348,7 +1348,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 </div>
                 <div
-                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  className={`min-w-0 rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
                   title={
                     fsPred
                       ? `Lindel-style frameshift knockout prediction: ${fsPred.frameshiftPercent.toFixed(1)}% frameshift, ${fsPred.plusOneInsertionPercent.toFixed(1)}% +1 insertion, ${fsPred.inFramePercent.toFixed(1)}% in-frame${
@@ -1359,7 +1359,7 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                       : "Lindel frameshift prediction"
                   }
                 >
-                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                  <div className={`truncate text-[9px] uppercase ${p.textMuted}`}>
                     Frameshift
                   </div>
                   <div

@@ -68,7 +68,7 @@ function makeOligoSpec(
     start,
     end,
     strand,
-    tm: Math.round(calculateTm(seq).tm * 10) / 10,
+    tm: Math.round(calculateTm(seq, { polymerase: "taq" }).tm * 10) / 10,
     gcPercent: Math.round(gcContent(seq) * 10) / 10,
   };
 }
@@ -140,6 +140,7 @@ export function designQpcrAssays(
       for (let pLen = 18; pLen <= 28; pLen += 2) {
         if (pStart + pLen > innerEnd) break;
         const rawFwd = fullSeq.slice(pStart, pStart + pLen);
+        if (rawFwd.includes("N") || !/^[ACGT]+$/.test(rawFwd)) continue;
         const rawRev = reverseComplement(rawFwd);
         // Prefer strand with more C than G and no 5'-G (which quenches FAM)
         const cFwd = (rawFwd.match(/C/g) ?? []).length;
@@ -221,23 +222,29 @@ export function designLampPrimers(
   const start = Math.max(0, options.targetStart ?? 0);
   const end = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
   const maxSets = options.maxSets ?? 3;
-  if (end - start < 190) return [];
+  const availLen = end - start;
+  if (availLen < 190) return [];
 
   const sets: LampPrimerSet[] = [];
-  const windowSize = 210;
-  const step = Math.max(25, Math.floor((end - start - windowSize) / 6));
+  // Canonical 202-bp LAMP span when target >= 202 bp; compact 190-bp layout for 190..201 bp targets
+  const compact = availLen < 202;
+  const span = compact ? 190 : 202;
+  const step = Math.max(10, Math.floor((availLen - span) / 8));
 
-  for (let s = start; s <= end - windowSize; s += step) {
-    // Canonical LAMP spacing across ~210 bp window:
-    // F3 [0..20], F2 [24..44], LoopF [46..64], F1c [66..88], B1c [106..128], LoopB [130..148], B2 [156..176], B3 [182..202]
+  for (let s = start; s <= end - span; s += step) {
+    const win = fullSeq.slice(s, s + span);
+    if (win.includes("N") || !/^[ACGT]+$/.test(win)) continue;
+
+    // Canonical LAMP spacing across 202 bp (or compact 190 bp when target is 190-201 bp)
+    const bShift = compact ? -12 : 0;
     const f3 = makeOligoSpec(fullSeq.slice(s, s + 20), s, s + 20, 1);
     const f2 = makeOligoSpec(fullSeq.slice(s + 24, s + 44), s + 24, s + 44, 1);
     const loopF = makeOligoSpec(reverseComplement(fullSeq.slice(s + 46, s + 64)), s + 46, s + 64, -1);
     const f1c = makeOligoSpec(reverseComplement(fullSeq.slice(s + 66, s + 88)), s + 66, s + 88, -1);
-    const b1c = makeOligoSpec(fullSeq.slice(s + 106, s + 128), s + 106, s + 128, 1);
-    const loopB = makeOligoSpec(fullSeq.slice(s + 130, s + 148), s + 130, s + 148, 1);
-    const b2 = makeOligoSpec(reverseComplement(fullSeq.slice(s + 156, s + 176)), s + 156, s + 176, -1);
-    const b3 = makeOligoSpec(reverseComplement(fullSeq.slice(s + 182, s + 202)), s + 182, s + 202, -1);
+    const b1c = makeOligoSpec(fullSeq.slice(s + 106 + bShift, s + 128 + bShift), s + 106 + bShift, s + 128 + bShift, 1);
+    const loopB = makeOligoSpec(fullSeq.slice(s + 130 + bShift, s + 148 + bShift), s + 130 + bShift, s + 148 + bShift, 1);
+    const b2 = makeOligoSpec(reverseComplement(fullSeq.slice(s + 156 + bShift, s + 176 + bShift)), s + 156 + bShift, s + 176 + bShift, -1);
+    const b3 = makeOligoSpec(reverseComplement(fullSeq.slice(s + 182 + bShift, s + 202 + bShift)), s + 182 + bShift, s + 202 + bShift, -1);
 
     const fipSequence = `${f1c.sequence}${f2.sequence}`;
     const bipSequence = `${b1c.sequence}${b2.sequence}`;
@@ -261,7 +268,7 @@ export function designLampPrimers(
       bipSequence,
       loopF,
       loopB,
-      ampliconLength: 202,
+      ampliconLength: span,
       score,
     });
   }

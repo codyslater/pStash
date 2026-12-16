@@ -2,7 +2,75 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::State;
+
+use crate::fs_vault::{canonicalize_with_ancestor, ApprovedVaultScope};
+
+/// Tracks filesystem paths/directories explicitly approved for read-only access
+/// (probed legacy app locations, OS file-open / CLI argv paths, and native file/folder picker selections).
+#[derive(Clone, Default)]
+pub struct ApprovedReadScope {
+    roots: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl ApprovedReadScope {
+    pub fn new() -> Self {
+        Self {
+            roots: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn approve_path(&self, path: impl AsRef<Path>) {
+        let canonical = canonicalize_with_ancestor(path.as_ref());
+        if let Ok(mut guard) = self.roots.lock() {
+            if !guard.iter().any(|existing| existing == &canonical) {
+                guard.push(canonical);
+            }
+        }
+    }
+
+    pub fn approve_paths<I, P>(&self, paths: I)
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        for p in paths {
+            self.approve_path(p);
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<PathBuf> {
+        self.roots
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn validate_approved_read_path(
+    raw_path: &Path,
+    canonical_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if canonical_roots.is_empty() {
+        return Err(
+            "Access denied: no approved read locations have been authorized in this session."
+                .to_string(),
+        );
+    }
+    let canonical_target = canonicalize_with_ancestor(raw_path);
+    if !canonical_roots
+        .iter()
+        .any(|root| canonical_target.starts_with(root))
+    {
+        return Err(format!(
+            "Access denied: path \"{}\" is outside approved read scopes.",
+            raw_path.display()
+        ));
+    }
+    Ok(canonical_target)
+}
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per file cap
 const MAX_TOTAL_BATCH_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB aggregate cap across a read batch
@@ -480,18 +548,31 @@ fn probe_local_setups_sync(source: Option<String>) -> Result<DetectedSetupReport
 }
 
 /// Explicit-consent OS probe for SnapGene, ApE, and Geneious Prime local installations.
-/// Runs off the UI thread via `spawn_blocking`.
+/// Runs off the UI thread via `spawn_blocking` and registers discovered paths in `ApprovedReadScope`.
 #[tauri::command]
-pub async fn probe_local_setups(source: Option<String>) -> Result<DetectedSetupReport, String> {
-    tokio::task::spawn_blocking(move || probe_local_setups_sync(source))
+pub async fn probe_local_setups(
+    read_scope: State<'_, ApprovedReadScope>,
+    source: Option<String>,
+) -> Result<DetectedSetupReport, String> {
+    let report = tokio::task::spawn_blocking(move || probe_local_setups_sync(source))
         .await
-        .map_err(|e| format!("Local setup probe failed: {}", e))?
+        .map_err(|e| format!("Local setup probe failed: {}", e))??;
+
+    for probed in &report.probed_paths {
+        if probed.exists {
+            read_scope.approve_path(&probed.path);
+        }
+    }
+    Ok(report)
 }
 
 /// Alias matching `MigrationWizardModal.tsx`'s `tauri.invoke("probe_legacy_apps", { source })`.
 #[tauri::command]
-pub async fn probe_legacy_apps(source: Option<String>) -> Result<DetectedSetupReport, String> {
-    probe_local_setups(source).await
+pub async fn probe_legacy_apps(
+    read_scope: State<'_, ApprovedReadScope>,
+    source: Option<String>,
+) -> Result<DetectedSetupReport, String> {
+    probe_local_setups(read_scope, source).await
 }
 
 fn is_supported_migration_file(path: &Path) -> bool {
@@ -560,6 +641,7 @@ fn collect_migration_files_from_dir(
     max_files: usize,
     total_bytes: &mut u64,
     max_total_bytes: u64,
+    canonical_roots: &[PathBuf],
     out: &mut Vec<MigrationFilePayload>,
 ) {
     if depth > 6 || out.len() >= max_files || *total_bytes >= max_total_bytes {
@@ -578,28 +660,45 @@ fn collect_migration_files_from_dir(
         if name.starts_with('.') {
             continue;
         }
-        let meta = match entry.metadata() {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            // Never follow symlinked directories (loop/escape risk); for files, require canonical target inside approved roots
+            let Ok(canon) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if canon.is_dir() || !canonical_roots.iter().any(|r| canon.starts_with(r)) {
+                continue;
+            }
+        }
+        let Ok(canon_path) = validate_approved_read_path(&path, canonical_roots) else {
+            continue;
+        };
+        let meta = match fs::metadata(&canon_path) {
             Ok(m) => m,
             Err(_) => continue,
         };
         if meta.is_dir() {
             collect_migration_files_from_dir(
                 root,
-                &path,
+                &canon_path,
                 depth + 1,
                 max_files,
                 total_bytes,
                 max_total_bytes,
+                canonical_roots,
                 out,
             );
-        } else if meta.is_file() && is_supported_migration_file(&path) {
+        } else if meta.is_file() && is_supported_migration_file(&canon_path) {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
             if let Some(payload) =
-                read_single_migration_file(&path, rel, total_bytes, max_total_bytes)
+                read_single_migration_file(&canon_path, rel, total_bytes, max_total_bytes)
             {
                 out.push(payload);
             }
@@ -611,7 +710,12 @@ pub fn read_migration_files_with_budget(
     paths: Vec<String>,
     max_files: Option<usize>,
     max_total_bytes: u64,
+    approved_roots: &[PathBuf],
 ) -> Result<Vec<MigrationFilePayload>, String> {
+    let canonical_roots: Vec<PathBuf> = approved_roots
+        .iter()
+        .map(|r| canonicalize_with_ancestor(r))
+        .collect();
     let limit = max_files.unwrap_or(DEFAULT_MAX_FILES).clamp(1, 2000);
     let mut payloads = Vec::new();
     let mut total_bytes: u64 = 0;
@@ -621,28 +725,30 @@ pub fn read_migration_files_with_budget(
             break;
         }
         let target = expand_home(&raw);
-        if !target.exists() {
+        let canon_target = validate_approved_read_path(&target, &canonical_roots)?;
+        if !canon_target.exists() {
             continue;
         }
-        if target.is_file() {
-            let rel = target
+        if canon_target.is_file() {
+            let rel = canon_target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw.clone());
             if let Some(payload) =
-                read_single_migration_file(&target, rel, &mut total_bytes, max_total_bytes)
+                read_single_migration_file(&canon_target, rel, &mut total_bytes, max_total_bytes)
             {
                 payloads.push(payload);
             }
-        } else if target.is_dir() {
-            let root_prefix = target.parent().unwrap_or(&target);
+        } else if canon_target.is_dir() {
+            let root_prefix = canon_target.parent().unwrap_or(&canon_target);
             collect_migration_files_from_dir(
                 root_prefix,
-                &target,
+                &canon_target,
                 0,
                 limit,
                 &mut total_bytes,
                 max_total_bytes,
+                &canonical_roots,
                 &mut payloads,
             );
         }
@@ -651,14 +757,21 @@ pub fn read_migration_files_with_budget(
     Ok(payloads)
 }
 
-/// Reads user-confirmed migration file/folder paths off the UI thread with a 128 MiB aggregate byte budget.
+/// Reads user-confirmed migration file/folder paths off the UI thread with a 128 MiB aggregate byte budget,
+/// strictly scoped to `ApprovedReadScope` (and `ApprovedVaultScope` when selected).
 #[tauri::command]
 pub async fn read_migration_files(
+    read_scope: State<'_, ApprovedReadScope>,
+    vault_scope: State<'_, ApprovedVaultScope>,
     paths: Vec<String>,
     max_files: Option<usize>,
 ) -> Result<Vec<MigrationFilePayload>, String> {
+    let mut approved_roots = read_scope.snapshot();
+    if let Some(vault_root) = vault_scope.get_root() {
+        approved_roots.push(vault_root);
+    }
     tokio::task::spawn_blocking(move || {
-        read_migration_files_with_budget(paths, max_files, MAX_TOTAL_BATCH_BYTES)
+        read_migration_files_with_budget(paths, max_files, MAX_TOTAL_BATCH_BYTES, &approved_roots)
     })
     .await
     .map_err(|e| format!("Migration file read failed: {}", e))?
@@ -696,6 +809,7 @@ mod tests {
             vec![tmp_dir.to_string_lossy().into_owned()],
             Some(10),
             MAX_TOTAL_BATCH_BYTES,
+            std::slice::from_ref(&tmp_dir),
         )
         .expect("read migration files");
         assert_eq!(files.len(), 1);
@@ -727,6 +841,7 @@ mod tests {
             vec![tmp_dir.to_string_lossy().into_owned()],
             Some(50),
             250,
+            std::slice::from_ref(&tmp_dir),
         )
         .expect("budgeted read");
         assert_eq!(files.len(), 2);
@@ -734,5 +849,76 @@ mod tests {
         assert!(total <= 250);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn enforces_approved_read_scope_and_blocks_symlink_escapes() {
+        let approved_dir = std::env::temp_dir().join(format!(
+            "pstash_mig_scope_ok_{}",
+            std::process::id()
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "pstash_mig_scope_out_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&approved_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&approved_dir).expect("create approved");
+        fs::create_dir_all(&outside_dir).expect("create outside");
+
+        let ok_file = approved_dir.join("plasmid.fa");
+        let secret_file = outside_dir.join("secret.txt");
+        fs::write(&ok_file, ">pUC19\nATGC\n").expect("write ok");
+        fs::write(&secret_file, "TOP_SECRET_CREDENTIAL").expect("write secret");
+
+        // Empty approved_roots rejects everything
+        assert!(read_migration_files_with_budget(
+            vec![ok_file.to_string_lossy().into_owned()],
+            Some(10),
+            MAX_TOTAL_BATCH_BYTES,
+            &[],
+        )
+        .is_err());
+
+        // Outside path rejected
+        let scope = ApprovedReadScope::new();
+        scope.approve_path(&approved_dir);
+        let roots = scope.snapshot();
+
+        assert!(read_migration_files_with_budget(
+            vec![secret_file.to_string_lossy().into_owned()],
+            Some(10),
+            MAX_TOTAL_BATCH_BYTES,
+            &roots,
+        )
+        .is_err());
+
+        // Symlink inside approved_dir pointing outside is rejected directly AND skipped in dir walk
+        #[cfg(unix)]
+        {
+            let escape_link = approved_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&secret_file, &escape_link).expect("symlink");
+
+            assert!(read_migration_files_with_budget(
+                vec![escape_link.to_string_lossy().into_owned()],
+                Some(10),
+                MAX_TOTAL_BATCH_BYTES,
+                &roots,
+            )
+            .is_err());
+
+            let dir_files = read_migration_files_with_budget(
+                vec![approved_dir.to_string_lossy().into_owned()],
+                Some(10),
+                MAX_TOTAL_BATCH_BYTES,
+                &roots,
+            )
+            .expect("dir scan should succeed while skipping escaping symlink");
+            assert_eq!(dir_files.len(), 1);
+            assert!(dir_files[0].relative_path.ends_with("plasmid.fa"));
+        }
+
+        let _ = fs::remove_dir_all(&approved_dir);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 }

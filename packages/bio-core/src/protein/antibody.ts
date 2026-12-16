@@ -110,10 +110,21 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
     const lightJ = tail.match(/FG[A-Z]G/);
     if (heavyJ && heavyJ.index !== undefined) {
       wgxgPos = cys104 + 3 + heavyJ.index;
-      // Distinguish VHH nanobody via hallmark FR2 hydrophilic residues (F/Y37, E/Q44, R45, G/L47)
+      // Distinguish camelid / humanized VHH nanobody via IMGT FR2 hallmark tetrad relative to W41:
+      // pos 42 (+1): F/Y (VH: V/I), pos 49 (+8): E/Q (or humanized G), pos 50 (+9): R (VH: L), pos 52 (+11): G/L/F/A/S (VH: W)
       const fr2Slice = trp41 !== -1 ? seq.slice(trp41, Math.min(n, trp41 + 15)) : "";
+      const hasVhhMotif = /W[FY]RQ[A-Z]PGK[EQG][RC][EAGQ][GLFSA]/.test(fr2Slice);
+      let vhhHallmarks = 0;
+      if (fr2Slice.length >= 12) {
+        if (fr2Slice[1] === "F" || fr2Slice[1] === "Y") vhhHallmarks++;
+        if (fr2Slice[8] === "E" || fr2Slice[8] === "Q") vhhHallmarks++;
+        if (fr2Slice[9] === "R") vhhHallmarks++;
+        if (fr2Slice[11] !== "W" && /[GLFSAV]/.test(fr2Slice[11])) vhhHallmarks++;
+      }
       const vhhMarkers =
-        (fr2Slice.includes("FER") || fr2Slice.includes("YER") || fr2Slice.includes("FQR") || fr2Slice.includes("EREG") || fr2Slice.includes("QREL"));
+        hasVhhMotif ||
+        (vhhHallmarks >= 2 &&
+          (fr2Slice[1] === "F" || fr2Slice[1] === "Y" || fr2Slice[9] === "R"));
       chainType = vhhMarkers ? "VHH" : "VH";
     } else if (lightJ && lightJ.index !== undefined) {
       wgxgPos = cys104 + 3 + lightJ.index;
@@ -129,7 +140,8 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
     const cdr1End = Math.max(cdr1Start + 3, trp41 - 2);
     const fr2End = Math.min(cys104 - 28, trp41 + 15);
     const cdr2Start = fr2End;
-    const cdr2End = Math.min(cys104 - 20, cdr2Start + (chainType === "VL" ? 5 : 9));
+    // IMGT VL (κ/λ) CDR2 is canonically 3 aa (positions 56-58); VH/VHH CDR2 is ~8-9 aa
+    const cdr2End = Math.min(cys104 - 20, cdr2Start + (chainType === "VL" ? 3 : 9));
     const cdr3Start = cys104 + 1;
     const cdr3End = wgxgPos;
     const fr4End = Math.min(n, wgxgPos + 11);
@@ -210,6 +222,20 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
   }
 
   // 3. CDR Met/Trp oxidation & unpaired cysteines
+  // Camelid VHHs commonly carry an even pair of non-canonical cysteines (CDR1/FR2-CDR3 disulfide bond)
+  const extraCysPositions: number[] = [];
+  if (isAntibodyLike) {
+    for (let i = 0; i < n; i++) {
+      if (seq[i] === "C" && i !== cys23 && i !== cys104) {
+        extraCysPositions.push(i);
+      }
+    }
+  }
+  const hasPairedVhhDisulfide =
+    chainType === "VHH" &&
+    extraCysPositions.length > 0 &&
+    extraCysPositions.length % 2 === 0;
+
   for (let i = 0; i < n; i++) {
     const reg = regionAt(i);
     if ((seq[i] === "M" || seq[i] === "W") && inCdr(reg)) {
@@ -224,7 +250,13 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
         remediationHint: seq[i] === "M" ? `Consider M${i + 1}L/I conservative swap.` : "Verify burial in 3D structure.",
       });
     }
-    if (seq[i] === "C" && i !== cys23 && i !== cys104 && isAntibodyLike) {
+    if (
+      seq[i] === "C" &&
+      i !== cys23 &&
+      i !== cys104 &&
+      isAntibodyLike &&
+      !hasPairedVhhDisulfide
+    ) {
       liabilities.push({
         id: `ab-cys-${i}`,
         kind: "unpaired_cys",

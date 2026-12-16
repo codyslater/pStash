@@ -29,6 +29,7 @@ export const InlineAiBar: React.FC = () => {
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const appendAiChatMessage = useWorkbenchStore((s) => s.appendAiChatMessage);
   const setAiSidebarOpen = useWorkbenchStore((s) => s.setAiSidebarOpen);
+  const addToast = useWorkbenchStore((s) => s.addToast);
 
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
@@ -107,6 +108,12 @@ export const InlineAiBar: React.FC = () => {
         return;
       }
       setResult(det);
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Inline Bio-AI request failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setBusy(false);
     }

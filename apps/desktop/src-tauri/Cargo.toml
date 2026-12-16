@@ -1,6 +1,6 @@
 [package]
 name = "pstash-desktop"
-version = "0.1.0"
+version = "0.1.1"
 description = "pStash — Native Molecular Biology & Plasmid Cloning IDE"
 authors = ["pStash Contributors"]
 license = "MIT"
@@ -29,6 +29,9 @@ serde_json = "1"
 dirs = "5"
 base64 = "0.22"
 reqwest = "0.13"
+url = "2"
+sha2 = "0.10"
+getrandom = "0.2"
 
 [profile.release]
 panic = "abort"

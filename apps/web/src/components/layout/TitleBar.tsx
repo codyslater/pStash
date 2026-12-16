@@ -359,7 +359,7 @@ export const TitleBar: React.FC = () => {
                       }
                     }}
                     aria-label={`Rename ${construct.name}`}
-                    className={`h-6 px-2 mx-0.5 w-32 rounded border text-xs ${
+                    className={`min-h-6 py-0.5 px-2 mx-0.5 w-32 rounded border text-xs ${
                       isDark
                         ? "bg-[#0B0D12] border-cyan-400 text-slate-100"
                         : "bg-white border-indigo-500 text-slate-900"
@@ -539,7 +539,7 @@ export const TitleBar: React.FC = () => {
         <div
           role="group"
           aria-label="Workbench layout view"
-          className={`relative grid grid-cols-3 p-0.5 rounded-lg border text-[11px] font-medium ${
+          className={`relative h-7 grid grid-cols-3 items-center p-0.5 rounded-lg border text-[11px] font-medium ${
             isDark
               ? "bg-[#0B0D12] border-white/[0.08]"
               : "bg-slate-200/70 border-slate-300/70"
@@ -566,7 +566,7 @@ export const TitleBar: React.FC = () => {
                 aria-pressed={active}
                 onClick={() => setViewMode(opt.id)}
                 title={`${opt.label} View (${opt.shortcut})`}
-                className={`relative z-10 px-2 py-1 rounded-md transition-colors flex items-center justify-center gap-1 cursor-pointer ${
+                className={`relative z-10 h-full px-2 rounded-md transition-colors flex items-center justify-center gap-1 leading-none cursor-pointer ${
                   active
                     ? isDark
                       ? "text-slate-100"
@@ -588,7 +588,7 @@ export const TitleBar: React.FC = () => {
           <div
             role="group"
             aria-label="Map projection"
-            className={`relative hidden sm:grid grid-cols-2 p-0.5 rounded-lg border ${
+            className={`relative h-7 hidden sm:grid grid-cols-2 items-center p-0.5 rounded-lg border ${
               isDark
                 ? "bg-[#0B0D12] border-white/[0.08]"
                 : "bg-slate-200/70 border-slate-300/70"
@@ -619,7 +619,7 @@ export const TitleBar: React.FC = () => {
                       ? "Linear construct — convert to circular to view circular map"
                       : `${opt.label} Map`
                   }
-                  className={`relative z-10 p-1 rounded-md transition-colors flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                  className={`relative z-10 h-full px-1.5 rounded-md transition-colors flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
                     active
                       ? isDark
                         ? "text-cyan-300"

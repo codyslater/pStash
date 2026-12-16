@@ -245,7 +245,7 @@ async function callExternalLlm(
   const transport = createIntegrationTransport();
 
   if (config.mode === "anthropic") {
-    if (!config.apiKey.trim()) throw new Error("Add your Anthropic API key in Settings → AI Agents.");
+    if (!config.apiKey.trim()) throw new Error("Add your Anthropic API key in Settings → AI & Integrations.");
     const res = await transport({
       url: "https://api.anthropic.com/v1/messages",
       method: "POST",
@@ -267,7 +267,7 @@ async function callExternalLlm(
   }
 
   if (config.mode === "openai") {
-    if (!config.apiKey.trim()) throw new Error("Add your OpenAI API key in Settings → AI Agents.");
+    if (!config.apiKey.trim()) throw new Error("Add your OpenAI API key in Settings → AI & Integrations.");
     const res = await transport({
       url: "https://api.openai.com/v1/chat/completions",
       method: "POST",
@@ -291,12 +291,15 @@ async function callExternalLlm(
   }
 
   if (config.mode === "gemini") {
-    if (!config.apiKey.trim()) throw new Error("Add your Gemini API key in Settings → AI Agents.");
+    if (!config.apiKey.trim()) throw new Error("Add your Gemini API key in Settings → AI & Integrations.");
     const model = encodeURIComponent(config.model || "gemini-2.5-flash");
     const res = await transport({
-      url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(config.apiKey.trim())}`,
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": config.apiKey.trim(),
+      },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
@@ -471,7 +474,7 @@ export async function runCopilotTurn(input: CopilotTurnInput): Promise<CopilotTu
         `- *"Insert 6xHis-TEV tag"*\n` +
         `- *"Design PCR primers"* or *"Design SpCas9 CRISPR guides"*\n` +
         `- *"Clone into ${activeConstruct.name} via Golden Gate"*\n\n` +
-        `Or connect **Claude / OpenAI / Gemini / Ollama** in **Settings → AI Agents** for open-ended reasoning.`,
+        `Or connect **Claude / OpenAI / Gemini / Ollama** in **Settings → AI & Integrations** for open-ended reasoning.`,
       providerLabel: "Local Bio-Engine",
       badges: ["Offline Ready"],
     };

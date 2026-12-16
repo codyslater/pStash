@@ -25,7 +25,7 @@ description: Deterministic molecular biology CLI & MCP toolkit for plasmid inspe
 
 # pStash Agent Reference (CLI + MCP)
 
-Use \`pstash ... --json\` for fast, zero-bloat deterministic bioinformatics in shell pipelines, or connect to the \`pstash-mcp\` STDIO MCP server (27 typed Zod-validated tools).
+Use \`pstash ... --json\` for fast, zero-bloat deterministic bioinformatics in shell pipelines, or connect to the \`pstash-mcp\` STDIO MCP server (50 typed Zod-validated tools).
 
 ## High-Signal CLI Commands (All support \`--json\`)
 
@@ -49,7 +49,7 @@ Use \`pstash ... --json\` for fast, zero-bloat deterministic bioinformatics in s
 - \`pstash diff <fileA> <fileB> --json\` — Circular-aware DNA, AA, and feature diff (also powers \`git diff\` on binary \`.dna\` after \`pstash git-init\`).
 - \`pstash migrate --from <snapgene|benchling|ape|geneious|auto> <paths...> --vault <dir> [--dry-run] [--conflict skip|rename|overwrite] --json\` — Batch import legacy suites.
 - \`pstash open <file>\` — Focus/open construct live in pStash Desktop via \`ws://127.0.0.1:47821\`.
-- \`pstash mcp [--http] [--port 47822] [--host 127.0.0.1] [--auth] [--token <secret>] [--vault <dir>] [--allow-external-paths]\` — Start the 27-tool STDIO or Streamable HTTP MCP server (with \`/health\` and \`/openapi.json\`, strict localhost CORS/Host validation, and Bearer token auth).
+- \`pstash mcp [--http] [--port 47822] [--host 127.0.0.1] [--auth] [--token <secret>] [--vault <dir>] [--allow-external-paths]\` — Start the 50-tool STDIO or Streamable HTTP MCP server (with \`/health\` and \`/openapi.json\`, strict localhost CORS/Host validation, and Bearer token auth).
 - \`pstash install-agent <claude-code|claude-desktop|claude-cowork|antigravity|codex|chatgpt|all> [--vault <dir>] [--dry-run] [--json]\` — 1-click non-destructive MCP installer for AI agents.
 
 ## 1-Click Agent Setup

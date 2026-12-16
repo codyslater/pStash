@@ -271,20 +271,30 @@ export function calculateSerialDilution(params: {
   steps: number;
   finalVolumePerStepUl: number;
 }): SerialDilutionStep[] {
-  const factor = Math.max(1.1, params.dilutionFactor);
+  const factor =
+    Number.isFinite(params.dilutionFactor) && params.dilutionFactor > 1
+      ? params.dilutionFactor
+      : 1.1;
   const steps = Math.max(2, Math.min(24, Math.floor(params.steps)));
-  const transferUl = params.finalVolumePerStepUl / (factor - 1);
-  const diluentUl = params.finalVolumePerStepUl - transferUl;
+  const finalVol = Math.max(0, Number.isFinite(params.finalVolumePerStepUl) ? params.finalVolumePerStepUl : 0);
+  // Constant-total-volume serial dilution: transferUl / finalVol = 1 / factor
+  const transferUl = finalVol / factor;
+  const diluentUl = finalVol - transferUl;
   const rows: SerialDilutionStep[] = [];
   for (let i = 0; i < steps; i++) {
-    const conc = params.startConcentration / Math.pow(factor, i);
+    const fold = Math.pow(factor, i);
+    const conc = params.startConcentration / fold;
+    const foldLabel =
+      Math.abs(fold - Math.round(fold)) < 1e-6
+        ? String(Math.round(fold))
+        : Number(fold.toPrecision(3)).toString();
     rows.push({
       step: i + 1,
-      label: i === 0 ? "Top Stock (S1)" : `S${i + 1} (1:${Math.round(Math.pow(factor, i))})`,
+      label: i === 0 ? "Top Stock (S1)" : `S${i + 1} (1:${foldLabel})`,
       concentration: Number(conc.toPrecision(4)),
       transferFromPrevUl: i === 0 ? 0 : round2(transferUl),
       diluentUl: i === 0 ? 0 : round2(diluentUl),
-      finalVolumeUl: round2(params.finalVolumePerStepUl),
+      finalVolumeUl: round2(finalVol),
     });
   }
   return rows;

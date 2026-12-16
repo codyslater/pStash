@@ -78,7 +78,7 @@ export function createProgram(): Command {
         "  $ pstash install-agent all --vault ./vault",
         "  $ pstash git-init --dir ./vault",
         "",
-        "Bundled starters: pUC19, pET28a-eGFP (pass directly or slice via `pUC19:400-2200:rc`).",
+        "Bundled starters: pUC19, pET28a-eGFP, pX330-Cas9 (pass directly or slice via `pUC19:400-2200:rc`).",
       ].join("\n"),
     );
 

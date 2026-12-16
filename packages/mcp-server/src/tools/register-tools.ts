@@ -2154,10 +2154,7 @@ export function registerAllTools(
         const pdfBytes = exportConstructPdf(construct, { pageSize: args.pageSize });
         let savedPath: string | undefined;
         if (args.outputPath) {
-          const abs = path.resolve(vault.rootDir, args.outputPath);
-          fs.mkdirSync(path.dirname(abs), { recursive: true });
-          fs.writeFileSync(abs, pdfBytes);
-          savedPath = args.outputPath;
+          savedPath = vault.writeOutputFile(args.outputPath, pdfBytes, false);
         }
         return okResult({
           ok: true,
