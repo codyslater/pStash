@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, HelpCircle, X } from "lucide-react";
-import type { Construct } from "@crackgene/bio-core";
+import type { Construct } from "@pvault/bio-core";
 import { getPanelPalette, type PanelThemeMode } from "./panelTheme";
 
 export interface MetricHelpPopoverProps {

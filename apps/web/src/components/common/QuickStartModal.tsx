@@ -133,7 +133,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
             </div>
             <div>
               <h2 id={titleId} className="text-sm font-semibold">
-                Welcome to CrackGene — Quick-Start Tour
+                Welcome to pVault — Quick-Start Tour
               </h2>
               <p className={`text-[11px] ${isDark ? "text-slate-400" : "text-slate-600"}`}>
                 Step {step + 1} of {steps.length} · Re-open anytime via ? in the top bar

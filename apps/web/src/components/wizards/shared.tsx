@@ -11,7 +11,7 @@ import {
   type PrimerOrderFormat,
   type SecondaryStructureResult,
   type TargetOrganism,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   AlertTriangle,
   Check,
@@ -174,11 +174,11 @@ export function safeFileSlug(name: string): string {
 }
 
 /**
- * Formats a CloningPart into a 100% valid `crackgene` CLI part spec:
- * `<slug>.cgene.json[:start-end][:rc]` (matches `packages/cli/src/io-helpers.ts:parsePartSpec`).
+ * Formats a CloningPart into a 100% valid `pvault` CLI part spec:
+ * `<slug>.pvault.json[:start-end][:rc]` (matches `packages/cli/src/io-helpers.ts:parsePartSpec`).
  */
 export function formatCliPartSpec(part: CloningPart): string {
-  const file = `${safeFileSlug(part.construct.name)}.cgene.json`;
+  const file = `${safeFileSlug(part.construct.name)}.pvault.json`;
   const range =
     part.start !== undefined && part.end !== undefined
       ? `:${part.start}-${part.end}`

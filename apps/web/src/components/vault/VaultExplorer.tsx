@@ -4,7 +4,7 @@ import {
   type VerificationStatus,
   cleanPastedDna,
   searchWorkspace,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   ArrowRightLeft,
   Check,
@@ -46,7 +46,7 @@ export const SUPPORTED_IMPORT_EXTENSIONS = [
   ".ma4",
   ".sbol",
   ".gff3",
-  ".cgene.json",
+  ".pvault.json",
   ".ab1",
   ".fastq",
   ".zip",
@@ -68,7 +68,7 @@ const EXPORT_FORMAT_OPTIONS: ReadonlyArray<{
   { format: "gb", ext: ".gb", label: "GenBank" },
   { format: "ape", ext: ".ape", label: "ApE Plasmid" },
   { format: "fasta", ext: ".fa", label: "FASTA" },
-  { format: "cgene", ext: ".cgene.json", label: "CrackGene JSON" },
+  { format: "pvault", ext: ".pvault.json", label: "pVault JSON" },
   { format: "svg", ext: ".svg", label: "Publication SVG" },
 ];
 

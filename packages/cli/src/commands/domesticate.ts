@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { type TargetOrganism, domesticateSequence } from "@crackgene/bio-core";
+import { type TargetOrganism, domesticateSequence } from "@pvault/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   VALID_ORGANISMS,
@@ -19,7 +19,7 @@ export function registerDomesticateCommand(program: Command): void {
     .requiredOption("-e, --enzyme <enzyme>", "Enzyme(s) to eliminate (e.g. BsaI or BsaI,BsmBI)")
     .option("--organism <host>", "Host organism: ecoli|human|mouse|yeast|cho|insect", "ecoli")
     .option("-o, --output <out>", "Write domesticated construct to file")
-    .option("--sync", "Push domesticated construct to live CrackGene Desktop app")
+    .option("--sync", "Push domesticated construct to live pVault Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (

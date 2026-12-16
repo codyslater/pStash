@@ -1,5 +1,5 @@
 /**
- * Public barrel for CrackGene's zero-friction migration engine
+ * Public barrel for pVault's zero-friction migration engine
  * (SnapGene, Benchling, ApE, Geneious Prime).
  */
 

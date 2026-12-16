@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CrackGene",
+  "productName": "pVault",
   "version": "0.1.0",
-  "identifier": "org.crackgene.app",
+  "identifier": "org.pvault.app",
   "build": {
-    "beforeDevCommand": "npm run dev --workspace=@crackgene/web",
+    "beforeDevCommand": "npm run dev --workspace=@pvault/web",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build --workspace=@crackgene/web",
+    "beforeBuildCommand": "npm run build --workspace=@pvault/web",
     "frontendDist": "../../web/dist"
   },
   "app": {
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "CrackGene",
+        "title": "pVault",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
@@ -39,7 +39,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Native Molecular Biology & Plasmid Cloning IDE",
-    "longDescription": "CrackGene is a local-first native molecular biology IDE with SnapGene/GenBank/ApE/Geneious compatibility, virtual cloning, Sanger verification, and live CLI/MCP sync.",
+    "longDescription": "pVault is a local-first native molecular biology IDE with SnapGene/GenBank/ApE/Geneious compatibility, virtual cloning, Sanger verification, and live CLI/MCP sync.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -49,11 +49,11 @@
     ],
     "fileAssociations": [
       {
-        "ext": ["cgene.json", "cgene"],
-        "name": "CrackGene Construct",
-        "description": "CrackGene Native Molecular Construct",
+        "ext": ["pvault.json", "pvault"],
+        "name": "pVault Construct",
+        "description": "pVault Native Molecular Construct",
         "role": "Editor",
-        "mimeType": "application/vnd.crackgene.construct+json"
+        "mimeType": "application/vnd.pvault.construct+json"
       },
       {
         "ext": ["dna"],

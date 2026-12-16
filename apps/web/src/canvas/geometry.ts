@@ -1,11 +1,11 @@
 /**
  * Pure geometry, polar layout, track lane packing, radial label de-collision,
- * LOD culling, virtual row math, and hit-testing helpers for CrackGene canvases.
+ * LOD culling, virtual row math, and hit-testing helpers for pVault canvases.
  *
  * All functions are pure and DOM-free so they can be unit-tested directly in Vitest.
  */
 
-import type { Feature, FeatureSegment, Strand } from "@crackgene/bio-core";
+import type { Feature, FeatureSegment, Strand } from "@pvault/bio-core";
 
 export const TWO_PI = Math.PI * 2;
 export const HALF_PI = Math.PI / 2;

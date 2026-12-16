@@ -1,13 +1,13 @@
 /**
  * Rich ANSI terminal formatters, ASCII agarose gel renderer, colored diff/alignment
- * views, and strict `--json` output helpers for the `crackgene` CLI.
+ * views, and strict `--json` output helpers for the `pvault` CLI.
  */
 
 import type {
   ConstructDiffResult,
   GelSimulationResult,
   VerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 
 function useAnsi(): boolean {
   if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== "") return false;

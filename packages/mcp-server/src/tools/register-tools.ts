@@ -1,10 +1,11 @@
 /**
- * Registration of all 27 typed, Zod-validated CrackGene MCP tools.
+ * Registration of all 27 typed, Zod-validated pVault MCP tools.
  *
- * Every tool wraps deterministic `@crackgene/bio-core` algorithms, reads/writes
+ * Every tool wraps deterministic `@pvault/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -16,7 +17,9 @@ import {
   type MigrationCategory,
   type NanoporeReadInput,
   type PolymeraseId,
+  type ProteaseId,
   type TargetOrganism,
+  type TopoTaMode,
   analyzeHeteroDimer,
   analyzeProtein,
   analyzeSecondaryStructure,
@@ -27,14 +30,18 @@ import {
   cloneGibsonAssembly,
   cloneGoldenGate,
   cloneRestrictionLigation,
+  computeChargeTitrationCurve,
+  computeHydropathyProfile,
   createBaseConstruct,
   deleteRange,
   designCrisprGuides,
   designMutagenesis,
   designPcrPrimers,
   diffConstructs,
+  digestProteinWithProteases,
   domesticateSequence,
   exportCircularMapSvg,
+  exportConstructPdf,
   exportLinearMapSvg,
   exportPrimerOrder,
   findOrfs,
@@ -45,6 +52,7 @@ import {
   migrateFromFiles,
   normalizeSequence,
   optimizeCodons,
+  predictSecondaryStructure,
   replaceRange,
   rotateOrigin,
   runCombinatorialBatch,
@@ -52,12 +60,25 @@ import {
   serializeConstruct,
   simulateAgaroseGel,
   simulateDigest,
+  simulateGatewayBP,
+  simulateGatewayLR,
   simulatePcr,
+  simulateTopoTaCloning,
   translateDna,
   translateFeature,
   verifySangerTraces,
   verifyWholePlasmid,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
+import {
+  LimsDatabase,
+  createDefaultLimsDatabase,
+  exportEchoWorklistCsv,
+  exportHamiltonWorklistCsv,
+  exportOpentronsPython,
+  generateZplLabels,
+  type LiquidTransferTask,
+  type SchemaFieldValue,
+} from "@pvault/lims-core";
 import type { SyncBridge } from "../sync-bridge";
 import type { VaultManager } from "../vault-io";
 
@@ -89,9 +110,17 @@ export const ALL_TOOL_NAMES = [
   "codon_optimize",
   "construct_diff",
   "vault_migrate_import",
+  "clone_gateway",
+  "clone_topo_ta",
+  "protein_analyze_digest",
+  "construct_export_pdf",
+  "lims_registry_search",
+  "lims_registry_register",
+  "lims_inventory_locate",
+  "lims_export_worklist",
 ] as const;
 
-export type CrackGeneToolName = (typeof ALL_TOOL_NAMES)[number];
+export type PVaultToolName = (typeof ALL_TOOL_NAMES)[number];
 
 const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
 const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
@@ -171,10 +200,10 @@ function normalizeExportFormat(fmt: string): ExportFormat | "svg" {
     case "fa":
     case "fasta":
       return "fasta";
-    case "cgene":
-    case "cgene.json":
+    case "pvault":
+    case "pvault.json":
     case "json":
-      return "cgene";
+      return "pvault";
     case "dna":
       return "dna";
     case "rna":
@@ -234,7 +263,7 @@ export function registerAllTools(
     {
       title: "List Vault Constructs",
       description:
-        "List all sequence constructs (.cgene.json, .dna, .gb, .ape, .fa, .embl, .gff3) in the CrackGene vault with optional folder, tag, or text filters.",
+        "List all sequence constructs (.pvault.json, .dna, .gb, .ape, .fa, .embl, .gff3) in the pVault vault with optional folder, tag, or text filters.",
       inputSchema: {
         folder: z.string().optional().describe("Optional subfolder relative to vault root"),
         tag: z.string().optional().describe("Filter constructs by metadata tag"),
@@ -307,7 +336,7 @@ export function registerAllTools(
     {
       title: "Create Construct",
       description:
-        "Create a new canonical CrackGene construct from a sequence, save it to the vault, and notify any live desktop window.",
+        "Create a new canonical pVault construct from a sequence, save it to the vault, and notify any live desktop window.",
       inputSchema: {
         name: z.string().min(1).describe("Construct name"),
         sequence: z.string().min(1).describe("DNA, RNA, or protein sequence"),
@@ -317,9 +346,9 @@ export function registerAllTools(
         tags: z.array(z.string()).optional(),
         folder: z.string().optional().describe("Optional vault subfolder"),
         format: z
-          .enum(["cgene", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
+          .enum(["pvault", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
           .optional()
-          .default("cgene"),
+          .default("pvault"),
         autoAnnotate: z
           .boolean()
           .optional()
@@ -506,11 +535,11 @@ export function registerAllTools(
     {
       title: "Export Construct",
       description:
-        "Export a construct to SnapGene (.dna/.rna/.prot), GenBank (.gb), ApE (.ape), FASTA (.fa), EMBL (.embl), GFF3 (.gff3), CrackGene (.cgene.json), or publication SVG (.svg).",
+        "Export a construct to SnapGene (.dna/.rna/.prot), GenBank (.gb), ApE (.ape), FASTA (.fa), EMBL (.embl), GFF3 (.gff3), pVault (.pvault.json), or publication SVG (.svg).",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         format: z
-          .enum(["dna", "rna", "prot", "gb", "genbank", "ape", "fa", "fasta", "embl", "gff3", "cgene", "svg"])
+          .enum(["dna", "rna", "prot", "gb", "genbank", "ape", "fa", "fasta", "embl", "gff3", "pvault", "svg"])
           .describe("Target export format"),
         outputPath: z.string().optional().describe("Optional output path (relative to vault or absolute)"),
         theme: z.enum(["dark", "light"]).optional().default("light").describe("SVG theme"),
@@ -527,7 +556,7 @@ export function registerAllTools(
         const normalized = normalizeExportFormat(args.format);
         if (construct.moleculeType === "protein" && (normalized === "dna" || normalized === "rna")) {
           throw new Error(
-            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "cgene", or "svg".`,
+            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "pvault", or "svg".`,
           );
         }
         if (construct.moleculeType !== "protein" && normalized === "prot") {
@@ -583,7 +612,7 @@ export function registerAllTools(
     {
       title: "Auto-Annotate Construct",
       description:
-        "Auto-annotate a construct against the curated CrackGene common-features database plus any custom vault features.",
+        "Auto-annotate a construct against the curated pVault common-features database plus any custom vault features.",
       inputSchema: {
         construct: z.string().describe("Construct name, ID, or path"),
         minIdentity: z.number().min(0.5).max(1).optional().default(0.95),
@@ -1832,6 +1861,404 @@ export function registerAllTools(
           writtenConstructs: args.dryRun ? undefined : writtenConstructs,
           diagnostics: merged.diagnostics,
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // Helper for vault-scoped LIMS persistence (.pvault/lims.json)
+  const loadVaultLims = (): { db: LimsDatabase; filePath: string } => {
+    const filePath = path.join(vault.rootDir, ".pvault", "lims.json");
+    if (fs.existsSync(filePath)) {
+      try {
+        return { db: LimsDatabase.fromJSON(fs.readFileSync(filePath, "utf8")), filePath };
+      } catch {
+        // Fallback to seeded database if corrupted
+      }
+    }
+    return { db: createDefaultLimsDatabase(), filePath };
+  };
+  const saveVaultLims = (db: LimsDatabase, filePath: string): void => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, db.toJSON(), "utf8");
+  };
+
+  // 28. clone_gateway
+  server.registerTool(
+    "clone_gateway",
+    {
+      title: "Gateway BP / LR / MultiSite Recombination",
+      description:
+        "Simulate Gateway BP Clonase (attB x attP -> attL entry clone) or LR / MultiSite LR Clonase (attL x attR -> attB expression clone) with ccdB check and attB primer design.",
+      inputSchema: {
+        reaction: z.enum(["BP", "LR"]).describe("Gateway BP or LR recombination"),
+        insert: z.string().optional().describe("Insert construct name/path (for BP)"),
+        entryClones: z.array(z.string()).optional().describe("1–4 entry clone names/paths (for LR / MultiSite LR)"),
+        vector: z.string().describe("Donor vector (BP) or Destination vector (LR)"),
+        outputName: z.string().optional(),
+        addKozak: z.boolean().optional().default(false),
+        save: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const vec = vault.loadConstruct(args.vector).construct;
+        const result =
+          args.reaction === "BP"
+            ? (() => {
+                if (!args.insert) throw new Error("`insert` is required for Gateway BP.");
+                const ins = vault.loadConstruct(args.insert).construct;
+                return simulateGatewayBP({
+                  insert: ins,
+                  donorVector: vec,
+                  outputName: args.outputName,
+                  addKozak: args.addKozak,
+                });
+              })()
+            : (() => {
+                if (!args.entryClones || args.entryClones.length === 0) {
+                  throw new Error("`entryClones` (1-4 entries) is required for Gateway LR.");
+                }
+                const entries = args.entryClones.map((c) => vault.loadConstruct(c).construct);
+                return simulateGatewayLR({
+                  entryClones: entries,
+                  destinationVector: vec,
+                  outputName: args.outputName,
+                });
+              })();
+
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct);
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+        return okResult({
+          ok: true,
+          reaction: result.reaction,
+          constructName: result.construct.name,
+          lengthBp: result.construct.sequence.length,
+          ccdBRemoved: result.ccdBRemoved,
+          inFrameAcrossScars: result.inFrameAcrossScars,
+          scarSites: result.scarSites,
+          primerOrders: result.primerOrders,
+          warnings: result.warnings,
+          protocolMarkdown: result.protocolMarkdown,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 29. clone_topo_ta
+  server.registerTool(
+    "clone_topo_ta",
+    {
+      title: "TOPO & TA Cloning",
+      description:
+        "Simulate TOPO TA, Zero Blunt TOPO, Directional TOPO (5'-CACC), or TA Ligation with orientation-discriminating diagnostic restriction digest ranking.",
+      inputSchema: {
+        mode: z.enum(["topo_ta", "zero_blunt", "directional_topo", "ta_ligation"]).default("topo_ta"),
+        insert: z.string().describe("Insert construct name/path"),
+        vector: z.string().describe("Vector construct name/path"),
+        orientation: z.enum(["forward", "reverse"]).optional().default("forward"),
+        outputName: z.string().optional(),
+        save: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const ins = vault.loadConstruct(args.insert).construct;
+        const vec = vault.loadConstruct(args.vector).construct;
+        const result = simulateTopoTaCloning({
+          mode: args.mode as TopoTaMode,
+          insert: ins,
+          vector: vec,
+          orientation: args.orientation,
+          outputName: args.outputName,
+        });
+        let savedPath: string | undefined;
+        if (args.save) {
+          const saved = vault.saveConstruct(result.construct);
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(result.construct, saved.absolutePath, true);
+        }
+        return okResult({
+          ok: true,
+          mode: result.mode,
+          orientation: result.orientation,
+          constructName: result.construct.name,
+          lengthBp: result.construct.sequence.length,
+          diagnosticEnzymes: result.diagnosticEnzymes,
+          primerOrders: result.primerOrders,
+          warnings: result.warnings,
+          savedPath,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 30. protein_analyze_digest
+  server.registerTool(
+    "protein_analyze_digest",
+    {
+      title: "Protein Biophysical Tracks & Protease Digest",
+      description:
+        "Compute Kyte-Doolittle hydropathy, TM helices, Chou-Fasman secondary structure, pH 2-12 titration curve, and virtual SDS-PAGE protease digest (TEV, HRV 3C, Thrombin, Factor Xa, Trypsin, etc.).",
+      inputSchema: {
+        aminoAcidSequence: z.string().optional().describe("Raw 1-letter protein sequence"),
+        construct: z.string().optional().describe("Construct name/path (if translating a CDS feature)"),
+        featureName: z.string().optional().describe("CDS feature name to translate"),
+        proteases: z
+          .array(
+            z.enum([
+              "TEV",
+              "HRV_3C",
+              "Thrombin",
+              "Factor_Xa",
+              "Enterokinase",
+              "Trypsin",
+              "Chymotrypsin",
+              "Lys_C",
+              "Asp_N",
+            ]),
+          )
+          .optional()
+          .default(["TEV", "HRV_3C", "Thrombin"]),
+        windowSize: z.number().int().min(3).max(25).optional().default(9),
+      },
+    },
+    async (args) => {
+      try {
+        let aa = args.aminoAcidSequence ?? "";
+        if (!aa && args.construct) {
+          const c = vault.loadConstruct(args.construct).construct;
+          if (c.moleculeType === "protein") {
+            aa = c.sequence;
+          } else if (args.featureName) {
+            const feat = findFeatureByName(c, args.featureName);
+            if (!feat) throw new Error(`Feature "${args.featureName}" not found.`);
+            aa = translateFeature(c, feat);
+          } else {
+            aa = translateDna(c.sequence, { frame: 0 });
+          }
+        }
+        if (!aa) throw new Error("Provide `aminoAcidSequence` or `construct`.");
+
+        const props = analyzeProtein(aa);
+        const hydropathy = computeHydropathyProfile(aa, args.windowSize);
+        const secondaryStructure = predictSecondaryStructure(aa);
+        const titrationCurve = computeChargeTitrationCurve(aa);
+        const digest = digestProteinWithProteases(aa, args.proteases as ProteaseId[]);
+
+        return okResult({
+          ok: true,
+          properties: props,
+          transmembraneHelices: hydropathy.transmembraneHelices,
+          hasSignalPeptideHeuristic: hydropathy.hasSignalPeptideHeuristic,
+          secondaryStructureSummary: {
+            helixFraction: secondaryStructure.helixFraction,
+            sheetFraction: secondaryStructure.sheetFraction,
+            coilFraction: secondaryStructure.coilFraction,
+          },
+          titrationCurve,
+          digest,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 31. construct_export_pdf
+  server.registerTool(
+    "construct_export_pdf",
+    {
+      title: "Export True Vector PDF Report",
+      description:
+        "Generate a multi-page vector PDF 1.4 plasmid map, feature table, and primer specification packet.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        pageSize: z.enum(["letter", "a4"]).optional().default("letter"),
+        outputPath: z.string().optional().describe("Optional vault-relative PDF output path"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const pdfBytes = exportConstructPdf(construct, { pageSize: args.pageSize });
+        let savedPath: string | undefined;
+        if (args.outputPath) {
+          const abs = path.resolve(vault.rootDir, args.outputPath);
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.writeFileSync(abs, pdfBytes);
+          savedPath = args.outputPath;
+        }
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          byteLength: pdfBytes.length,
+          savedPath,
+          pdfBase64: args.outputPath ? undefined : bytesToBase64(pdfBytes),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 32. lims_registry_search
+  server.registerTool(
+    "lims_registry_search",
+    {
+      title: "Search Bio-Registry Entities",
+      description:
+        "Search registered plasmids (PLM), oligos (OLG), strains (STR), cell lines (CLN), and samples (SMP) in the local-first pVault LIMS database.",
+      inputSchema: {
+        query: z.string().optional().describe("Search substring across name, ID, and fields"),
+        schemaPrefix: z.string().optional().describe("Optional prefix filter (PLM, OLG, STR, CLN, PRT, ABY, SMP)"),
+      },
+    },
+    async (args) => {
+      try {
+        const { db } = loadVaultLims();
+        const schema = args.schemaPrefix ? db.getSchema(args.schemaPrefix) : undefined;
+        const entities = db.listEntities({
+          query: args.query,
+          schemaId: schema?.id,
+        });
+        return okResult({
+          ok: true,
+          count: entities.length,
+          entities,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 33. lims_registry_register
+  server.registerTool(
+    "lims_registry_register",
+    {
+      title: "Register Construct in Bio-Registry",
+      description:
+        "Register a vault construct into pVault LIMS with automatic canonical circular-rotation-invariant sequence deduplication.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        fields: z.record(z.unknown()).optional().default({}),
+        allowDuplicateSequence: z.boolean().optional().default(false),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        const { db, filePath } = loadVaultLims();
+        const entity = db.registerConstruct(construct, {
+          fields: args.fields as Record<string, SchemaFieldValue>,
+          allowDuplicateSequence: args.allowDuplicateSequence,
+        });
+        saveVaultLims(db, filePath);
+        return okResult({
+          ok: true,
+          entity,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 34. lims_inventory_locate
+  server.registerTool(
+    "lims_inventory_locate",
+    {
+      title: "Locate Freezer Boxes, Plates & Containers",
+      description:
+        "Query spatial inventory (freezers, racks, 9x9 cryo boxes, 96/384-well plates), sample containers, and low-stock volume alerts.",
+      inputSchema: {
+        entityIdOrRegistryId: z.string().optional().describe("Optional entity ID or Registry ID (e.g. PLM-0001)"),
+        includeLowStockAlerts: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const { db } = loadVaultLims();
+        const entity = args.entityIdOrRegistryId ? db.getEntity(args.entityIdOrRegistryId) : undefined;
+        const containers = db.listContainers(entity ? { entityId: entity.id } : undefined);
+        const boxes = db.listBoxes();
+        const enriched = containers.map((c) => {
+          const box = db.getBox(c.boxId);
+          return {
+            ...c,
+            boxName: box?.name,
+            locationPath: box ? db.getLocationPath(box.locationId) : undefined,
+          };
+        });
+        return okResult({
+          ok: true,
+          boxCount: boxes.length,
+          containerCount: enriched.length,
+          containers: enriched,
+          lowStockAlerts: args.includeLowStockAlerts ? db.getLowStockAlerts() : undefined,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 35. lims_export_worklist
+  server.registerTool(
+    "lims_export_worklist",
+    {
+      title: "Export Liquid-Handler Worklist or ZPL Labels",
+      description:
+        "Generate ready-to-run Beckman Echo CSV (2.5 nL quantized), Opentrons OT-2/Flex Python API v2 script, Hamilton/Tecan CSV, or Zebra ZPL II thermal barcode labels.",
+      inputSchema: {
+        format: z.enum(["echo_csv", "opentrons_py", "hamilton_csv", "zpl_labels"]),
+        robotType: z.enum(["OT-2", "Flex"]).optional().default("OT-2"),
+        tasks: z
+          .array(
+            z.object({
+              sourcePlateName: z.string().optional(),
+              sourceWell: z.string(),
+              destinationPlateName: z.string().optional(),
+              destinationWell: z.string(),
+              volumeUl: z.number().positive(),
+              sampleName: z.string().optional(),
+              registryId: z.string().optional(),
+            }),
+          )
+          .optional()
+          .default([]),
+      },
+    },
+    async (args) => {
+      try {
+        const { db } = loadVaultLims();
+        if (args.format === "zpl_labels") {
+          const containers = db.listContainers();
+          const zpl = generateZplLabels(containers, (c) => ({
+            entity: c.entityId ? db.getEntity(c.entityId) : undefined,
+            box: db.getBox(c.boxId),
+          }));
+          return okResult({ ok: true, format: args.format, labelCount: containers.length, content: zpl });
+        }
+        const tasks: LiquidTransferTask[] = args.tasks;
+        const content =
+          args.format === "echo_csv"
+            ? exportEchoWorklistCsv(tasks)
+            : args.format === "opentrons_py"
+              ? exportOpentronsPython(tasks, { robotType: args.robotType })
+              : exportHamiltonWorklistCsv(tasks);
+        return okResult({ ok: true, format: args.format, taskCount: tasks.length, content });
       } catch (err) {
         return errResult(err);
       }

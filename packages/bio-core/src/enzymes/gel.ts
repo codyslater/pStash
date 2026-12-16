@@ -4,7 +4,7 @@
  * mass-proportional fluorescence intensity, and commercial DNA ladders.
  */
 
-import { DEFAULT_LADDER_ID, DNA_LADDERS } from "@crackgene/bio-data";
+import { DEFAULT_LADDER_ID, DNA_LADDERS } from "@pvault/bio-data";
 import type { Construct } from "../types/construct";
 import type {
   DigestFragment,

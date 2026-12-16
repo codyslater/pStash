@@ -4,7 +4,7 @@ import {
   type SyncEvent,
   reverseComplement,
   sliceCircular,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   DEFAULT_LEFT_SIDEBAR_WIDTH,
   DEFAULT_RIGHT_INSPECTOR_WIDTH,
@@ -18,6 +18,7 @@ import { MigrationWizardModal, SettingsModal } from "./components/settings";
 import { LeftSidebarRail } from "./components/vault";
 import { RightInspectorPanel } from "./components/panels";
 import { CloningWizardModal } from "./components/wizards";
+import { LimsWorkspaceModal } from "./components/lims";
 import {
   ErrorBoundary,
   NewConstructModal,
@@ -76,6 +77,7 @@ export function App() {
   const newConstructOpen = useWorkbenchStore((s) => s.newConstructOpen);
   const quickStartOpen = useWorkbenchStore((s) => s.quickStartOpen);
   const shortcutsOpen = useWorkbenchStore((s) => s.shortcutsOpen);
+  const limsOpen = useWorkbenchStore((s) => s.limsOpen);
   const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
   const persistenceError = useWorkbenchStore((s) => s.persistenceError);
   const corruptedStorageRecovered = useWorkbenchStore((s) => s.corruptedStorageRecovered);
@@ -113,6 +115,7 @@ export function App() {
   const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
   const dismissQuickStart = useWorkbenchStore((s) => s.dismissQuickStart);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
+  const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
@@ -288,7 +291,7 @@ export function App() {
     }
   }, []);
 
-  // Wire Tauri native listeners (`crackgene://open-files`, startup drain, `crackgene://menu`)
+  // Wire Tauri native listeners (`pvault://open-files`, startup drain, `pvault://menu`)
   useEffect(() => {
     if (!isTauriEnvironment()) return;
     const invoke = getTauriInvoke();
@@ -324,13 +327,13 @@ export function App() {
         const listen = win.__TAURI__?.event?.listen;
         if (!listen || cancelled) return;
 
-        unlistenOpen = await listen<string[]>("crackgene://open-files", (evt) => {
+        unlistenOpen = await listen<string[]>("pvault://open-files", (evt) => {
           if (Array.isArray(evt.payload)) {
             void importNativePaths(evt.payload);
           }
         });
 
-        unlistenMenu = await listen<string>("crackgene://menu", (evt) => {
+        unlistenMenu = await listen<string>("pvault://menu", (evt) => {
           const id = evt.payload;
           const store = useWorkbenchStore.getState();
           switch (id) {
@@ -544,7 +547,7 @@ export function App() {
       liveParam === "1" ||
       liveParam === "true" ||
       Boolean(wsOverride) ||
-      window.localStorage.getItem("crackgene.liveBridge") === "true";
+      window.localStorage.getItem("pvault.liveBridge") === "true";
 
     if (!liveOptIn) return;
 
@@ -645,7 +648,7 @@ export function App() {
         type="file"
         multiple
         className="hidden"
-        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.cgene.json,.ab1,.fastq,.zip"
+        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pvault.json,.ab1,.fastq,.zip"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             void importFiles(e.target.files);
@@ -1013,6 +1016,18 @@ export function App() {
 
       <SettingsModal />
       <MigrationWizardModal />
+      <LimsWorkspaceModal
+        isOpen={limsOpen}
+        onClose={() => setLimsOpen(false)}
+        theme={theme}
+        constructs={constructs}
+        activeConstruct={activeConstruct}
+        onSelectConstruct={(id) => {
+          selectConstruct(id);
+          setLimsOpen(false);
+        }}
+        onNotify={(toast) => addToast(toast)}
+      />
 
       {/* Accessible Floating Toast Stack */}
       <div

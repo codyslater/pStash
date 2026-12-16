@@ -1,5 +1,5 @@
 /**
- * Canonical types & OS path discovery constants for CrackGene's zero-friction
+ * Canonical types & OS path discovery constants for pVault's zero-friction
  * migration engine (SnapGene, Benchling, ApE, Geneious Prime).
  *
  * 100% pure TypeScript — zero Node `fs`/`path` imports.

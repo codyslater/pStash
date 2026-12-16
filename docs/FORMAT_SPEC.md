@@ -1,14 +1,14 @@
-# CrackGene File Format Specification
+# pVault File Format Specification
 
-CrackGene is designed so scientists can drag **any** sequence, chromatogram, alignment, or legacy lab file from any colleague and open it immediately—while guaranteeing **lossless round-trip fidelity** when collaborating with SnapGene, Benchling, ApE, and GenBank users.
+pVault is designed so scientists can drag **any** sequence, chromatogram, alignment, or legacy lab file from any colleague and open it immediately—while guaranteeing **lossless round-trip fidelity** when collaborating with SnapGene, Benchling, ApE, and GenBank users.
 
-All parsers and serializers live in [`packages/bio-core/src/parsers/`](../packages/bio-core/src/parsers/) as pure TypeScript with zero Node-only filesystem dependencies, so the exact same codecs run in Web Workers, Tauri Desktop, `crackgene` CLI, and `crackgene-mcp`.
+All parsers and serializers live in [`packages/bio-core/src/parsers/`](../packages/bio-core/src/parsers/) as pure TypeScript with zero Node-only filesystem dependencies, so the exact same codecs run in Web Workers, Tauri Desktop, `pvault` CLI, and `pvault-mcp`.
 
 ---
 
-## 1. Canonical `.cgene.json` Format (`schemaVersion: "1.0.0"`)
+## 1. Canonical `.pvault.json` Format (`schemaVersion: "1.0.0"`)
 
-`.cgene.json` is CrackGene's Git-friendly, human-readable native construct format. Every imported format normalizes into the same canonical `Construct` model defined in [`packages/bio-core/src/types/construct.ts`](../packages/bio-core/src/types/construct.ts).
+`.pvault.json` is pVault's Git-friendly, human-readable native construct format. Every imported format normalizes into the same canonical `Construct` model defined in [`packages/bio-core/src/types/construct.ts`](../packages/bio-core/src/types/construct.ts).
 
 ### Coordinate & Sequence Conventions
 - **Internal coordinates:** `0`-indexed half-open intervals `[start, end)`.
@@ -21,7 +21,7 @@ All parsers and serializers live in [`packages/bio-core/src/parsers/`](../packag
 
 | Field | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
-| `schemaVersion` | `"1.0.0"` | Yes | Strict schema version validated by `parseCgene()`. |
+| `schemaVersion` | `"1.0.0"` | Yes | Strict schema version validated by `parsePvault()`. |
 | `id` | `string` | Yes | Stable construct identifier / slug. |
 | `name` | `string` | Yes | Human-readable construct title (e.g., `"pUC19"`). |
 | `description` | `string` | No | Free-text summary or GenBank `DEFINITION`. |
@@ -35,7 +35,7 @@ All parsers and serializers live in [`packages/bio-core/src/parsers/`](../packag
 | `crisprGuides` | `CrisprGuide[]` | No | Saved CRISPR protospacers, PAMs, Doench RS2 scores, base-editing hits, and cloning oligos. |
 | `metadata` | `ConstructMetadata` | Yes | `createdAt`, `updatedAt`, `sourceFormat`, `methylation` (`dam`, `dcm`, `cpg`), `tags`, `inventory`, and `preservedSnapGenePackets`. |
 
-### Minimal `.cgene.json` Example
+### Minimal `.pvault.json` Example
 
 ```json
 {
@@ -88,7 +88,7 @@ All parsers and serializers live in [`packages/bio-core/src/parsers/`](../packag
 
 ## 2. SnapGene Binary TLV Format (`.dna`, `.rna`, `.prot`, `.ftrs`)
 
-Implemented in [`packages/bio-core/src/parsers/snapgene.ts`](../packages/bio-core/src/parsers/snapgene.ts), CrackGene provides full **Read + Write** support for all four native SnapGene binary formats.
+Implemented in [`packages/bio-core/src/parsers/snapgene.ts`](../packages/bio-core/src/parsers/snapgene.ts), pVault provides full **Read + Write** support for all four native SnapGene binary formats.
 
 ### 2.1 19-Byte Binary Cookie Header
 
@@ -122,10 +122,10 @@ Offset  Size    Endian  Field
 
 ### 2.3 Canonical TLV Packet Table
 
-| Packet ID | Name | Payload Encoding | CrackGene Handling |
+| Packet ID | Name | Payload Encoding | pVault Handling |
 | :--- | :--- | :--- | :--- |
 | **`0x00` (0)** | DNA Sequence | `[flags: u8][ASCII DNA]` | Parsed & regenerated on write |
-| **`0x01` (1)** | Compressed DNA | `[flags: u8][compressed DNA]` | Legacy/uncommon; not decoded natively (CrackGene reads and writes standard `0x00` uncompressed DNA packets) |
+| **`0x01` (1)** | Compressed DNA | `[flags: u8][compressed DNA]` | Legacy/uncommon; not decoded natively (pVault reads and writes standard `0x00` uncompressed DNA packets) |
 | **`0x05` (5)** | Primers | UTF-8 XML `<Primers>` | Parsed & regenerated (`Construct.primers`) |
 | **`0x06` (6)** | Notes | UTF-8 XML `<Notes>` | Parsed & regenerated (`description`, UUID, timestamps, tags) |
 | **`0x07` (7)** | History Tree | UTF-8 XML `<HistoryTree>` | Parsed & regenerated (`Construct.history` DAG) |
@@ -152,7 +152,7 @@ construct.metadata.preservedSnapGenePackets?: Array<{
 }>;
 ```
 
-When `writeSnapGene()` serializes back to `.dna`/`.rna`/`.prot`, it emits fresh regenerated packets (`0x09`, sequence, `0x0A`, `0x05`, `0x06`, `0x07`) followed by every entry in `preservedSnapGenePackets` verbatim. Even after editing a plasmid in CrackGene or saving via `.cgene.json`, colleagues reopening the exported `.dna` file in SnapGene retain their embedded ancestor history blobs (`0x0B`), custom enzyme visibility (`0x0D`), ZTR traces (`0x12`), and custom base highlights (`0x14`).
+When `writeSnapGene()` serializes back to `.dna`/`.rna`/`.prot`, it emits fresh regenerated packets (`0x09`, sequence, `0x0A`, `0x05`, `0x06`, `0x07`) followed by every entry in `preservedSnapGenePackets` verbatim. Even after editing a plasmid in pVault or saving via `.pvault.json`, colleagues reopening the exported `.dna` file in SnapGene retain their embedded ancestor history blobs (`0x0B`), custom enzyme visibility (`0x0D`), ZTR traces (`0x12`), and custom base highlights (`0x14`).
 
 ### 2.5 SnapGene Custom Common Features (`.ftrs`)
 
@@ -168,7 +168,7 @@ Format detection (`detectFormat()` in [`packages/bio-core/src/parsers/detect.ts`
 
 | # | Format / Software | Extensions | Encoding | Magic Bytes / Sniff Signature | Preserved Metadata |
 | :-: | :--- | :--- | :--- | :--- | :--- |
-| 1 | **CrackGene Native** | `.cgene.json` | JSON | `{"schemaVersion":"1.0.0",...}` | Full canonical `Construct` (features, primers, History DAG, alignments, CRISPR, methylation, inventory, preserved TLV packets) |
+| 1 | **pVault Native** | `.pvault.json` | JSON | `{"schemaVersion":"1.0.0",...}` | Full canonical `Construct` (features, primers, History DAG, alignments, CRISPR, methylation, inventory, preserved TLV packets) |
 | 2 | **SnapGene DNA** | `.dna` | Binary TLV + XML | `0x09 00 00 00 0E "SnapGene"` (`seqType=1` / packet `0x00`) | dsDNA/ssDNA, circular/linear, Dam/Dcm/EcoKI methylation, features + colors + qualifiers, primers, notes, History Tree, unknown TLV packets verbatim |
 | 3 | **SnapGene RNA** | `.rna` | Binary TLV + XML | 19-byte SnapGene cookie (`seqType=3` / packet `0x20`) | RNA sequence, features, colors, primers/probes, notes, history |
 | 4 | **SnapGene Protein** | `.prot` | Binary TLV + XML | 19-byte SnapGene cookie (`seqType=2` / packet `0x15`) | Amino acid sequence, domains/sites/regions, colors, notes, history |
@@ -203,4 +203,4 @@ Format detection (`detectFormat()` in [`packages/bio-core/src/parsers/detect.ts`
 
 ### Tier 3 — Opaque Proprietary Formats (Actionable Guided Import)
 
-For closed binary formats whose schemas are undocumented or encrypted—**QIAGEN CLC Workbench** (`.clc`), **DNASTAR Lasergene SeqBuilder** (`.sbd`), **Clone Manager** (`.cx5`, `.cm5`), **MacVector** (`.mv`, `.mvn`), **SerialCloner Legacy** (`.cow`), and **Pharmacia ALF** (`.alf`)—`detectFormat()` recognizes the format cleanly (`tier: 3`, `format: "unsupported-proprietary"`) and returns software-specific step-by-step instructions to export as `.gb` or `.dna` and drag into CrackGene.
+For closed binary formats whose schemas are undocumented or encrypted—**QIAGEN CLC Workbench** (`.clc`), **DNASTAR Lasergene SeqBuilder** (`.sbd`), **Clone Manager** (`.cx5`, `.cm5`), **MacVector** (`.mv`, `.mvn`), **SerialCloner Legacy** (`.cow`), and **Pharmacia ALF** (`.alf`)—`detectFormat()` recognizes the format cleanly (`tier: 3`, `format: "unsupported-proprietary"`) and returns software-specific step-by-step instructions to export as `.gb` or `.dna` and drag into pVault.

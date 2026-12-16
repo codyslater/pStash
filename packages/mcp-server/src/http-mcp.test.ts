@@ -5,12 +5,12 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { PUC19_CONSTRUCT } from "@crackgene/bio-core";
+import { PUC19_CONSTRUCT } from "@pvault/bio-core";
 import {
   ALL_TOOL_NAMES,
-  type CrackGeneHttpMcpServerInstance,
+  type PVaultHttpMcpServerInstance,
   MCP_SERVER_VERSION,
-  startCrackGeneHttpMcpServer,
+  startPVaultHttpMcpServer,
 } from "./index";
 
 async function callJsonTool<T = Record<string, unknown>>(
@@ -28,21 +28,21 @@ async function callJsonTool<T = Record<string, unknown>>(
   return parsed;
 }
 
-describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
+describe("@pvault/mcp-server Streamable HTTP MCP & OpenAPI", () => {
   let tmpDir: string;
-  let openServer: CrackGeneHttpMcpServerInstance;
-  let protectedServer: CrackGeneHttpMcpServerInstance;
+  let openServer: PVaultHttpMcpServerInstance;
+  let protectedServer: PVaultHttpMcpServerInstance;
   const authToken = "cg_test_bearer_token_98765";
 
   beforeAll(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "crackgene-http-mcp-test-"));
-    openServer = await startCrackGeneHttpMcpServer({
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pvault-http-mcp-test-"));
+    openServer = await startPVaultHttpMcpServer({
       port: 0,
       host: "127.0.0.1",
       vaultDir: tmpDir,
       enableSync: false,
     });
-    protectedServer = await startCrackGeneHttpMcpServer({
+    protectedServer = await startPVaultHttpMcpServer({
       port: 0,
       host: "127.0.0.1",
       vaultDir: tmpDir,
@@ -76,10 +76,10 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     const body = (await res.json()) as Record<string, unknown>;
     expect(body).toEqual({
       status: "ok",
-      name: "crackgene-mcp",
+      name: "pvault-mcp",
       version: MCP_SERVER_VERSION,
       transport: "streamable-http",
-      tools: 27,
+      tools: 35,
       mcpEndpoint: "/mcp",
     });
   });
@@ -143,7 +143,7 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
   });
 
   it("auto-generates Bearer token when allowNoAuth is false and enforces session caps", async () => {
-    const cappedServer = await startCrackGeneHttpMcpServer({
+    const cappedServer = await startPVaultHttpMcpServer({
       port: 0,
       host: "127.0.0.1",
       vaultDir: tmpDir,
@@ -218,9 +218,9 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
       paths: Record<string, unknown>;
       components: {
         securitySchemes: Record<string, unknown>;
-        schemas: { CrackGeneToolName: { enum: string[] } };
+        schemas: { PVaultToolName: { enum: string[] } };
       };
-      "x-crackgene-tools": string[];
+      "x-pvault-tools": string[];
     };
 
     expect(spec.openapi).toBe("3.1.0");
@@ -228,8 +228,8 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     expect(spec.paths["/health"]).toBeDefined();
     expect(spec.paths["/mcp"]).toBeDefined();
     expect(spec.components.securitySchemes.BearerAuth).toBeDefined();
-    expect(spec.components.schemas.CrackGeneToolName.enum).toHaveLength(27);
-    expect(spec["x-crackgene-tools"]).toEqual([...ALL_TOOL_NAMES]);
+    expect(spec.components.schemas.PVaultToolName.enum).toHaveLength(35);
+    expect(spec["x-pvault-tools"]).toEqual([...ALL_TOOL_NAMES]);
 
     // Verify OpenAPI /mcp examples match Zod tool schemas
     const mcpPost = (spec.paths["/mcp"] as {
@@ -250,9 +250,9 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     expect(examples.verifySanger.value.params.arguments).toHaveProperty("tracePaths");
   });
 
-  it("connects via StreamableHTTPClientTransport, lists all 27 tools, and runs construct_create + construct_simulate_digest", async () => {
+  it("connects via StreamableHTTPClientTransport, lists all 35 tools, and runs construct_create + construct_simulate_digest", async () => {
     const transport = new StreamableHTTPClientTransport(new URL(openServer.mcpEndpoint));
-    const client = new Client({ name: "crackgene-http-test-client", version: "0.1.0" });
+    const client = new Client({ name: "pvault-http-test-client", version: "0.1.0" });
 
     await client.connect(transport);
     expect(transport.sessionId).toBeTruthy();
@@ -260,7 +260,7 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     try {
       const toolsRes = await client.listTools();
       const names = toolsRes.tools.map((t) => t.name).sort();
-      expect(names).toHaveLength(27);
+      expect(names).toHaveLength(35);
       expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
       const created = await callJsonTool<{ ok: boolean; name: string; relativePath: string }>(
@@ -273,8 +273,8 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
         },
       );
       expect(created.ok).toBe(true);
-      expect(created.relativePath).toBe("HttpTestPlasmid.cgene.json");
-      expect(fs.existsSync(path.join(tmpDir, "HttpTestPlasmid.cgene.json"))).toBe(true);
+      expect(created.relativePath).toBe("HttpTestPlasmid.pvault.json");
+      expect(fs.existsSync(path.join(tmpDir, "HttpTestPlasmid.pvault.json"))).toBe(true);
 
       const digest = await callJsonTool<{
         fragmentCount: number;
@@ -329,30 +329,30 @@ describe("@crackgene/mcp-server Streamable HTTP MCP & OpenAPI", () => {
         },
       },
     );
-    const authedClient = new Client({ name: "crackgene-authed-http-client", version: "0.1.0" });
+    const authedClient = new Client({ name: "pvault-authed-http-client", version: "0.1.0" });
     await authedClient.connect(authedTransport);
 
     try {
       const toolsRes = await authedClient.listTools();
-      expect(toolsRes.tools).toHaveLength(27);
+      expect(toolsRes.tools).toHaveLength(35);
       await authedTransport.terminateSession();
     } finally {
       await authedClient.close();
     }
   });
 
-  it("launches `crackgene-mcp --http` cleanly when invoked through a symlink", async () => {
+  it("launches `pvault-mcp --http` cleanly when invoked through a symlink", async () => {
     const mcpBin = path.resolve(__dirname, "../dist/index.js");
     if (!fs.existsSync(mcpBin)) {
       throw new Error(`Built MCP binary not found at ${mcpBin}. Run npm run build:mcp first.`);
     }
-    const symlinkBin = path.join(tmpDir, "crackgene-mcp-symlink.mjs");
+    const symlinkBin = path.join(tmpDir, "pvault-mcp-symlink.mjs");
     fs.symlinkSync(mcpBin, symlinkBin);
 
     const child = spawn(
       process.execPath,
       [symlinkBin, "--http", "--port", "0", "--host", "127.0.0.1", "--vault", tmpDir],
-      { env: { ...process.env, CRACKGENE_DISABLE_SYNC: "1" } },
+      { env: { ...process.env, PVAULT_DISABLE_SYNC: "1" } },
     );
 
     try {

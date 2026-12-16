@@ -6,7 +6,7 @@ import {
   Columns2,
   Command,
   Copy,
-  Dna,
+  Database,
   Download,
   GitMerge,
   HelpCircle,
@@ -26,7 +26,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { Construct } from "@crackgene/bio-core";
+import type { Construct } from "@pvault/bio-core";
 import {
   type ExportFileFormat,
   type MapMode,
@@ -65,8 +65,9 @@ const EXPORT_ITEMS: ReadonlyArray<{
   { format: "gb", label: "GenBank Flatfile", ext: ".gb" },
   { format: "ape", label: "ApE Plasmid", ext: ".ape" },
   { format: "fasta", label: "FASTA Sequence", ext: ".fasta" },
-  { format: "cgene", label: "CrackGene JSON", ext: ".cgene.json" },
+  { format: "pvault", label: "pVault JSON", ext: ".pvault.json" },
   { format: "svg", label: "Publication Vector SVG", ext: ".svg" },
+  { format: "pdf", label: "Vector PDF Report", ext: ".pdf" },
 ];
 
 export const TitleBar: React.FC = () => {
@@ -100,6 +101,7 @@ export const TitleBar: React.FC = () => {
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
+  const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
@@ -232,6 +234,12 @@ export const TitleBar: React.FC = () => {
           onSelect: () => exportConstruct(tabContextMenu.construct, "svg"),
         },
         {
+          id: "export-pdf",
+          label: "Export Vector PDF Report (.pdf)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => exportConstruct(tabContextMenu.construct, "pdf"),
+        },
+        {
           id: "close-tab",
           label: "Close Tab",
           icon: <X className="w-3.5 h-3.5" />,
@@ -255,21 +263,18 @@ export const TitleBar: React.FC = () => {
       {/* Left: Brand & Sidebar Toggle */}
       <div data-tauri-drag-region className="flex items-center gap-1.5 shrink-0">
         <div data-tauri-drag-region className="flex items-center gap-1.5 pr-0.5">
-          <div
+          <img
             data-tauri-drag-region
-            className={`w-6 h-6 rounded-md border flex items-center justify-center ${
-              isDark
-                ? "bg-[#151924] border-white/[0.12]"
-                : "bg-white border-slate-300/90 shadow-2xs"
-            }`}
-          >
-            <Dna className={`w-3.5 h-3.5 pointer-events-none ${isDark ? "text-cyan-400" : "text-indigo-600"}`} />
-          </div>
+            src="./favicon.svg"
+            alt=""
+            aria-hidden="true"
+            className="w-6 h-6 rounded-md pointer-events-none select-none shadow-2xs"
+          />
           <span
             data-tauri-drag-region
             className="text-[13px] font-semibold tracking-[-0.015em] hidden 2xl:inline"
           >
-            CrackGene
+            pVault
           </span>
         </div>
 
@@ -618,6 +623,22 @@ export const TitleBar: React.FC = () => {
           </div>
         )}
 
+        {/* LIMS / Registry / Inventory / Structured ELN CTA */}
+        <button
+          type="button"
+          onClick={() => setLimsOpen(true)}
+          aria-label="Open LIMS Registry, Inventory and ELN"
+          title="Bio-Registry, Freezer/Plate Inventory & Structured ELN"
+          className={`cg-press h-7 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+            isDark
+              ? "bg-[#0B0D12] border-white/[0.09] text-emerald-300 hover:border-emerald-400/40 hover:bg-emerald-500/10"
+              : "bg-white border-slate-300 text-emerald-700 hover:bg-emerald-50"
+          }`}
+        >
+          <Database className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">LIMS</span>
+        </button>
+
         {/* Quick Clone Wizard CTA */}
         <button
           type="button"
@@ -700,7 +721,7 @@ export const TitleBar: React.FC = () => {
                     role="menuitem"
                     onClick={() => {
                       setExportMenuOpen(false);
-                      window.dispatchEvent(new CustomEvent("crackgene:export-png"));
+                      window.dispatchEvent(new CustomEvent("pvault:export-png"));
                     }}
                     className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
                       isDark
@@ -752,7 +773,7 @@ export const TitleBar: React.FC = () => {
         {/* Live Bridge Status Pill */}
         {wsBridgeStatus === "connected" && (
           <span
-            title="Connected to local CrackGene CLI / MCP live bridge"
+            title="Connected to local pVault CLI / MCP live bridge"
             className={`hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
               isDark
                 ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"

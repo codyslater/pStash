@@ -28,7 +28,7 @@ import type {
   Feature,
   Primer,
   VerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   type CanvasTheme,
   type CanvasThemeMode,

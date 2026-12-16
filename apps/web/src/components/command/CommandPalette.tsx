@@ -31,7 +31,7 @@ import {
   type CutSite,
   parseMultipleConstructs,
   searchWorkspace,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
 import { formatShortcut, useModalFocusTrap } from "../common";
@@ -220,8 +220,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         title: "Remote fetch blocked by browser CORS or network",
         description:
           err instanceof Error
-            ? `${err.message}. Web browsers block cross-origin Addgene requests — use CrackGene Desktop, run \`crackgene fetch ${targetHint}\`, or drag a downloaded .gb/.dna file.`
-            : "Browser CORS or offline network blocked fetch. Drag a local .gb/.dna file into CrackGene.",
+            ? `${err.message}. Web browsers block cross-origin Addgene requests — use pVault Desktop, run \`pvault fetch ${targetHint}\`, or drag a downloaded .gb/.dna file.`
+            : "Browser CORS or offline network blocked fetch. Drag a local .gb/.dna file into pVault.",
       });
     } finally {
       setFetchingOnline(false);
@@ -598,7 +598,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: "action-quickstart",
         group: "Actions",
         title: "Open Quick-Start Tour (4 Steps)",
-        subtitle: "Interactive walkthrough of CrackGene workflows",
+        subtitle: "Interactive walkthrough of pVault workflows",
         icon: <Sparkles className={`w-4 h-4 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
         keywords: "quick start tour onboarding guide welcome help",
         onSelect: () => {

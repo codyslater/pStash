@@ -1,4 +1,5 @@
 pub mod agent_setup;
+pub mod crispr_offtarget;
 pub mod fs_vault;
 pub mod mcp_bridge;
 pub mod migration_probe;
@@ -54,7 +55,7 @@ fn is_supported_open_file(path: &std::path::Path) -> bool {
         return false;
     }
     let lower = path.to_string_lossy().to_lowercase();
-    if lower.ends_with(".cgene.json") {
+    if lower.ends_with(".pvault.json") {
         return true;
     }
     path.extension()
@@ -164,7 +165,7 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     {
         let app_menu = Submenu::with_items(
             app,
-            "CrackGene",
+            "pVault",
             true,
             &[
                 &PredefinedMenuItem::about(app, None, None)?,
@@ -187,7 +188,7 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let ws_port = std::env::var("CRACKGENE_WS_PORT")
+    let ws_port = std::env::var("PVAULT_WS_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(DEFAULT_WS_BRIDGE_PORT);
@@ -213,7 +214,7 @@ pub fn run() {
 
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
-                let _ = app_handle.emit("crackgene://menu", id);
+                let _ = app_handle.emit("pvault://menu", id);
             });
 
             // Apply native macOS vibrancy or Windows Mica/Acrylic
@@ -227,7 +228,7 @@ pub fn run() {
             // Queue & emit any CLI argv files passed on launch
             if !cli_files.is_empty() {
                 app.state::<PendingOpenFiles>().push_paths(cli_files.clone());
-                let _ = app.emit("crackgene://open-files", &cli_files);
+                let _ = app.emit("pvault://open-files", &cli_files);
             }
 
             Ok(())
@@ -255,9 +256,12 @@ pub fn run() {
             agent_setup::get_http_mcp_status,
             agent_setup::start_http_mcp_server,
             agent_setup::stop_http_mcp_server,
+            crispr_offtarget::crispr_list_genomes,
+            crispr_offtarget::crispr_build_genome_index,
+            crispr_offtarget::crispr_search_offtargets,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building CrackGene desktop application");
+        .expect("error while building pVault desktop application");
 
     app.run(|app_handle, event| match event {
         #[cfg(target_os = "macos")]
@@ -270,7 +274,7 @@ pub fn run() {
                 .collect();
             if !paths.is_empty() {
                 app_handle.state::<PendingOpenFiles>().push_paths(paths.clone());
-                let _ = app_handle.emit("crackgene://open-files", &paths);
+                let _ = app_handle.emit("pvault://open-files", &paths);
                 if let Some(window) = app_handle.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.set_focus();

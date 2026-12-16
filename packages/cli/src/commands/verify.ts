@@ -5,7 +5,7 @@ import {
   type VerificationReport,
   verifySangerTraces,
   verifyWholePlasmid,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import { printError, printJson, renderVerificationReport } from "../formatters";
 import {
   assertDnaConstruct,
@@ -30,16 +30,16 @@ export function registerVerifyCommand(program: Command): void {
     .option("--min-coverage <pct>", "Minimum coverage percent to pass (0-100; default 95 for whole-plasmid)")
     .option("--min-allele-fraction <f>", "Minimum allele fraction for read-pile variant calling", "0.35")
     .option("--min-depth <n>", "Minimum read depth for read-pile variant calling", "5")
-    .option("--sync", "Broadcast verification report to live CrackGene Desktop app")
+    .option("--sync", "Broadcast verification report to live pVault Desktop app")
     .option("--json", "Output strict JSON")
     .addHelpText(
       "after",
       [
         "",
         "Examples:",
-        "  $ crackgene verify pET28a-eGFP clone1_fwd.ab1 clone1_rev.ab1 --json",
-        "  $ crackgene verify pUC19 plasmidsaurus_consensus.fasta --min-coverage 95 --json",
-        "  $ crackgene verify pUC19 nanopore_reads.fastq.gz --fastq --min-depth 10",
+        "  $ pvault verify pET28a-eGFP clone1_fwd.ab1 clone1_rev.ab1 --json",
+        "  $ pvault verify pUC19 plasmidsaurus_consensus.fasta --min-coverage 95 --json",
+        "  $ pvault verify pUC19 nanopore_reads.fastq.gz --fastq --min-depth 10",
       ].join("\n"),
     )
     .action(

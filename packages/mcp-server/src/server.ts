@@ -1,5 +1,5 @@
 /**
- * Factory and STDIO runner for the CrackGene MCP Server.
+ * Factory and STDIO runner for the pVault MCP Server.
  *
  * Designed so tests can connect in-memory via `InMemoryTransport` while
  * production agents (Claude Code/Desktop, Codex, Antigravity, Cursor) connect
@@ -16,7 +16,7 @@ import { VaultManager } from "./vault-io";
 
 export const MCP_SERVER_VERSION = "0.1.0" as const;
 
-export interface CrackGeneMcpServerOptions {
+export interface PVaultMcpServerOptions {
   vaultDir?: string;
   allowExternalPaths?: boolean;
   wsUrl?: string;
@@ -25,7 +25,7 @@ export interface CrackGeneMcpServerOptions {
   version?: string;
 }
 
-export interface CrackGeneMcpServerInstance {
+export interface PVaultMcpServerInstance {
   server: McpServer;
   vault: VaultManager;
   sync: SyncBridge;
@@ -34,12 +34,12 @@ export interface CrackGeneMcpServerInstance {
 }
 
 /**
- * Create a fully wired CrackGene `McpServer` instance with all 27 tools,
+ * Create a fully wired pVault `McpServer` instance with all 27 tools,
  * vault resources, and cloning/verification prompts registered.
  */
-export function createCrackGeneMcpServer(
-  options: CrackGeneMcpServerOptions = {},
-): CrackGeneMcpServerInstance {
+export function createPVaultMcpServer(
+  options: PVaultMcpServerOptions = {},
+): PVaultMcpServerInstance {
   const vault = new VaultManager(options.vaultDir, {
     allowExternalPaths: options.allowExternalPaths,
   });
@@ -50,7 +50,7 @@ export function createCrackGeneMcpServer(
   });
 
   const server = new McpServer({
-    name: options.name ?? "crackgene-mcp",
+    name: options.name ?? "pvault-mcp",
     version: options.version ?? MCP_SERVER_VERSION,
   });
 
@@ -70,12 +70,12 @@ export function createCrackGeneMcpServer(
 }
 
 /**
- * Launch the CrackGene MCP server attached to `StdioServerTransport`.
+ * Launch the pVault MCP server attached to `StdioServerTransport`.
  */
 export async function runMcpStdioServer(
-  options: CrackGeneMcpServerOptions = {},
-): Promise<CrackGeneMcpServerInstance> {
-  const instance = createCrackGeneMcpServer(options);
+  options: PVaultMcpServerOptions = {},
+): Promise<PVaultMcpServerInstance> {
+  const instance = createPVaultMcpServer(options);
   const transport = new StdioServerTransport();
   await instance.server.connect(transport);
   return instance;

@@ -34,7 +34,7 @@ import {
   type SangerVerificationReport,
   type VerificationReport,
   type WholePlasmidVerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   ChromatogramCanvas,
   type ChromatogramCanvasHandle,

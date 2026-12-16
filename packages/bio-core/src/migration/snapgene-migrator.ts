@@ -386,7 +386,7 @@ export function migrateSnapGeneFiles(
         detected.format === "genbank" ||
         detected.format === "ape" ||
         detected.format === "fasta" ||
-        detected.format === "cgene" ||
+        detected.format === "pvault" ||
         detected.format === "embl" ||
         detected.format === "gff3"
       ) {

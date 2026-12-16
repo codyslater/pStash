@@ -1,5 +1,5 @@
 /**
- * Full Read + Write CrackGene native `.cgene.json` codec with schema validation.
+ * Full Read + Write pVault native `.pvault.json` codec with schema validation.
  */
 
 import type {
@@ -46,28 +46,28 @@ function validateFeatureSegment(
 ): FeatureSegment {
   if (!isPlainObject(rawSeg)) {
     throw new Error(
-      `Invalid .cgene.json: features[${featIdx}].segments[${segIdx}] must be an object`
+      `Invalid .pvault.json: features[${featIdx}].segments[${segIdx}] must be an object`
     );
   }
   const { start, end } = rawSeg;
   if (!isNonNegativeInt(start) || !isNonNegativeInt(end)) {
     throw new Error(
-      `Invalid .cgene.json: features[${featIdx}].segments[${segIdx}] requires non-negative integer start/end`
+      `Invalid .pvault.json: features[${featIdx}].segments[${segIdx}] requires non-negative integer start/end`
     );
   }
   if (seqLen > 0 && (start > seqLen || end > seqLen)) {
     throw new Error(
-      `Invalid .cgene.json: features[${featIdx}].segments[${segIdx}] (${start}..${end}) exceeds sequence length (${seqLen})`
+      `Invalid .pvault.json: features[${featIdx}].segments[${segIdx}] (${start}..${end}) exceeds sequence length (${seqLen})`
     );
   }
   if (topology === "linear" && start >= end) {
     throw new Error(
-      `Invalid .cgene.json: features[${featIdx}].segments[${segIdx}] linear segment must have start < end (${start}..${end})`
+      `Invalid .pvault.json: features[${featIdx}].segments[${segIdx}] linear segment must have start < end (${start}..${end})`
     );
   }
   if (topology === "circular" && start === end && seqLen > 0) {
     throw new Error(
-      `Invalid .cgene.json: features[${featIdx}].segments[${segIdx}] cannot be empty (${start}..${end})`
+      `Invalid .pvault.json: features[${featIdx}].segments[${segIdx}] cannot be empty (${start}..${end})`
     );
   }
   return { start, end };
@@ -80,22 +80,22 @@ function validateFeature(
   topology: Topology
 ): Feature {
   if (!isPlainObject(rawFeat)) {
-    throw new Error(`Invalid .cgene.json: features[${idx}] must be an object`);
+    throw new Error(`Invalid .pvault.json: features[${idx}] must be an object`);
   }
   if (typeof rawFeat.id !== "string" || !rawFeat.id.trim()) {
-    throw new Error(`Invalid .cgene.json: features[${idx}].id must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: features[${idx}].id must be a non-empty string`);
   }
   if (typeof rawFeat.name !== "string" || !rawFeat.name.trim()) {
-    throw new Error(`Invalid .cgene.json: features[${idx}].name must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: features[${idx}].name must be a non-empty string`);
   }
   if (!Array.isArray(rawFeat.segments) || rawFeat.segments.length === 0) {
     throw new Error(
-      `Invalid .cgene.json: features[${idx}] ("${rawFeat.name}") must have a non-empty segments array`
+      `Invalid .pvault.json: features[${idx}] ("${rawFeat.name}") must have a non-empty segments array`
     );
   }
   if (!VALID_STRANDS.has(rawFeat.strand as Strand)) {
     throw new Error(
-      `Invalid .cgene.json: features[${idx}] ("${rawFeat.name}") has invalid strand "${String(rawFeat.strand)}"`
+      `Invalid .pvault.json: features[${idx}] ("${rawFeat.name}") has invalid strand "${String(rawFeat.strand)}"`
     );
   }
 
@@ -114,7 +114,7 @@ function validateFeature(
   if (rawFeat.qualifiers !== undefined) {
     if (!isPlainObject(rawFeat.qualifiers)) {
       throw new Error(
-        `Invalid .cgene.json: features[${idx}].qualifiers must be an object`
+        `Invalid .pvault.json: features[${idx}].qualifiers must be an object`
       );
     }
     const cleanQ: Record<string, string[]> = {};
@@ -157,30 +157,30 @@ function validatePrimer(
   seqLen: number
 ): Primer {
   if (!isPlainObject(rawPrimer)) {
-    throw new Error(`Invalid .cgene.json: primers[${idx}] must be an object`);
+    throw new Error(`Invalid .pvault.json: primers[${idx}] must be an object`);
   }
   if (typeof rawPrimer.id !== "string" || !rawPrimer.id.trim()) {
-    throw new Error(`Invalid .cgene.json: primers[${idx}].id must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: primers[${idx}].id must be a non-empty string`);
   }
   if (typeof rawPrimer.name !== "string" || !rawPrimer.name.trim()) {
-    throw new Error(`Invalid .cgene.json: primers[${idx}].name must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: primers[${idx}].name must be a non-empty string`);
   }
   if (typeof rawPrimer.sequence !== "string" || !rawPrimer.sequence.trim()) {
-    throw new Error(`Invalid .cgene.json: primers[${idx}].sequence must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: primers[${idx}].sequence must be a non-empty string`);
   }
   if (!isNonNegativeInt(rawPrimer.start) || !isNonNegativeInt(rawPrimer.end)) {
     throw new Error(
-      `Invalid .cgene.json: primers[${idx}] requires non-negative integer start/end`
+      `Invalid .pvault.json: primers[${idx}] requires non-negative integer start/end`
     );
   }
   if (seqLen > 0 && (rawPrimer.start > seqLen || rawPrimer.end > seqLen)) {
     throw new Error(
-      `Invalid .cgene.json: primers[${idx}] coordinates (${rawPrimer.start}..${rawPrimer.end}) exceed sequence length (${seqLen})`
+      `Invalid .pvault.json: primers[${idx}] coordinates (${rawPrimer.start}..${rawPrimer.end}) exceed sequence length (${seqLen})`
     );
   }
   if (rawPrimer.strand !== 1 && rawPrimer.strand !== -1) {
     throw new Error(
-      `Invalid .cgene.json: primers[${idx}].strand must be 1 or -1 (got "${String(rawPrimer.strand)}")`
+      `Invalid .pvault.json: primers[${idx}].strand must be 1 or -1 (got "${String(rawPrimer.strand)}")`
     );
   }
 
@@ -215,16 +215,16 @@ function validatePrimer(
 
 function validateHistoryNode(rawNode: unknown, idx: number, fallbackIso: string): CloningHistoryNode {
   if (!isPlainObject(rawNode)) {
-    throw new Error(`Invalid .cgene.json: history[${idx}] must be an object`);
+    throw new Error(`Invalid .pvault.json: history[${idx}] must be an object`);
   }
   if (typeof rawNode.id !== "string" || !rawNode.id.trim()) {
-    throw new Error(`Invalid .cgene.json: history[${idx}].id must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: history[${idx}].id must be a non-empty string`);
   }
   if (typeof rawNode.operation !== "string" || !rawNode.operation.trim()) {
-    throw new Error(`Invalid .cgene.json: history[${idx}].operation must be a string`);
+    throw new Error(`Invalid .pvault.json: history[${idx}].operation must be a string`);
   }
   if (typeof rawNode.summary !== "string") {
-    throw new Error(`Invalid .cgene.json: history[${idx}].summary must be a string`);
+    throw new Error(`Invalid .pvault.json: history[${idx}].summary must be a string`);
   }
   const parentIds = Array.isArray(rawNode.parentIds)
     ? rawNode.parentIds.filter((p): p is string => typeof p === "string")
@@ -240,26 +240,26 @@ function validateHistoryNode(rawNode: unknown, idx: number, fallbackIso: string)
 
 function validateAlignmentRecord(rawRec: unknown, idx: number, fallbackIso: string): AlignmentRecord {
   if (!isPlainObject(rawRec)) {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}] must be an object`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}] must be an object`);
   }
   if (typeof rawRec.id !== "string" || !rawRec.id.trim()) {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}].id must be a non-empty string`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}].id must be a non-empty string`);
   }
   if (typeof rawRec.readName !== "string") {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}].readName must be a string`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}].readName must be a string`);
   }
   if (rawRec.strand !== 1 && rawRec.strand !== -1) {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}].strand must be 1 or -1`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}].strand must be 1 or -1`);
   }
   if (!isNonNegativeInt(rawRec.refStart) || !isNonNegativeInt(rawRec.refEnd)) {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}] requires non-negative integer refStart/refEnd`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}] requires non-negative integer refStart/refEnd`);
   }
   if (!Array.isArray(rawRec.variants)) {
-    throw new Error(`Invalid .cgene.json: alignments[${idx}].variants must be an array`);
+    throw new Error(`Invalid .pvault.json: alignments[${idx}].variants must be an array`);
   }
   const variants: AlignmentVariant[] = rawRec.variants.map((v, vIdx) => {
     if (!isPlainObject(v)) {
-      throw new Error(`Invalid .cgene.json: alignments[${idx}].variants[${vIdx}] must be an object`);
+      throw new Error(`Invalid .pvault.json: alignments[${idx}].variants[${vIdx}] must be an object`);
     }
     if (
       !isNonNegativeInt(v.refPos) ||
@@ -267,7 +267,7 @@ function validateAlignmentRecord(rawRec: unknown, idx: number, fallbackIso: stri
       !isNonNegativeInt(v.readPos)
     ) {
       throw new Error(
-        `Invalid .cgene.json: alignments[${idx}].variants[${vIdx}] requires non-negative integer refPos/refEnd/readPos`
+        `Invalid .pvault.json: alignments[${idx}].variants[${vIdx}] requires non-negative integer refPos/refEnd/readPos`
       );
     }
     return v as unknown as AlignmentVariant;
@@ -286,64 +286,64 @@ function validateAlignmentRecord(rawRec: unknown, idx: number, fallbackIso: stri
   };
 }
 
-/** Validate and parse a `.cgene.json` document into a canonical `Construct`. */
-export function parseCgene(input: Uint8Array | ArrayBuffer | string): Construct {
+/** Validate and parse a `.pvault.json` document into a canonical `Construct`. */
+export function parsePvault(input: Uint8Array | ArrayBuffer | string): Construct {
   const text = toText(input);
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch (err) {
     throw new Error(
-      `Invalid .cgene.json JSON: ${err instanceof Error ? err.message : String(err)}`
+      `Invalid .pvault.json JSON: ${err instanceof Error ? err.message : String(err)}`
     );
   }
 
   if (!isPlainObject(raw)) {
-    throw new Error("Invalid .cgene.json: root must be a JSON object");
+    throw new Error("Invalid .pvault.json: root must be a JSON object");
   }
 
   const obj = raw;
   if (obj.schemaVersion !== "1.0.0") {
     throw new Error(
-      `Unsupported .cgene.json schemaVersion "${String(obj.schemaVersion)}" (expected "1.0.0")`
+      `Unsupported .pvault.json schemaVersion "${String(obj.schemaVersion)}" (expected "1.0.0")`
     );
   }
   if (typeof obj.id !== "string" || !obj.id.trim()) {
-    throw new Error("Invalid .cgene.json: missing string field `id`");
+    throw new Error("Invalid .pvault.json: missing string field `id`");
   }
   if (typeof obj.name !== "string" || !obj.name.trim()) {
-    throw new Error("Invalid .cgene.json: missing string field `name`");
+    throw new Error("Invalid .pvault.json: missing string field `name`");
   }
   if (typeof obj.sequence !== "string") {
-    throw new Error("Invalid .cgene.json: missing string field `sequence`");
+    throw new Error("Invalid .pvault.json: missing string field `sequence`");
   }
   if (!VALID_TOPOLOGIES.has(obj.topology as Topology)) {
     throw new Error(
-      `Invalid .cgene.json: invalid topology "${String(obj.topology)}"`
+      `Invalid .pvault.json: invalid topology "${String(obj.topology)}"`
     );
   }
   if (!VALID_MOLECULE_TYPES.has(obj.moleculeType as MoleculeType)) {
     throw new Error(
-      `Invalid .cgene.json: invalid moleculeType "${String(obj.moleculeType)}"`
+      `Invalid .pvault.json: invalid moleculeType "${String(obj.moleculeType)}"`
     );
   }
   if (!Array.isArray(obj.features)) {
-    throw new Error("Invalid .cgene.json: `features` must be an array");
+    throw new Error("Invalid .pvault.json: `features` must be an array");
   }
   if (!Array.isArray(obj.primers)) {
-    throw new Error("Invalid .cgene.json: `primers` must be an array");
+    throw new Error("Invalid .pvault.json: `primers` must be an array");
   }
   if (!Array.isArray(obj.history)) {
-    throw new Error("Invalid .cgene.json: `history` must be an array");
+    throw new Error("Invalid .pvault.json: `history` must be an array");
   }
   if (!Array.isArray(obj.alignments)) {
-    throw new Error("Invalid .cgene.json: `alignments` must be an array");
+    throw new Error("Invalid .pvault.json: `alignments` must be an array");
   }
   if (!isPlainObject(obj.metadata)) {
-    throw new Error("Invalid .cgene.json: missing `metadata` object");
+    throw new Error("Invalid .pvault.json: missing `metadata` object");
   }
   if (obj.crisprGuides !== undefined && !Array.isArray(obj.crisprGuides)) {
-    throw new Error("Invalid .cgene.json: `crisprGuides` must be an array when present");
+    throw new Error("Invalid .pvault.json: `crisprGuides` must be an array when present");
   }
 
   const topology = obj.topology as Topology;
@@ -395,8 +395,8 @@ export function parseCgene(input: Uint8Array | ArrayBuffer | string): Construct 
   };
 }
 
-/** Serialize a canonical `Construct` to `.cgene.json`. */
-export function writeCgene(construct: Construct, pretty = true): string {
+/** Serialize a canonical `Construct` to `.pvault.json`. */
+export function writePvault(construct: Construct, pretty = true): string {
   const normalized: Construct = {
     ...construct,
     schemaVersion: "1.0.0",

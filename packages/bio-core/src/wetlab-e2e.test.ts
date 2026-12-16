@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { REBASE_ENZYMES } from "@crackgene/bio-data";
+import { REBASE_ENZYMES } from "@pvault/bio-data";
 import {
   type Ab1TraceData,
   type Construct,
@@ -126,7 +126,7 @@ function mutateWithDeterministicNoise(
   return chars.join("");
 }
 
-describe("CrackGene Wet-Lab End-to-End Integration Benchmarks", () => {
+describe("pVault Wet-Lab End-to-End Integration Benchmarks", () => {
   // =========================================================================
   // Workflow 1: pUC19 Full Benchmark
   // =========================================================================
@@ -742,7 +742,7 @@ describe("CrackGene Wet-Lab End-to-End Integration Benchmarks", () => {
     expect(apeBundle.customFeatures[0].name).toBe("ApE_TEV_Linker");
     expect(apeBundle.customFeatures[0].color).toBe("#00FFFF"); // Tk cyan -> hex
 
-    // 4. Sequentially merge all 3 platform bundles into a single CrackGene vault state
+    // 4. Sequentially merge all 3 platform bundles into a single pVault vault state
     let vaultState = createEmptyVaultState();
     const mergeSg = mergeMigrationBundle(vaultState, sgBundle, "skip");
     vaultState = mergeSg.mergedState;

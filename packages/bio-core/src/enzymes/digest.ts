@@ -9,7 +9,7 @@
  * - Exact 5' / 3' / blunt overhang calculation on both CutSites and DigestFragments
  */
 
-import { REBASE_ENZYMES, getEnzyme as getDefaultEnzyme } from "@crackgene/bio-data";
+import { REBASE_ENZYMES, getEnzyme as getDefaultEnzyme } from "@pvault/bio-data";
 import type { Construct, MethylationState, Topology } from "../types/construct";
 import type {
   CutSite,
@@ -65,7 +65,7 @@ function lookupEnzymeInList(
 
 /**
  * Resolve an array of enzyme names to `RestrictionEnzyme` definitions using either
- * a provided custom enzyme list or the default `@crackgene/bio-data` REBASE database.
+ * a provided custom enzyme list or the default `@pvault/bio-data` REBASE database.
  */
 export function resolveEnzymes(
   enzymeNames: readonly string[],
@@ -87,7 +87,7 @@ export function resolveEnzymes(
 }
 
 export interface FindRestrictionSitesOptions {
-  /** Custom enzyme database (defaults to `REBASE_ENZYMES` from `@crackgene/bio-data`). */
+  /** Custom enzyme database (defaults to `REBASE_ENZYMES` from `@pvault/bio-data`). */
   enzymes?: readonly RestrictionEnzyme[];
   /** Restrict search to specific enzyme names (case-insensitive, supports `-HF` aliases). */
   enzymeNames?: readonly string[];

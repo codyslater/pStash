@@ -1,7 +1,7 @@
 /**
  * Fast circular-aware k-mer seed & extend plasmid auto-annotation engine.
  *
- * Matches a Construct against `COMMON_FEATURES` from `@crackgene/bio-data` plus
+ * Matches a Construct against `COMMON_FEATURES` from `@pvault/bio-data` plus
  * optional user custom feature libraries:
  * - Fast k-mer seed indexing (default k=12, adaptive k=6/8 for short promoters/tags)
  * - Circular wrap-around extension & verification
@@ -10,9 +10,15 @@
  *   6xHis inside 6xHis-eGFP) while eliminating duplicate hits of the same feature/origin
  */
 
-import { COMMON_FEATURES } from "@crackgene/bio-data";
+import {
+  COMMON_FEATURES,
+  PROTEIN_FEATURE_TEMPLATES,
+  type ProteinFeatureTemplate,
+} from "@pvault/bio-data";
 import type { Construct, Feature, FeatureSegment, FeatureType, Strand } from "../types/construct";
 import { normalizeSequence, reverseComplement } from "../sequence/iupac";
+import { translateDna } from "../sequence/translation";
+import { mergeFeaturePacks, type FeaturePack } from "./feature-pack";
 
 export interface FeatureTemplate {
   id: string;
@@ -26,12 +32,20 @@ export interface FeatureTemplate {
 }
 
 export interface AutoAnnotateOptions {
-  /** Feature library to search against (defaults to `COMMON_FEATURES` from `@crackgene/bio-data`). */
+  /** Feature library to search against (defaults to `COMMON_FEATURES` from `@pvault/bio-data`). */
   featureLibrary?: readonly FeatureTemplate[];
   /** Additional user custom features searched alongside `featureLibrary`. */
   customFeatures?: readonly FeatureTemplate[];
+  /** Optional external `.cgpack` feature packs merged into both DNA and protein searches. */
+  featurePacks?: readonly FeaturePack[];
+  /** Enable codon-agnostic 6-frame translated protein matching (default: true). */
+  enableProteinSearch?: boolean;
+  /** Optional protein feature library (defaults to `PROTEIN_FEATURE_TEMPLATES`). */
+  proteinLibrary?: readonly ProteinFeatureTemplate[];
   /** Minimum sequence identity fraction in (0, 1] (default: 0.95). */
   minIdentity?: number;
+  /** Minimum amino-acid identity fraction for 6-frame protein search (default: 0.90). */
+  minProteinIdentity?: number;
   /** Minimum coverage of the template feature sequence in (0, 1] (default: 0.85). */
   minCoverage?: number;
   /** Primary k-mer seed size for features >= 36 bp (default: 12). */
@@ -57,6 +71,10 @@ export interface AnnotationHit {
   coverage: number;
   mismatches: number;
   wrapsOrigin: boolean;
+  matchMode?: "dna" | "protein_6frame";
+  isPartial?: boolean;
+  sourceDb?: string;
+  accession?: string;
   aliases?: readonly string[];
   description?: string;
 }
@@ -372,7 +390,11 @@ export function autoAnnotateConstruct(
   const {
     featureLibrary = COMMON_FEATURES as readonly FeatureTemplate[],
     customFeatures = [],
+    featurePacks = [],
+    enableProteinSearch = true,
+    proteinLibrary = PROTEIN_FEATURE_TEMPLATES,
     minIdentity = 0.95,
+    minProteinIdentity = 0.9,
     minCoverage = 0.85,
     kmerSize = 12,
     preserveExisting = true,
@@ -386,8 +408,16 @@ export function autoAnnotateConstruct(
   }
 
   const isCircular = construct.topology === "circular";
-  const library: FeatureTemplate[] = [...featureLibrary, ...customFeatures];
-  if (library.length === 0) {
+  const mergedPacks = featurePacks.length > 0 ? mergeFeaturePacks(featurePacks) : null;
+  const library: FeatureTemplate[] = [
+    ...featureLibrary,
+    ...customFeatures,
+    ...(mergedPacks?.dnaFeatures ?? []),
+  ];
+  const combinedProteins: ProteinFeatureTemplate[] = enableProteinSearch
+    ? [...proteinLibrary, ...(mergedPacks?.proteinFeatures ?? [])]
+    : [];
+  if (library.length === 0 && combinedProteins.length === 0) {
     return { construct: { ...construct }, newFeatures: [], hits: [] };
   }
 
@@ -553,6 +583,116 @@ export function autoAnnotateConstruct(
     scanStrand(-1, targetRev, revLongIdx, revShortIdx);
   }
 
+  // Codon-agnostic 6-frame translated protein seed-and-extend (catches codon-optimized CDSs & tags)
+  if (enableProteinSearch && combinedProteins.length > 0 && len >= 18) {
+    const kProt = 5;
+    const frameTranslations: Array<{
+      strand: 1 | -1;
+      frameOffset: number;
+      aa: string;
+      aaIdx: Map<string, number[]>;
+      maxAaStart: number;
+    }> = [];
+
+    for (const strandVal of [1, -1] as const) {
+      const targetStr = strandVal === 1 ? targetFwd : targetRev;
+      for (let f = 0; f < 3; f++) {
+        const sliced = targetStr.slice(f);
+        const aa = translateDna(sliced, { frame: 0 });
+        const maxAaStart = isCircular ? Math.ceil(len / 3) + 2 : aa.length;
+        const aaIdx = buildKmerIndex(aa, kProt, maxAaStart);
+        frameTranslations.push({
+          strand: strandVal,
+          frameOffset: f,
+          aa,
+          aaIdx,
+          maxAaStart,
+        });
+      }
+    }
+
+    for (const ptmpl of combinedProteins) {
+      const refAa = ptmpl.aminoAcidSequence.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, "");
+      const pLen = refAa.length;
+      if (pLen < 6 || pLen * 3 > len) continue;
+      const effMinId = pLen < 12 ? 1.0 : minProteinIdentity;
+      const effMinCov = pLen < 15 ? 1.0 : minCoverage;
+
+      const step = Math.max(1, Math.min(4, Math.floor(pLen / 8)));
+      const seedOffsets: number[] = [];
+      for (let off = 0; off + kProt <= pLen; off += step) {
+        seedOffsets.push(off);
+      }
+      if (seedOffsets.length === 0) continue;
+
+      for (const ft of frameTranslations) {
+        const diagVotes = new Map<number, number>();
+        for (const off of seedOffsets) {
+          const seed = refAa.slice(off, off + kProt);
+          const hits = ft.aaIdx.get(seed);
+          if (!hits) continue;
+          for (const aPos of hits) {
+            const diag = aPos - off;
+            if (diag < 0 || diag >= ft.maxAaStart) continue;
+            diagVotes.set(diag, (diagVotes.get(diag) ?? 0) + 1);
+          }
+        }
+        if (diagVotes.size === 0) continue;
+
+        const checkedDiags = new Set<number>();
+        const sorted = [...diagVotes.entries()].sort((a, b) => b[1] - a[1]);
+        for (const [diag, votes] of sorted) {
+          if (pLen >= 30 && seedOffsets.length >= 6 && votes < 2) continue;
+          if (checkedDiags.has(diag)) continue;
+          checkedDiags.add(diag);
+
+          if (diag + pLen > ft.aa.length) continue;
+          let matches = 0;
+          let internalStops = 0;
+          for (let i = 0; i < pLen; i++) {
+            const c = ft.aa[diag + i];
+            if (c === "*" && i < pLen - 1) internalStops++;
+            if (c === refAa[i]) matches++;
+          }
+          if (internalStops > 0) continue;
+          const id = matches / pLen;
+          if (id < effMinId) continue;
+          const cov = 1.0;
+          if (cov < effMinCov) continue;
+
+          const bpStartOnStrand = ft.frameOffset + diag * 3;
+          const bpLen = pLen * 3;
+          const canonStart = isCircular ? mod(bpStartOnStrand, len) : bpStartOnStrand;
+          if (!isCircular && canonStart + bpLen > len) continue;
+          const geom = toForwardSegments(canonStart, bpLen, len, ft.strand);
+
+          rawHits.push({
+            templateId: ptmpl.id,
+            name: ptmpl.name,
+            type: ptmpl.type,
+            color: ptmpl.color,
+            strand: ft.strand,
+            segments: geom.segments,
+            start: geom.start,
+            end: geom.end,
+            matchedLength: bpLen,
+            templateLength: bpLen,
+            identity: Number(id.toFixed(4)),
+            coverage: cov,
+            mismatches: pLen - matches,
+            wrapsOrigin: geom.wrapsOrigin,
+            matchMode: "protein_6frame",
+            isPartial: cov < 0.98,
+            sourceDb: ptmpl.sourceDb,
+            accession: ptmpl.accession,
+            aliases: ptmpl.aliases,
+            description: ptmpl.description,
+          });
+        }
+      }
+    }
+  }
+
   // Non-redundant overlap resolution:
   // Rank by composite quality (high identity, high coverage, longer informative features first)
   rawHits.sort((a, b) => {
@@ -649,18 +789,30 @@ export function autoAnnotateConstruct(
 
     const pctId = (hit.identity * 100).toFixed(1);
     const pctCov = (hit.coverage * 100).toFixed(0);
+    const isPartial = hit.isPartial ?? hit.coverage < 0.95;
+    const modeTag = hit.matchMode === "protein_6frame" ? "6-frame AA" : "DNA";
     const noteSuffix =
       hit.identity === 1 && hit.coverage === 1
-        ? "Auto-annotated (100% exact match)"
-        : `Auto-annotated (${pctId}% identity, ${pctCov}% coverage)`;
+        ? `Auto-annotated (${modeTag} 100% exact match)`
+        : `Auto-annotated (${modeTag} ${pctId}% identity, ${pctCov}% coverage${isPartial ? ", partial" : ""})`;
+
+    const qualifiers: Record<string, string[]> = {
+      match_mode: [hit.matchMode ?? "dna"],
+      match_identity: [`${pctId}%`],
+      match_coverage: [`${pctCov}%`],
+    };
+    if (hit.sourceDb) qualifiers.source_db = [hit.sourceDb];
+    if (hit.accession) qualifiers.db_xref = [`${hit.sourceDb ?? "DB"}:${hit.accession}`];
+    if (isPartial) qualifiers.partial = ["true"];
 
     return {
       id,
-      name: hit.name,
+      name: isPartial ? `${hit.name} (partial)` : hit.name,
       type: hit.type,
       segments: hit.segments,
       strand: hit.strand,
       color: hit.color,
+      qualifiers,
       notes: hit.description ? `${hit.description} — ${noteSuffix}` : noteSuffix,
     };
   });

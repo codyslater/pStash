@@ -1,11 +1,11 @@
 /**
- * Public barrel for CrackGene sequence, annotation, trace, and table codecs.
+ * Public barrel for pVault sequence, annotation, trace, and table codecs.
  */
 
 export * from "./utils";
 export * from "./zip";
 export * from "./detect";
-export * from "./cgene";
+export * from "./pvault";
 export * from "./snapgene";
 export * from "./genbank";
 export * from "./fasta";

@@ -1,5 +1,5 @@
 /**
- * @crackgene/web — 120fps Retina HTML5 Canvas 2D Scientific Visualization Engines.
+ * @pvault/web — 120fps Retina HTML5 Canvas 2D Scientific Visualization Engines.
  */
 
 export * from "./theme";
@@ -45,3 +45,10 @@ export {
   type GelBandHit,
   type GelDyePreset,
 } from "./AgaroseGelCanvas";
+
+export {
+  ProteinCanvas,
+  type ProteinCanvasHandle,
+  type ProteinCanvasProps,
+  type ProteinCutTick,
+} from "./ProteinCanvas";

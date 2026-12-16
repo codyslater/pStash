@@ -21,11 +21,11 @@ function downloadRawWorkspaceBackup(): void {
   try {
     const payload = {
       exportedAt: new Date().toISOString(),
-      source: "crackgene-error-recovery",
-      workspaceRaw: window.localStorage.getItem("crackgene.workbench.v1"),
-      prefsRaw: window.localStorage.getItem("crackgene.prefs.v1"),
-      corruptedBackupRaw: window.localStorage.getItem("crackgene.corrupted_backup"),
-      preResetBackupRaw: window.localStorage.getItem("crackgene.prereset_backup"),
+      source: "pvault-error-recovery",
+      workspaceRaw: window.localStorage.getItem("pvault.workbench.v1"),
+      prefsRaw: window.localStorage.getItem("pvault.prefs.v1"),
+      corruptedBackupRaw: window.localStorage.getItem("pvault.corrupted_backup"),
+      preResetBackupRaw: window.localStorage.getItem("pvault.prereset_backup"),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json;charset=utf-8",
@@ -33,7 +33,7 @@ function downloadRawWorkspaceBackup(): void {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `crackgene-recovery-backup-${Date.now()}.json`;
+    a.download = `pvault-recovery-backup-${Date.now()}.json`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -64,7 +64,7 @@ export class ErrorBoundary extends React.Component<
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
     // Log diagnostics without crashing error recovery
     if (typeof console !== "undefined") {
-      console.error("[CrackGene ErrorBoundary]", error, info.componentStack);
+      console.error("[pVault ErrorBoundary]", error, info.componentStack);
     }
   }
 
@@ -130,7 +130,7 @@ export class ErrorBoundary extends React.Component<
               <h2 className="text-sm font-semibold">
                 {paneName
                   ? `${paneName} encountered a rendering error`
-                  : "CrackGene encountered a rendering error"}
+                  : "pVault encountered a rendering error"}
               </h2>
               <p
                 className={`text-xs mt-1 leading-relaxed ${

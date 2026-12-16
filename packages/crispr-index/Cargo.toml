@@ -1,0 +1,14 @@
+[package]
+name = "pvault-crispr-index"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PAM-centric 2-bit packed CRISPR whole-genome off-target index and MIT/CFD scorer for pVault"
+
+[lib]
+name = "pvault_crispr_index"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pvault-offtarget"
+path = "src/main.rs"

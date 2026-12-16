@@ -1,0 +1,335 @@
+import React, { useEffect, useId, useRef, useState } from "react";
+import type { Construct } from "@pvault/bio-core";
+import {
+  BookOpen,
+  Database,
+  Download,
+  Grid3X3,
+  Layers,
+  RotateCcw,
+  Upload,
+  X,
+} from "lucide-react";
+import {
+  LimsDatabase,
+  createDefaultLimsDatabase,
+} from "@pvault/lims-core";
+import { useModalFocusTrap } from "../common";
+import {
+  downloadTextFile,
+  getLimsPalette,
+  type LimsThemeMode,
+  type LimsWorkspaceTab,
+} from "./limsTheme";
+import { RegistryTab } from "./RegistryTab";
+import { InventoryGridTab } from "./InventoryGridTab";
+import { StructuredElnTab } from "./StructuredElnTab";
+import { SchemaBuilderTab } from "./SchemaBuilderTab";
+
+export const LIMS_STORAGE_KEY = "pvault.lims.v1";
+
+export interface LimsWorkspaceModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  theme: LimsThemeMode;
+  constructs?: Construct[];
+  activeConstruct?: Construct | null;
+  initialTab?: LimsWorkspaceTab;
+  onSelectConstruct?: (constructId: string) => void;
+  onNotify?: (toast: {
+    kind: "info" | "success" | "warning" | "error";
+    title: string;
+    description?: string;
+  }) => void;
+}
+
+function loadOrCreateLimsDb(constructs: Construct[] = []): LimsDatabase {
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.localStorage.getItem(LIMS_STORAGE_KEY);
+      if (raw) {
+        return LimsDatabase.fromJSON(raw);
+      }
+    } catch {
+      // Fall back to default seeded database if stored JSON is invalid
+    }
+  }
+  return createDefaultLimsDatabase(constructs);
+}
+
+export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
+  isOpen,
+  onClose,
+  theme,
+  constructs = [],
+  activeConstruct,
+  initialTab = "registry",
+  onSelectConstruct,
+  onNotify,
+}) => {
+  const p = getLimsPalette(theme);
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [db, setDb] = useState<LimsDatabase>(() => loadOrCreateLimsDb(constructs));
+  const [revision, setRevision] = useState(0);
+  const [activeTab, setActiveTab] = useState<LimsWorkspaceTab>(initialTab);
+  const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
+  const [selectedBoxId, setSelectedBoxId] = useState<string | null>(null);
+
+  useModalFocusTrap(isOpen, dialogRef, onClose);
+
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
+
+  const persistDb = (targetDb: LimsDatabase = db) => {
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(LIMS_STORAGE_KEY, targetDb.toJSON());
+      } catch {
+        // Ignore storage quota errors gracefully
+      }
+    }
+    setRevision((r) => r + 1);
+  };
+
+  if (!isOpen) return null;
+
+  const entityCount = db.listEntities().filter((e) => e.status !== "archived").length;
+  const containerCount = db.listContainers().length;
+  const lowStockCount = db.getLowStockAlerts().length;
+  const elnCount = db.listElnEntries().length;
+  const schemaCount = db.listSchemas().length;
+
+  const handleImportSnapshot = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const restored = LimsDatabase.fromJSON(text);
+      setDb(restored);
+      persistDb(restored);
+      onNotify?.({
+        kind: "success",
+        title: "Imported LIMS snapshot",
+        description: `${restored.listEntities().length} entities loaded`,
+      });
+    } catch (err) {
+      onNotify?.({
+        kind: "error",
+        title: "Invalid LIMS snapshot file",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleResetDemo = () => {
+    const fresh = createDefaultLimsDatabase(constructs);
+    setDb(fresh);
+    persistDb(fresh);
+    setSelectedEntityId(null);
+    setSelectedBoxId(null);
+    onNotify?.({
+      kind: "info",
+      title: "LIMS workspace reset to default seed",
+    });
+  };
+
+  const tabs: Array<{
+    id: LimsWorkspaceTab;
+    label: string;
+    badge?: string | number;
+    alert?: boolean;
+    Icon: React.FC<{ className?: string }>;
+  }> = [
+    { id: "registry", label: "Bio-Registry", badge: entityCount, Icon: Database },
+    {
+      id: "inventory",
+      label: "Freezer & Plates",
+      badge: lowStockCount > 0 ? `${containerCount} (${lowStockCount} low)` : containerCount,
+      alert: lowStockCount > 0,
+      Icon: Grid3X3,
+    },
+    { id: "eln", label: "Structured ELN", badge: elnCount, Icon: BookOpen },
+    { id: "schemas", label: "Schema Builder", badge: schemaCount, Icon: Layers },
+  ];
+
+  return (
+    <div
+      className={`fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 ${p.modalBackdrop}`}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        data-lims-rev={revision}
+        className={`flex h-[90vh] w-full max-w-[1380px] flex-col overflow-hidden rounded-xl ${p.modalShell}`}
+      >
+        {/* Header Bar */}
+        <div className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3 ${p.headerBg}`}>
+          <div className="flex items-center gap-3">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-sm">
+              <Database className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 id={titleId} className={`text-sm font-bold tracking-tight ${p.textPrimary}`}>
+                pVault LIMS — Bio-Registry, Spatial Inventory & Structured ELN
+              </h2>
+              <p className={`text-[11px] ${p.textMuted}`}>
+                Local-first relational store • Booth circular deduplication • Echo / Opentrons / Hamilton / ZPL export
+              </p>
+            </div>
+          </div>
+
+          {/* Tabs */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tabs.map(({ id, label, badge, alert, Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                    active ? p.pillActive : p.pillIdle
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{label}</span>
+                  {badge !== undefined && (
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                        alert ? p.badgeWarning : p.badgeNeutral
+                      }`}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Snapshot Actions & Close */}
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,.lims.json"
+              onChange={handleImportSnapshot}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs ${p.buttonSecondary}`}
+              title="Import LIMS JSON snapshot"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Import
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  `pvault-lims-${new Date().toISOString().slice(0, 10)}.lims.json`,
+                  db.toJSON(),
+                  "application/json"
+                )
+              }
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs ${p.buttonSecondary}`}
+              title="Export LIMS JSON snapshot"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Snapshot
+            </button>
+            <button
+              type="button"
+              onClick={handleResetDemo}
+              className={`rounded-md p-1.5 ${p.buttonGhost}`}
+              title="Reset LIMS workspace to starter seed"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close LIMS workspace"
+              className={`rounded-md p-1.5 ${p.buttonGhost}`}
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Active Tab Body */}
+        <div className="min-h-0 flex-1 overflow-hidden p-3.5">
+          {activeTab === "registry" && (
+            <RegistryTab
+              db={db}
+              palette={p}
+              activeConstruct={activeConstruct}
+              selectedEntityId={selectedEntityId}
+              onSelectEntity={setSelectedEntityId}
+              onMutate={() => persistDb()}
+              onSelectConstruct={onSelectConstruct}
+              onJumpToBox={(boxId) => {
+                setSelectedBoxId(boxId);
+                setActiveTab("inventory");
+              }}
+              onNotify={onNotify}
+            />
+          )}
+
+          {activeTab === "inventory" && (
+            <InventoryGridTab
+              db={db}
+              palette={p}
+              selectedBoxId={selectedBoxId}
+              onSelectBox={setSelectedBoxId}
+              onMutate={() => persistDb()}
+              onSelectEntity={(entityId) => {
+                setSelectedEntityId(entityId);
+                setActiveTab("registry");
+              }}
+              onNotify={onNotify}
+            />
+          )}
+
+          {activeTab === "eln" && (
+            <StructuredElnTab
+              db={db}
+              palette={p}
+              onMutate={() => persistDb()}
+              onSelectEntity={(entityId) => {
+                setSelectedEntityId(entityId);
+                setActiveTab("registry");
+              }}
+              onNotify={onNotify}
+            />
+          )}
+
+          {activeTab === "schemas" && (
+            <SchemaBuilderTab
+              db={db}
+              palette={p}
+              onMutate={() => persistDb()}
+              onNotify={onNotify}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

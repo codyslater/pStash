@@ -8,7 +8,7 @@
  * remapping, and CloningHistoryNode provenance tracking.
  */
 
-import { getEnzyme } from "@crackgene/bio-data";
+import { getEnzyme } from "@pvault/bio-data";
 import type {
   CloningResult,
   JunctionPreview,

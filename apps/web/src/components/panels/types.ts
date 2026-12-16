@@ -6,7 +6,7 @@ import type {
   PolymeraseId,
   Primer,
   VerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 
 export type InspectorTab =
   | "features"
@@ -16,6 +16,7 @@ export type InspectorTab =
   | "crispr"
   | "codon"
   | "gel"
+  | "protein"
   | "history";
 
 export interface InspectorPanelProps {
@@ -38,7 +39,7 @@ export interface InspectorPanelProps {
   onOpenConstruct?: (id: string) => void;
   onCreateConstruct?: (construct: Construct) => void;
   onLaunchCloningWizard?: (
-    tab?: "gibson" | "golden_gate" | "restriction" | "pcr_sdm" | "batch"
+    tab?: "gibson" | "golden_gate" | "restriction" | "pcr_sdm" | "batch" | "gateway" | "topo_ta"
   ) => void;
   onCopyCli?: (cmd: string) => void;
   onRotateOrigin?: (newOrigin: number) => void;

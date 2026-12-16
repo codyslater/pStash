@@ -250,7 +250,7 @@ export function writeGff3(
     lines.push(
       [
         seqId,
-        "CrackGene",
+        "pVault",
         "region",
         "1",
         String(construct.sequence.length),
@@ -312,7 +312,7 @@ export function writeGff3(
       lines.push(
         [
           seqId,
-          "CrackGene",
+          "pVault",
           f.type,
           String(start1),
           String(end1),

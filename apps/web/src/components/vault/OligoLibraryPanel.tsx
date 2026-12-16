@@ -13,7 +13,7 @@ import {
   normalizeOligoSequence,
   parseOligoTable,
   reverseComplement,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   AlertTriangle,
   Check,
@@ -102,28 +102,28 @@ const EXPORT_OPTIONS: ReadonlyArray<{
     format: "idt_bulk_tsv",
     label: "IDT Bulk Input TSV",
     sublabel: ".tsv",
-    filename: "crackgene-oligos-idt.tsv",
+    filename: "pvault-oligos-idt.tsv",
     mime: "text/tab-separated-values;charset=utf-8",
   },
   {
     format: "idt_plate",
     label: "96-Well IDT Plate CSV",
     sublabel: "A1..H12",
-    filename: "crackgene-oligos-96well-idt.csv",
+    filename: "pvault-oligos-96well-idt.csv",
     mime: "text/csv;charset=utf-8",
   },
   {
     format: "twist_csv",
     label: "Twist Bioscience CSV",
     sublabel: ".csv",
-    filename: "crackgene-oligos-twist.csv",
+    filename: "pvault-oligos-twist.csv",
     mime: "text/csv;charset=utf-8",
   },
   {
     format: "genscript_csv",
     label: "GenScript Order CSV",
     sublabel: ".csv",
-    filename: "crackgene-oligos-genscript.csv",
+    filename: "pvault-oligos-genscript.csv",
     mime: "text/csv;charset=utf-8",
   },
 ];

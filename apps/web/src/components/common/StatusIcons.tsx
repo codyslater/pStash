@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertOctagon, CheckCircle2, CircleDashed } from "lucide-react";
-import type { VerificationStatus } from "@crackgene/bio-core";
+import type { VerificationStatus } from "@pvault/bio-core";
 
 export interface VerificationStatusIconProps {
   status: VerificationStatus;

@@ -32,7 +32,7 @@ import {
   type PrimerOrderFormat,
   type PrimerPairResult,
   type SecondaryStructureResult,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import type { InspectorPanelProps } from "./types";
 import {
   copyToClipboard,

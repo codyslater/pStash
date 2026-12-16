@@ -1,0 +1,595 @@
+/**
+ * Stateless Local & Self-Hostable CRISPR Whole-Genome Off-Target HTTP API (`@pvault/genome-api`).
+ *
+ * Endpoints:
+ * - `GET  /health`        Service status, binary availability, and loaded genome count
+ * - `GET  /v1/genomes`    List available `.pvgenome` binary indices and FASTA references
+ * - `POST /v1/offtargets` Screen candidate spacers via `pvault-offtarget` CLI binary or pure-TS FASTA fallback
+ */
+
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  screenOffTargetsInFasta,
+  type CasEnzymeType,
+  type WholeGenomeOffTargetReport,
+} from "@pvault/bio-core";
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_GENOME_API_PORT = 47825;
+export const DEFAULT_GENOME_API_HOST = "127.0.0.1";
+export const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+export interface GenomeApiServerOptions {
+  port?: number;
+  host?: string;
+  genomesDir?: string;
+  binaryPath?: string | null;
+  maxBodyBytes?: number;
+  corsOrigin?: string;
+}
+
+export interface GenomeEntry {
+  id: string;
+  name: string;
+  enzyme?: string;
+  numChroms?: number;
+  numSites?: number;
+  path: string;
+  source: "binary" | "fasta";
+}
+
+export interface GenomeApiServerInstance {
+  url: string;
+  port: number;
+  host: string;
+  genomesDir: string;
+  binaryPath: string | null;
+  server: http.Server;
+  close: () => Promise<void>;
+}
+
+const PVGENOME_MAGIC = "PVGENOM1";
+const ENZYME_BY_ID: Record<number, string> = {
+  0: "SpCas9",
+  1: "SaCas9",
+  2: "Cas12a",
+};
+
+function sanitizeGenomeId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]/g, "");
+}
+
+function readPvgenomeHeader(filePath: string): {
+  id: string;
+  enzyme: string;
+  numChroms: number;
+  numSites: number;
+} | null {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const header = Buffer.alloc(32);
+      const bytesRead = fs.readSync(fd, header, 0, 32, 0);
+      if (bytesRead < 32) return null;
+      if (header.subarray(0, 8).toString("ascii") !== PVGENOME_MAGIC) return null;
+      const version = header.readUInt32LE(8);
+      if (version !== 1) return null;
+      const enzymeId = header.readUInt8(12);
+      const numChroms = header.readUInt32LE(16);
+      const numSitesBig = header.readBigUInt64LE(24);
+      // Wait: layout in lib.rs is:
+      // 0..8 magic, 8..12 version, 12 enzyme, 13 spacer_len, 14 include_nag, 15 pad
+      // 16..20 num_chroms, 20..24 num_genes, 24..32 num_sites? Wait: gid_len is at 32..36!
+      const gidLenBuf = Buffer.alloc(4);
+      fs.readSync(fd, gidLenBuf, 0, 4, 32);
+      const gidLen = gidLenBuf.readUInt32LE(0);
+      let id = path.basename(filePath, ".pvgenome");
+      if (gidLen > 0 && gidLen <= 256) {
+        const gidBuf = Buffer.alloc(gidLen);
+        fs.readSync(fd, gidBuf, 0, gidLen, 36);
+        const parsedId = gidBuf.toString("utf8").trim();
+        if (parsedId) id = parsedId;
+      }
+      return {
+        id,
+        enzyme: ENZYME_BY_ID[enzymeId] ?? "SpCas9",
+        numChroms,
+        numSites: Number(numSitesBig),
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function resolveOfftargetBinary(explicitPath?: string | null): string | null {
+  if (explicitPath === null) return null;
+  const candidates: string[] = [];
+  if (explicitPath) candidates.push(explicitPath);
+  if (process.env.PVAULT_OFFTARGET_BIN) candidates.push(process.env.PVAULT_OFFTARGET_BIN);
+
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(here, "../../..");
+  const exe = process.platform === "win32" ? "pvault-offtarget.exe" : "pvault-offtarget";
+  candidates.push(
+    path.join(repoRoot, "packages/crispr-index/target/release", exe),
+    path.join(repoRoot, "packages/crispr-index/target/debug", exe),
+  );
+
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    candidates.push(path.join(dir, exe));
+  }
+
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+        return c;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export function scanGenomesDir(genomesDir: string): GenomeEntry[] {
+  if (!fs.existsSync(genomesDir)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(genomesDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out: GenomeEntry[] = [];
+  for (const ent of entries) {
+    if (!ent.isFile()) continue;
+    const full = path.join(genomesDir, ent.name);
+    if (ent.name.endsWith(".pvgenome")) {
+      const hdr = readPvgenomeHeader(full);
+      const stem = path.basename(ent.name, ".pvgenome");
+      out.push({
+        id: hdr?.id ?? stem,
+        name: hdr?.id ?? stem,
+        enzyme: hdr?.enzyme,
+        numChroms: hdr?.numChroms,
+        numSites: hdr?.numSites,
+        path: full,
+        source: "binary",
+      });
+    } else if (/\.(fa|fasta|fna)$/i.test(ent.name)) {
+      const stem = ent.name.replace(/\.(fa|fasta|fna)$/i, "");
+      out.push({
+        id: stem,
+        name: stem,
+        path: full,
+        source: "fasta",
+      });
+    }
+  }
+  return out;
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  corsOrigin: string,
+): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": corsOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+class PayloadTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`Request body exceeds limit of ${limit} bytes`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<Record<string, unknown>> {
+  const contentLength = Number(req.headers["content-length"]);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    req.resume();
+    throw new PayloadTooLargeError(maxBytes);
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    throw new SyntaxError("Empty JSON body");
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new SyntaxError("JSON body must be an object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+interface OffTargetRequestPayload {
+  genomeId: string;
+  guides: Array<{ id?: string; spacer: string; casEnzyme?: CasEnzymeType }>;
+  casEnzyme?: CasEnzymeType;
+  maxMismatches?: number;
+  includeNag?: boolean;
+  allowBulge?: boolean;
+  maxHits?: number;
+  fastaText?: string;
+  gtfText?: string;
+}
+
+function validateOffTargetPayload(
+  raw: Record<string, unknown>,
+): OffTargetRequestPayload {
+  const genomeId = typeof raw.genomeId === "string" ? raw.genomeId.trim() : "";
+  if (!genomeId) {
+    throw new Error("Missing required string field 'genomeId'");
+  }
+  if (!Array.isArray(raw.guides) || raw.guides.length === 0) {
+    throw new Error("Field 'guides' must be a non-empty array");
+  }
+  if (raw.guides.length > 100) {
+    throw new Error("Maximum 100 guides per request");
+  }
+
+  const guides: OffTargetRequestPayload["guides"] = raw.guides.map((g, idx) => {
+    if (typeof g === "string") {
+      return { spacer: g };
+    }
+    if (!g || typeof g !== "object") {
+      throw new Error(`Invalid guide entry at index ${idx}`);
+    }
+    const obj = g as Record<string, unknown>;
+    if (typeof obj.spacer !== "string" || !obj.spacer.trim()) {
+      throw new Error(`Guide at index ${idx} is missing a 'spacer' string`);
+    }
+    return {
+      ...(typeof obj.id === "string" ? { id: obj.id } : {}),
+      spacer: obj.spacer.trim(),
+      ...(typeof obj.casEnzyme === "string"
+        ? { casEnzyme: obj.casEnzyme as CasEnzymeType }
+        : {}),
+    };
+  });
+
+  return {
+    genomeId,
+    guides,
+    casEnzyme:
+      typeof raw.casEnzyme === "string"
+        ? (raw.casEnzyme as CasEnzymeType)
+        : undefined,
+    maxMismatches:
+      typeof raw.maxMismatches === "number" ? raw.maxMismatches : 4,
+    includeNag: typeof raw.includeNag === "boolean" ? raw.includeNag : true,
+    allowBulge: typeof raw.allowBulge === "boolean" ? raw.allowBulge : false,
+    maxHits: typeof raw.maxHits === "number" ? raw.maxHits : 200,
+    fastaText: typeof raw.fastaText === "string" ? raw.fastaText : undefined,
+    gtfText: typeof raw.gtfText === "string" ? raw.gtfText : undefined,
+  };
+}
+
+async function runBinaryQuery(
+  binaryPath: string,
+  indexPath: string,
+  payload: OffTargetRequestPayload,
+): Promise<WholeGenomeOffTargetReport[]> {
+  const args = [
+    "query",
+    "--index",
+    indexPath,
+    "--max-mm",
+    String(Math.max(0, Math.min(4, payload.maxMismatches ?? 4))),
+    "--max-hits",
+    String(Math.max(1, Math.min(2000, payload.maxHits ?? 200))),
+    "--json",
+  ];
+  if (payload.includeNag === false) {
+    args.push("--no-nag");
+  }
+  if (payload.allowBulge) {
+    args.push("--bulge");
+  }
+  for (const g of payload.guides) {
+    args.push("--guide", g.spacer);
+  }
+
+  const { stdout } = await execFileAsync(binaryPath, args, {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const parsed = JSON.parse(stdout) as {
+    ok?: boolean;
+    results?: WholeGenomeOffTargetReport[];
+  };
+  if (!parsed.ok || !Array.isArray(parsed.results)) {
+    throw new Error("pvault-offtarget binary returned malformed JSON output");
+  }
+  return parsed.results.map((r, i) => ({
+    ...r,
+    guideId: payload.guides[i]?.id,
+    source: "binary",
+  }));
+}
+
+export async function createGenomeApiServer(
+  options: GenomeApiServerOptions = {},
+): Promise<GenomeApiServerInstance> {
+  const host = options.host ?? DEFAULT_GENOME_API_HOST;
+  const port = options.port ?? DEFAULT_GENOME_API_PORT;
+  const genomesDir =
+    options.genomesDir ??
+    process.env.PVAULT_GENOMES_DIR ??
+    path.join(os.homedir(), ".pvault", "genomes");
+  const binaryPath = resolveOfftargetBinary(options.binaryPath);
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const corsOrigin = options.corsOrigin ?? "*";
+
+  const server = http.createServer(async (req, res) => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const urlPath = (req.url ?? "/").split("?")[0];
+
+    if (method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": corsOrigin,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        "Access-Control-Max-Age": "86400",
+      });
+      res.end();
+      return;
+    }
+
+    if (method === "GET" && urlPath === "/health") {
+      const genomes = scanGenomesDir(genomesDir);
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          service: "pvault-genome-api",
+          version: "0.1.0",
+          backend: binaryPath ? "binary" : "fasta_fallback",
+          genomesDir,
+          genomesCount: genomes.length,
+        },
+        corsOrigin,
+      );
+      return;
+    }
+
+    if (method === "GET" && urlPath === "/v1/genomes") {
+      const genomes = scanGenomesDir(genomesDir);
+      sendJson(res, 200, { ok: true, genomes }, corsOrigin);
+      return;
+    }
+
+    if (method === "POST" && urlPath === "/v1/offtargets") {
+      let bodyObj: Record<string, unknown>;
+      try {
+        bodyObj = await readJsonBody(req, maxBodyBytes);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(res, 413, { ok: false, error: err.message }, corsOrigin);
+          return;
+        }
+        sendJson(
+          res,
+          400,
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : "Invalid JSON request body",
+          },
+          corsOrigin,
+        );
+        return;
+      }
+
+      let payload: OffTargetRequestPayload;
+      try {
+        payload = validateOffTargetPayload(bodyObj);
+      } catch (err) {
+        sendJson(
+          res,
+          400,
+          {
+            ok: false,
+            error: err instanceof Error ? err.message : "Invalid request payload",
+          },
+          corsOrigin,
+        );
+        return;
+      }
+
+      try {
+        // 1. Inline FASTA provided in request
+        if (payload.fastaText) {
+          const reports = screenOffTargetsInFasta(
+            payload.fastaText,
+            payload.guides,
+            {
+              casEnzyme: payload.casEnzyme,
+              genomeId: payload.genomeId,
+              maxMismatches: payload.maxMismatches,
+              includeNag: payload.includeNag,
+              allowBulge: payload.allowBulge,
+              maxHits: payload.maxHits,
+              gtfText: payload.gtfText,
+            },
+          ).map((r) => ({ ...r, source: "genome_api" as const }));
+
+          sendJson(
+            res,
+            200,
+            { ok: true, genomeId: payload.genomeId, reports },
+            corsOrigin,
+          );
+          return;
+        }
+
+        // 2. Installed genome in genomesDir (.pvgenome binary index or .fa/.fasta)
+        const cleanId = sanitizeGenomeId(payload.genomeId);
+        const genomes = scanGenomesDir(genomesDir);
+        const binaryMatch = genomes.find(
+          (g) =>
+            g.source === "binary" &&
+            (g.id === payload.genomeId || g.id === cleanId),
+        );
+        if (binaryMatch && binaryPath) {
+          const reports = await runBinaryQuery(
+            binaryPath,
+            binaryMatch.path,
+            payload,
+          );
+          sendJson(
+            res,
+            200,
+            { ok: true, genomeId: payload.genomeId, reports },
+            corsOrigin,
+          );
+          return;
+        }
+
+        const fastaMatch = genomes.find(
+          (g) =>
+            g.source === "fasta" &&
+            (g.id === payload.genomeId || g.id === cleanId),
+        );
+        if (fastaMatch) {
+          const fastaText = fs.readFileSync(fastaMatch.path, "utf8");
+          const stemPath = fastaMatch.path.replace(/\.(fa|fasta|fna)$/i, "");
+          let gtfText: string | undefined;
+          for (const ext of [".gtf", ".gff3", ".gff"]) {
+            if (fs.existsSync(stemPath + ext)) {
+              gtfText = fs.readFileSync(stemPath + ext, "utf8");
+              break;
+            }
+          }
+          const reports = screenOffTargetsInFasta(fastaText, payload.guides, {
+            casEnzyme: payload.casEnzyme,
+            genomeId: payload.genomeId,
+            maxMismatches: payload.maxMismatches,
+            includeNag: payload.includeNag,
+            allowBulge: payload.allowBulge,
+            maxHits: payload.maxHits,
+            gtfText,
+          }).map((r) => ({ ...r, source: "genome_api" as const }));
+
+          sendJson(
+            res,
+            200,
+            { ok: true, genomeId: payload.genomeId, reports },
+            corsOrigin,
+          );
+          return;
+        }
+
+        sendJson(
+          res,
+          404,
+          {
+            ok: false,
+            error: `Genome '${payload.genomeId}' is not installed in '${genomesDir}' and no inline fastaText was provided.`,
+          },
+          corsOrigin,
+        );
+      } catch (err) {
+        sendJson(
+          res,
+          500,
+          {
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Off-target query failed",
+          },
+          corsOrigin,
+        );
+      }
+      return;
+    }
+
+    sendJson(
+      res,
+      404,
+      { ok: false, error: `Route not found: ${method} ${urlPath}` },
+      corsOrigin,
+    );
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address() as AddressInfo;
+  const boundPort = addr.port;
+  const url = `http://${host}:${boundPort}`;
+
+  return {
+    url,
+    port: boundPort,
+    host,
+    genomesDir,
+    binaryPath,
+    server,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+// Run as standalone HTTP server when invoked directly
+const isDirectMain =
+  typeof process !== "undefined" &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectMain) {
+  const port = Number(process.env.PORT ?? DEFAULT_GENOME_API_PORT);
+  const host = process.env.HOST ?? DEFAULT_GENOME_API_HOST;
+  createGenomeApiServer({ port, host })
+    .then((inst) => {
+      console.log(
+        `[pvault-genome-api] listening on ${inst.url} (genomesDir=${inst.genomesDir}, backend=${inst.binaryPath ?? "fasta_fallback"})`,
+      );
+    })
+    .catch((err) => {
+      console.error("[pvault-genome-api] failed to start:", err);
+      process.exit(1);
+    });
+}

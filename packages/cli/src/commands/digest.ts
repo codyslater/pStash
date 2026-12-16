@@ -5,7 +5,7 @@ import {
   exportGelSvg,
   simulateAgaroseGel,
   simulateDigest,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import { ansi, printError, printJson, renderAsciiGel, renderTable } from "../formatters";
 import {
   assertDnaConstruct,

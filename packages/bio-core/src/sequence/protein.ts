@@ -307,3 +307,275 @@ export function analyzeProtein(aaSeq: string): ProteinAnalysis {
     counts,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Biophysical Tracks: Hydropathy, TM Helices, Titration, Secondary Structure & Proteases
+// ---------------------------------------------------------------------------
+
+/** Chou-Fasman (1978) alpha-helix, beta-sheet, and turn propensities. */
+const CHOU_FASMAN: Readonly<Record<string, [number, number, number]>> = {
+  A: [1.42, 0.83, 0.66],
+  R: [0.98, 0.93, 0.95],
+  N: [0.67, 0.89, 1.56],
+  D: [1.01, 0.54, 1.46],
+  C: [0.70, 1.19, 1.19],
+  E: [1.51, 0.37, 0.74],
+  Q: [1.11, 1.10, 0.98],
+  G: [0.57, 0.75, 1.56],
+  H: [1.00, 0.87, 0.95],
+  I: [1.08, 1.60, 0.47],
+  L: [1.21, 1.30, 0.59],
+  K: [1.16, 0.74, 1.01],
+  M: [1.45, 1.05, 0.60],
+  F: [1.13, 1.38, 0.60],
+  P: [0.57, 0.55, 1.52],
+  S: [0.77, 0.75, 1.43],
+  T: [0.83, 1.19, 0.96],
+  W: [1.08, 1.37, 0.96],
+  Y: [0.69, 1.47, 1.14],
+  V: [1.06, 1.70, 0.50],
+};
+
+export interface HydropathyProfile {
+  windowSize: number;
+  /** Per-residue sliding-window Kyte-Doolittle score (length === clean sequence length). */
+  scores: number[];
+  /** Predicted transmembrane hydrophobic helices (>=19 aa with window mean >= 1.6). */
+  transmembraneHelices: Array<{ start: number; end: number; meanHydropathy: number }>;
+  /** Heuristic N-terminal secretory signal peptide detection (residues 1..30). */
+  hasSignalPeptideHeuristic: boolean;
+}
+
+export function computeHydropathyProfile(aaSeq: string, windowSize = 9): HydropathyProfile {
+  const clean = cleanProteinSequence(aaSeq);
+  const n = clean.length;
+  const w = Math.max(3, Math.min(25, windowSize | 1));
+  const half = Math.floor(w / 2);
+  const scores: number[] = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const lo = Math.max(0, i - half);
+    const hi = Math.min(n - 1, i + half);
+    let sum = 0;
+    for (let j = lo; j <= hi; j++) {
+      sum += KYTE_DOOLITTLE[clean[j]] ?? 0;
+    }
+    scores[i] = Number((sum / (hi - lo + 1)).toFixed(3));
+  }
+
+  // Transmembrane helix scan using 19-residue window threshold >= 1.6
+  const tmHelices: Array<{ start: number; end: number; meanHydropathy: number }> = [];
+  if (n >= 19) {
+    let runStart = -1;
+    let runMax = -Infinity;
+    for (let i = 0; i <= n - 19; i++) {
+      let s = 0;
+      for (let j = i; j < i + 19; j++) s += KYTE_DOOLITTLE[clean[j]] ?? 0;
+      const mean = s / 19;
+      if (mean >= 1.6) {
+        if (runStart < 0) runStart = i;
+        runMax = Math.max(runMax, mean);
+      } else if (runStart >= 0) {
+        tmHelices.push({ start: runStart, end: i + 18, meanHydropathy: Number(runMax.toFixed(2)) });
+        runStart = -1;
+        runMax = -Infinity;
+      }
+    }
+    if (runStart >= 0) {
+      tmHelices.push({ start: runStart, end: n, meanHydropathy: Number(runMax.toFixed(2)) });
+    }
+  }
+
+  // N-terminal signal peptide heuristic: positively charged N-region + >=10-aa hydrophobic core within first 30 aa
+  let hasSignalPeptideHeuristic = false;
+  if (n >= 22) {
+    const nRegion = clean.slice(0, 6);
+    const hasPos = /[KR]/.test(nRegion);
+    let maxCoreMean = -Infinity;
+    for (let i = 2; i <= 14; i++) {
+      let s = 0;
+      for (let j = i; j < i + 10; j++) s += KYTE_DOOLITTLE[clean[j]] ?? 0;
+      maxCoreMean = Math.max(maxCoreMean, s / 10);
+    }
+    hasSignalPeptideHeuristic = hasPos && maxCoreMean >= 1.8;
+  }
+
+  return {
+    windowSize: w,
+    scores,
+    transmembraneHelices: tmHelices,
+    hasSignalPeptideHeuristic,
+  };
+}
+
+export interface ChargeTitrationPoint {
+  ph: number;
+  netCharge: number;
+}
+
+export function computeChargeTitrationCurve(aaSeq: string): ChargeTitrationPoint[] {
+  const clean = cleanProteinSequence(aaSeq);
+  const points: ChargeTitrationPoint[] = [];
+  for (let ph = 2.0; ph <= 12.01; ph += 0.5) {
+    const roundedPh = Number(ph.toFixed(1));
+    points.push({
+      ph: roundedPh,
+      netCharge: Number(proteinChargeAtPh(clean, roundedPh).toFixed(2)),
+    });
+  }
+  return points;
+}
+
+export interface SecondaryStructurePrediction {
+  /** Per-residue state: H (alpha-helix), E (beta-sheet), T (turn/coil). */
+  states: Array<"H" | "E" | "C">;
+  helixFraction: number;
+  sheetFraction: number;
+  coilFraction: number;
+  segments: Array<{ type: "H" | "E" | "C"; start: number; end: number }>;
+}
+
+export function predictSecondaryStructure(aaSeq: string): SecondaryStructurePrediction {
+  const clean = cleanProteinSequence(aaSeq);
+  const n = clean.length;
+  const states: Array<"H" | "E" | "C"> = new Array(n);
+  let hCount = 0;
+  let eCount = 0;
+  let cCount = 0;
+
+  for (let i = 0; i < n; i++) {
+    const lo = Math.max(0, i - 2);
+    const hi = Math.min(n - 1, i + 2);
+    let hSum = 0;
+    let eSum = 0;
+    let tSum = 0;
+    for (let j = lo; j <= hi; j++) {
+      const p = CHOU_FASMAN[clean[j]] ?? [1, 1, 1];
+      hSum += p[0];
+      eSum += p[1];
+      tSum += p[2];
+    }
+    const cnt = hi - lo + 1;
+    const h = hSum / cnt;
+    const e = eSum / cnt;
+    const t = tSum / cnt;
+    if (h >= 1.05 && h >= e && h >= t) {
+      states[i] = "H";
+      hCount++;
+    } else if (e >= 1.05 && e > h && e >= t) {
+      states[i] = "E";
+      eCount++;
+    } else {
+      states[i] = "C";
+      cCount++;
+    }
+  }
+
+  const segments: Array<{ type: "H" | "E" | "C"; start: number; end: number }> = [];
+  for (let i = 0; i < n; ) {
+    const type = states[i];
+    let j = i + 1;
+    while (j < n && states[j] === type) j++;
+    segments.push({ type, start: i, end: j });
+    i = j;
+  }
+
+  return {
+    states,
+    helixFraction: n > 0 ? Number((hCount / n).toFixed(3)) : 0,
+    sheetFraction: n > 0 ? Number((eCount / n).toFixed(3)) : 0,
+    coilFraction: n > 0 ? Number((cCount / n).toFixed(3)) : 0,
+    segments,
+  };
+}
+
+export type ProteaseId =
+  | "TEV"
+  | "HRV_3C"
+  | "Thrombin"
+  | "Factor_Xa"
+  | "Enterokinase"
+  | "Trypsin"
+  | "Chymotrypsin"
+  | "Lys_C"
+  | "Asp_N";
+
+export interface ProteaseSpec {
+  id: ProteaseId;
+  name: string;
+  recognition: string;
+  /** Regex matching recognition site; `cutOffset` is 0-indexed offset from match start. */
+  pattern: RegExp;
+  cutOffset: number;
+}
+
+export const PROTEASE_CATALOG: Readonly<Record<ProteaseId, ProteaseSpec>> = {
+  TEV: { id: "TEV", name: "TEV Protease", recognition: "ENLYFQ/S|G", pattern: /ENLYFQ[SG]/g, cutOffset: 6 },
+  HRV_3C: { id: "HRV_3C", name: "HRV 3C / PreScission", recognition: "LEVLFQ/GP", pattern: /LEVLFQGP/g, cutOffset: 6 },
+  Thrombin: { id: "Thrombin", name: "Thrombin", recognition: "LVPR/GS", pattern: /LVPRGS/g, cutOffset: 4 },
+  Factor_Xa: { id: "Factor_Xa", name: "Factor Xa", recognition: "IEGR/ or IDGR/", pattern: /I[ED]GR/g, cutOffset: 4 },
+  Enterokinase: { id: "Enterokinase", name: "Enterokinase", recognition: "DDDDK/", pattern: /DDDDK/g, cutOffset: 5 },
+  Trypsin: { id: "Trypsin", name: "Trypsin", recognition: "[KR]/(!P)", pattern: /[KR](?!P)/g, cutOffset: 1 },
+  Chymotrypsin: { id: "Chymotrypsin", name: "Chymotrypsin", recognition: "[FYW]/(!P)", pattern: /[FYW](?!P)/g, cutOffset: 1 },
+  Lys_C: { id: "Lys_C", name: "Lys-C", recognition: "K/", pattern: /K/g, cutOffset: 1 },
+  Asp_N: { id: "Asp_N", name: "Asp-N", recognition: "/D", pattern: /D/g, cutOffset: 0 },
+};
+
+export interface ProteaseDigestResult {
+  proteases: ProteaseId[];
+  cuts: Array<{ protease: ProteaseId; position: number; motif: string }>;
+  fragments: Array<{
+    start: number;
+    end: number;
+    length: number;
+    molecularWeightKda: number;
+    sequence: string;
+  }>;
+}
+
+export function digestProteinWithProteases(
+  aaSeq: string,
+  proteases: readonly ProteaseId[],
+): ProteaseDigestResult {
+  const clean = cleanProteinSequence(aaSeq);
+  const cuts: Array<{ protease: ProteaseId; position: number; motif: string }> = [];
+
+  for (const pid of proteases) {
+    const spec = PROTEASE_CATALOG[pid];
+    if (!spec) continue;
+    const re = new RegExp(spec.pattern.source, "g");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(clean)) !== null) {
+      const cutPos = m.index + spec.cutOffset;
+      if (cutPos > 0 && cutPos < clean.length) {
+        cuts.push({ protease: pid, position: cutPos, motif: m[0] });
+      }
+      if (m.index === re.lastIndex) re.lastIndex++;
+    }
+  }
+
+  cuts.sort((a, b) => a.position - b.position);
+  const uniquePositions = Array.from(new Set(cuts.map((c) => c.position))).sort((a, b) => a - b);
+  const boundaries = [0, ...uniquePositions, clean.length];
+  const fragments = [];
+  for (let i = 0; i < boundaries.length - 1; i++) {
+    const start = boundaries[i];
+    const end = boundaries[i + 1];
+    const sub = clean.slice(start, end);
+    if (!sub) continue;
+    const info = analyzeProtein(sub);
+    fragments.push({
+      start,
+      end,
+      length: sub.length,
+      molecularWeightKda: Number(info.molecularWeightKda.toFixed(2)),
+      sequence: sub,
+    });
+  }
+
+  return {
+    proteases: [...proteases],
+    cuts,
+    fragments,
+  };
+}

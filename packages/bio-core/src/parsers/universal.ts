@@ -1,9 +1,9 @@
 /**
- * Unified construct parser & serializer router across all CrackGene-supported formats.
+ * Unified construct parser & serializer router across all pVault-supported formats.
  */
 
 import type { Construct } from "../types/construct";
-import { parseCgene, writeCgene } from "./cgene";
+import { parsePvault, writePvault } from "./pvault";
 import { collectionRowsToConstructs, parseCollectionTable } from "./csv-tables";
 import { detectFormat } from "./detect";
 import { parseEmbl, writeEmbl } from "./embl";
@@ -24,7 +24,7 @@ import { parseSnapGene, writeSnapGene } from "./snapgene";
 import { createBaseConstruct, toUint8Array } from "./utils";
 
 export type ExportFormat =
-  | "cgene"
+  | "pvault"
   | "dna"
   | "rna"
   | "prot"
@@ -59,8 +59,8 @@ export function parseMultipleConstructs(
   const detected = detectFormat(input, filename);
 
   switch (detected.format) {
-    case "cgene":
-      return [parseCgene(input)];
+    case "pvault":
+      return [parsePvault(input)];
 
     case "snapgene-dna":
     case "snapgene-rna":
@@ -137,7 +137,7 @@ export function parseMultipleConstructs(
         detected.software ?? "Proprietary Software",
         detected.extension ?? "",
         detected.guidance ??
-          "Export as GenBank (.gb) or FASTA (.fasta) and drag into CrackGene."
+          "Export as GenBank (.gb) or FASTA (.fasta) and drag into pVault."
       );
 
     default:
@@ -168,8 +168,8 @@ export function serializeConstruct(
   format: ExportFormat
 ): Uint8Array | string {
   switch (format) {
-    case "cgene":
-      return writeCgene(construct);
+    case "pvault":
+      return writePvault(construct);
     case "dna":
       return writeSnapGene(construct, { format: "dna" });
     case "rna":

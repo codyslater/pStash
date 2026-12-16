@@ -28,8 +28,8 @@ import {
   type FeatureType,
   type PolymeraseId,
   cleanPastedDna,
-} from "@crackgene/bio-core";
-import { REBASE_ENZYMES } from "@crackgene/bio-data";
+} from "@pvault/bio-core";
+import { REBASE_ENZYMES } from "@pvault/bio-data";
 import { FONT_PRESET_LIST } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { ConfirmModal, getTauriInvoke, useModalFocusTrap } from "../common";
@@ -131,7 +131,7 @@ const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
     badge: "JSON MCP",
     cliTarget: "claude-code",
     defaultDisplayPath: "~/.claude.json",
-    fallbackConfig: `{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    fallbackConfig: `{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "claude_desktop",
@@ -142,7 +142,7 @@ const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
     cliTarget: "claude-desktop",
     defaultDisplayPath:
       "~/Library/Application Support/Claude/claude_desktop_config.json",
-    fallbackConfig: `{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    fallbackConfig: `{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "antigravity",
@@ -152,7 +152,7 @@ const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
     badge: "JSON MCP",
     cliTarget: "antigravity",
     defaultDisplayPath: "~/.gemini/antigravity/mcp_config.json",
-    fallbackConfig: `{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    fallbackConfig: `{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "codex",
@@ -162,7 +162,7 @@ const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
     badge: "TOML MCP",
     cliTarget: "codex",
     defaultDisplayPath: "~/.codex/config.toml",
-    fallbackConfig: `[mcp_servers.crackgene]\ncommand = "crackgene"\nargs = ["mcp"]`,
+    fallbackConfig: `[mcp_servers.pvault]\ncommand = "pvault"\nargs = ["mcp"]`,
   },
 ];
 
@@ -178,7 +178,7 @@ const AI_AGENT_SNIPPETS: Array<{
     name: "Claude Code",
     badge: "CLI + MCP",
     fileHint: "~/.claude.json · or run 1-line CLI command",
-    code: `claude mcp add crackgene -- crackgene mcp\n\n# Or auto-merge non-destructively:\ncrackgene install-agent claude-code\n\n# Or add to .mcp.json in your project:\n{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    code: `claude mcp add pvault -- pvault mcp\n\n# Or auto-merge non-destructively:\npvault install-agent claude-code\n\n# Or add to .mcp.json in your project:\n{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "claude-desktop",
@@ -186,28 +186,28 @@ const AI_AGENT_SNIPPETS: Array<{
     badge: "MCP JSON",
     fileHint:
       "~/Library/Application Support/Claude/claude_desktop_config.json (macOS) · %APPDATA%\\Claude\\claude_desktop_config.json (Win)",
-    code: `# Auto-merge with timestamped .bak backup:\ncrackgene install-agent claude-desktop\n\n{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    code: `# Auto-merge with timestamped .bak backup:\npvault install-agent claude-desktop\n\n{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "antigravity",
     name: "Antigravity",
     badge: "MCP + SKILL.md",
-    fileHint: "~/.gemini/antigravity/mcp_config.json + skills/crackgene/SKILL.md",
-    code: `# Auto-merge with timestamped .bak backup:\ncrackgene install-agent antigravity\n\n{\n  "mcpServers": {\n    "crackgene": {\n      "command": "crackgene",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    fileHint: "~/.gemini/antigravity/mcp_config.json + skills/pvault/SKILL.md",
+    code: `# Auto-merge with timestamped .bak backup:\npvault install-agent antigravity\n\n{\n  "mcpServers": {\n    "pvault": {\n      "command": "pvault",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
     id: "codex",
     name: "OpenAI Codex",
     badge: "TOML + CLI",
     fileHint: "~/.codex/config.toml",
-    code: `# Auto-merge with timestamped .bak backup:\ncrackgene install-agent codex\n\n[mcp_servers.crackgene]\ncommand = "crackgene"\nargs = ["mcp"]`,
+    code: `# Auto-merge with timestamped .bak backup:\npvault install-agent codex\n\n[mcp_servers.pvault]\ncommand = "pvault"\nargs = ["mcp"]`,
   },
   {
     id: "chatgpt",
     name: "ChatGPT Work / Web",
     badge: "Streamable HTTP MCP",
     fileHint: "http://127.0.0.1:47822/mcp · GET /openapi.json",
-    code: `# Start local Streamable HTTP MCP + OpenAPI 3.1 server (loopback only):\ncrackgene mcp --http --port 47822\n\n# For remote connectors, enable Bearer authentication before exposing over HTTPS:\ncrackgene mcp --http --port 47822 --auth`,
+    code: `# Start local Streamable HTTP MCP + OpenAPI 3.1 server (loopback only):\npvault mcp --http --port 47822\n\n# For remote connectors, enable Bearer authentication before exposing over HTTPS:\npvault mcp --http --port 47822 --auth`,
   },
 ];
 
@@ -345,7 +345,7 @@ export const SettingsModal: React.FC = () => {
     if (!invoke) {
       void copyWithState(
         `cli-${meta.id}`,
-        `crackgene install-agent ${meta.cliTarget}`,
+        `pvault install-agent ${meta.cliTarget}`,
         `${meta.name} install command`,
       );
       return;
@@ -394,7 +394,7 @@ export const SettingsModal: React.FC = () => {
     if (!invoke) {
       void copyWithState(
         "cli-path-fallback",
-        "npm install -g @crackgene/cli && crackgene install-agent all",
+        "npm install -g @pvault/cli && pvault install-agent all",
         "CLI PATH install command",
       );
       return;
@@ -407,7 +407,7 @@ export const SettingsModal: React.FC = () => {
       setCliResult(res);
       addToast({
         kind: "success",
-        title: "Installed `crackgene` CLI shim",
+        title: "Installed `pvault` CLI shim",
         description: res.onPath
           ? `${res.binPath} is ready on your PATH.`
           : `Created ${res.binPath} — add ~/.local/bin to PATH to invoke globally.`,
@@ -431,7 +431,7 @@ export const SettingsModal: React.FC = () => {
     if (!invoke) {
       void copyWithState(
         "http-start-cmd",
-        `crackgene mcp --http --port ${DEFAULT_HTTP_PORT}`,
+        `pvault mcp --http --port ${DEFAULT_HTTP_PORT}`,
         "Streamable HTTP MCP command",
       );
       return;
@@ -1242,7 +1242,7 @@ export const SettingsModal: React.FC = () => {
                         1-Click AI Agent Auto-Installer &amp; Live MCP
                       </h3>
                       <p className={`text-[11px] mt-0.5 ${mutedText}`}>
-                        Non-destructively merges CrackGene MCP into your agent configs with timestamped{" "}
+                        Non-destructively merges pVault MCP into your agent configs with timestamped{" "}
                         <code className="font-mono">.bak</code> backups.
                       </p>
                     </div>
@@ -1294,7 +1294,7 @@ export const SettingsModal: React.FC = () => {
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 text-xs font-semibold flex-wrap">
                           <Terminal className={`w-4 h-4 shrink-0 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
-                          <span>Install `crackgene` CLI in PATH</span>
+                          <span>Install `pvault` CLI in PATH</span>
                           {cliPathStatus?.installed ? (
                             <span
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
@@ -1319,7 +1319,7 @@ export const SettingsModal: React.FC = () => {
                           )}
                         </div>
                         <p className={`text-[11px] mt-1 font-mono truncate ${mutedText}`}>
-                          {cliPathStatus?.binPath ?? "~/.local/bin/crackgene"}
+                          {cliPathStatus?.binPath ?? "~/.local/bin/pvault"}
                         </p>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -1354,7 +1354,7 @@ export const SettingsModal: React.FC = () => {
                           onClick={() =>
                             void copyWithState(
                               "cli-install-all",
-                              "crackgene install-agent all",
+                              "pvault install-agent all",
                               "Install all agents command",
                             )
                           }
@@ -1363,7 +1363,7 @@ export const SettingsModal: React.FC = () => {
                               ? "border-white/[0.1] text-slate-200 hover:bg-white/[0.06]"
                               : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
                           }`}
-                          title="Copy `crackgene install-agent all`"
+                          title="Copy `pvault install-agent all`"
                         >
                           {copiedKey === "cli-install-all" ? (
                             <Check className="w-3 h-3 text-emerald-500" />
@@ -1435,7 +1435,7 @@ export const SettingsModal: React.FC = () => {
                       const status = getClientStatus(card.id);
                       const result = installResults[card.id];
                       const busy = installingTarget === card.id;
-                      const cliCmd = `crackgene install-agent ${card.cliTarget}`;
+                      const cliCmd = `pvault install-agent ${card.cliTarget}`;
 
                       return (
                         <div
@@ -1812,7 +1812,7 @@ export const SettingsModal: React.FC = () => {
                             isDark ? "text-indigo-300" : "text-indigo-800"
                           }`}
                         >
-                          crackgene mcp --http --port {DEFAULT_HTTP_PORT} --auth
+                          pvault mcp --http --port {DEFAULT_HTTP_PORT} --auth
                         </span>
                       </div>
                       <button
@@ -1820,7 +1820,7 @@ export const SettingsModal: React.FC = () => {
                         onClick={() =>
                           void copyWithState(
                             "http-cli-cmd",
-                            `crackgene mcp --http --port ${DEFAULT_HTTP_PORT} --auth`,
+                            `pvault mcp --http --port ${DEFAULT_HTTP_PORT} --auth`,
                             "Authenticated HTTP MCP CLI command",
                           )
                         }

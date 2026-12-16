@@ -1,6 +1,6 @@
 /**
- * Shared live WebSocket client for CLI `--sync` and `crackgene open` commands.
- * Connects to the running CrackGene Desktop app (`ws://127.0.0.1:47821` or `CRACKGENE_WS_URL`).
+ * Shared live WebSocket client for CLI `--sync` and `pvault open` commands.
+ * Connects to the running pVault Desktop app (`ws://127.0.0.1:47821` or `PVAULT_WS_URL`).
  */
 
 import WebSocket from "ws";
@@ -9,7 +9,7 @@ import type {
   MigrationMergeSummary,
   SyncEvent,
   VerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 
 export const DEFAULT_CLI_WS_URL = "ws://127.0.0.1:47821";
 
@@ -30,8 +30,8 @@ export async function sendCliSyncEvent(
   event: CliSyncEvent,
   options: { wsUrl?: string; timeoutMs?: number } = {},
 ): Promise<boolean> {
-  if (process.env.CRACKGENE_DISABLE_SYNC === "1") return false;
-  const wsUrl = options.wsUrl ?? process.env.CRACKGENE_WS_URL ?? DEFAULT_CLI_WS_URL;
+  if (process.env.PVAULT_DISABLE_SYNC === "1") return false;
+  const wsUrl = options.wsUrl ?? process.env.PVAULT_WS_URL ?? DEFAULT_CLI_WS_URL;
   const timeoutMs = options.timeoutMs ?? 300;
 
   return new Promise<boolean>((resolve) => {

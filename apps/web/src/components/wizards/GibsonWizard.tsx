@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   calculatePairTa,
-  cloneGibsonAssembly,
+  simulateSeamlessHomology,
   type CloningPart,
   type CloningResult,
   type Construct,
   type PolymeraseId,
-} from "@crackgene/bio-core";
+  type SeamlessHomologyMethod,
+} from "@pvault/bio-core";
 import {
   ArrowDown,
   ArrowRight,
@@ -41,6 +42,21 @@ import {
   type PartDraft,
 } from "./shared";
 import { MetricHelpPopover, SCIENTIFIC_HELP } from "../panels/MetricHelpPopover";
+
+const SEAMLESS_METHODS: Array<{
+  id: SeamlessHomologyMethod;
+  label: string;
+  overlapLength: number;
+  targetOverlapTm: number;
+  autoOverlap: boolean;
+  suffix: string;
+}> = [
+  { id: "gibson", label: "Gibson", overlapLength: 25, targetOverlapTm: 54, autoOverlap: true, suffix: "Gibson" },
+  { id: "nebuilder_hifi", label: "NEBuilder HiFi", overlapLength: 20, targetOverlapTm: 52, autoOverlap: true, suffix: "HiFi" },
+  { id: "in_fusion", label: "Takara In-Fusion (15 bp)", overlapLength: 15, targetOverlapTm: 50, autoOverlap: false, suffix: "InFusion" },
+  { id: "cpec", label: "CPEC (62°C)", overlapLength: 22, targetOverlapTm: 62, autoOverlap: true, suffix: "CPEC" },
+  { id: "slic", label: "SLIC", overlapLength: 20, targetOverlapTm: 52, autoOverlap: true, suffix: "SLIC" },
+];
 
 function makeInitialGibsonParts(
   constructs: Construct[],
@@ -124,9 +140,10 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
   const [parts, setParts] = useState<PartDraft[]>(() =>
     makeInitialGibsonParts(dnaConstructs, activeDnaConstruct),
   );
+  const [method, setMethod] = useState<SeamlessHomologyMethod>("gibson");
   const [autoOverlap, setAutoOverlap] = useState(true);
   const [overlapLength, setOverlapLength] = useState(25);
-  const [targetOverlapTm, setTargetOverlapTm] = useState(52);
+  const [targetOverlapTm, setTargetOverlapTm] = useState(54);
   const [polymerase, setPolymerase] = useState<PolymeraseId>(defaultPolymerase ?? "q5");
   const [topology, setTopology] = useState<"circular" | "linear">("circular");
   const [productName, setProductName] = useState(() => {
@@ -218,6 +235,16 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
     return { valid, errors };
   }, [parts, dnaConstructs]);
 
+  const handleSelectMethod = (nextMethod: SeamlessHomologyMethod) => {
+    setMethod(nextMethod);
+    const preset = SEAMLESS_METHODS.find((m) => m.id === nextMethod);
+    if (preset) {
+      setAutoOverlap(preset.autoOverlap);
+      setOverlapLength(preset.overlapLength);
+      setTargetOverlapTm(preset.targetOverlapTm);
+    }
+  };
+
   const simulation = useMemo<{
     result: CloningResult | null;
     error: string | null;
@@ -229,7 +256,8 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
       return { result: null, error: "Gibson / HiFi assembly requires at least 2 fragments." };
     }
     try {
-      const res = cloneGibsonAssembly({
+      const res = simulateSeamlessHomology({
+        method,
         parts: resolvedParts.valid,
         overlapLength: autoOverlap ? undefined : overlapLength,
         targetOverlapTm,
@@ -245,6 +273,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
       };
     }
   }, [
+    method,
     resolvedParts,
     autoOverlap,
     overlapLength,
@@ -297,7 +326,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
       : `--overlap ${overlapLength}`;
     const linFlag = topology === "linear" ? " --linear" : "";
     const safeName = safeFileSlug(productName || "Gibson_Assembly");
-    return `crackgene clone gibson ${partSpecs || "part1.cgene.json part2.cgene.json"} ${ovFlag}${linFlag} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.cgene.json`;
+    return `pvault clone gibson ${partSpecs || "part1.pvault.json part2.pvault.json"} ${ovFlag}${linFlag} --polymerase ${polymerase} --name ${safeName} -o ${safeName}.pvault.json`;
   }, [
     resolvedParts.valid,
     autoOverlap,
@@ -343,6 +372,25 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Seamless Homology Method Selector */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className={`text-[11px] font-medium mr-1 ${t.textMuted}`}>
+                Method:
+              </span>
+              {SEAMLESS_METHODS.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => handleSelectMethod(m.id)}
+                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    method === m.id ? t.pillActive : t.pillIdle
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -423,7 +471,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                 <input
                   type="range"
                   min={48}
-                  max={60}
+                  max={66}
                   step={1}
                   disabled={!autoOverlap}
                   value={targetOverlapTm}
@@ -433,8 +481,8 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
                 {autoOverlap ? (
                   <div className={`flex justify-between font-mono text-[11px] ${t.textMuted}`}>
                     <span>48°C</span>
-                    <span>54°C</span>
-                    <span>60°C</span>
+                    <span>56°C</span>
+                    <span>66°C</span>
                   </div>
                 ) : (
                   <p className={`text-[11px] leading-snug ${t.textMuted}`}>
@@ -892,7 +940,7 @@ export const GibsonWizard: React.FC<WizardPanelProps> = ({
             {showProtocol && (
               <div className={`rounded-xl border ${t.surface} p-4 space-y-2`}>
                 <h4 className={`text-xs font-semibold uppercase tracking-wider ${t.textSecondary}`}>
-                  Gibson / NEBuilder HiFi Bench Protocol
+                  {SEAMLESS_METHODS.find((m) => m.id === method)?.label ?? "Gibson"} Bench Protocol
                 </h4>
                 <pre
                   className={`rounded-lg border p-3 text-[11px] font-mono whitespace-pre-wrap overflow-x-auto max-h-60 overflow-y-auto ${t.surfaceSubtle} ${t.textSecondary}`}

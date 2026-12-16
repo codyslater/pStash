@@ -1,22 +1,39 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Crosshair,
+  Database,
+  Loader2,
   Pin,
   Plus,
   Save,
+  Upload,
 } from "lucide-react";
 import {
   designCrisprGuides,
+  listAvailableGenomes,
+  predictGuideFrameshift,
+  queryWholeGenomeOffTargets,
+  REFERENCE_GENOME_PRESETS,
+  screenConstructOffTargets,
   type CasEnzymeType,
   type CrisprGuide,
+  type FrameshiftPrediction,
+  type GenomeDescriptor,
+  type OffTargetHit,
+  type OffTargetRegionClass,
   type Primer,
-} from "@crackgene/bio-core";
-import { CAS_ENZYMES } from "@crackgene/bio-data";
+  type ReferenceGenomeId,
+  type WholeGenomeOffTargetReport,
+} from "@pvault/bio-core";
+import { CAS_ENZYMES } from "@pvault/bio-data";
+import { getTauriInvoke } from "../common/platform";
 import type { InspectorPanelProps } from "./types";
 import {
   copyToClipboard,
@@ -72,6 +89,62 @@ function splitOligoHighlight(
   };
 }
 
+const DEFAULT_GENOME_API_URL = "http://127.0.0.1:47825";
+
+function regionBadgeClass(
+  region: OffTargetRegionClass,
+  isDark: boolean,
+  badgeNeutral: string
+): string {
+  if (region === "CDS" || region === "EXONIC") {
+    return isDark
+      ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+      : "bg-rose-50 text-rose-800 border border-rose-300";
+  }
+  if (region === "UTR") {
+    return isDark
+      ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
+      : "bg-amber-50 text-amber-800 border border-amber-200";
+  }
+  if (region === "INTRONIC") {
+    return isDark
+      ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+      : "bg-sky-50 text-sky-800 border border-sky-200";
+  }
+  return badgeNeutral;
+}
+
+function renderMismatchedSpacer(
+  spacer: string,
+  mismatchPositions: readonly number[],
+  isDark: boolean
+): React.ReactNode {
+  if (mismatchPositions.length === 0) {
+    return <span>{spacer}</span>;
+  }
+  const mmSet = new Set(mismatchPositions);
+  return (
+    <>
+      {spacer.split("").map((ch, i) =>
+        mmSet.has(i) ? (
+          <span
+            key={i}
+            className={
+              isDark
+                ? "rounded-[2px] bg-rose-500/30 px-[1px] font-bold text-rose-200"
+                : "rounded-[2px] bg-rose-100 px-[1px] font-bold text-rose-800"
+            }
+          >
+            {ch}
+          </span>
+        ) : (
+          <span key={i}>{ch}</span>
+        )
+      )}
+    </>
+  );
+}
+
 export const CrisprPanel: React.FC<InspectorPanelProps> = ({
   construct,
   selection,
@@ -96,13 +169,58 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
   );
   const [savedNotice, setSavedNotice] = useState(false);
 
+  // Phase 2: Whole-Genome Off-Target & Lindel Frameshift state
+  const [referenceGenome, setReferenceGenome] =
+    useState<ReferenceGenomeId>("local");
+  const [customFasta, setCustomFasta] = useState<{
+    name: string;
+    text: string;
+    contigCount: number;
+    totalBp: number;
+  } | null>(null);
+  const [installedGenomes, setInstalledGenomes] = useState<GenomeDescriptor[]>(
+    []
+  );
+  const [allowBulge, setAllowBulge] = useState(false);
+  const [genomeReports, setGenomeReports] = useState<
+    Record<string, WholeGenomeOffTargetReport>
+  >({});
+  const [genomeLoading, setGenomeLoading] = useState(false);
+  const [genomeError, setGenomeError] = useState<string | null>(null);
+  const [expandedHitGuideIds, setExpandedHitGuideIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const fastaInputRef = useRef<HTMLInputElement | null>(null);
+
   // P0: Reset target mode & ephemeral notices on construct switch
   useEffect(() => {
     setTargetMode("auto");
     setSavedNotice(false);
     setCopiedGuideId(null);
     setAddedOligoGuideId(null);
+    setExpandedHitGuideIds(new Set());
   }, [construct.id]);
+
+  // Probe native Tauri .pvgenome indices on mount, or HTTP Genome API lazily when a whole-genome target is chosen
+  useEffect(() => {
+    const tauriInvoke = getTauriInvoke();
+    const wantsHttpProbe =
+      !tauriInvoke &&
+      referenceGenome !== "local" &&
+      referenceGenome !== "custom_fasta";
+    if (!tauriInvoke && !wantsHttpProbe) return;
+
+    let active = true;
+    void listAvailableGenomes({
+      tauriInvoke,
+      apiBaseUrl: wantsHttpProbe ? DEFAULT_GENOME_API_URL : undefined,
+    }).then((list) => {
+      if (active) setInstalledGenomes(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, [referenceGenome]);
 
   const casSpec = CAS_ENZYMES[casEnzyme];
   const gcBoundsInvalid = minGc > maxGc;
@@ -194,6 +312,169 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     () => new Set((construct.crisprGuides ?? []).map((g) => g.id)),
     [construct.crisprGuides]
   );
+
+  // Local construct-wide MIT + CFD off-target report & Lindel frameshift prediction for every guide
+  const localOffTargetMap = useMemo(() => {
+    const map: Record<string, WholeGenomeOffTargetReport> = {};
+    if (!isDnaConstruct(construct) || crisprResult.guides.length === 0) {
+      return map;
+    }
+    const reports = screenConstructOffTargets(
+      construct,
+      crisprResult.guides.map((g) => ({
+        id: g.id,
+        spacer: g.spacer,
+        casEnzyme,
+        start: g.start,
+        strand: g.strand,
+      })),
+      {
+        casEnzyme,
+        maxMismatches: 4,
+        includeNag: true,
+        allowBulge,
+        maxHits: 50,
+      }
+    );
+    for (let i = 0; i < crisprResult.guides.length; i++) {
+      const g = crisprResult.guides[i];
+      const rep = reports[i];
+      if (g && rep) map[g.id] = rep;
+    }
+    return map;
+  }, [construct, crisprResult.guides, casEnzyme, allowBulge]);
+
+  const frameshiftMap = useMemo(() => {
+    const map: Record<string, FrameshiftPrediction> = {};
+    if (!isDnaConstruct(construct)) return map;
+    const circular = construct.topology === "circular";
+    for (const g of crisprResult.guides) {
+      map[g.id] = predictGuideFrameshift(
+        construct.sequence,
+        g.cutPosition,
+        g.strand,
+        circular
+      );
+    }
+    return map;
+  }, [construct, crisprResult.guides]);
+
+  // Run whole-genome or custom-FASTA off-target screening when a non-local genome is selected
+  useEffect(() => {
+    if (referenceGenome === "local" || crisprResult.guides.length === 0) {
+      setGenomeReports({});
+      setGenomeError(null);
+      setGenomeLoading(false);
+      return;
+    }
+    if (referenceGenome === "custom_fasta" && !customFasta) {
+      setGenomeReports({});
+      setGenomeError("Upload a multi-FASTA (.fa / .fasta) reference file to screen off-targets.");
+      setGenomeLoading(false);
+      return;
+    }
+
+    let active = true;
+    setGenomeLoading(true);
+    setGenomeError(null);
+
+    const genomeId =
+      referenceGenome === "custom_fasta"
+        ? customFasta?.name ?? "custom_fasta"
+        : referenceGenome;
+
+    void queryWholeGenomeOffTargets({
+      genomeId,
+      guides: crisprResult.guides.map((g) => ({
+        id: g.id,
+        spacer: g.spacer,
+        casEnzyme,
+        start: g.start,
+        strand: g.strand,
+      })),
+      casEnzyme,
+      maxMismatches: 4,
+      includeNag: true,
+      allowBulge,
+      maxHits: 80,
+      fastaText:
+        referenceGenome === "custom_fasta" ? customFasta?.text : undefined,
+      apiBaseUrl: DEFAULT_GENOME_API_URL,
+      tauriInvoke: getTauriInvoke(),
+    })
+      .then((reports) => {
+        if (!active) return;
+        const map: Record<string, WholeGenomeOffTargetReport> = {};
+        for (let i = 0; i < crisprResult.guides.length; i++) {
+          const g = crisprResult.guides[i];
+          const rep = reports[i];
+          if (g && rep) map[g.id] = rep;
+        }
+        setGenomeReports(map);
+        setGenomeLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setGenomeReports({});
+        setGenomeError(
+          err instanceof Error
+            ? err.message
+            : "Whole-genome off-target backend unavailable."
+        );
+        setGenomeLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    referenceGenome,
+    customFasta,
+    crisprResult.guides,
+    casEnzyme,
+    allowBulge,
+  ]);
+
+  const handleFastaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/);
+      let contigCount = 0;
+      let totalBp = 0;
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (line.startsWith(">")) contigCount++;
+        else totalBp += line.replace(/[^A-Za-z]/g, "").length;
+      }
+      if (totalBp === 0) {
+        setGenomeError("Uploaded FASTA file contains no nucleotide bases.");
+        return;
+      }
+      setCustomFasta({
+        name: file.name,
+        text,
+        contigCount: Math.max(1, contigCount),
+        totalBp,
+      });
+      setReferenceGenome("custom_fasta");
+      setGenomeError(null);
+    } catch {
+      setGenomeError("Failed to read uploaded FASTA file.");
+    }
+  };
+
+  const toggleHitDrawer = (guideId: string) => {
+    setExpandedHitGuideIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(guideId)) next.delete(guideId);
+      else next.add(guideId);
+      return next;
+    });
+  };
 
   if (!isDnaConstruct(construct)) {
     return (
@@ -445,6 +726,109 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
           </div>
         </div>
 
+        {/* Reference Genome Selector & Custom FASTA Upload */}
+        <div
+          className={`rounded-md border px-2 py-1.5 space-y-1.5 ${p.border} ${p.surface}`}
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <label
+              htmlFor="crispr-reference-genome"
+              className={`flex items-center gap-1 text-[11px] font-medium ${p.textSecondary}`}
+            >
+              <Database className="h-3 w-3 shrink-0" />
+              <span>Reference Genome</span>
+            </label>
+            <div className="flex items-center gap-1.5">
+              {genomeLoading && (
+                <span className="inline-flex items-center gap-1 text-[10px] text-indigo-400">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Screening
+                </span>
+              )}
+              {!genomeLoading && referenceGenome !== "local" && (
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                    installedGenomes.some((g) => g.id === referenceGenome) ||
+                    (referenceGenome === "custom_fasta" && customFasta)
+                      ? p.isDark
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : "bg-emerald-50 text-emerald-700"
+                      : p.badgeNeutral
+                  }`}
+                >
+                  {referenceGenome === "custom_fasta" && customFasta
+                    ? `${customFasta.contigCount} contig${customFasta.contigCount === 1 ? "" : "s"}`
+                    : installedGenomes.some((g) => g.id === referenceGenome)
+                      ? "Indexed"
+                      : "API / Index"}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <select
+              id="crispr-reference-genome"
+              value={referenceGenome}
+              onChange={(e) => {
+                const next = e.target.value as ReferenceGenomeId;
+                setReferenceGenome(next);
+                if (next === "custom_fasta" && !customFasta) {
+                  fastaInputRef.current?.click();
+                }
+              }}
+              className={`min-w-0 flex-1 rounded-md px-2 py-1 text-[11px] ${p.input}`}
+            >
+              {REFERENCE_GENOME_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.label}
+                  {preset.id !== "local" ? ` — ${preset.assembly}` : ""}
+                </option>
+              ))}
+              <option value="custom_fasta">
+                {customFasta
+                  ? `Custom FASTA (${customFasta.name})`
+                  : "Custom FASTA Upload…"}
+              </option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => fastaInputRef.current?.click()}
+              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${p.buttonSecondary}`}
+              title="Upload custom multi-contig FASTA reference (.fa / .fasta)"
+            >
+              <Upload className="h-3 w-3" />
+              FASTA
+            </button>
+            <input
+              ref={fastaInputRef}
+              type="file"
+              accept=".fa,.fasta,.fna,.txt"
+              onChange={(e) => void handleFastaUpload(e)}
+              className="hidden"
+              aria-label="Upload custom FASTA reference"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <label className="flex cursor-pointer items-center gap-1 select-none">
+              <input
+                type="checkbox"
+                checked={allowBulge}
+                onChange={(e) => setAllowBulge(e.target.checked)}
+                className="h-3 w-3 accent-indigo-500"
+              />
+              <span className={p.textMuted}>Include 1-bp DNA/RNA bulges</span>
+            </label>
+            {customFasta && referenceGenome === "custom_fasta" && (
+              <span className={`truncate font-mono ${p.textMuted}`}>
+                {(customFasta.totalBp / 1000).toFixed(1)} kb
+              </span>
+            )}
+          </div>
+        </div>
+
         {/* GC & Poly-T Filters */}
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-[11px] ${p.border} ${p.surface}`}
@@ -551,6 +935,22 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
 
       {/* Guide Cards */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
+        {genomeError && (
+          <div
+            className={`flex items-start gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] ${
+              p.isDark
+                ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+                : "border-amber-300 bg-amber-50 text-amber-800"
+            }`}
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {genomeError} Showing construct-local MIT/CFD &amp; Lindel
+              frameshift predictions below.
+            </span>
+          </div>
+        )}
+
         {crisprResult.warnings.map((w, i) => (
           <div
             key={i}
@@ -569,7 +969,16 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
           const isCopied = copiedGuideId === guide.id;
           const isAddedOligo = addedOligoGuideId === guide.id;
           const isPinned = pinnedGuideIds.has(guide.id);
-          const offTargetClean = guide.specificityScore >= 99;
+          const offTargetReport =
+            (referenceGenome !== "local" ? genomeReports[guide.id] : undefined) ??
+            localOffTargetMap[guide.id];
+          const mitSpec =
+            offTargetReport?.mitSpecificity ?? guide.specificityScore;
+          const cfdSpec =
+            offTargetReport?.cfdSpecificity ?? guide.specificityScore;
+          const fsPred = frameshiftMap[guide.id];
+          const isHitsExpanded = expandedHitGuideIds.has(guide.id);
+          const offTargetClean = mitSpec >= 99 && cfdSpec >= 99;
           const beHits = guide.baseEditingHits ?? [];
           const fwdParts = guide.cloningOligos
             ? splitOligoHighlight(
@@ -706,7 +1115,72 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                 </div>
               </div>
 
-              {/* Badges: Local Spec, GC%, Self-Comp, Poly-T */}
+              {/* MIT Specificity, CFD Score & Predicted Frameshift % (Lindel) */}
+              <div className="grid grid-cols-3 gap-1 font-mono text-[10px] tabular-nums">
+                <div
+                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  title="Hsu et al. (2013) MIT Specificity Score (0-100; higher = fewer off-targets)"
+                >
+                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                    MIT Spec
+                  </div>
+                  <div
+                    className={`text-[11px] font-bold ${scoreTextColor(mitSpec)}`}
+                  >
+                    {mitSpec.toFixed(1)}
+                  </div>
+                </div>
+                <div
+                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  title="Doench et al. (2016) CFD Specificity Score (0-100; accounts for wobble rG:dT & PAM cleavage)"
+                >
+                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                    CFD Score
+                  </div>
+                  <div
+                    className={`text-[11px] font-bold ${scoreTextColor(cfdSpec)}`}
+                  >
+                    {cfdSpec.toFixed(1)}
+                  </div>
+                </div>
+                <div
+                  className={`rounded border px-1.5 py-1 ${p.borderSubtle} ${p.surface}`}
+                  title={
+                    fsPred
+                      ? `Lindel-style frameshift knockout prediction: ${fsPred.frameshiftPercent.toFixed(1)}% frameshift, ${fsPred.plusOneInsertionPercent.toFixed(1)}% +1 insertion, ${fsPred.inFramePercent.toFixed(1)}% in-frame${
+                          fsPred.dominantMicrohomology
+                            ? ` (top MH: ${fsPred.dominantMicrohomology}, Δ${fsPred.dominantDeletionLength}bp)`
+                            : ""
+                        }`
+                      : "Lindel frameshift prediction"
+                  }
+                >
+                  <div className={`text-[9px] uppercase ${p.textMuted}`}>
+                    Frameshift
+                  </div>
+                  <div
+                    className={`text-[11px] font-bold ${
+                      fsPred
+                        ? fsPred.tier === "high"
+                          ? p.isDark
+                            ? "text-emerald-300"
+                            : "text-emerald-700"
+                          : fsPred.tier === "moderate"
+                            ? p.isDark
+                              ? "text-amber-300"
+                              : "text-amber-800"
+                            : p.isDark
+                              ? "text-rose-300"
+                              : "text-rose-700"
+                        : p.textSecondary
+                    }`}
+                  >
+                    {fsPred ? `${fsPred.frameshiftPercent.toFixed(0)}%` : "—"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Badges: Spec Status, GC%, Self-Comp, Poly-T */}
               <div className="flex flex-wrap items-center gap-1 font-mono text-[11px] tabular-nums">
                 <span
                   className={`rounded px-1.5 py-0.5 ${
@@ -718,12 +1192,14 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                         ? "bg-amber-500/20 text-amber-300 border border-amber-500/35"
                         : "bg-amber-50 text-amber-800 border border-amber-200"
                   }`}
-                  title="Construct-local specificity only (<=3 mismatches within this sequence); validate genome-wide before cellular editing."
+                  title={
+                    referenceGenome === "local"
+                      ? "Construct-local specificity (<=4 mismatches within this sequence); select a reference genome above for genome-wide screening."
+                      : `Off-target specificity against ${offTargetReport?.genomeId ?? referenceGenome}`
+                  }
                 >
-                  Local Spec:{" "}
-                  {offTargetClean
-                    ? "Unique (100)"
-                    : guide.specificityScore.toFixed(0)}
+                  {referenceGenome === "local" ? "Local" : offTargetReport?.genomeId ?? referenceGenome}:{" "}
+                  {offTargetClean ? "Unique (100)" : `${offTargetReport?.totalOffTargets ?? 0} hits`}
                 </span>
                 <span className={`rounded px-1.5 py-0.5 ${p.badgeNeutral}`}>
                   GC {guide.gcPercent.toFixed(0)}%
@@ -754,6 +1230,153 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
                   </span>
                 )}
               </div>
+
+              {/* Expandable Off-Target Hits Drawer */}
+              {offTargetReport && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`rounded-md border ${p.borderSubtle} ${p.surface}`}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isHitsExpanded}
+                    onClick={() => toggleHitDrawer(guide.id)}
+                    className={`flex w-full items-center justify-between gap-1.5 px-2 py-1 text-left text-[11px] font-medium transition-colors ${p.surfaceHover}`}
+                  >
+                    <span className="flex items-center gap-1 min-w-0">
+                      {isHitsExpanded ? (
+                        <ChevronDown className="h-3 w-3 shrink-0" />
+                      ) : (
+                        <ChevronRight className="h-3 w-3 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        Off-Target Hits ({offTargetReport.totalOffTargets})
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1 font-mono text-[10px] tabular-nums shrink-0">
+                      {offTargetReport.exonicOffTargets > 0 && (
+                        <span
+                          className={`rounded px-1 py-0.5 font-semibold ${
+                            p.isDark
+                              ? "bg-rose-500/20 text-rose-300"
+                              : "bg-rose-100 text-rose-800"
+                          }`}
+                        >
+                          {offTargetReport.exonicOffTargets} EXONIC
+                        </span>
+                      )}
+                      {offTargetReport.intronicOffTargets > 0 && (
+                        <span
+                          className={`rounded px-1 py-0.5 ${
+                            p.isDark
+                              ? "bg-sky-500/15 text-sky-300"
+                              : "bg-sky-100 text-sky-800"
+                          }`}
+                        >
+                          {offTargetReport.intronicOffTargets} INTRONIC
+                        </span>
+                      )}
+                      {offTargetReport.exonicOffTargets === 0 &&
+                        offTargetReport.intronicOffTargets === 0 &&
+                        offTargetReport.intergenicOffTargets > 0 && (
+                          <span className={p.textMuted}>
+                            {offTargetReport.intergenicOffTargets} INTERGENIC
+                          </span>
+                        )}
+                    </span>
+                  </button>
+
+                  {isHitsExpanded && (
+                    <div
+                      className={`border-t px-2 py-1.5 space-y-1.5 ${p.borderSubtle}`}
+                    >
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] ${p.textMuted}`}
+                      >
+                        <span>
+                          EXONIC {offTargetReport.exonicOffTargets} · INTRONIC{" "}
+                          {offTargetReport.intronicOffTargets} · INTERGENIC{" "}
+                          {offTargetReport.intergenicOffTargets}
+                        </span>
+                        <span>
+                          {offTargetReport.source} · {offTargetReport.elapsedMs.toFixed(1)} ms
+                        </span>
+                      </div>
+
+                      {offTargetReport.hits.length === 0 ? (
+                        <p className={`text-[10px] ${p.textMuted}`}>
+                          No off-target loci (≤4 mismatches
+                          {allowBulge ? " or 1-bp bulge" : ""}) found in{" "}
+                          {offTargetReport.genomeId}.
+                        </p>
+                      ) : (
+                        <div className="max-h-44 overflow-y-auto space-y-1 pr-0.5">
+                          {offTargetReport.hits
+                            .slice(0, 25)
+                            .map((hit: OffTargetHit, hi: number) => (
+                              <div
+                                key={`${hit.chromosome}-${hit.position}-${hit.strand}-${hi}`}
+                                className={`rounded border px-1.5 py-1 font-mono text-[10px] space-y-0.5 ${p.borderSubtle} ${p.surfaceElevated}`}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <span
+                                      className={`rounded px-1 py-0 text-[9px] font-bold ${regionBadgeClass(
+                                        hit.regionClass,
+                                        p.isDark,
+                                        p.badgeNeutral
+                                      )}`}
+                                    >
+                                      {hit.regionClass}
+                                    </span>
+                                    {hit.gene && (
+                                      <span className="truncate font-semibold">
+                                        {hit.gene}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`truncate ${p.textMuted}`}
+                                    >
+                                      {hit.chromosome}:{hit.position + 1} (
+                                      {hit.strand === 1 ? "+" : "-"})
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 tabular-nums ${p.textMuted}`}
+                                  >
+                                    {hit.mismatches}MM
+                                    {hit.bulgeType && hit.bulgeType !== "none"
+                                      ? `+${hit.bulgeType.toUpperCase()}bulge`
+                                      : ""}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="break-all tracking-tight">
+                                    {renderMismatchedSpacer(
+                                      hit.spacer,
+                                      hit.mismatchPositions,
+                                      p.isDark
+                                    )}
+                                    <span className={p.textMuted}>
+                                      +{hit.pam}
+                                    </span>
+                                  </span>
+                                  <span
+                                    className={`shrink-0 tabular-nums ${p.textMuted}`}
+                                  >
+                                    CFD {hit.cfdScore.toFixed(2)} · MIT{" "}
+                                    {hit.mitScore.toFixed(2)}
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Guide Notes */}
               {guide.notes && (

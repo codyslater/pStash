@@ -5,7 +5,7 @@
  * with both NEB Q5 back-to-back and QuikChange overlapping primer strategies.
  */
 
-import { CODON_TABLES } from "@crackgene/bio-data";
+import { CODON_TABLES } from "@pvault/bio-data";
 import type {
   CloningResult,
   JunctionPreview,

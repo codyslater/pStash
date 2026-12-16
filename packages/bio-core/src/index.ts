@@ -1,5 +1,5 @@
 /**
- * @crackgene/bio-core
+ * @pvault/bio-core
  * Shared pure-TypeScript bioinformatics, file codec, thermodynamics, cloning,
  * sequencing verification, CRISPR, and export engine.
  */

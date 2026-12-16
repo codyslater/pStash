@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * @crackgene/mcp-server
+ * @pvault/mcp-server
  * Deterministic MCP server for AI agents (Claude, Codex, Antigravity, Cursor).
  * Exposes 27 Zod-validated bioinformatics & vault tools, resources, and prompts.
  */
@@ -8,35 +8,35 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BIO_CORE_VERSION, STARTER_PLASMIDS } from "@crackgene/bio-core";
+import { BIO_CORE_VERSION, STARTER_PLASMIDS } from "@pvault/bio-core";
 import {
   DEFAULT_HTTP_MCP_HOST,
   DEFAULT_HTTP_MCP_PORT,
-  startCrackGeneHttpMcpServer,
+  startPVaultHttpMcpServer,
 } from "./http-server";
 import {
   MCP_SERVER_VERSION,
-  createCrackGeneMcpServer,
+  createPVaultMcpServer,
   runMcpStdioServer,
 } from "./server";
 import { ALL_TOOL_NAMES } from "./tools/register-tools";
 
 export {
   MCP_SERVER_VERSION,
-  createCrackGeneMcpServer,
+  createPVaultMcpServer,
   runMcpStdioServer,
-  type CrackGeneMcpServerInstance,
-  type CrackGeneMcpServerOptions,
+  type PVaultMcpServerInstance,
+  type PVaultMcpServerOptions,
 } from "./server";
 export {
   DEFAULT_HTTP_MAX_SESSIONS,
   DEFAULT_HTTP_MCP_HOST,
   DEFAULT_HTTP_MCP_PORT,
   DEFAULT_HTTP_SESSION_TTL_MS,
-  buildCrackGeneOpenApiSchema,
-  startCrackGeneHttpMcpServer,
-  type CrackGeneHttpMcpServerInstance,
-  type CrackGeneHttpMcpServerOptions,
+  buildPVaultOpenApiSchema,
+  startPVaultHttpMcpServer,
+  type PVaultHttpMcpServerInstance,
+  type PVaultHttpMcpServerOptions,
 } from "./http-server";
 export {
   SyncBridge,
@@ -55,7 +55,7 @@ export {
   type VaultManagerOptions,
   type VaultNoteSummary,
 } from "./vault-io";
-export { ALL_TOOL_NAMES, registerAllTools, type CrackGeneToolName } from "./tools/register-tools";
+export { ALL_TOOL_NAMES, registerAllTools, type PVaultToolName } from "./tools/register-tools";
 export { registerVaultResources } from "./resources";
 export { registerVaultPrompts } from "./prompts";
 
@@ -67,7 +67,7 @@ export function getServerInfo(): {
   toolCount: number;
 } {
   return {
-    name: "crackgene-mcp",
+    name: "pvault-mcp",
     version: MCP_SERVER_VERSION,
     bioCoreVersion: BIO_CORE_VERSION,
     starterCount: STARTER_PLASMIDS.length,
@@ -181,7 +181,7 @@ if (isDirectEntrypoint()) {
   try {
     const flags = parseCliFlags(process.argv.slice(2));
     if (flags.http) {
-      startCrackGeneHttpMcpServer({
+      startPVaultHttpMcpServer({
         port: flags.port ?? DEFAULT_HTTP_MCP_PORT,
         host: flags.host ?? DEFAULT_HTTP_MCP_HOST,
         token: flags.token,
@@ -199,7 +199,7 @@ if (isDirectEntrypoint()) {
               ? "Bearer token enabled"
               : "Open (local bind)";
           process.stdout.write(
-            `[crackgene-mcp] Streamable HTTP MCP server listening on ${instance.mcpEndpoint}\n` +
+            `[pvault-mcp] Streamable HTTP MCP server listening on ${instance.mcpEndpoint}\n` +
               `  Health:  ${instance.healthEndpoint}\n` +
               `  OpenAPI: ${instance.openApiEndpoint}\n` +
               `  Auth:    ${authLine}\n`,
@@ -212,7 +212,7 @@ if (isDirectEntrypoint()) {
         })
         .catch((err) => {
           process.stderr.write(
-            `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+            `[pvault-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
           );
           process.exit(1);
         });
@@ -223,14 +223,14 @@ if (isDirectEntrypoint()) {
         wsUrl: flags.wsUrl,
       }).catch((err) => {
         process.stderr.write(
-          `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+          `[pvault-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
         );
         process.exit(1);
       });
     }
   } catch (err) {
     process.stderr.write(
-      `[crackgene-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+      `[pvault-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
     );
     process.exit(1);
   }

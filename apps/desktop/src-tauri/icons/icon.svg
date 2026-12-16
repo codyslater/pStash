@@ -1,81 +1,73 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#141927"/>
-      <stop offset="55%" stop-color="#0D111C"/>
-      <stop offset="100%" stop-color="#090B12"/>
+    <linearGradient id="bg_W2" x1="0" y1="0" x2="0.2" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F3F0F9"/>
     </linearGradient>
-    <radialGradient id="glow" cx="50%" cy="46%" r="52%">
-      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22"/>
-      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#0B0D12" stop-opacity="0"/>
+    <radialGradient id="wash1_W2" cx="82%" cy="18%" r="60%">
+      <stop offset="0%" stop-color="#A855F7" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#A855F7" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#6366F1"/>
-      <stop offset="50%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#34D399"/>
+    <radialGradient id="wash2_W2" cx="18%" cy="85%" r="55%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a1_W2" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#C084FC"/>
+      <stop offset="50%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
     </linearGradient>
-    <linearGradient id="cdsGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#22D3EE"/>
-      <stop offset="100%" stop-color="#34D399"/>
+    <linearGradient id="a2_W2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
     </linearGradient>
-    <linearGradient id="promGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#6366F1"/>
-    </linearGradient>
-    <linearGradient id="oriGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+    <linearGradient id="a3_W2" x1="0" y1="1" x2="1" y2="0">
       <stop offset="0%" stop-color="#FBBF24"/>
-      <stop offset="100%" stop-color="#F59E0B"/>
+      <stop offset="50%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#F43F5E"/>
     </linearGradient>
+    <linearGradient id="ha_W2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A855F7"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="hb_W2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <filter id="sh_W2" x="-12%" y="-12%" width="124%" height="124%">
+      <feDropShadow dx="0" dy="9" stdDeviation="13" flood-color="#0F172A" flood-opacity="0.09"/>
+    </filter>
   </defs>
 
-  <!-- macOS Rounded Squircle Base -->
-  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#bgGrad)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="6"/>
-  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#glow)"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#bg_W2)"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#wash1_W2)"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="url(#wash2_W2)"/>
+  <rect x="47" y="47" width="930" height="930" rx="209" fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="6"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="none" stroke="#D8CEE9" stroke-width="4.5"/>
 
-  <!-- Outer subtle coordinate halo -->
-  <circle cx="512" cy="512" r="356" fill="none" stroke="#94A3B8" stroke-opacity="0.16" stroke-width="3" stroke-dasharray="10 14"/>
+  <circle cx="512" cy="512" r="374" fill="none" stroke="#CFC4E3" stroke-width="2.5" stroke-dasharray="6 10"/>
+  <line x1="512.0" y1="224.0" x2="512.0" y2="150.0" stroke="#64748B" stroke-width="8.5" stroke-linecap="round"/>
+  <line x1="689.3" y1="285.1" x2="734.9" y2="226.7" stroke="#64748B" stroke-width="8.5" stroke-linecap="round"/>
+  <line x1="601.0" y1="785.9" x2="623.9" y2="856.3" stroke="#64748B" stroke-width="8.5" stroke-linecap="round"/>
+  <line x1="224.7" y1="532.1" x2="150.9" y2="537.3" stroke="#64748B" stroke-width="8.5" stroke-linecap="round"/>
 
-  <!-- Primary Circular Plasmid Backbone -->
-  <circle cx="512" cy="512" r="286" fill="none" stroke="#334155" stroke-opacity="0.7" stroke-width="20"/>
-  <circle cx="512" cy="512" r="286" fill="none" stroke="url(#ringGrad)" stroke-opacity="0.35" stroke-width="8"/>
-
-  <!-- Feature Arc 1: CDS / Reporter (Emerald -> Cyan, ~105 deg, top-right) -->
-  <path d="M 556 229 A 286 286 0 0 1 785 596" fill="none" stroke="url(#cdsGrad)" stroke-width="52" stroke-linecap="round"/>
-
-  <!-- Feature Arc 2: Promoter / Enhancer (Indigo, ~68 deg, top-left) -->
-  <path d="M 244 414 A 286 286 0 0 1 462 230" fill="none" stroke="url(#promGrad)" stroke-width="52" stroke-linecap="round"/>
-
-  <!-- Feature Arc 3: Origin of Replication (Amber, ~78 deg, bottom) -->
-  <path d="M 656 759 A 286 286 0 0 1 322 725" fill="none" stroke="url(#oriGrad)" stroke-width="46" stroke-linecap="round"/>
-
-  <!-- Restriction Enzyme Cut Notches -->
-  <g stroke="#E2E8F0" stroke-width="10" stroke-linecap="round" stroke-opacity="0.88">
-    <line x1="512" y1="168" x2="512" y2="212"/>
-    <line x1="810" y1="340" x2="772" y2="362"/>
-    <line x1="762" y1="744" x2="730" y2="714"/>
-    <line x1="214" y1="546" x2="256" y2="540"/>
-  </g>
-  <circle cx="512" cy="154" r="9" fill="#22D3EE"/>
-  <circle cx="822" cy="333" r="9" fill="#34D399"/>
-  <circle cx="772" cy="754" r="9" fill="#FBBF24"/>
-  <circle cx="200" cy="548" r="9" fill="#818CF8"/>
-
-  <!-- Center Geometric DNA Double-Helix Emblem -->
-  <g transform="translate(512, 512)">
-    <circle cx="0" cy="0" r="154" fill="#0F1422" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="4"/>
-    <!-- Base-pair rungs -->
-    <g stroke="#94A3B8" stroke-opacity="0.55" stroke-width="10" stroke-linecap="round">
-      <line x1="-58" y1="-64" x2="58" y2="-64"/>
-      <line x1="-42" y1="-22" x2="42" y2="-22"/>
-      <line x1="-42" y1="22" x2="42" y2="22"/>
-      <line x1="-58" y1="64" x2="58" y2="64"/>
+  <g filter="url(#sh_W2)">
+    <circle cx="512" cy="512" r="282" fill="none" stroke="#1E293B" stroke-width="13"/>
+    <path d="M 588.0 207.3 A 314 314 0 0 1 756.0 709.6 L 766.9 718.4 L 669.7 745.8 L 695.4 660.5 L 706.3 669.3 A 250 250 0 0 0 572.5 269.4 Z" fill="url(#a1_W2)"/>
+    <path d="M 523.0 825.8 A 314 314 0 0 1 248.7 683.0 L 236.9 690.6 L 240.9 589.7 L 314.1 640.5 L 302.3 648.2 A 250 250 0 0 0 520.7 761.8 Z" fill="url(#a2_W2)"/>
+    <path d="M 447.3 207.8 A 311 311 0 0 0 251.2 342.6 L 240.3 335.5 L 240.9 434.3 L 310.7 381.3 L 299.8 374.2 A 253 253 0 0 1 459.4 264.5 Z" fill="url(#a3_W2)"/>
+    <circle cx="512" cy="512" r="172" fill="#FFFFFF" stroke="#E6E0F2" stroke-width="3.5"/>
+    <g transform="translate(512, 512)">
+      <g stroke="#94A3B8" stroke-width="11.5" stroke-linecap="round">
+        <line x1="-54" y1="-80" x2="54" y2="-80"/>
+        <line x1="-38" y1="-43" x2="38" y2="-43"/>
+        <line x1="-38" y1="43" x2="38" y2="43"/>
+        <line x1="-54" y1="80" x2="54" y2="80"/>
+      </g>
+      <path d="M 56 -104 C 56 -40, -56 -40, -56 0 C -56 40, 56 40, 56 104" fill="none" stroke="url(#hb_W2)" stroke-width="26" stroke-linecap="round"/>
+      <path d="M -56 -104 C -56 -40, 56 -40, 56 0 C 56 40, -56 40, -56 104" fill="none" stroke="#FFFFFF" stroke-width="40" stroke-linecap="round" stroke-dasharray="0 64 42 260"/>
+      <path d="M -56 -104 C -56 -40, 56 -40, 56 0 C 56 40, -56 40, -56 104" fill="none" stroke="url(#ha_W2)" stroke-width="26" stroke-linecap="round"/>
     </g>
-    <!-- Helix Strand A -->
-    <path d="M -64 -92 C -64 -26, 64 -26, 64 0 C 64 26, -64 26, -64 92" fill="none" stroke="#22D3EE" stroke-width="22" stroke-linecap="round"/>
-    <!-- Helix Strand B -->
-    <path d="M 64 -92 C 64 -26, -64 -26, -64 0 C -64 26, 64 26, 64 92" fill="none" stroke="#818CF8" stroke-width="22" stroke-linecap="round"/>
-    <!-- Central sparkle node -->
-    <circle cx="0" cy="0" r="14" fill="#34D399"/>
   </g>
 </svg>

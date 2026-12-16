@@ -11,7 +11,7 @@ import {
   detectFormat,
   encodeUtf8,
   parseAb1,
-  parseCgene,
+  parsePvault,
   parseClustal,
   parseConstruct,
   parseEmbl,
@@ -38,7 +38,7 @@ import {
   serializeConstruct,
   UnsupportedProprietaryFormatError,
   wrapZlibStored,
-  writeCgene,
+  writePvault,
   writeEmbl,
   writeFasta,
   writeFastq,
@@ -553,7 +553,7 @@ ORIGIN
   });
 });
 
-describe("FASTA, EMBL, GFF3, .cgene.json, and FASTQ codecs", () => {
+describe("FASTA, EMBL, GFF3, .pvault.json, and FASTQ codecs", () => {
   it("reads and writes multi-record FASTA with auto-detected DNA, RNA, and protein alphabets", () => {
     const multiFasta = `>dna_seq pUC19 fragment
 ATGCGTACGTACGTACGT
@@ -592,13 +592,13 @@ MVSKGEELFTGVVPILVELD
     expect(constructs[0].features.length).toBe(PUC19_CONSTRUCT.features.length);
   });
 
-  it("validates and roundtrips .cgene.json", () => {
-    const json = writeCgene(PUC19_CONSTRUCT);
-    expect(detectFormat(json).format).toBe("cgene");
-    const parsed = parseCgene(json);
+  it("validates and roundtrips .pvault.json", () => {
+    const json = writePvault(PUC19_CONSTRUCT);
+    expect(detectFormat(json).format).toBe("pvault");
+    const parsed = parsePvault(json);
     expect(parsed.id).toBe(PUC19_CONSTRUCT.id);
     expect(parsed.sequence).toBe(PUC19_CONSTRUCT.sequence);
-    expect(() => parseCgene('{"schemaVersion":"2.0.0"}')).toThrow(/schemaVersion/i);
+    expect(() => parsePvault('{"schemaVersion":"2.0.0"}')).toThrow(/schemaVersion/i);
   });
 
   it("parses and writes FASTQ with Phred+33 and legacy Illumina Phred+64 detection", () => {
@@ -892,7 +892,7 @@ SeqB      ATGCGTGACGT
   });
 
   it("dispatches cleanly across all writable formats via universal serializeConstruct / parseConstruct", () => {
-    const formats = ["cgene", "dna", "genbank", "ape", "fasta", "embl", "gff3"] as const;
+    const formats = ["pvault", "dna", "genbank", "ape", "fasta", "embl", "gff3"] as const;
     for (const fmt of formats) {
       const serialized = serializeConstruct(PUC19_CONSTRUCT, fmt);
       const parsed = parseConstruct(serialized);

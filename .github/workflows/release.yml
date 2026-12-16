@@ -70,9 +70,9 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          releaseName: "CrackGene ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          releaseName: "pVault ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
           releaseBody: |
-            Native desktop installers for **CrackGene** (macOS Universal Apple Silicon + Intel `.dmg`, Windows `.msi` & `.exe`).
+            Native desktop installers for **pVault** (macOS Universal Apple Silicon + Intel `.dmg`, Windows `.msi` & `.exe`).
             See the changelog for details.
           releaseDraft: true
           prerelease: false

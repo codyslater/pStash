@@ -17,12 +17,12 @@ import {
   findRestrictionSites,
   type CutSite,
   type MethylationState,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   ENZYME_SETS,
   REBASE_ENZYME_MAP,
   type RestrictionEnzyme,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import type { InspectorPanelProps } from "./types";
 import { getPanelPalette, isDnaConstruct } from "./panelTheme";
 import {

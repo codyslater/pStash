@@ -1,14 +1,14 @@
 /**
- * CrackGene Workbench Zustand Store
+ * pVault Workbench Zustand Store
  *
  * Manages constructs, open tabs, bidirectional selection, view/map/theme settings,
  * undo/redo history stack, oligos, Mini-ELN lab notes, custom features & enzyme sets,
  * multi-format file import/export, migration bundles, toasts, and live WS sync events.
  *
  * Durability architecture:
- * - Durable workspace documents live under `crackgene.workbench.v1`.
+ * - Durable workspace documents live under `pvault.workbench.v1`.
  * - Transient UI preferences (theme, colorBlindSafe, panel widths, polymerase, etc.)
- *   live under `crackgene.prefs.v1` so toggling theme in one tab NEVER overwrites
+ *   live under `pvault.prefs.v1` so toggling theme in one tab NEVER overwrites
  *   another tab's document edits.
  * - Persistence failures (e.g. QuotaExceededError) surface explicit `persistenceStatus: "failed"`
  *   so the UI renders a persistent recovery banner instead of failing silently.
@@ -38,6 +38,7 @@ import {
   deleteRange,
   detectFormat,
   exportCircularMapSvg,
+  exportConstructPdf,
   exportLinearMapSvg,
   insertSequence,
   mergeMigrationBundle,
@@ -49,12 +50,12 @@ import {
   rotateOrigin,
   serializeConstruct,
   verifySangerTraces,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
   PX330_CAS9_CONSTRUCT,
-} from "@crackgene/bio-core/fixtures";
+} from "@pvault/bio-core/fixtures";
 import {
   DEFAULT_SEQUENCE_TRACKS,
   type FontPreset,
@@ -77,15 +78,18 @@ export type InspectorTab =
   | "crispr"
   | "codon"
   | "gel"
+  | "protein"
   | "history";
 export type WizardTab =
   | "gibson"
   | "golden_gate"
   | "restriction"
   | "pcr_sdm"
-  | "batch";
+  | "batch"
+  | "gateway"
+  | "topo_ta";
 export type WizardSubMode = "pcr" | "sdm";
-export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "cgene" | "svg";
+export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "pvault" | "svg" | "pdf";
 export type WsBridgeStatus = "disconnected" | "connected";
 export type PersistenceStatus = "saved" | "saving" | "failed";
 
@@ -138,10 +142,10 @@ interface UndoEntry {
   approxBytes: number;
 }
 
-export const STORAGE_KEY = "crackgene.workbench.v1";
-export const PREFS_KEY = "crackgene.prefs.v1";
-export const CORRUPTED_BACKUP_KEY = "crackgene.corrupted_backup";
-export const PRERESET_BACKUP_KEY = "crackgene.prereset_backup";
+export const STORAGE_KEY = "pvault.workbench.v1";
+export const PREFS_KEY = "pvault.prefs.v1";
+export const CORRUPTED_BACKUP_KEY = "pvault.corrupted_backup";
+export const PRERESET_BACKUP_KEY = "pvault.prereset_backup";
 
 const MAX_HISTORY = 50;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024; // 8 MiB memory budget for undo/redo snapshots
@@ -414,7 +418,7 @@ Verify our starter bacterial expression vector [[@pET28a-eGFP]] and prepare a si
       content: `# Type IIS Assembly Checklist
 
 - [x] Always check internal **BsaI** (\`GGTCTC\`) and **BbsI** (\`GAAGAC\`) sites before ordering primers.
-- [ ] Use CrackGene's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
+- [ ] Use pVault's **1-Click Domestication** in the Golden Gate wizard or type \`domesticate BsaI\` in the Bio Console (\`Ctrl+\`\`).
 - [ ] Target Potapov fidelity **≥ 98%** across all 4-bp overhang sets.
 - Reference vectors in vault: [[@pUC19]] and [[@pX330-Cas9]].
 `,
@@ -452,7 +456,7 @@ interface PersistedDocumentsSnapshot {
   notes?: LabNote[];
   activeNoteId?: string | null;
   savedAt?: string;
-  // Legacy keys (migrated automatically if crackgene.prefs.v1 is absent)
+  // Legacy keys (migrated automatically if pvault.prefs.v1 is absent)
   viewMode?: ViewMode;
   mapMode?: MapMode;
   theme?: ThemeMode;
@@ -530,7 +534,7 @@ function loadPersistedPrefs(
   } catch {
     // ignore malformed prefs
   }
-  // Fall back to legacy prefs stored inside crackgene.workbench.v1
+  // Fall back to legacy prefs stored inside pvault.workbench.v1
   if (!legacyDocs) return {};
   return {
     theme: legacyDocs.theme,
@@ -758,6 +762,7 @@ export interface WorkbenchState {
   commandPaletteOpen: boolean;
   settingsOpen: boolean;
   migrationWizardOpen: boolean;
+  limsOpen: boolean;
   findBarOpen: boolean;
   newConstructOpen: boolean;
   quickStartOpen: boolean;
@@ -809,6 +814,7 @@ export interface WorkbenchState {
   setCommandPaletteOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
   setMigrationWizardOpen: (open: boolean) => void;
+  setLimsOpen: (open: boolean) => void;
   setFindBarOpen: (open: boolean) => void;
   setNewConstructOpen: (open: boolean) => void;
   setQuickStartOpen: (open: boolean) => void;
@@ -1030,6 +1036,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   commandPaletteOpen: false,
   settingsOpen: false,
   migrationWizardOpen: false,
+  limsOpen: false,
   findBarOpen: false,
   newConstructOpen: false,
   quickStartOpen: !initialQuickStartDismissed && persistedDocs === null,
@@ -1234,6 +1241,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setMigrationWizardOpen: (migrationWizardOpen) => set({ migrationWizardOpen }),
+  setLimsOpen: (limsOpen) => set({ limsOpen }),
   setFindBarOpen: (findBarOpen) => set({ findBarOpen }),
   setNewConstructOpen: (newConstructOpen) => set({ newConstructOpen }),
   setQuickStartOpen: (quickStartOpen) => set({ quickStartOpen }),
@@ -1495,7 +1503,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       sequence: seq,
       topology: partial?.topology ?? "circular",
       moleculeType: "dsDNA",
-      description: "Created in CrackGene workbench",
+      description: "Created in pVault workbench",
       tags: ["custom"],
     });
     get().addConstruct(created, true);
@@ -2177,22 +2185,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ...(publicationMode ? { maxEnzymes: 10, showScaleBar: true } : {}),
               });
         triggerDownload(svg, `${safeName}.svg`, "image/svg+xml;charset=utf-8");
+      } else if (format === "pdf") {
+        const pdfBytes = exportConstructPdf(construct);
+        triggerDownload(pdfBytes, `${safeName}.pdf`, "application/pdf");
       } else {
         const mapFmt = format === "gb" ? "genbank" : format;
         const payload = serializeConstruct(construct, mapFmt);
-        const extMap: Record<Exclude<ExportFileFormat, "svg">, string> = {
+        const extMap: Record<Exclude<ExportFileFormat, "svg" | "pdf">, string> = {
           dna: ".dna",
           gb: ".gb",
           ape: ".ape",
           fasta: ".fasta",
-          cgene: ".cgene.json",
+          pvault: ".pvault.json",
         };
-        const mimeMap: Record<Exclude<ExportFileFormat, "svg">, string> = {
+        const mimeMap: Record<Exclude<ExportFileFormat, "svg" | "pdf">, string> = {
           dna: "application/octet-stream",
           gb: "text/plain;charset=utf-8",
           ape: "text/plain;charset=utf-8",
           fasta: "text/plain;charset=utf-8",
-          cgene: "application/json;charset=utf-8",
+          pvault: "application/json;charset=utf-8",
         };
         triggerDownload(
           payload,
@@ -2202,7 +2213,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       get().addToast({
         kind: "success",
-        title: `Exported ${construct.name} (.${format === "cgene" ? "cgene.json" : format})`,
+        title: `Exported ${construct.name} (.${format === "pvault" ? "pvault.json" : format})`,
       });
     } catch (err) {
       get().addToast({
@@ -2216,7 +2227,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   exportWorkspaceJson: () => {
     const state = get();
     const payload = {
-      format: "crackgene-workspace-backup",
+      format: "pvault-workspace-backup",
       version: 1,
       exportedAt: new Date().toISOString(),
       constructs: state.constructs,
@@ -2231,7 +2242,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     };
     triggerDownload(
       JSON.stringify(payload, null, 2),
-      `crackgene-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      `pvault-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
       "application/json;charset=utf-8",
     );
     state.addToast({

@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Columns2,
   Download,
   FlaskConical,
   Image as ImageIcon,
+  Layers,
   Play,
   Plus,
   RotateCcw,
   Trash2,
+  Upload,
+  X,
 } from "lucide-react";
 import {
   exportGelSvg,
@@ -16,14 +20,14 @@ import {
   simulateDigest,
   type DigestFragment,
   type GelLaneInput,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   DEFAULT_LADDER_ID,
   DNA_LADDER_LIST,
   ENZYME_SETS,
   REBASE_ENZYME_MAP,
   REBASE_ENZYMES,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import {
   AgaroseGelCanvas,
   type AgaroseGelCanvasHandle,
@@ -159,6 +163,48 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
   const [selectedHit, setSelectedHit] = useState<GelBandHit | null>(null);
   const [hoveredHit, setHoveredHit] = useState<GelBandHit | null>(null);
   const [runTrigger, setRunTrigger] = useState(0);
+
+  // Optional Wet-Lab Gel Photo Overlay state
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const [overlayPhotoUrl, setOverlayPhotoUrl] = useState<string | null>(null);
+  const [overlayPhotoName, setOverlayPhotoName] = useState<string>("");
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(55);
+  const [overlayOffsetY, setOverlayOffsetY] = useState<number>(0);
+  const [overlayScale, setOverlayScale] = useState<number>(100);
+  const [overlayMode, setOverlayMode] = useState<"overlay" | "side_by_side">("overlay");
+
+  useEffect(() => {
+    return () => {
+      if (overlayPhotoUrl) {
+        URL.revokeObjectURL(overlayPhotoUrl);
+      }
+    };
+  }, [overlayPhotoUrl]);
+
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (overlayPhotoUrl) {
+      URL.revokeObjectURL(overlayPhotoUrl);
+    }
+    const url = URL.createObjectURL(file);
+    setOverlayPhotoUrl(url);
+    setOverlayPhotoName(file.name);
+  };
+
+  const handleClearPhoto = () => {
+    if (overlayPhotoUrl) {
+      URL.revokeObjectURL(overlayPhotoUrl);
+    }
+    setOverlayPhotoUrl(null);
+    setOverlayPhotoName("");
+    setOverlayOpacity(55);
+    setOverlayOffsetY(0);
+    setOverlayScale(100);
+    if (photoInputRef.current) {
+      photoInputRef.current.value = "";
+    }
+  };
 
   const seqLen = construct.sequence.length;
   const isEmptySeq = seqLen === 0;
@@ -494,37 +540,227 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
           </div>
         ) : (
           <>
-            {/* Embedded AgaroseGelCanvas */}
+            {/* Embedded AgaroseGelCanvas (+ optional Wet-Lab Gel Photo Overlay) */}
             <div
-              className={`overflow-hidden rounded-lg border ${p.border}`}
-              style={{ height: 300 }}
+              className={
+                overlayPhotoUrl && overlayMode === "side_by_side"
+                  ? "grid grid-cols-2 gap-1.5"
+                  : ""
+              }
             >
-              <AgaroseGelCanvas
-                ref={gelRef}
-                simulation={simulation}
-                fragmentsByLane={fragmentsByLane}
-                selectedBand={
-                  selectedHit
-                    ? {
-                        laneId: selectedHit.laneId,
-                        bandIndex: selectedHit.bandIndex,
-                      }
-                    : null
-                }
-                theme={theme}
-                dyePreset={dyePreset}
-                showLadderLabels
-                showDyeFront
-                runTrigger={runTrigger}
-                className="h-full w-full"
-                onBandClick={(hit) => {
-                  setSelectedHit(hit);
-                  if (hit.fragment) {
-                    selectFragmentOnMap(hit.fragment);
+              <div
+                className={`relative overflow-hidden rounded-lg border ${p.border}`}
+                style={{ height: 300 }}
+              >
+                <AgaroseGelCanvas
+                  ref={gelRef}
+                  simulation={simulation}
+                  fragmentsByLane={fragmentsByLane}
+                  selectedBand={
+                    selectedHit
+                      ? {
+                          laneId: selectedHit.laneId,
+                          bandIndex: selectedHit.bandIndex,
+                        }
+                      : null
                   }
-                }}
-                onBandHover={setHoveredHit}
-              />
+                  theme={theme}
+                  dyePreset={dyePreset}
+                  showLadderLabels
+                  showDyeFront
+                  runTrigger={runTrigger}
+                  className="h-full w-full"
+                  onBandClick={(hit) => {
+                    setSelectedHit(hit);
+                    if (hit.fragment) {
+                      selectFragmentOnMap(hit.fragment);
+                    }
+                  }}
+                  onBandHover={setHoveredHit}
+                />
+                {overlayPhotoUrl && overlayMode === "overlay" && (
+                  <img
+                    src={overlayPhotoUrl}
+                    alt={`Wet-lab gel overlay: ${overlayPhotoName}`}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain select-none"
+                    style={{
+                      opacity: overlayOpacity / 100,
+                      transform: `translateY(${overlayOffsetY}px) scale(${overlayScale / 100})`,
+                      transformOrigin: "center top",
+                    }}
+                  />
+                )}
+              </div>
+
+              {overlayPhotoUrl && overlayMode === "side_by_side" && (
+                <div
+                  className={`relative overflow-hidden rounded-lg border ${p.border} ${
+                    p.isDark ? "bg-black/60" : "bg-slate-100"
+                  }`}
+                  style={{ height: 300 }}
+                >
+                  <img
+                    src={overlayPhotoUrl}
+                    alt={`Wet-lab gel reference: ${overlayPhotoName}`}
+                    className="h-full w-full object-contain select-none"
+                    style={{
+                      opacity: overlayOpacity / 100,
+                      transform: `translateY(${overlayOffsetY}px) scale(${overlayScale / 100})`,
+                      transformOrigin: "center top",
+                    }}
+                  />
+                  <span className="absolute top-1.5 left-1.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] text-white">
+                    Wet-Lab Photo
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Wet-Lab Gel Photo Overlay Controls */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${p.border} ${p.surface}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Layers
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      p.isDark ? "text-indigo-400" : "text-indigo-700"
+                    }`}
+                  />
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-wider truncate ${p.textMuted}`}
+                  >
+                    Wet-Lab Gel Photo Overlay
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <input
+                    ref={photoInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    aria-label="Upload wet-lab gel photo"
+                    onChange={handlePhotoUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => photoInputRef.current?.click()}
+                    className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+                  >
+                    <Upload className="h-3 w-3" />
+                    {overlayPhotoUrl ? "Replace" : "Load PNG/JPG"}
+                  </button>
+                  {overlayPhotoUrl && (
+                    <button
+                      type="button"
+                      onClick={handleClearPhoto}
+                      aria-label="Remove wet-lab gel photo"
+                      title="Remove overlay photo"
+                      className={`inline-flex items-center rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {overlayPhotoUrl ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`truncate font-mono text-[10.5px] ${p.textSecondary}`}>
+                      {overlayPhotoName}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setOverlayMode("overlay")}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer ${
+                          overlayMode === "overlay" ? p.chipActive : p.chipInactive
+                        }`}
+                      >
+                        <Layers className="h-3 w-3" />
+                        Overlay
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOverlayMode("side_by_side")}
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer ${
+                          overlayMode === "side_by_side" ? p.chipActive : p.chipInactive
+                        }`}
+                      >
+                        <Columns2 className="h-3 w-3" />
+                        Side-by-Side
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOverlayOpacity(55);
+                          setOverlayOffsetY(0);
+                          setOverlayScale(100);
+                        }}
+                        title="Reset photo alignment"
+                        className={`rounded px-1.5 py-0.5 text-[10.5px] cursor-pointer ${p.buttonGhost}`}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between text-[10.5px]">
+                        <span className={p.textMuted}>Opacity</span>
+                        <span className="font-mono tabular-nums">{overlayOpacity}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Gel photo overlay opacity"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={overlayOpacity}
+                        onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between text-[10.5px]">
+                        <span className={p.textMuted}>Y Offset</span>
+                        <span className="font-mono tabular-nums">{overlayOffsetY}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Gel photo overlay vertical offset"
+                        min={-150}
+                        max={150}
+                        step={1}
+                        value={overlayOffsetY}
+                        onChange={(e) => setOverlayOffsetY(Number(e.target.value))}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between text-[10.5px]">
+                        <span className={p.textMuted}>Scale</span>
+                        <span className="font-mono tabular-nums">{overlayScale}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Gel photo overlay scale"
+                        min={50}
+                        max={200}
+                        step={1}
+                        value={overlayScale}
+                        onChange={(e) => setOverlayScale(Number(e.target.value))}
+                        className="w-full accent-indigo-500 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className={`text-[11px] ${p.textMuted}`}>
+                  Load a PNG or JPG bench gel photo to align experimental bands directly over the virtual ladder.
+                </p>
+              )}
             </div>
 
             {/* Band Inspector Readout */}
@@ -686,7 +922,7 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
                   <input
                     type="text"
                     aria-label="Custom restriction enzymes for new gel lane"
-                    list="crackgene-gel-enzymes"
+                    list="pvault-gel-enzymes"
                     value={customEnzymeInput}
                     onChange={(e) => {
                       setCustomEnzymeInput(e.target.value);
@@ -695,7 +931,7 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
                     placeholder="Add custom lane (e.g. NcoI + NotI)..."
                     className={`flex-1 rounded-md px-2 py-1 text-[11px] ${p.input}`}
                   />
-                  <datalist id="crackgene-gel-enzymes">
+                  <datalist id="pvault-gel-enzymes">
                     {ENZYME_SETS.common.map((name) => (
                       <option key={name} value={name} />
                     ))}

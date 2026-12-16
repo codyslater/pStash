@@ -1,5 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import {
+  ArrowLeftRight,
+  Compass,
   Dna,
   FlaskConical,
   Grid,
@@ -15,6 +17,8 @@ import { GoldenGateWizard } from "./GoldenGateWizard";
 import { RestrictionLigationWizard } from "./RestrictionLigationWizard";
 import { PcrSdmWizard } from "./PcrSdmWizard";
 import { BatchCombinatorialWizard } from "./BatchCombinatorialWizard";
+import { GatewayWizard } from "./GatewayWizard";
+import { TopoTaWizard } from "./TopoTaWizard";
 
 const WIZARD_TABS: Array<{
   id: WizardTab;
@@ -65,6 +69,22 @@ const WIZARD_TABS: Array<{
     shortcut: "5",
     code: "Digit5",
     Icon: Grid,
+  },
+  {
+    id: "gateway",
+    label: "Gateway",
+    subtitle: "BP / LR / MultiSite",
+    shortcut: "6",
+    code: "Digit6",
+    Icon: ArrowLeftRight,
+  },
+  {
+    id: "topo_ta",
+    label: "TOPO / TA",
+    subtitle: "TA, Blunt & Directional",
+    shortcut: "7",
+    code: "Digit7",
+    Icon: Compass,
   },
 ];
 
@@ -281,7 +301,7 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
                   : "bg-white border-slate-200 text-slate-600"
               }`}
             >
-              Alt+Shift+1–5 switch · Esc close
+              Alt+Shift+1–7 switch · Esc close
             </span>
             <button
               type="button"
@@ -379,6 +399,8 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
           {activeTab === "restriction" && <RestrictionLigationWizard {...panelProps} />}
           {activeTab === "pcr_sdm" && <PcrSdmWizard {...panelProps} />}
           {activeTab === "batch" && <BatchCombinatorialWizard {...panelProps} />}
+          {activeTab === "gateway" && <GatewayWizard {...panelProps} />}
+          {activeTab === "topo_ta" && <TopoTaWizard {...panelProps} />}
         </div>
       </div>
     </div>

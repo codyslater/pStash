@@ -1,13 +1,127 @@
-# CrackGene
+<div align="center">
 
-**The open-source (MIT), local-first, AI-agent-native molecular biology suite.**
+<img src="docs/assets/pvault-icon.svg" alt="pVault Logo" width="112" height="112" />
 
-CrackGene brings SnapGene-grade plasmid mapping, Potapov-calibrated Golden Gate assembly, Sanger `.ab1` + Plasmidsaurus Nanopore sequencing verification, CRISPR guide design, and 25+ file-format codecs into a fast, modern cross-platform workbench—with a first-class CLI (`crackgene`) and 27-tool MCP server (`crackgene-mcp`) built in from day one.
+<h1>pVault</h1>
+
+<p><strong>The open-source, local-first, AI-agent-native molecular biology workbench.</strong></p>
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6D28D9?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/jameshyojaelee/pVault/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-0D9488?style=flat-square" alt="macOS and Windows Desktop" /></a>
+  <a href="docs/FORMAT_SPEC.md"><img src="https://img.shields.io/badge/Codecs-25%2B%20Bio%20Formats-4F46E5?style=flat-square" alt="25+ Bio Formats" /></a>
+  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP%20Server-27%20Tools-059669?style=flat-square" alt="27-Tool MCP Server" /></a>
+</p>
+
+<br />
+
+<!-- Primary Download & Install Actions -->
+<p>
+  <a href="https://github.com/jameshyojaelee/pVault/releases/latest">
+    <img src="docs/assets/btn-macos.svg" alt="Download for macOS (Apple Silicon & Intel .dmg)" height="54" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/jameshyojaelee/pVault/releases/latest">
+    <img src="docs/assets/btn-windows.svg" alt="Download for Windows (.msi / .exe)" height="54" />
+  </a>
+</p>
+<p>
+  <a href="#cli-and-ai-agents">
+    <img src="docs/assets/btn-cli.svg" alt="Install CLI & 27-Tool MCP Server" height="50" />
+  </a>
+  &nbsp;
+  <a href="#quickstart">
+    <img src="docs/assets/btn-web.svg" alt="Run Web Workbench Locally" height="50" />
+  </a>
+</p>
+
+<br />
+
+<!-- Hero Walkthrough Animation -->
+<a href="https://github.com/jameshyojaelee/pVault/releases/latest">
+  <img src="docs/assets/pvault-hero.gif" alt="pVault Live Workbench Walkthrough — Circular Plasmid Map, Light/Dark Themes, Potapov Golden Gate Assembly, Sanger Verification & Virtual Agarose Gel" width="920" />
+</a>
+
+<p><sub><em>Synchronized circular map &amp; sequence editor · Dark Studio &amp; Light Print modes · Potapov Golden Gate fidelity · Sanger Y66H chromatogram verification · Live virtual agarose gel</em></sub></p>
+
+</div>
+
+---
+
+**pVault** brings publication-grade plasmid mapping, Potapov-calibrated Golden Gate assembly, Sanger `.ab1` + Plasmidsaurus Nanopore sequencing verification, CRISPR guide design, and 25+ file-format codecs into a fast, modern cross-platform desktop & web suite—with a first-class CLI (`pvault`) and 27-tool MCP server (`pvault-mcp`) built in from day one.
 
 - **100% Free & Open Source (MIT)** — No per-seat licenses, no cloud lock-in, no paywalls.
-- **Local-First & Git-Friendly** — Plain-text `.cgene.json` vaults plus native `git diff` on binary SnapGene `.dna` files (`crackgene git-init`).
+- **Local-First & Git-Friendly** — Plain-text `.pvault.json` vaults plus native `git diff` on binary SnapGene `.dna` files (`pvault git-init`).
 - **Lossless SnapGene `.dna` Roundtrip** — Full Read + Write for `.dna`/`.rna`/`.prot`/`.ftrs` with verbatim preservation of unknown TLV blocks.
-- **Built for Wet-Lab Scientists & AI Agents** — Deterministic `@crackgene/bio-core` math shared identically across Desktop, Web, CLI (`--json`), and MCP (`crackgene-mcp`) with live WebSocket canvas sync.
+- **Built for Wet-Lab Scientists & AI Agents** — Deterministic `@pvault/bio-core` math shared identically across Desktop, Web, CLI (`--json`), and MCP (`pvault-mcp`) with live WebSocket canvas sync.
+
+---
+
+## Quickstart
+
+### Option 1 — Download Native Desktop App (Recommended)
+
+Grab the latest prebuilt installer from [**GitHub Releases**](https://github.com/jameshyojaelee/pVault/releases/latest):
+
+| Platform | Installer | Architecture |
+| :--- | :--- | :--- |
+| **macOS** | `pVault_*.dmg` | Universal (Apple Silicon + Intel, macOS 12+) |
+| **Windows** | `pVault_*_x64.msi` / `.exe` | 64-bit Windows 10 & 11 |
+
+### Option 2 — Run the Web Workbench from Source
+
+```bash
+git clone https://github.com/jameshyojaelee/pVault.git
+cd pVault
+npm install
+npm run dev:web
+```
+
+Open the local URL printed by Vite—loaded out of the box with authentic **pUC19**, **pET28a-eGFP**, and **pX330-Cas9** starter plasmids.
+
+### Option 3 — Build the Native Desktop App Locally (Tauri v2)
+
+Requires [Rust](https://rustup.rs/) + Tauri v2 prerequisites:
+
+```bash
+npm run build:web
+# Development desktop window
+npm run dev --workspace=@pvault/desktop
+# Production bundles
+npm run build:mac --workspace=@pvault/desktop           # macOS .app + .dmg
+npm run build:mac:universal --workspace=@pvault/desktop # Apple Silicon + Intel universal
+npm run build:win --workspace=@pvault/desktop           # Windows .msi + NSIS
+```
+
+<a id="cli-and-ai-agents"></a>
+
+### Option 4 — CLI (`pvault`) & AI Agents (`pvault-mcp`)
+
+```bash
+npm run build:mcp
+npm run build:cli
+npm link --workspace=@pvault/cli
+
+# Inspect starter plasmids, scaffold AI agent rules, or install Git .dna diff driver
+pvault starters --json
+pvault init-agent --dir .
+pvault git-init --dir .
+```
+
+Connect **Claude Code**, **Claude Desktop**, **OpenAI Codex**, or **Antigravity** via MCP:
+
+```json
+{
+  "mcpServers": {
+    "pvault": {
+      "command": "pvault",
+      "args": ["mcp", "--vault", "."]
+    }
+  }
+}
+```
+
+See [docs/AGENT_INTEGRATION.md](docs/AGENT_INTEGRATION.md) for 1-click setup (`pvault install-agent`) and copy-paste configs.
 
 ---
 
@@ -15,7 +129,7 @@ CrackGene brings SnapGene-grade plasmid mapping, Potapov-calibrated Golden Gate 
 
 | Dark Studio Workbench | Light Print Workbench |
 | :---: | :---: |
-| ![CrackGene Dark Workbench](docs/screenshots/workbench-dark.png) | ![CrackGene Light Workbench](docs/screenshots/workbench-light.png) |
+| ![pVault Dark Workbench](docs/screenshots/workbench-dark.png) | ![pVault Light Workbench](docs/screenshots/workbench-light.png) |
 | **Golden Gate Wizard (Potapov Fidelity & 1-Click Domestication)** | **Sequencing Verification & Virtual Agarose Gel** |
 | ![Golden Gate Wizard](docs/screenshots/golden-gate-wizard.png) | ![Sequencing Verification and Virtual Gel](docs/screenshots/verification-gel.png) |
 
@@ -24,22 +138,22 @@ CrackGene brings SnapGene-grade plasmid mapping, Potapov-calibrated Golden Gate 
 ## Core Capabilities
 
 - **Interactive Plasmid Maps & Sequence Editor:** Retina Canvas 2D circular & linear maps, dual-strand sequence view with 6-frame translation, origin rotation, undo/redo, and publication Light/Dark SVG export.
-- **Universal File Codecs (25+ Formats):** Full Read/Write for `.cgene.json`, SnapGene `.dna`/`.rna`/`.prot`/`.ftrs`, GenBank `.gb`/`.gbk`, ApE `.ape`, FASTA, EMBL, GFF3, and vendor CSV/TSV sheets; Full Read for `.ab1`, `.scf`, `.ztr`, `.fastq(.gz)`, `.xdna`, `.geneious`, Vector NTI `.ma4`, SBOL2/3, UniProt, GCG, and Clustal. See [Format Specification](docs/FORMAT_SPEC.md).
+- **Universal File Codecs (25+ Formats):** Full Read/Write for `.pvault.json`, SnapGene `.dna`/`.rna`/`.prot`/`.ftrs`, GenBank `.gb`/`.gbk`, ApE `.ape`, FASTA, EMBL, GFF3, and vendor CSV/TSV sheets; Full Read for `.ab1`, `.scf`, `.ztr`, `.fastq(.gz)`, `.xdna`, `.geneious`, Vector NTI `.ma4`, SBOL2/3, UniProt, GCG, and Clustal. See [Format Specification](docs/FORMAT_SPEC.md).
 - **Restriction Digests & Virtual Agarose Gels:** 250+ curated REBASE enzymes with Dam/Dcm/CpG methylation blocking, Ferguson-plot non-linear mobility gels (0.5%–3.0% agarose, supercoiled/nicked circular DNA, NEB/Thermo ladders), and ASCII + SVG gel export.
 - **Flagship Cloning Wizards:**
   - **Golden Gate (`BsaI`, `BsmBI`, `BbsI`, `Esp3I`, `SapI`, `PaqCI`):** Empirical Potapov/Pryor ligation fidelity heatmap, optimal overhang auto-selection, and **1-click silent domestication** with a strict 100% protein-identity assertion.
   - **Gibson / NEBuilder HiFi, Restriction/Ligation, In-Silico PCR, Q5 / QuikChange Site-Directed Mutagenesis** (including codon-aware `Y66H` notation), and **Combinatorial Batch Assembly** with 96-well IDT/Twist/GenScript primer ordering and NEB bench protocols.
-  - **Interactive Cloning History DAG:** Full provenance tracking preserved across `.cgene.json` and SnapGene `.dna` History Trees.
+  - **Interactive Cloning History DAG:** Full provenance tracking preserved across `.pvault.json` and SnapGene `.dna` History Trees.
 - **Sanger & Plasmidsaurus Whole-Plasmid Verification:** Mott's quality trimming for `.ab1`/`.scf`/`.ztr` traces, circular origin-rotation & reverse-complement auto-orientation for Plasmidsaurus consensus FASTA and raw Nanopore FASTQ pileups, and automated CDS variant classification (`silent`, `missense`, `nonsense`, `in_frame_indel`, `frameshift`).
 - **CRISPR & Multi-Organism Codon Optimization:** SpCas9, SaCas9, Cas12a, SpRY, and xCas9 design with Doench Rule Set 2 scoring, CBE/ABE base-editing windows, and `pX330_BbsI` / `lentiCRISPRv2_BsmBI` cloning oligos; deterministic codon optimization for *E. coli*, human, mouse, yeast, CHO, and insect avoiding forbidden restriction sites.
 - **Zero-Friction Migration Wizard:** Import custom features, enzyme sets, oligos, preferences, constructs, and ELN notes from **SnapGene**, **Benchling**, **ApE**, and **Geneious Prime**. See [Migration Guide](docs/MIGRATION_GUIDE.md).
-- **AI-Agent Platform:** First-class `crackgene` CLI (`--json`, `--sync`, `init-agent`, `git-init`) + 27-tool `crackgene-mcp` STDIO server for **Claude Code**, **Claude Desktop**, **OpenAI Codex**, and **Antigravity**. See [Agent Integration Guide](docs/AGENT_INTEGRATION.md).
+- **AI-Agent Platform:** First-class `pvault` CLI (`--json`, `--sync`, `init-agent`, `git-init`) + 27-tool `pvault-mcp` STDIO & HTTP server for **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **ChatGPT**, and **Antigravity**. See [Agent Integration Guide](docs/AGENT_INTEGRATION.md).
 
 ---
 
 ## Competitive Comparison
 
-| Capability | **CrackGene** | SnapGene | Benchling | ApE | Geneious Prime |
+| Capability | **pVault** | SnapGene | Benchling | ApE | Geneious Prime |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **License & Cost** | **MIT (Free)** | Commercial (~$700+/yr) | Commercial SaaS (Free academic tier) | Free (Closed) | Commercial (~$1,000+/yr) |
 | **Local-First / Offline** | **Yes** | Yes | Cloud-only | Yes | Yes |
@@ -52,75 +166,19 @@ CrackGene brings SnapGene-grade plasmid mapping, Potapov-calibrated Golden Gate 
 
 ---
 
-## Quickstart
-
-### 1. Install & Run the Web Workbench
-
-```bash
-git clone https://github.com/crackgene/crackgene.git
-cd crackgene
-npm install
-npm run dev:web
-```
-
-Open the local URL printed by Vite (loaded out of the box with authentic **pUC19**, **pET28a-eGFP**, and **pX330-Cas9** starter plasmids).
-
-### 2. Build the Native Desktop App (Tauri v2 — macOS & Windows)
-
-Requires [Rust](https://rustup.rs/) + Tauri v2 prerequisites:
-
-```bash
-npm run build:web
-# Development desktop window
-npm run dev --workspace=@crackgene/desktop
-# Production bundles
-npm run build:mac --workspace=@crackgene/desktop          # macOS .app + .dmg
-npm run build:mac:universal --workspace=@crackgene/desktop # Apple Silicon + Intel universal
-npm run build:win --workspace=@crackgene/desktop          # Windows .msi + NSIS
-```
-
-### 3. Build & Use the `crackgene` CLI
-
-```bash
-npm run build:mcp
-npm run build:cli
-
-# Run directly or link globally (`npm link --workspace=@crackgene/cli`)
-node packages/cli/dist/index.js starters --json
-node packages/cli/dist/index.js init-agent --dir .
-node packages/cli/dist/index.js git-init --dir .
-```
-
-### 4. Connect AI Agents via MCP (`crackgene-mcp`)
-
-```json
-{
-  "mcpServers": {
-    "crackgene": {
-      "command": "crackgene",
-      "args": ["mcp", "--vault", "."]
-    }
-  }
-}
-```
-
-See [docs/AGENT_INTEGRATION.md](docs/AGENT_INTEGRATION.md) for copy-paste configs for **Claude Code**, **Claude Desktop**, **OpenAI Codex**, and **Antigravity**.
-
----
-
 ## Architecture & Workspace Layout
 
 ```text
-CrackGene/
+pVault/
 ├── packages/
-│   ├── bio-data/      # @crackgene/bio-data — REBASE enzymes, common features, Potapov matrices, codon tables, DNA ladders, Doench RS2
-│   ├── bio-core/      # @crackgene/bio-core — Pure-TS codecs, digests, gels, thermodynamics, cloning, Sanger/Nanopore verify, CRISPR, migration
-│   ├── mcp-server/    # @crackgene/mcp-server — 27-tool STDIO MCP server, 3 resources, 2 prompts, live WS bridge
-│   └── cli/           # @crackgene/cli — `crackgene` CLI (--json, --sync, ASCII gels, git-init, init-agent, migrate)
+│   ├── bio-data/      # @pvault/bio-data — REBASE enzymes, common features, Potapov matrices, codon tables, DNA ladders, Doench RS2
+│   ├── bio-core/      # @pvault/bio-core — Pure-TS codecs, digests, gels, thermodynamics, cloning, Sanger/Nanopore verify, CRISPR, migration
+│   ├── mcp-server/    # @pvault/mcp-server — 27-tool STDIO/HTTP MCP server, 3 resources, 2 prompts, live WS bridge
+│   └── cli/           # @pvault/cli — `pvault` CLI (--json, --sync, ASCII gels, git-init, init-agent, install-agent, migrate)
 ├── apps/
-│   ├── web/           # @crackgene/web — React 19 + Tailwind CSS v4 + Retina Canvas 2D studio UI
-│   └── desktop/       # @crackgene/desktop — Thin Tauri v2 native desktop shell + local WS bridge (:47821)
-└── docs/              # Format spec, AI-agent setup guide, migration guide, and screenshots
+│   ├── web/           # @pvault/web — React 19 + Tailwind CSS v4 + Retina Canvas 2D studio UI
+│   └── desktop/       # @pvault/desktop — Thin Tauri v2 native desktop shell + local WS bridge (:47821)
+└── docs/              # Format spec, AI-agent setup guide, migration guide, hero assets & screenshots
 ```
 
 ---
@@ -136,15 +194,18 @@ npm test
 
 # Run the 6 end-to-end wet-lab integration benchmarks directly
 npx vitest run packages/bio-core/src/wetlab-e2e.test.ts
+
+# Run Playwright browser E2E suite
+npx playwright test
 ```
 
 ---
 
 ## Documentation
 
-- **[File Format Specification](docs/FORMAT_SPEC.md)** — `.cgene.json` schema, SnapGene binary TLV packet layout & lossless preservation, and the 25+ format compatibility matrix.
-- **[AI-Agent Integration Guide](docs/AGENT_INTEGRATION.md)** — Setup for Claude Code, Claude Desktop, OpenAI Codex, and Antigravity, full 27-tool MCP reference, CLI `--json`/`git-init`, and Live Canvas WebSocket bridge.
-- **[Lab Migration Guide](docs/MIGRATION_GUIDE.md)** — Step-by-step switching from SnapGene, Benchling, ApE, and Geneious Prime via the 3-step GUI Wizard or `crackgene migrate`.
+- **[File Format Specification](docs/FORMAT_SPEC.md)** — `.pvault.json` schema, SnapGene binary TLV packet layout & lossless preservation, and the 25+ format compatibility matrix.
+- **[AI-Agent Integration Guide](docs/AGENT_INTEGRATION.md)** — Setup for Claude Code, Claude Desktop, OpenAI Codex, ChatGPT, and Antigravity, full 27-tool MCP reference, CLI `--json`/`git-init`, and Live Canvas WebSocket bridge.
+- **[Lab Migration Guide](docs/MIGRATION_GUIDE.md)** — Step-by-step switching from SnapGene, Benchling, ApE, and Geneious Prime via the 3-step GUI Wizard or `pvault migrate`.
 
 ## License
 

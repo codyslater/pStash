@@ -5,7 +5,7 @@ import {
   STARTER_PLASMIDS,
   type Construct,
   type Primer,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   LeftSidebarRail,
   SUPPORTED_IMPORT_EXTENSIONS,
@@ -80,7 +80,7 @@ describe("vault helpers & LeftSidebarRail rendering", () => {
     const puc19 = STARTER_PLASMIDS[0];
     expect(formatBpLength(puc19)).toBe(`${puc19.sequence.length.toLocaleString()} bp`);
     expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".dna");
-    expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".cgene.json");
+    expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".pvault.json");
     expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".geneious");
     expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".ab1");
     expect(SUPPORTED_IMPORT_EXTENSIONS).toContain(".zip");

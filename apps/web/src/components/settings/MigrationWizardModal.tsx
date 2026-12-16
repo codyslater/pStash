@@ -19,8 +19,8 @@ import {
   type MigrationMergeResult,
   type MigrationSource,
   migrateFromFiles,
-} from "@crackgene/bio-core";
-import { REBASE_ENZYMES } from "@crackgene/bio-data";
+} from "@pvault/bio-core";
+import { REBASE_ENZYMES } from "@pvault/bio-data";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import {
   InfoTip,
@@ -202,7 +202,7 @@ export const MigrationWizardModal: React.FC = () => {
     setStep(2);
   };
 
-  const autoScanCliCmd = `crackgene migrate --from ${source} --auto-detect`;
+  const autoScanCliCmd = `pvault migrate --from ${source} --auto-detect`;
 
   const handleScanLocalSetup = async () => {
     const invoke = getTauriInvoke();
@@ -240,7 +240,7 @@ export const MigrationWizardModal: React.FC = () => {
     });
   };
 
-  const cliCmd = `crackgene migrate --from ${bundle?.source ?? source} --conflict ${conflictStrategy} --auto-detect ./exports --sync`;
+  const cliCmd = `pvault migrate --from ${bundle?.source ?? source} --conflict ${conflictStrategy} --auto-detect ./exports --sync`;
 
   return (
     <div

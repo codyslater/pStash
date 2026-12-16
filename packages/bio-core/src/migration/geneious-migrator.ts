@@ -161,7 +161,7 @@ export function migrateGeneiousFiles(
         detected.format === "ape" ||
         detected.format === "fasta" ||
         detected.format === "snapgene-dna" ||
-        detected.format === "cgene" ||
+        detected.format === "pvault" ||
         detected.format === "embl"
       ) {
         const parsed = parseMultipleConstructs(entry.bytes, entry.relativePath);

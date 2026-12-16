@@ -11,7 +11,7 @@ import {
   type PolymeraseId,
   type Primer,
   type PrimerOrderEntry,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   AlertTriangle,
   Check,
@@ -603,7 +603,7 @@ export const BatchCombinatorialWizard: React.FC<WizardPanelProps> = ({
     });
     const slotFlags = resolvedSlots
       .map((s) => {
-        const partsCsv = s.parts.map(formatCliPartSpec).join(",") || "part1.cgene.json";
+        const partsCsv = s.parts.map(formatCliPartSpec).join(",") || "part1.pvault.json";
         return `--slot "${safeFileSlug(s.slotName)}=${partsCsv}"`;
       })
       .join(" ");
@@ -612,7 +612,7 @@ export const BatchCombinatorialWizard: React.FC<WizardPanelProps> = ({
         ? `-e ${ggEnzyme}`
         : `--overlap ${overlapLength}`;
     const prefix = safeFileSlug(namePrefix || backboneConstruct.name || "library");
-    return `crackgene clone batch ${bbSpec} --method ${method} ${slotFlags} ${methodDetail} --organism ecoli --prefix ${prefix} -o ./${prefix}_library --primers-csv ${prefix}_96well.csv`;
+    return `pvault clone batch ${bbSpec} --method ${method} ${slotFlags} ${methodDetail} --organism ecoli --prefix ${prefix} -o ./${prefix}_library --primers-csv ${prefix}_96well.csv`;
   }, [backboneConstruct, resolvedSlots, method, ggEnzyme, overlapLength, namePrefix]);
 
   const handleDownloadPlateCsv = () => {

@@ -24,7 +24,7 @@ const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <ErrorBoundary variant="root" paneName="CrackGene">
+      <ErrorBoundary variant="root" paneName="pVault">
         <App />
       </ErrorBoundary>
     </StrictMode>,

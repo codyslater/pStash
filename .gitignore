@@ -11,6 +11,7 @@ out/
 
 # Tauri / Rust
 apps/desktop/src-tauri/target/
+packages/crispr-index/target/
 *.dmg
 
 # Testing & Coverage

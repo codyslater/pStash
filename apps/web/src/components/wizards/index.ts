@@ -5,3 +5,5 @@ export { GoldenGateWizard } from "./GoldenGateWizard";
 export { RestrictionLigationWizard } from "./RestrictionLigationWizard";
 export { PcrSdmWizard } from "./PcrSdmWizard";
 export { BatchCombinatorialWizard } from "./BatchCombinatorialWizard";
+export { GatewayWizard } from "./GatewayWizard";
+export { TopoTaWizard } from "./TopoTaWizard";

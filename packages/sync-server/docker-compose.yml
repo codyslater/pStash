@@ -1,0 +1,81 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: pvault_sync
+      POSTGRES_USER: pvault
+      POSTGRES_PASSWORD: ${PVAULT_PG_PASSWORD:-pvault_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pvault_pgdata:/var/lib/postgresql/data
+      - ./migrations/001_sync_rls.sql:/docker-entrypoint-initdb.d/001_sync_rls.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pvault -d pvault_sync"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${PVAULT_S3_ACCESS_KEY:-pvaultminio}
+      MINIO_ROOT_PASSWORD: ${PVAULT_S3_SECRET_KEY:-pvaultminiosecret}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - pvault_minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER:-pvaultminio} $${MINIO_ROOT_PASSWORD:-pvaultminiosecret} &&
+      mc mb -p local/pvault-blobs &&
+      exit 0
+      "
+
+  sync-server:
+    build:
+      context: ../..
+      dockerfile: packages/sync-server/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      PVAULT_SYNC_HOST: 0.0.0.0
+      PVAULT_SYNC_PORT: 8787
+      DATABASE_URL: postgres://pvault:${PVAULT_PG_PASSWORD:-pvault_dev_password}@postgres:5432/pvault_sync
+      PVAULT_JWT_SECRET: ${PVAULT_JWT_SECRET:-replace-with-32-byte-secret-in-prod}
+      PVAULT_JWT_ISSUER: https://auth.pvault.org
+      PVAULT_JWT_AUDIENCE: pvault-sync
+      PVAULT_BLOB_BACKEND: s3
+      PVAULT_S3_ENDPOINT: http://minio:9000
+      PVAULT_S3_BUCKET: pvault-blobs
+      PVAULT_S3_REGION: us-east-1
+      PVAULT_S3_ACCESS_KEY: ${PVAULT_S3_ACCESS_KEY:-pvaultminio}
+      PVAULT_S3_SECRET_KEY: ${PVAULT_S3_SECRET_KEY:-pvaultminiosecret}
+    ports:
+      - "8787:8787"
+    volumes:
+      - pvault_blobs:/data/blobs
+
+volumes:
+  pvault_pgdata:
+  pvault_minio:
+  pvault_blobs:

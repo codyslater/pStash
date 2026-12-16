@@ -16,7 +16,7 @@ import {
   CODON_TABLES,
   GENETIC_CODE_1,
   getEnzyme,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import type {
   Construct,
   CloningHistoryNode,

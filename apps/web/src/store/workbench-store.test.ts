@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createBaseConstruct, type MigrationBundle } from "@crackgene/bio-core";
+import { createBaseConstruct, type MigrationBundle } from "@pvault/bio-core";
 import {
   PREFS_KEY,
   STORAGE_KEY,

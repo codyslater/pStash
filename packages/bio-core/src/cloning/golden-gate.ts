@@ -15,7 +15,7 @@ import {
   getEnzyme,
   isPalindromicOverhang,
   reverseComplementOverhang,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import type {
   CloningResult,
   DomesticationMutation,

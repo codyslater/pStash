@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { type TargetOrganism, optimizeCodons } from "@crackgene/bio-core";
+import { type TargetOrganism, optimizeCodons } from "@pvault/bio-core";
 import { ansi, printError, printJson } from "../formatters";
 import {
   VALID_ORGANISMS,
@@ -26,7 +26,7 @@ export function registerCodonOptCommand(program: Command): void {
     .option("--end <bp>", "0-indexed exclusive CDS end coordinate")
     .option("--seed <n>", "Deterministic PRNG seed")
     .option("-o, --output <out>", "Write updated construct to output file")
-    .option("--sync", "Push updated construct to live CrackGene Desktop app")
+    .option("--sync", "Push updated construct to live pVault Desktop app")
     .option("--json", "Output strict JSON")
     .action(
       async (

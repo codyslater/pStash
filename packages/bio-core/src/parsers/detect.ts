@@ -1,5 +1,5 @@
 /**
- * Magic-byte, text-header, and extension format sniffer for CrackGene.
+ * Magic-byte, text-header, and extension format sniffer for pVault.
  * Recognizes all Tier 1 (R/W), Tier 2 (Full Read), and Tier 3 (Proprietary/Guided) formats.
  */
 
@@ -8,7 +8,7 @@ import { isZipBytes, readZipEntries } from "./zip";
 
 export type DetectedFormatId =
   // Tier 1 (Full Read + Write)
-  | "cgene"
+  | "pvault"
   | "snapgene-dna"
   | "snapgene-rna"
   | "snapgene-prot"
@@ -61,42 +61,42 @@ const PROPRIETARY_HINTS: Record<string, ProprietaryHint> = {
   ".clc": {
     software: "QIAGEN CLC Workbench",
     guidance:
-      "In CLC Workbench, select your sequence(s) and choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into CrackGene.",
+      "In CLC Workbench, select your sequence(s) and choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
   },
   ".sbd": {
     software: "DNASTAR Lasergene SeqBuilder",
     guidance:
-      "In SeqBuilder Pro, choose File → Export Sequence → GenBank (.gb) or SnapGene (.dna), then drag the exported file into CrackGene.",
+      "In SeqBuilder Pro, choose File → Export Sequence → GenBank (.gb) or SnapGene (.dna), then drag the exported file into pVault.",
   },
   ".cx5": {
     software: "Clone Manager",
     guidance:
-      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into CrackGene.",
+      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pVault.",
   },
   ".cm5": {
     software: "Clone Manager",
     guidance:
-      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into CrackGene.",
+      "In Clone Manager, choose File → Save As / Export → GenBank (.gb), then drag the exported file into pVault.",
   },
   ".mv": {
     software: "MacVector",
     guidance:
-      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into CrackGene.",
+      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
   },
   ".mvn": {
     software: "MacVector",
     guidance:
-      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into CrackGene.",
+      "In MacVector, choose File → Export → GenBank (.gb) or FASTA (.fasta), then drag the exported file into pVault.",
   },
   ".cow": {
     software: "SerialCloner / Legacy Binary",
     guidance:
-      "Export your construct as GenBank (.gb) or DNA Strider (.xdna), then drag the exported file into CrackGene.",
+      "Export your construct as GenBank (.gb) or DNA Strider (.xdna), then drag the exported file into pVault.",
   },
   ".alf": {
     software: "Pharmacia ALF Chromatogram",
     guidance:
-      "Convert the chromatogram to ABIF (.ab1) or Staden SCF (.scf) and drag into CrackGene.",
+      "Convert the chromatogram to ABIF (.ab1) or Staden SCF (.scf) and drag into pVault.",
   },
 };
 
@@ -416,7 +416,7 @@ export function detectFormat(
     return { format: "unknown", tier: 3, mimeType: "application/octet-stream", extension: ext || undefined };
   }
 
-  // CrackGene native JSON (.cgene.json)
+  // pVault native JSON (.pvault.json)
   if (text.startsWith("{")) {
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -427,11 +427,11 @@ export function detectFormat(
         typeof parsed.sequence === "string"
       ) {
         return {
-          format: "cgene",
+          format: "pvault",
           tier: 1,
           mimeType: "application/json",
-          extension: ".cgene.json",
-          software: "CrackGene",
+          extension: ".pvault.json",
+          software: "pVault",
         };
       }
     } catch {

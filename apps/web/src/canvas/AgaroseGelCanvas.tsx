@@ -26,7 +26,7 @@ import type {
   GelBand,
   GelLane,
   GelSimulationResult,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

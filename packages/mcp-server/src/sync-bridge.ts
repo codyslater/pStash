@@ -1,11 +1,11 @@
 /**
  * Non-blocking optional WebSocket sync bridge connecting MCP / CLI to the
- * running CrackGene Desktop app (`ws://127.0.0.1:47821` by default).
+ * running pVault Desktop app (`ws://127.0.0.1:47821` by default).
  *
  * Design guarantees:
  * - Zero delay / silent failure when the desktop app is not running.
  * - Never throws or blocks tool execution.
- * - Configurable via `CRACKGENE_WS_URL` env var or constructor option.
+ * - Configurable via `PVAULT_WS_URL` env var or constructor option.
  */
 
 import WebSocket from "ws";
@@ -15,7 +15,7 @@ import type {
   SyncEvent,
   SyncSourceClient,
   VerificationReport,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 
 export const DEFAULT_WS_URL = "ws://127.0.0.1:47821";
 
@@ -47,10 +47,10 @@ export class SyncBridge {
   private readonly emittedEvents: ExtendedSyncEvent[] = [];
 
   constructor(options: SyncBridgeOptions = {}) {
-    this.wsUrl = options.wsUrl ?? process.env.CRACKGENE_WS_URL ?? DEFAULT_WS_URL;
+    this.wsUrl = options.wsUrl ?? process.env.PVAULT_WS_URL ?? DEFAULT_WS_URL;
     this.source = options.source ?? "mcp";
-    this.enabled = options.enabled ?? process.env.CRACKGENE_DISABLE_SYNC !== "1";
-    this.connectTimeoutMs = options.connectTimeoutMs ?? 250;
+    this.enabled = options.enabled ?? process.env.PVAULT_DISABLE_SYNC !== "1";
+    this.connectTimeoutMs = options.connectTimeoutMs ?? 500;
   }
 
   /** Recent events emitted during this process (useful for diagnostics & testing). */

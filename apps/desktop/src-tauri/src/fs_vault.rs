@@ -131,7 +131,7 @@ where
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_string());
                 let backup_path = target.with_file_name(format!(
-                    ".{}.crackgene.orig.{}.{}",
+                    ".{}.pvault.orig.{}.{}",
                     file_name,
                     std::process::id(),
                     nanos
@@ -256,8 +256,8 @@ fn collect_entries(
         if SKIP_DIRS.contains(&name.as_str()) {
             continue;
         }
-        // Skip dotfiles except .crackgene workspace config directory
-        if name.starts_with('.') && name != ".crackgene" {
+        // Skip dotfiles except .pvault workspace config directory
+        if name.starts_with('.') && name != ".pvault" {
             continue;
         }
 
@@ -274,8 +274,8 @@ fn collect_entries(
 
         let extension = if is_dir {
             None
-        } else if name.to_lowercase().ends_with(".cgene.json") {
-            Some("cgene.json".to_string())
+        } else if name.to_lowercase().ends_with(".pvault.json") {
+            Some("pvault.json".to_string())
         } else {
             path.extension()
                 .map(|ext| ext.to_string_lossy().to_lowercase())
@@ -299,7 +299,7 @@ fn collect_entries(
     Ok(())
 }
 
-/// Opens a native OS folder picker for selecting a CrackGene local vault and records
+/// Opens a native OS folder picker for selecting a pVault local vault and records
 /// the user-approved root in Tauri state so subsequent filesystem commands are scoped to it.
 #[tauri::command]
 pub async fn vault_pick_folder(
@@ -309,7 +309,7 @@ pub async fn vault_pick_folder(
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Select CrackGene Vault Folder")
+        .set_title("Select pVault Vault Folder")
         .pick_folder(move |folder_path| {
             let resolved = folder_path.and_then(|fp| fp.into_path().ok());
             let _ = tx.send(resolved);
@@ -435,7 +435,7 @@ pub fn vault_write_file_scoped(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let tmp_path = target.with_file_name(format!(
-        ".{}.crackgene.tmp.{}.{}",
+        ".{}.pvault.tmp.{}.{}",
         file_name,
         std::process::id(),
         nanos
@@ -507,7 +507,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "crackgene_vault_{}_{}_{}",
+            "pvault_vault_{}_{}_{}",
             label,
             std::process::id(),
             nanos
@@ -522,7 +522,7 @@ mod tests {
         let tmp_dir = unique_tmp_dir("roundtrip");
         let scope = ApprovedVaultScope::with_root(tmp_dir.clone());
 
-        let file_path = tmp_dir.join("plasmids").join("pUC19.cgene.json");
+        let file_path = tmp_dir.join("plasmids").join("pUC19.pvault.json");
         let payload_text = r#"{"schemaVersion":"1.0.0","name":"pUC19"}"#;
 
         let written = vault_write_file_scoped(
@@ -544,8 +544,8 @@ mod tests {
         let entries =
             vault_read_dir_scoped(&scope, tmp_dir.to_string_lossy().into_owned(), Some(true))
                 .expect("read dir");
-        assert!(entries.iter().any(|e| e.name == "pUC19.cgene.json"
-            && e.extension.as_deref() == Some("cgene.json")));
+        assert!(entries.iter().any(|e| e.name == "pUC19.pvault.json"
+            && e.extension.as_deref() == Some("pvault.json")));
 
         vault_delete_file_scoped(&scope, file_path.to_string_lossy().into_owned())
             .expect("delete file");
@@ -609,8 +609,8 @@ mod tests {
     #[test]
     fn atomic_replace_preserves_original_and_temp_on_rename_failure() {
         let tmp_dir = unique_tmp_dir("atomic_fail");
-        let target = tmp_dir.join("plasmid.cgene.json");
-        let tmp_file = tmp_dir.join(".plasmid.cgene.json.tmp");
+        let target = tmp_dir.join("plasmid.pvault.json");
+        let tmp_file = tmp_dir.join(".plasmid.pvault.json.tmp");
         fs::write(&target, "ORIGINAL_VALID_DATA").expect("write orig");
         fs::write(&tmp_file, "NEW_PENDING_DATA").expect("write tmp");
 

@@ -1,11 +1,13 @@
-import type { Construct, PolymeraseId, Primer } from "@crackgene/bio-core";
+import type { Construct, PolymeraseId, Primer } from "@pvault/bio-core";
 
 export type WizardTab =
   | "gibson"
   | "golden_gate"
   | "restriction"
   | "pcr_sdm"
-  | "batch";
+  | "batch"
+  | "gateway"
+  | "topo_ta";
 
 export interface CloningWizardModalProps {
   isOpen: boolean;

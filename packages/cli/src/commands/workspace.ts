@@ -6,69 +6,69 @@ import {
   BIO_CORE_VERSION,
   STARTER_PLASMIDS,
   gcContent,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   ALL_TOOL_NAMES,
   DEFAULT_HTTP_MCP_HOST,
   DEFAULT_HTTP_MCP_PORT,
   runMcpStdioServer,
-  startCrackGeneHttpMcpServer,
-} from "@crackgene/mcp-server";
+  startPVaultHttpMcpServer,
+} from "@pvault/mcp-server";
 import { ansi, printError, printJson } from "../formatters";
 import { loadConstructFromArg } from "../io-helpers";
 import { syncConstructOpened } from "../sync-client";
 
 const AGENT_SKILL_MARKDOWN = `---
-name: crackgene
+name: pvault
 description: Deterministic molecular biology CLI & MCP toolkit for plasmid inspection, SnapGene/GenBank/SVG conversion, virtual digests & gels, Golden Gate/Gibson/SDM cloning, Sanger/Nanopore verification, CRISPR guide design, codon optimization, and vault migration.
 ---
 
-# CrackGene Agent Reference (CLI + MCP)
+# pVault Agent Reference (CLI + MCP)
 
-Use \`crackgene ... --json\` for fast, zero-bloat deterministic bioinformatics in shell pipelines, or connect to the \`crackgene-mcp\` STDIO MCP server (27 typed Zod-validated tools).
+Use \`pvault ... --json\` for fast, zero-bloat deterministic bioinformatics in shell pipelines, or connect to the \`pvault-mcp\` STDIO MCP server (27 typed Zod-validated tools).
 
 ## High-Signal CLI Commands (All support \`--json\`)
 
-- \`crackgene inspect <file> --json\` — Topology, length, GC%, features, ORFs, unique cutters.
-- \`crackgene convert <in> -o <out> [--format dna|gb|ape|fasta|embl|gff3|cgene|svg] [--theme dark|light]\` — Lossless format conversion & publication SVG maps.
-- \`crackgene annotate <file> [--save] [-o <out>] --json\` — Auto-annotate against common features DB.
-- \`crackgene digest <file> -e EcoRI,HindIII [--gel] [--agarose 1.0] --json\` — Digest fragment coordinates + Ferguson-plot ASCII/SVG gel.
-- \`crackgene domesticate <file> -e BsaI --organism ecoli [-o <out>] --json\` — Silent synonymous removal of internal Type IIS sites (100% protein identity).
-- \`crackgene clone goldengate <backbone> <inserts...> -e BsaI [-o <out>] [--primers-csv <file>] [--protocol <file>] [--sync] --json\` — Potapov fidelity Golden Gate + auto-domestication + primers.
-- \`crackgene clone gibson <part1> <part2...> [-o <out>] [--primers-csv <file>] --json\` — Seamless Gibson/HiFi assembly.
-- \`crackgene clone restriction <vector> <insert...> -e EcoRI,HindIII [-o <out>] --json\` — Restriction/ligation cloning.
-- \`crackgene clone pcr <template> --fwd <seq> --rev <seq> [-o <out>] --json\` — In-silico PCR amplification.
-- \`crackgene clone sdm <template> --feature eGFP --mutation Y66H [-o <out>] --json\` — Codon-aware site-directed mutagenesis (Q5 back-to-back or QuikChange).
-- \`crackgene clone batch <backbone> --slot prom=p1,p2 --slot gene=g1,g2 -o <dir> --primers-csv plate.csv --json\` — Combinatorial batch assembly + 96-well primer sheet.
-- \`crackgene primers design <file> --feature <name> --polymerase q5 --json\` — Q5/Phusion/Taq primer design.
-- \`crackgene primers check <seq> [pairSeq] --polymerase q5 --json\` — SantaLucia + Owczarzy Tm/Ta, hairpins & dimers.
-- \`crackgene primers order <file> --format idt_bulk_tsv --json\` — IDT/Twist/GenScript order export.
-- \`crackgene verify <ref> <reads...> [--ab1|--fastq] --json\` — Sanger \`.ab1\` & Plasmidsaurus Nanopore verification (exits \`0\` verified / \`1\` mismatches!).
-- \`crackgene crispr <file> --cas SpCas9 [--feature <name>] --top 10 --json\` — Doench Rule Set 2 ranked gRNAs + cloning oligos.
-- \`crackgene codon-opt <file> --organism human --avoid BsaI,BsmBI [-o <out>] --json\` — Host codon optimization with 100% protein identity.
-- \`crackgene diff <fileA> <fileB> --json\` — Circular-aware DNA, AA, and feature diff (also powers \`git diff\` on binary \`.dna\` after \`crackgene git-init\`).
-- \`crackgene migrate --from <snapgene|benchling|ape|geneious|auto> <paths...> --vault <dir> [--dry-run] [--conflict skip|rename|overwrite] --json\` — Batch import legacy suites.
-- \`crackgene open <file>\` — Focus/open construct live in CrackGene Desktop via \`ws://127.0.0.1:47821\`.
-- \`crackgene mcp [--http] [--port 47822] [--host 127.0.0.1] [--auth] [--token <secret>] [--vault <dir>] [--allow-external-paths]\` — Start the 27-tool STDIO or Streamable HTTP MCP server (with \`/health\` and \`/openapi.json\`, strict localhost CORS/Host validation, and Bearer token auth).
-- \`crackgene install-agent <claude-code|claude-desktop|claude-cowork|antigravity|codex|chatgpt|all> [--vault <dir>] [--dry-run] [--json]\` — 1-click non-destructive MCP installer for AI agents.
+- \`pvault inspect <file> --json\` — Topology, length, GC%, features, ORFs, unique cutters.
+- \`pvault convert <in> -o <out> [--format dna|gb|ape|fasta|embl|gff3|pvault|svg] [--theme dark|light]\` — Lossless format conversion & publication SVG maps.
+- \`pvault annotate <file> [--save] [-o <out>] --json\` — Auto-annotate against common features DB.
+- \`pvault digest <file> -e EcoRI,HindIII [--gel] [--agarose 1.0] --json\` — Digest fragment coordinates + Ferguson-plot ASCII/SVG gel.
+- \`pvault domesticate <file> -e BsaI --organism ecoli [-o <out>] --json\` — Silent synonymous removal of internal Type IIS sites (100% protein identity).
+- \`pvault clone goldengate <backbone> <inserts...> -e BsaI [-o <out>] [--primers-csv <file>] [--protocol <file>] [--sync] --json\` — Potapov fidelity Golden Gate + auto-domestication + primers.
+- \`pvault clone gibson <part1> <part2...> [-o <out>] [--primers-csv <file>] --json\` — Seamless Gibson/HiFi assembly.
+- \`pvault clone restriction <vector> <insert...> -e EcoRI,HindIII [-o <out>] --json\` — Restriction/ligation cloning.
+- \`pvault clone pcr <template> --fwd <seq> --rev <seq> [-o <out>] --json\` — In-silico PCR amplification.
+- \`pvault clone sdm <template> --feature eGFP --mutation Y66H [-o <out>] --json\` — Codon-aware site-directed mutagenesis (Q5 back-to-back or QuikChange).
+- \`pvault clone batch <backbone> --slot prom=p1,p2 --slot gene=g1,g2 -o <dir> --primers-csv plate.csv --json\` — Combinatorial batch assembly + 96-well primer sheet.
+- \`pvault primers design <file> --feature <name> --polymerase q5 --json\` — Q5/Phusion/Taq primer design.
+- \`pvault primers check <seq> [pairSeq] --polymerase q5 --json\` — SantaLucia + Owczarzy Tm/Ta, hairpins & dimers.
+- \`pvault primers order <file> --format idt_bulk_tsv --json\` — IDT/Twist/GenScript order export.
+- \`pvault verify <ref> <reads...> [--ab1|--fastq] --json\` — Sanger \`.ab1\` & Plasmidsaurus Nanopore verification (exits \`0\` verified / \`1\` mismatches!).
+- \`pvault crispr <file> --cas SpCas9 [--feature <name>] --top 10 --json\` — Doench Rule Set 2 ranked gRNAs + cloning oligos.
+- \`pvault codon-opt <file> --organism human --avoid BsaI,BsmBI [-o <out>] --json\` — Host codon optimization with 100% protein identity.
+- \`pvault diff <fileA> <fileB> --json\` — Circular-aware DNA, AA, and feature diff (also powers \`git diff\` on binary \`.dna\` after \`pvault git-init\`).
+- \`pvault migrate --from <snapgene|benchling|ape|geneious|auto> <paths...> --vault <dir> [--dry-run] [--conflict skip|rename|overwrite] --json\` — Batch import legacy suites.
+- \`pvault open <file>\` — Focus/open construct live in pVault Desktop via \`ws://127.0.0.1:47821\`.
+- \`pvault mcp [--http] [--port 47822] [--host 127.0.0.1] [--auth] [--token <secret>] [--vault <dir>] [--allow-external-paths]\` — Start the 27-tool STDIO or Streamable HTTP MCP server (with \`/health\` and \`/openapi.json\`, strict localhost CORS/Host validation, and Bearer token auth).
+- \`pvault install-agent <claude-code|claude-desktop|claude-cowork|antigravity|codex|chatgpt|all> [--vault <dir>] [--dry-run] [--json]\` — 1-click non-destructive MCP installer for AI agents.
 
 ## 1-Click Agent Setup
 
 \`\`\`bash
 # Configure Claude Code, Claude Desktop/Cowork, Antigravity, Codex, and print ChatGPT HTTP setup
-crackgene install-agent all --vault .
+pvault install-agent all --vault .
 
 # Start Streamable HTTP MCP server (for ChatGPT Work / Web Connectors)
-crackgene mcp --http --port 47822 --vault . --auth
+pvault mcp --http --port 47822 --vault . --auth
 \`\`\`
 
-## MCP Server Configuration (\`crackgene-mcp\`)
+## MCP Server Configuration (\`pvault-mcp\`)
 
 \`\`\`json
 {
   "mcpServers": {
-    "crackgene": {
-      "command": "crackgene",
+    "pvault": {
+      "command": "pvault",
       "args": ["mcp", "--vault", "."]
     }
   }
@@ -80,7 +80,7 @@ ${ALL_TOOL_NAMES.map((t) => `- \`${t}\``).join("\n")}
 `;
 
 export function registerWorkspaceCommands(program: Command): void {
-  // crackgene starters
+  // pvault starters
   program
     .command("starters")
     .description("List bundled starter plasmids")
@@ -101,10 +101,10 @@ export function registerWorkspaceCommands(program: Command): void {
       }
     });
 
-  // crackgene open <file>
+  // pvault open <file>
   program
     .command("open <file>")
-    .description("Open or focus a construct in the running CrackGene Desktop app via local WebSocket bridge")
+    .description("Open or focus a construct in the running pVault Desktop app via local WebSocket bridge")
     .option("--ws-url <url>", "Override desktop WebSocket URL (default: ws://127.0.0.1:47821)")
     .option("--json", "Output strict JSON")
     .action(async (file: string, opts: { wsUrl?: string; json?: boolean }) => {
@@ -112,7 +112,7 @@ export function registerWorkspaceCommands(program: Command): void {
         const { construct, filePath } = loadConstructFromArg(file);
         if (!filePath) {
           throw new Error(
-            `Cannot open virtual starter plasmid "${file}" directly in Desktop without a file on disk. Export it first (e.g. \`crackgene convert ${file} -o ${file}.dna\`).`,
+            `Cannot open virtual starter plasmid "${file}" directly in Desktop without a file on disk. Export it first (e.g. \`pvault convert ${file} -o ${file}.dna\`).`,
           );
         }
         const absPath = filePath;
@@ -129,10 +129,10 @@ export function registerWorkspaceCommands(program: Command): void {
           return;
         }
         if (delivered) {
-          console.log(`${ansi.boldGreen("Opened")} ${construct.name} in CrackGene Desktop.`);
+          console.log(`${ansi.boldGreen("Opened")} ${construct.name} in pVault Desktop.`);
         } else {
           console.log(
-            `${ansi.yellow("Desktop app not detected")} on ${opts.wsUrl ?? process.env.CRACKGENE_WS_URL ?? "ws://127.0.0.1:47821"} (verified construct: ${construct.name}).`,
+            `${ansi.yellow("Desktop app not detected")} on ${opts.wsUrl ?? process.env.PVAULT_WS_URL ?? "ws://127.0.0.1:47821"} (verified construct: ${construct.name}).`,
           );
         }
       } catch (err) {
@@ -141,7 +141,7 @@ export function registerWorkspaceCommands(program: Command): void {
       }
     });
 
-  // crackgene textconv <file> (deterministic git diff textconv helper for binary .dna files)
+  // pvault textconv <file> (deterministic git diff textconv helper for binary .dna files)
   program
     .command("textconv <file>")
     .description("Render a deterministic plain-text summary of binary .dna or construct files for git diff")
@@ -172,7 +172,7 @@ export function registerWorkspaceCommands(program: Command): void {
       }
     });
 
-  // crackgene git-init
+  // pvault git-init
   program
     .command("git-init")
     .description(
@@ -198,7 +198,7 @@ export function registerWorkspaceCommands(program: Command): void {
           const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
           fs.writeFileSync(
             gitattributesPath,
-            `${existing}${prefix}# CrackGene binary SnapGene diff driver\n${missing.join("\n")}\n`,
+            `${existing}${prefix}# pVault binary SnapGene diff driver\n${missing.join("\n")}\n`,
             "utf8",
           );
         }
@@ -209,7 +209,7 @@ export function registerWorkspaceCommands(program: Command): void {
           try {
             execFileSync(
               "git",
-              ["config", "diff.snapgene.textconv", "crackgene textconv"],
+              ["config", "diff.snapgene.textconv", "pvault textconv"],
               { cwd: repoDir, stdio: "pipe" },
             );
             execFileSync(
@@ -250,7 +250,7 @@ export function registerWorkspaceCommands(program: Command): void {
       }
     });
 
-  // crackgene init-agent
+  // pvault init-agent
   program
     .command("init-agent")
     .description(
@@ -279,7 +279,7 @@ export function registerWorkspaceCommands(program: Command): void {
           return;
         }
 
-        console.log(`${ansi.boldGreen("Initialized")} CrackGene agent instructions:`);
+        console.log(`${ansi.boldGreen("Initialized")} pVault agent instructions:`);
         console.log(`  • ${skillPath}`);
         console.log(`  • ${agentsPath}`);
       } catch (err) {
@@ -288,11 +288,11 @@ export function registerWorkspaceCommands(program: Command): void {
       }
     });
 
-  // crackgene mcp
+  // pvault mcp
   program
     .command("mcp")
     .description(
-      "Start the CrackGene MCP server (STDIO by default, or Streamable HTTP with --http for ChatGPT Work/Web)",
+      "Start the pVault MCP server (STDIO by default, or Streamable HTTP with --http for ChatGPT Work/Web)",
     )
     .option("--http", "Run as a Streamable HTTP MCP + OpenAPI server instead of STDIO")
     .option(
@@ -307,7 +307,7 @@ export function registerWorkspaceCommands(program: Command): void {
     )
     .option(
       "--token <secret>",
-      "Bearer token for /mcp authentication (also reads CRACKGENE_MCP_TOKEN)",
+      "Bearer token for /mcp authentication (also reads PVAULT_MCP_TOKEN)",
     )
     .option(
       "--auth",
@@ -330,16 +330,16 @@ export function registerWorkspaceCommands(program: Command): void {
       },
       [] as string[],
     )
-    .option("--vault <dir>", "Vault directory (defaults to CRACKGENE_VAULT or cwd)")
+    .option("--vault <dir>", "Vault directory (defaults to PVAULT_VAULT or cwd)")
     .option("--ws-url <url>", "Desktop WebSocket bridge URL")
     .addHelpText(
       "after",
       [
         "",
         "Examples:",
-        "  $ crackgene mcp --vault ~/LabVault",
-        "  $ crackgene mcp --http --port 47822 --vault ~/LabVault --auth",
-        "  $ crackgene mcp --http --port 47822 --token \"$CRACKGENE_MCP_TOKEN\" --vault ~/LabVault",
+        "  $ pvault mcp --vault ~/LabVault",
+        "  $ pvault mcp --http --port 47822 --vault ~/LabVault --auth",
+        "  $ pvault mcp --http --port 47822 --token \"$PVAULT_MCP_TOKEN\" --vault ~/LabVault",
       ].join("\n"),
     )
     .action(
@@ -364,7 +364,7 @@ export function registerWorkspaceCommands(program: Command): void {
               );
             }
             const host = opts.host ?? DEFAULT_HTTP_MCP_HOST;
-            const instance = await startCrackGeneHttpMcpServer({
+            const instance = await startPVaultHttpMcpServer({
               port,
               host,
               token: opts.token,
@@ -377,7 +377,7 @@ export function registerWorkspaceCommands(program: Command): void {
             });
 
             console.log(
-              `${ansi.boldGreen("CrackGene Streamable HTTP MCP Server")} listening on ${ansi.boldCyan(instance.url)}`,
+              `${ansi.boldGreen("pVault Streamable HTTP MCP Server")} listening on ${ansi.boldCyan(instance.url)}`,
             );
             console.log(`  MCP endpoint:     ${instance.mcpEndpoint}`);
             console.log(`  Health check:     ${instance.healthEndpoint}`);
@@ -401,7 +401,7 @@ export function registerWorkspaceCommands(program: Command): void {
             );
             if (!instance.tokenProtected) {
               console.log(
-                `  Tip: Pass --auth or --token <secret> (or set CRACKGENE_MCP_TOKEN) before exposing a public tunnel.`,
+                `  Tip: Pass --auth or --token <secret> (or set PVAULT_MCP_TOKEN) before exposing a public tunnel.`,
               );
             }
 
@@ -420,7 +420,7 @@ export function registerWorkspaceCommands(program: Command): void {
           });
         } catch (err) {
           process.stderr.write(
-            `[crackgene mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
+            `[pvault mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,
           );
           process.exitCode = 1;
         }

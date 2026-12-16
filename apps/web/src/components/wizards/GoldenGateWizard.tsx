@@ -18,7 +18,7 @@ import {
   type PolymeraseId,
   type Strand,
   type TargetOrganism,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   AlertTriangle,
   ArrowDown,
@@ -695,17 +695,17 @@ export const GoldenGateWizard: React.FC<WizardPanelProps> = ({
   const cliCommand = useMemo(() => {
     const bbSpec = resolved.backbone
       ? formatCliPartSpec(resolved.backbone)
-      : "backbone.cgene.json";
+      : "backbone.pvault.json";
     const insSpecs =
       resolved.inserts.length > 0
         ? resolved.inserts.map(formatCliPartSpec).join(" ")
-        : "insert1.cgene.json";
+        : "insert1.pvault.json";
     const ohFlag = allOverhangsComplete ? ` --overhangs ${overhangs.join(",")}` : "";
     const noDomFlag = !domesticationApplied ? " --no-domesticate" : "";
     const rawName = productName.trim() || "GoldenGate_Assembly";
     const nameArg = /\s/.test(rawName) ? JSON.stringify(rawName) : rawName;
     const outSlug = safeFileSlug(rawName);
-    return `crackgene clone goldengate ${bbSpec} ${insSpecs} -e ${enzyme}${ohFlag}${noDomFlag} --organism ${organism} --polymerase ${polymerase} --name ${nameArg} -o ${outSlug}.cgene.json`;
+    return `pvault clone goldengate ${bbSpec} ${insSpecs} -e ${enzyme}${ohFlag}${noDomFlag} --organism ${organism} --polymerase ${polymerase} --name ${nameArg} -o ${outSlug}.pvault.json`;
   }, [
     resolved.backbone,
     resolved.inserts,

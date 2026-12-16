@@ -12,7 +12,7 @@ import {
   designPcrPrimers,
   exportPrimerOrder,
   parseOligoTable,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import {
   VALID_POLYMERASES,

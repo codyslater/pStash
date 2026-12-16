@@ -21,7 +21,7 @@ import {
   type FeatureTemplate,
   type FeatureType,
   type Strand,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import type { InspectorPanelProps } from "./types";
 import {
   ALL_FEATURE_TYPES,

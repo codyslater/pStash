@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   AlertOctagon,
   CheckCircle2,
   CircleDashed,
@@ -22,6 +23,7 @@ import { VerificationPanel } from "./VerificationPanel";
 import { CrisprPanel } from "./CrisprPanel";
 import { CodonOptPanel } from "./CodonOptPanel";
 import { AgaroseGelPanel } from "./AgaroseGelPanel";
+import { ProteinPanel } from "./ProteinPanel";
 import { HistoryDagPanel } from "./HistoryDagPanel";
 
 interface TabDefinition {
@@ -39,6 +41,7 @@ const INSPECTOR_TABS: TabDefinition[] = [
   { id: "crispr", label: "CRISPR", shortLabel: "CRISPR", Icon: Crosshair },
   { id: "codon", label: "Codon Opt", shortLabel: "Codon", Icon: Cpu },
   { id: "gel", label: "Agarose Gel", shortLabel: "Gel", Icon: FlaskConical },
+  { id: "protein", label: "Protein Studio", shortLabel: "Protein", Icon: Activity },
   { id: "history", label: "History", shortLabel: "History", Icon: GitBranch },
 ];
 
@@ -76,7 +79,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
   };
 
   const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    const cols = 4;
+    const cols = 3;
     if (e.key === "ArrowRight") {
       e.preventDefault();
       const nextIdx = (idx + 1) % INSPECTOR_TABS.length;
@@ -235,10 +238,10 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
       aria-label="Construct Inspector"
       className={`flex h-full w-full flex-col overflow-hidden border-l ${p.border} ${p.root}`}
     >
-      {/* Stacked Icon + Readable Label Tab Rail (2x4 grid, zero truncation at 300–344px) */}
+      {/* Stacked Icon + Readable Label Tab Rail (3x3 grid, zero truncation at 300–344px) */}
       <div className={`border-b ${p.border} ${p.surface} p-1.5`}>
         <div
-          className="grid grid-cols-4 gap-1"
+          className="grid grid-cols-3 gap-1"
           role="tablist"
           aria-label="Inspector panels"
         >
@@ -363,6 +366,16 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
               pendingGelEnzymes={pendingGelEnzymes}
               onClearPendingGelEnzymes={() => setPendingGelEnzymes(null)}
             />
+          </div>
+        )}
+        {visitedTabs.has("protein") && (
+          <div
+            id="inspector-panel-protein"
+            role="tabpanel"
+            aria-labelledby="inspector-tab-protein"
+            className={activeTab === "protein" ? "h-full cg-panel-fade" : "hidden"}
+          >
+            <ProteinPanel {...props} />
           </div>
         )}
         {visitedTabs.has("history") && (

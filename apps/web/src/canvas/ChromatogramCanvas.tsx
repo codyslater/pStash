@@ -28,7 +28,7 @@ import type {
   AlignmentResult,
   AlignmentVariant,
   BaseChannel,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import {
   type CanvasThemeMode,
   type FontPreset,

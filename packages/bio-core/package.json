@@ -1,5 +1,5 @@
 {
-  "name": "@crackgene/bio-core",
+  "name": "@pvault/bio-core",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
@@ -24,7 +24,7 @@
     }
   },
   "dependencies": {
-    "@crackgene/bio-data": "0.1.0"
+    "@pvault/bio-data": "0.1.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

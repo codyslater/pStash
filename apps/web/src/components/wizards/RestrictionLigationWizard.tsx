@@ -10,8 +10,8 @@ import {
   type CutSite,
   type DigestFragment,
   type OverhangInfo,
-} from "@crackgene/bio-core";
-import { REBASE_ENZYMES } from "@crackgene/bio-data";
+} from "@pvault/bio-core";
+import { REBASE_ENZYMES } from "@pvault/bio-data";
 import {
   AlertTriangle,
   ArrowRight,
@@ -612,7 +612,7 @@ export const RestrictionLigationWizard: React.FC<WizardPanelProps> = ({
         : "";
     const cipFlag = dephosphorylateVector ? " --cip" : "";
     const safeName = safeFileSlug(productName || "Ligated_Construct");
-    return `crackgene clone restriction ${vSlug}.cgene.json ${iSlug}.cgene.json -e ${vecEnzFlag}${insEnzFlag}${cipFlag} --name ${safeName} -o ${safeName}.cgene.json`;
+    return `pvault clone restriction ${vSlug}.pvault.json ${iSlug}.pvault.json -e ${vecEnzFlag}${insEnzFlag}${cipFlag} --name ${safeName} -o ${safeName}.pvault.json`;
   }, [
     vectorConstruct,
     insertConstruct,

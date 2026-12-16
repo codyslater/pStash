@@ -4,7 +4,7 @@ import {
   computePotapovMatrix,
   getEnzyme,
   reverseComplementOverhang,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import type { Construct, Feature } from "./types/construct";
 import { reverseComplement } from "./sequence/iupac";
 import {
@@ -52,7 +52,7 @@ function makeConstruct(
     metadata: {
       createdAt: now,
       updatedAt: now,
-      sourceFormat: "cgene",
+      sourceFormat: "pvault",
       methylation: { dam: true, dcm: true, cpg: false },
       tags: [],
       ...(overrides.metadata ?? {}),

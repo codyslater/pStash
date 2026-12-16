@@ -22,8 +22,8 @@ import {
   simulateDigest,
   sliceCircular,
   translateDna,
-} from "@crackgene/bio-core";
-import { REBASE_ENZYMES } from "@crackgene/bio-data";
+} from "@pvault/bio-core";
+import { REBASE_ENZYMES } from "@pvault/bio-data";
 import {
   DEFAULT_TERMINAL_HEIGHT,
   type ExportFileFormat,
@@ -68,27 +68,27 @@ const REPL_COMMANDS = [
 ];
 
 const CLI_CHEATSHEET = [
-  { label: "Inspect plasmid", cmd: "crackgene inspect pET28a-eGFP.dna --json" },
-  { label: "Auto-annotate", cmd: "crackgene annotate pET28a-eGFP.dna --sync" },
+  { label: "Inspect plasmid", cmd: "pvault inspect pET28a-eGFP.dna --json" },
+  { label: "Auto-annotate", cmd: "pvault annotate pET28a-eGFP.dna --sync" },
   {
     label: "Golden Gate + Domesticate",
-    cmd: "crackgene clone goldengate backbone.dna insert.dna --enzyme BsaI --sync",
+    cmd: "pvault clone goldengate backbone.dna insert.dna --enzyme BsaI --sync",
   },
   {
     label: "Restriction Digest Ligation",
-    cmd: "crackgene clone restriction vector.dna insert.dna --enzymes EcoRI,HindIII --sync",
+    cmd: "pvault clone restriction vector.dna insert.dna --enzymes EcoRI,HindIII --sync",
   },
   {
     label: "Codon-aware SDM (Y66H)",
-    cmd: "crackgene clone sdm pET28a-eGFP.dna --feature eGFP --aa Y66H --sync",
+    cmd: "pvault clone sdm pET28a-eGFP.dna --feature eGFP --aa Y66H --sync",
   },
   {
     label: "Verify Sanger .ab1",
-    cmd: "crackgene verify pET28a-eGFP.dna traces/*.ab1 --sync",
+    cmd: "pvault verify pET28a-eGFP.dna traces/*.ab1 --sync",
   },
   {
     label: "Migrate SnapGene/Benchling",
-    cmd: "crackgene migrate --auto-detect --from auto ./exports",
+    cmd: "pvault migrate --auto-detect --from auto ./exports",
   },
 ];
 
@@ -136,13 +136,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     idx: number;
   } | null>(null);
   const [lastCliEquivalent, setLastCliEquivalent] = useState(
-    "crackgene inspect pET28a-eGFP.dna --sync",
+    "pvault inspect pET28a-eGFP.dna --sync",
   );
   const [lines, setLines] = useState<ReplLine[]>([
     {
       id: "boot-1",
       kind: "info",
-      text: "CrackGene Bio Console v0.1 — PyMOL-style interactive molecular biology REPL.",
+      text: "pVault Bio Console v0.1 — PyMOL-style interactive molecular biology REPL.",
     },
     {
       id: "boot-2",
@@ -409,14 +409,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         }
 
         if (!ptyConnected) {
-          term.writeln("\x1b[1;36mCrackGene CLI Recipes (Web Preview)\x1b[0m");
+          term.writeln("\x1b[1;36mpVault CLI Recipes (Web Preview)\x1b[0m");
           term.writeln(
-            "\x1b[90mNative PTY shell activates automatically inside CrackGene Desktop (Tauri).\x1b[0m",
+            "\x1b[90mNative PTY shell activates automatically inside pVault Desktop (Tauri).\x1b[0m",
           );
           term.writeln(
             "\x1b[90mUse the Bio REPL tab for instant in-browser commands, or copy a CLI recipe on the right.\x1b[0m",
           );
-          term.write("\r\n\x1b[32mcrackgene\x1b[0m $ ");
+          term.write("\r\n\x1b[32mpvault\x1b[0m $ ");
         }
 
         let buf = "";
@@ -436,7 +436,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 term.clear();
               } else if (cmd === "help") {
                 term.writeln(
-                  "Available CLI commands: crackgene inspect | annotate | digest | clone | verify | migrate | mcp | install-agent",
+                  "Available CLI commands: pvault inspect | annotate | digest | clone | verify | migrate | mcp | install-agent",
                 );
               } else {
                 term.writeln(
@@ -445,7 +445,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               }
             }
             buf = "";
-            term.write("\x1b[32mcrackgene\x1b[0m $ ");
+            term.write("\x1b[32mpvault\x1b[0m $ ");
           } else if (data === "\u007F") {
             if (buf.length > 0) {
               buf = buf.slice(0, -1);
@@ -579,7 +579,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       switch (cmd) {
         case "help": {
           pushLines([
-            { kind: "info", text: "CrackGene Bio REPL Commands:" },
+            { kind: "info", text: "pVault Bio REPL Commands:" },
             { kind: "code", text: "  inspect                       Summarize active construct, GC%, features, methylation" },
             { kind: "code", text: "  ls | open <name>              List vault constructs or switch tab" },
             { kind: "code", text: "  select <start>..<end>|<feat>  Highlight bases or feature on map & sequence" },
@@ -643,7 +643,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const gc = gcContent(c.sequence);
           const uniqueSites = findRestrictionSites(c, { uniqueOnly: true });
           const uniqueNames = Array.from(new Set(uniqueSites.map((s) => s.enzymeName)));
-          setLastCliEquivalent(`crackgene inspect "${c.name}.dna" --json`);
+          setLastCliEquivalent(`pvault inspect "${c.name}.dna" --json`);
           pushLines([
             {
               kind: "success",
@@ -789,7 +789,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           setActiveEnzymes(merged);
           setRightInspectorTab("gel");
           setLastCliEquivalent(
-            `crackgene digest "${c.name}.dna" --enzymes ${args.join(",")} --sync`,
+            `pvault digest "${c.name}.dna" --enzymes ${args.join(",")} --sync`,
           );
           pushLines([
             {
@@ -808,7 +808,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const c = requireActive();
           if (!c) return;
           const expectedRev = constructRevisions[c.id] ?? 1;
-          setLastCliEquivalent(`crackgene annotate "${c.name}.dna" --sync`);
+          setLastCliEquivalent(`pvault annotate "${c.name}.dna" --sync`);
           const res = await runAutoAnnotateAsync(c, customFeatures);
           if (res.newFeatures.length === 0) {
             pushLines([
@@ -849,7 +849,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const organism = (args[1] as TargetOrganism) || "ecoli";
           const res = domesticateSequence(c, { enzyme, organism });
           setLastCliEquivalent(
-            `crackgene domesticate "${c.name}.dna" --enzyme ${enzyme} --organism ${organism} --sync`,
+            `pvault domesticate "${c.name}.dna" --enzyme ${enzyme} --organism ${organism} --sync`,
           );
           if (res.sitesRemoved === 0) {
             pushLines([
@@ -893,7 +893,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           });
           addConstruct(res.construct, true);
           setLastCliEquivalent(
-            `crackgene clone sdm "${c.name}.dna" --feature ${featName} --aa ${aaMut} --sync`,
+            `pvault clone sdm "${c.name}.dna" --feature ${featName} --aa ${aaMut} --sync`,
           );
           pushLines([
             {
@@ -920,7 +920,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           updateConstruct({ ...c, crisprGuides: res.guides }, "Design CRISPR guides");
           setRightInspectorTab("crispr");
           setLastCliEquivalent(
-            `crackgene crispr "${c.name}.dna"${targetFeatureName ? ` --feature ${targetFeatureName}` : ""} --cas SpCas9`,
+            `pvault crispr "${c.name}.dna"${targetFeatureName ? ` --feature ${targetFeatureName}` : ""} --cas SpCas9`,
           );
           pushLines([
             {
@@ -973,7 +973,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             );
           }
           setLastCliEquivalent(
-            `crackgene codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`,
+            `pvault codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`,
           );
           pushLines([
             {
@@ -1047,18 +1047,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           const c = requireActive();
           if (!c) return;
           const fmt = (args[0]?.toLowerCase() || "dna") as ExportFileFormat;
-          if (!["dna", "gb", "ape", "fasta", "cgene", "svg"].includes(fmt)) {
+          if (!["dna", "gb", "ape", "fasta", "pvault", "svg"].includes(fmt)) {
             pushLines([
-              { kind: "warn", text: "Supported formats: dna, gb, ape, fasta, cgene, svg" },
+              { kind: "warn", text: "Supported formats: dna, gb, ape, fasta, pvault, svg" },
             ]);
             return;
           }
           exportConstruct(c, fmt);
-          setLastCliEquivalent(`crackgene convert "${c.name}.cgene.json" --to ${fmt}`);
+          setLastCliEquivalent(`pvault convert "${c.name}.pvault.json" --to ${fmt}`);
           pushLines([
             {
               kind: "success",
-              text: `Exported ${c.name}.${fmt === "cgene" ? "cgene.json" : fmt}`,
+              text: `Exported ${c.name}.${fmt === "pvault" ? "pvault.json" : fmt}`,
             },
           ]);
           return;

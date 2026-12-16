@@ -30,13 +30,13 @@ import {
 describe("Migration archive & config utilities", () => {
   it("creates and reads ZIP archives in pure TypeScript (both stored method 0 and deflated method 8 + gzipped FASTQ)", () => {
     const zip = createZipArchive([
-      { path: "folder/hello.txt", data: "Hello CrackGene!" },
+      { path: "folder/hello.txt", data: "Hello pVault!" },
       { path: "nested/data.bin", data: new Uint8Array([1, 2, 3, 4, 255]) },
     ]);
     const entries = readZipEntries(zip);
     expect(entries).toHaveLength(2);
     expect(entries[0].path).toBe("folder/hello.txt");
-    expect(new TextDecoder().decode(entries[0].data)).toBe("Hello CrackGene!");
+    expect(new TextDecoder().decode(entries[0].data)).toBe("Hello pVault!");
     expect(Array.from(entries[1].data)).toEqual([1, 2, 3, 4, 255]);
 
     // Verify pure-TS RFC 1951 Inflate on real zlib dynamic Huffman deflate stream (pUC19 GenBank!)

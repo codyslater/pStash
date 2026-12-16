@@ -10,7 +10,7 @@ import {
   CRISPR_CLONING_VECTORS,
   scoreDoenchRS2,
   type CasEnzymeSpec,
-} from "@crackgene/bio-data";
+} from "@pvault/bio-data";
 import type { Construct, CrisprGuide, Feature } from "../types/construct";
 import type {
   CasEnzymeType,

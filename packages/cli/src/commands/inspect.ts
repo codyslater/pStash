@@ -3,7 +3,7 @@ import {
   findOrfs,
   findRestrictionSites,
   gcContent,
-} from "@crackgene/bio-core";
+} from "@pvault/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
 import { loadConstructFromArg, parseStrictInt } from "../io-helpers";
 

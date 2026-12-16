@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="174" height="54" viewBox="0 0 174 54" role="img" aria-label="Run Web Workbench Locally">
+  <rect x="1" y="1" width="172" height="52" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.3"/>
+  <!-- Globe / Web glyph -->
+  <g stroke="#6D28D9" stroke-width="1.9" fill="none" transform="translate(16, 17)">
+    <circle cx="10" cy="10" r="8.5"/>
+    <ellipse cx="10" cy="10" rx="4" ry="8.5"/>
+    <line x1="1.8" y1="10" x2="18.2" y2="10"/>
+  </g>
+  <text x="45" y="24" fill="#0F172A" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.2">Web Workbench</text>
+  <text x="45" y="40" fill="#475569" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="500">Run locally in 30s</text>
+</svg>

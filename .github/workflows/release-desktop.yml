@@ -1,0 +1,219 @@
+name: Signed & Notarized Desktop Release (Tauri v2)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  iq-oq-pq-gate:
+    name: 21 CFR Part 11 IQ/OQ/PQ Validation Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run typechecks and test suites
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Generate SHA-256 sealed IQ/OQ/PQ validation report
+        run: npx tsx scripts/run-iq-oq-pq.ts --out-dir dist/compliance
+
+      - name: Upload IQ/OQ/PQ validation artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: iq-oq-pq-validation-report
+          path: dist/compliance/
+
+  build-signed-desktop:
+    name: Build & Sign (${{ matrix.label }})
+    needs: iq-oq-pq-gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Universal (.dmg + .app + updater)
+            os: macos-latest
+            rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
+            tauri_args: "--target universal-apple-darwin --bundles app,dmg"
+            platform_key: macos
+          - label: Windows x64 (.msi + .exe + updater)
+            os: windows-latest
+            rust_targets: ""
+            tauri_args: "--bundles msi,nsis"
+            platform_key: windows
+          - label: Linux x64 (.AppImage + .deb + updater)
+            os: ubuntu-latest
+            rust_targets: ""
+            tauri_args: "--bundles appimage,deb"
+            platform_key: linux
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform_key == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web, CLI, MCP, and sync workspaces
+        run: |
+          npm run build:web
+          npm run build:cli
+          npm run build:mcp
+
+      - name: Import Apple Developer signing certificate & verify notary credentials
+        if: matrix.platform_key == 'macos'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            KEYCHAIN_PATH=$RUNNER_TEMP/pvault-signing.keychain-db
+            CERT_PATH=$RUNNER_TEMP/pvault-cert.p12
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "pvault-temp-keychain" "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+          else
+            echo "APPLE_CERTIFICATE not configured; proceeding with ad-hoc local bundle build"
+          fi
+
+      - name: Configure Windows Authenticode signing certificate
+        if: matrix.platform_key == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ($env:WINDOWS_CERTIFICATE) {
+            $pfxPath = "$env:RUNNER_TEMP\pvault-authenticode.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            "WINDOWS_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Write-Host "WINDOWS_CERTIFICATE not configured; skipping Authenticode PFX import"
+          }
+
+      - name: Build signed Tauri v2 bundles & generate updater latest.json
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          releaseName: "pVault ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
+          releaseBody: |
+            Signed & notarized desktop installers for **pVault** (macOS Universal `.dmg`, Windows `.msi`/`.exe`, Linux `.AppImage`/`.deb`) and Tauri v2 auto-updater manifest (`latest.json`).
+            Includes 21 CFR Part 11 IQ/OQ/PQ validation report.
+          releaseDraft: true
+          prerelease: ${{ inputs.prerelease || false }}
+          includeUpdaterJson: true
+          args: ${{ matrix.tauri_args }}
+
+      - name: Notarize & staple macOS DMG with notarytool (when Apple credentials present)
+        if: matrix.platform_key == 'macos'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+            DMG_FILE=$(find apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg -name "*.dmg" | head -n 1)
+            if [ -n "$DMG_FILE" ]; then
+              xcrun notarytool submit "$DMG_FILE" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "$DMG_FILE"
+              xcrun stapler validate "$DMG_FILE"
+            fi
+          fi
+
+  publish-compliance-evidence:
+    name: Attach IQ/OQ/PQ Evidence & Checksums
+    needs: [iq-oq-pq-gate, build-signed-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download IQ/OQ/PQ validation artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: iq-oq-pq-validation-report
+          path: compliance-evidence
+
+      - name: Upload IQ/OQ/PQ report to GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+          draft: true
+          files: |
+            compliance-evidence/*.md
+            compliance-evidence/*.json
