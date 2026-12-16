@@ -51,11 +51,11 @@
 
 ---
 
-| Dark Studio | Light Print |
+| **In-Silico Cloning & Potapov Golden Gate** | **Sanger & Nanopore Alignment + Chromatograms** |
 | :---: | :---: |
-| ![Dark Studio](docs/screenshots/workbench-dark.png) | ![Light Print](docs/screenshots/workbench-light.png) |
-| **Golden Gate & Potapov Fidelity** | **Sanger QC & Virtual Agarose Gel** |
-| ![Golden Gate Wizard](docs/screenshots/golden-gate-wizard.png) | ![Verification & Virtual Gel](docs/screenshots/verification-gel.png) |
+| ![In-Silico Cloning & Potapov Golden Gate](docs/screenshots/golden-gate-wizard.png) | ![Sanger & Nanopore Alignment + Chromatograms](docs/screenshots/verification-gel.png) |
+| **Virtual Agarose Gel & Restriction Digest** | **CRISPR gRNA Design & Off-Target Scoring** |
+| ![Virtual Agarose Gel & Restriction Digest](docs/screenshots/agarose-gel.png) | ![CRISPR gRNA Design & Off-Target Scoring](docs/screenshots/crispr-designer.png) |
 
 ---
 

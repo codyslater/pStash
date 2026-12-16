@@ -381,6 +381,8 @@ test.describe("pStash Workbench E2E & Visual Verification", () => {
     await expect(rightAside.getByText("CRISPR gRNA Designer")).toBeVisible();
     await expect(rightAside.getByText("Doench RS2 On-Target").first()).toBeVisible();
     await expect(rightAside.getByText("#1", { exact: true }).first()).toBeVisible();
+    await waitForCanvasReady(page);
+    await saveScreenshot(page, "crispr-designer.png");
 
     // 4e. Codon Optimizer
     await inspectorTabs.getByRole("tab", { name: /Codon/ }).click();
@@ -393,6 +395,7 @@ test.describe("pStash Workbench E2E & Visual Verification", () => {
     await expect(rightAside.getByText("Agarose Gel", { exact: true })).toBeVisible();
     await expect(rightAside.locator("canvas:visible")).toHaveCount(1);
     await waitForCanvasReady(page);
+    await saveScreenshot(page, "agarose-gel.png");
 
     // 4g. History DAG (tab renamed to History)
     await inspectorTabs.getByRole("tab", { name: /History/ }).click();
