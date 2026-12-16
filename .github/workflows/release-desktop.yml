@@ -1,9 +1,6 @@
 name: Signed & Notarized Desktop Release (Tauri v2)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:

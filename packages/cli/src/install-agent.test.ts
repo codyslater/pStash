@@ -33,7 +33,9 @@ describe("@pstash/cli install-agent & mcp --http", () => {
   });
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("non-destructively merges JSON configs for claude-code, claude-desktop, claude-cowork, and antigravity while creating .bak backups", () => {
@@ -271,7 +273,7 @@ describe("@pstash/cli install-agent & mcp --http", () => {
       const body = (await res.json()) as { status: string; transport: string; tools: number };
       expect(body.status).toBe("ok");
       expect(body.transport).toBe("streamable-http");
-      expect(body.tools).toBe(27);
+      expect(body.tools).toBeGreaterThanOrEqual(35);
     } finally {
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));

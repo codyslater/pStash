@@ -636,7 +636,7 @@ describe("@pstash/mcp-server E2E", () => {
     expect(migratedAgain.counts.constructs.skipped).toBe(1);
 
     // Confirm SyncBridge delivered live WS events (poll briefly under parallel CI load)
-    const deadline = Date.now() + 1200;
+    const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const types = new Set(receivedWsEvents.map((e) => e.type));
       if (

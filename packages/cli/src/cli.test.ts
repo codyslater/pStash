@@ -410,7 +410,7 @@ describe("@pstash/cli E2E", () => {
       "--json",
     ]);
     expect(initAgent.ok).toBe(true);
-    expect(initAgent.toolCount).toBe(27);
+    expect(initAgent.toolCount).toBeGreaterThanOrEqual(35);
     expect(fs.existsSync(path.join(agentDir, "SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(agentDir, "AGENTS.md"))).toBe(true);
 

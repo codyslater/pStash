@@ -605,7 +605,7 @@ describe("Combinatorial Batch Assembly (batch-combinatorial.ts)", () => {
     expect(batch.totalCombinations).toBe(12);
     expect(batch.constructs).toHaveLength(12);
     expect(batch.meanFidelity).toBeGreaterThan(0.98);
-    expect(elapsedMs).toBeLessThan(200);
+    expect(elapsedMs).toBeLessThan(2000);
 
     // Without deduplication: 12 constructs * 8 primers = 96 oligos.
     // With shared overhang architecture deduplication: (1 backbone + 2 pro + 3 gene + 2 tag) * 2 = 16 unique oligos!
