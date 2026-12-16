@@ -3,9 +3,14 @@
  */
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { SyncBridge } from "./sync-bridge";
 import type { VaultManager } from "./vault-io";
 
-export function registerVaultResources(server: McpServer, vault: VaultManager): void {
+export function registerVaultResources(
+  server: McpServer,
+  vault: VaultManager,
+  sync?: SyncBridge,
+): void {
   server.registerResource(
     "vault-constructs",
     "pstash://vault/constructs",
@@ -92,6 +97,39 @@ export function registerVaultResources(server: McpServer, vault: VaultManager): 
                 customFeatureCount: customFeatures.length,
                 enzymeSets,
               },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "ui-active-context",
+    "pstash://ui/active-context",
+    {
+      title: "Live Workbench Active Context",
+      description:
+        "Real-time snapshot of the open pStash Desktop canvas: active construct, selected nucleotide/AA range, overlapping features, diagnostics counts, and pending Bio-Proposals.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const snapshot = sync ? await sync.requestUiContext(700) : null;
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: "application/json",
+            text: JSON.stringify(
+              snapshot
+                ? { connected: true, ...snapshot }
+                : {
+                    connected: false,
+                    message:
+                      "pStash Desktop bridge is not connected; inspect constructs via pstash://vault/constructs.",
+                  },
               null,
               2,
             ),

@@ -102,6 +102,9 @@ export const TitleBar: React.FC = () => {
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
   const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
+  const aiSidebarOpen = useWorkbenchStore((s) => s.aiSidebarOpen);
+  const setAiSidebarOpen = useWorkbenchStore((s) => s.setAiSidebarOpen);
+  const bioProposalsCount = useWorkbenchStore((s) => s.bioProposals.length);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
@@ -637,6 +640,28 @@ export const TitleBar: React.FC = () => {
         >
           <Database className="w-3.5 h-3.5" />
           <span className="hidden xl:inline">LIMS</span>
+        </button>
+
+        {/* AI Copilot, Cloning Composer, Wet-Lab Triage & Notion/Google Hub */}
+        <button
+          type="button"
+          onClick={() => setAiSidebarOpen(!aiSidebarOpen)}
+          aria-pressed={aiSidebarOpen}
+          aria-label="Toggle Bio-AI Copilot and Integrations"
+          title={`Bio-AI Copilot, Composer & Notion/Google Hub (${formatShortcut("I", { mod: true })})`}
+          className={`cg-press relative h-7 px-2 rounded-md border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+            aiSidebarOpen
+              ? "bg-indigo-600 border-indigo-400/40 text-white"
+              : isDark
+                ? "bg-[#0B0D12] border-white/[0.09] text-indigo-300 hover:border-indigo-400/40 hover:bg-indigo-500/10"
+                : "bg-white border-slate-300 text-indigo-700 hover:bg-indigo-50"
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">Bio-AI</span>
+          {bioProposalsCount > 0 && (
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          )}
         </button>
 
         {/* Quick Clone Wizard CTA */}

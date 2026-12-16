@@ -79,7 +79,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
       name: "pstash-mcp",
       version: MCP_SERVER_VERSION,
       transport: "streamable-http",
-      tools: 35,
+      tools: 43,
       mcpEndpoint: "/mcp",
     });
   });
@@ -228,7 +228,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     expect(spec.paths["/health"]).toBeDefined();
     expect(spec.paths["/mcp"]).toBeDefined();
     expect(spec.components.securitySchemes.BearerAuth).toBeDefined();
-    expect(spec.components.schemas.PStashToolName.enum).toHaveLength(35);
+    expect(spec.components.schemas.PStashToolName.enum).toHaveLength(43);
     expect(spec["x-pstash-tools"]).toEqual([...ALL_TOOL_NAMES]);
 
     // Verify OpenAPI /mcp examples match Zod tool schemas
@@ -250,7 +250,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     expect(examples.verifySanger.value.params.arguments).toHaveProperty("tracePaths");
   });
 
-  it("connects via StreamableHTTPClientTransport, lists all 35 tools, and runs construct_create + construct_simulate_digest", async () => {
+  it("connects via StreamableHTTPClientTransport, lists all 43 tools, and runs construct_create + construct_simulate_digest", async () => {
     const transport = new StreamableHTTPClientTransport(new URL(openServer.mcpEndpoint));
     const client = new Client({ name: "pstash-http-test-client", version: "0.1.0" });
 
@@ -260,7 +260,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     try {
       const toolsRes = await client.listTools();
       const names = toolsRes.tools.map((t) => t.name).sort();
-      expect(names).toHaveLength(35);
+      expect(names).toHaveLength(43);
       expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
       const created = await callJsonTool<{ ok: boolean; name: string; relativePath: string }>(
@@ -334,7 +334,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
 
     try {
       const toolsRes = await authedClient.listTools();
-      expect(toolsRes.tools).toHaveLength(35);
+      expect(toolsRes.tools).toHaveLength(43);
       await authedTransport.terminateSession();
     } finally {
       await authedClient.close();

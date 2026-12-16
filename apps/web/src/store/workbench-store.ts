@@ -19,6 +19,8 @@
 import { create } from "zustand";
 import {
   type Ab1TraceData,
+  type BioProposal,
+  type CanvasCallout,
   type Construct,
   type CustomEnzymeSet,
   type CustomFeatureEntry,
@@ -51,6 +53,13 @@ import {
   serializeConstruct,
   verifySangerTraces,
 } from "@pstash/bio-core";
+import {
+  DEFAULT_AI_PROVIDER_CONFIG,
+  type AiChatMessage,
+  type AiProviderConfig,
+  type GoogleIntegrationConfig,
+  type NotionIntegrationConfig,
+} from "../lib/ai-client";
 import {
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
@@ -770,6 +779,20 @@ export interface WorkbenchState {
   shortcutsOpen: boolean;
   wizardState: WizardState;
 
+  // AI-native & Lab Integrations state
+  bioProposals: BioProposal[];
+  activeProposalId: string | null;
+  canvasCallouts: CanvasCallout[];
+  aiSidebarOpen: boolean;
+  inlineAiOpen: boolean;
+  aiComposerOpen: boolean;
+  wetLabTriageOpen: boolean;
+  aiProviderConfig: AiProviderConfig;
+  notionConfig: NotionIntegrationConfig;
+  googleConfig: GoogleIntegrationConfig;
+  aiChatMessages: AiChatMessage[];
+  uiSnapshotRequestNonce: number;
+
   persistenceStatus: PersistenceStatus;
   persistenceError: string | null;
   corruptedStorageRecovered: boolean;
@@ -862,8 +885,28 @@ export interface WorkbenchState {
 
   selectNote: (id: string) => void;
   createNote: () => void;
+  createNoteWithContent: (title: string, content: string, tags?: string[]) => LabNote;
   updateNote: (note: LabNote) => void;
   deleteNote: (id: string) => void;
+
+  // AI-native & Integration actions
+  proposeBioEdit: (proposal: BioProposal, openReview?: boolean) => void;
+  setActiveProposalId: (id: string | null) => void;
+  acceptBioProposal: (id: string) => void;
+  forkBioProposal: (id: string) => void;
+  rejectBioProposal: (id: string) => void;
+  addCanvasCallout: (callout: CanvasCallout) => void;
+  dismissCanvasCallout: (id: string) => void;
+  clearCanvasCallouts: (constructId?: string) => void;
+  setAiSidebarOpen: (open: boolean) => void;
+  setInlineAiOpen: (open: boolean) => void;
+  setAiComposerOpen: (open: boolean) => void;
+  setWetLabTriageOpen: (open: boolean) => void;
+  setAiProviderConfig: (patch: Partial<AiProviderConfig>) => void;
+  setNotionConfig: (patch: Partial<NotionIntegrationConfig>) => void;
+  setGoogleConfig: (patch: Partial<GoogleIntegrationConfig>) => void;
+  appendAiChatMessage: (msg: AiChatMessage) => void;
+  clearAiChat: () => void;
 
   importFiles: (files: FileList | File[]) => Promise<void>;
   exportConstruct: (construct: Construct, format: ExportFileFormat) => void;
@@ -1043,6 +1086,67 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   quickStartDismissed: initialQuickStartDismissed,
   shortcutsOpen: false,
   wizardState: { isOpen: false, tab: "golden_gate" },
+
+  bioProposals: [],
+  activeProposalId: null,
+  canvasCallouts: [],
+  aiSidebarOpen: false,
+  inlineAiOpen: false,
+  aiComposerOpen: false,
+  wetLabTriageOpen: false,
+  aiProviderConfig: (() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.ai.config.v1") : null;
+      const sessionKey = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.ai.key.v1") : null;
+      const parsed = raw ? (JSON.parse(raw) as Partial<AiProviderConfig>) : {};
+      return {
+        ...DEFAULT_AI_PROVIDER_CONFIG,
+        ...parsed,
+        apiKey: parsed.persistApiKeyLocally ? (parsed.apiKey ?? "") : (sessionKey ?? ""),
+      };
+    } catch {
+      return DEFAULT_AI_PROVIDER_CONFIG;
+    }
+  })(),
+  notionConfig: (() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.notion.config.v1") : null;
+      const sessionTok = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.notion.token.v1") : null;
+      const parsed = raw ? (JSON.parse(raw) as Partial<NotionIntegrationConfig>) : {};
+      return {
+        token: sessionTok ?? parsed.token ?? "",
+        defaultParentId: parsed.defaultParentId ?? "",
+        defaultParentType: parsed.defaultParentType ?? "page",
+        defaultParentTitle: parsed.defaultParentTitle,
+        workspaceName: parsed.workspaceName,
+      };
+    } catch {
+      return { token: "", defaultParentId: "", defaultParentType: "page" as const };
+    }
+  })(),
+  googleConfig: (() => {
+    try {
+      const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.google.config.v1") : null;
+      const sessionTok = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.google.token.v1") : null;
+      const parsed = raw ? (JSON.parse(raw) as Partial<GoogleIntegrationConfig>) : {};
+      return {
+        accessToken: sessionTok ?? parsed.accessToken ?? "",
+        defaultDriveFolderId: parsed.defaultDriveFolderId ?? "",
+        defaultSpreadsheetId: parsed.defaultSpreadsheetId ?? "",
+        localDriveFolderPath: parsed.localDriveFolderPath ?? "",
+        userEmail: parsed.userEmail,
+      };
+    } catch {
+      return {
+        accessToken: "",
+        defaultDriveFolderId: "",
+        defaultSpreadsheetId: "",
+        localDriveFolderPath: "",
+      };
+    }
+  })(),
+  aiChatMessages: [],
+  uiSnapshotRequestNonce: 0,
 
   persistenceStatus: "saved",
   persistenceError: null,
@@ -1895,6 +1999,196 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     schedulePersistDocs(get, set);
   },
 
+  createNoteWithContent: (title, content, tags = ["ai-triage"]) => {
+    const id = `note-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const note: LabNote = {
+      id,
+      title: title.trim() || "Lab Note",
+      content,
+      tags,
+      updatedAt: new Date().toISOString(),
+      linkedConstructNames: extractWikilinks(content),
+    };
+    set((state) => ({
+      notes: [note, ...state.notes],
+      activeNoteId: id,
+      sidebarTab: "notes",
+      leftSidebarOpen: true,
+    }));
+    schedulePersistDocs(get, set);
+    return note;
+  },
+
+  proposeBioEdit: (proposal, openReview = true) => {
+    set((state) => ({
+      bioProposals: [proposal, ...state.bioProposals.filter((p) => p.id !== proposal.id)].slice(0, 20),
+      activeProposalId: openReview ? proposal.id : state.activeProposalId,
+    }));
+    get().addToast({
+      kind: proposal.verification.verdict === "failed" ? "warning" : "info",
+      title: `Bio-Diff Ready: ${proposal.title}`,
+      description: `Bio-Compiler: ${proposal.verification.verdict.toUpperCase()} (${proposal.verification.summaryBadges.join(" · ") || "review diff"})`,
+    });
+  },
+
+  setActiveProposalId: (activeProposalId) => set({ activeProposalId }),
+
+  acceptBioProposal: (id) => {
+    const proposal = get().bioProposals.find((p) => p.id === id);
+    if (!proposal) return;
+    const clean = sanitizeConstruct(proposal.afterConstruct);
+    if (!clean) return;
+    const exists =
+      proposal.targetConstructId &&
+      get().constructs.some((c) => c.id === proposal.targetConstructId);
+    if (exists) {
+      get().updateConstruct(clean, `AI Proposal: ${proposal.title}`);
+    } else {
+      get().addConstruct(clean, true);
+    }
+    if (proposal.primerOrders && proposal.primerOrders.length > 0) {
+      const existingSeqs = new Set(get().oligos.map((o) => o.sequence.toUpperCase()));
+      for (const order of proposal.primerOrders) {
+        if (!existingSeqs.has(order.sequence.toUpperCase())) {
+          get().addOligo({
+            id: `oligo-ai-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            name: order.name,
+            sequence: order.sequence,
+            start: 0,
+            end: order.sequence.length,
+            strand: 1,
+            tm: order.tm,
+            gcPercent: order.gcPercent,
+            notes: `Added from ${proposal.title}`,
+          });
+        }
+      }
+    }
+    set((state) => ({
+      bioProposals: state.bioProposals.filter((p) => p.id !== id),
+      activeProposalId: state.activeProposalId === id ? null : state.activeProposalId,
+    }));
+    get().addToast({
+      kind: "success",
+      title: `Applied: ${proposal.title}`,
+      description: exists ? "Updated active construct (Undo available)" : `Added ${clean.name} to vault`,
+    });
+  },
+
+  forkBioProposal: (id) => {
+    const proposal = get().bioProposals.find((p) => p.id === id);
+    if (!proposal) return;
+    const forked: Construct = {
+      ...cloneConstruct(proposal.afterConstruct),
+      id: `construct-fork-${Date.now().toString(36)}`,
+      name: `${proposal.afterConstruct.name}_proposed`,
+      metadata: {
+        ...proposal.afterConstruct.metadata,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    get().addConstruct(forked, true);
+    set((state) => ({
+      bioProposals: state.bioProposals.filter((p) => p.id !== id),
+      activeProposalId: state.activeProposalId === id ? null : state.activeProposalId,
+    }));
+    get().addToast({
+      kind: "success",
+      title: `Forked as ${forked.name}`,
+      description: "Original construct left untouched.",
+    });
+  },
+
+  rejectBioProposal: (id) => {
+    set((state) => ({
+      bioProposals: state.bioProposals.filter((p) => p.id !== id),
+      activeProposalId: state.activeProposalId === id ? null : state.activeProposalId,
+    }));
+  },
+
+  addCanvasCallout: (callout) => {
+    set((state) => ({
+      canvasCallouts: [callout, ...state.canvasCallouts.filter((c) => c.id !== callout.id)].slice(0, 30),
+    }));
+  },
+
+  dismissCanvasCallout: (id) => {
+    set((state) => ({
+      canvasCallouts: state.canvasCallouts.filter((c) => c.id !== id),
+    }));
+  },
+
+  clearCanvasCallouts: (constructId) => {
+    set((state) => ({
+      canvasCallouts: constructId
+        ? state.canvasCallouts.filter((c) => c.constructId !== constructId)
+        : [],
+    }));
+  },
+
+  setAiSidebarOpen: (aiSidebarOpen) => set({ aiSidebarOpen }),
+  setInlineAiOpen: (inlineAiOpen) => set({ inlineAiOpen }),
+  setAiComposerOpen: (aiComposerOpen) => set({ aiComposerOpen }),
+  setWetLabTriageOpen: (wetLabTriageOpen) => set({ wetLabTriageOpen }),
+
+  setAiProviderConfig: (patch) => {
+    const next = { ...get().aiProviderConfig, ...patch };
+    set({ aiProviderConfig: next });
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem("pstash.ai.key.v1", next.apiKey);
+        window.localStorage.setItem(
+          "pstash.ai.config.v1",
+          JSON.stringify({
+            ...next,
+            apiKey: next.persistApiKeyLocally ? next.apiKey : "",
+          }),
+        );
+      }
+    } catch {
+      // ignore
+    }
+  },
+
+  setNotionConfig: (patch) => {
+    const next = { ...get().notionConfig, ...patch };
+    set({ notionConfig: next });
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem("pstash.notion.token.v1", next.token);
+        window.localStorage.setItem(
+          "pstash.notion.config.v1",
+          JSON.stringify({ ...next, token: "" }),
+        );
+      }
+    } catch {
+      // ignore
+    }
+  },
+
+  setGoogleConfig: (patch) => {
+    const next = { ...get().googleConfig, ...patch };
+    set({ googleConfig: next });
+    try {
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem("pstash.google.token.v1", next.accessToken);
+        window.localStorage.setItem(
+          "pstash.google.config.v1",
+          JSON.stringify({ ...next, accessToken: "" }),
+        );
+      }
+    } catch {
+      // ignore
+    }
+  },
+
+  appendAiChatMessage: (msg) =>
+    set((state) => ({
+      aiChatMessages: [...state.aiChatMessages, msg].slice(-60),
+    })),
+
+  clearAiChat: () => set({ aiChatMessages: [] }),
+
   updateNote: (updated) => {
     const enriched: LabNote = {
       ...updated,
@@ -2558,6 +2852,55 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }));
         break;
       }
+      case "ui.focus": {
+        const { constructId, start, end, viewMode, inspectorTab } = event.payload;
+        if (constructId) get().selectConstruct(constructId);
+        if (typeof start === "number") {
+          get().selectRange(start, typeof end === "number" ? end : start + 1, false, true);
+        }
+        if (viewMode) get().setViewMode(viewMode);
+        if (inspectorTab) {
+          get().setRightInspectorTab(inspectorTab as InspectorTab);
+          get().setRightInspectorOpen(true);
+        }
+        set({ lastSyncPulseAt: Date.now() });
+        break;
+      }
+      case "ui.callout": {
+        get().addCanvasCallout(event.payload);
+        if (event.payload.constructId) {
+          get().selectConstruct(event.payload.constructId);
+          get().selectRange(event.payload.start, event.payload.end, false, true);
+        }
+        set({ lastSyncPulseAt: Date.now() });
+        get().addToast({
+          kind: event.payload.severity === "error" ? "error" : "info",
+          title: `Agent Callout: ${event.payload.label}`,
+          description: event.payload.note ?? `bp ${event.payload.start + 1}–${event.payload.end}`,
+        });
+        break;
+      }
+      case "ui.callout.clear": {
+        if (event.payload.calloutId) {
+          get().dismissCanvasCallout(event.payload.calloutId);
+        } else {
+          get().clearCanvasCallouts(event.payload.constructId);
+        }
+        break;
+      }
+      case "proposal.created": {
+        const raw = event.payload.proposal as unknown as BioProposal;
+        if (raw && raw.id && raw.afterConstruct) {
+          get().proposeBioEdit(raw, true);
+          set({ lastSyncPulseAt: Date.now() });
+        }
+        break;
+      }
+      case "ui.state.request": {
+        set((state) => ({ uiSnapshotRequestNonce: state.uiSnapshotRequestNonce + 1 }));
+        break;
+      }
+      case "ui.state.snapshot":
       case "workspace.reloaded":
       case "bridge.ping":
       case "bridge.pong":

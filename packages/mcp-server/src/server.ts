@@ -55,7 +55,7 @@ export function createPStashMcpServer(
   });
 
   registerAllTools(server, vault, sync);
-  registerVaultResources(server, vault);
+  registerVaultResources(server, vault, sync);
   registerVaultPrompts(server);
 
   return {

@@ -1,6 +1,7 @@
 pub mod agent_setup;
 pub mod crispr_offtarget;
 pub mod fs_vault;
+pub mod integrations;
 pub mod mcp_bridge;
 pub mod migration_probe;
 pub mod pty_terminal;
@@ -259,6 +260,9 @@ pub fn run() {
             crispr_offtarget::crispr_list_genomes,
             crispr_offtarget::crispr_build_genome_index,
             crispr_offtarget::crispr_search_offtargets,
+            integrations::api_proxy_request,
+            integrations::detect_google_drive_folders,
+            integrations::write_local_drive_files,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pStash desktop application");

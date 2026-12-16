@@ -9,6 +9,48 @@ import type { VerificationReport } from "./alignment";
 
 export type SyncSourceClient = "mcp" | "cli" | "desktop" | "web";
 
+export interface UiContextSelection {
+  start: number;
+  end: number;
+  wrapsOrigin?: boolean;
+  lengthBp: number;
+  sequencePreview?: string;
+  translatedAaPreview?: string;
+  overlappingFeatures?: string[];
+}
+
+export interface UiContextSnapshot {
+  capturedAt: string;
+  activeConstructId: string | null;
+  activeConstructName: string | null;
+  activeConstructLength: number;
+  topology: "circular" | "linear" | null;
+  moleculeType: "dna" | "rna" | "protein" | null;
+  viewMode: "map" | "split" | "sequence";
+  mapMode: "circular" | "linear";
+  rightInspectorTab: string;
+  openTabIds: string[];
+  selection: UiContextSelection | null;
+  diagnosticsSummary?: {
+    errors: number;
+    warnings: number;
+    infos: number;
+  };
+  pendingProposalCount?: number;
+}
+
+export interface CanvasCallout {
+  id: string;
+  constructId: string;
+  start: number;
+  end: number;
+  label: string;
+  note?: string;
+  severity: "info" | "warning" | "error" | "success";
+  source: SyncSourceClient | "copilot";
+  createdAt: string;
+}
+
 export type SyncEvent =
   | {
       type: "construct.created";
@@ -75,6 +117,55 @@ export type SyncEvent =
       source: SyncSourceClient;
       payload: {
         report: VerificationReport;
+      };
+    }
+  | {
+      type: "ui.state.snapshot";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: UiContextSnapshot;
+    }
+  | {
+      type: "ui.state.request";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: {
+        requestId?: string;
+      };
+    }
+  | {
+      type: "ui.focus";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: {
+        constructId?: string;
+        start?: number;
+        end?: number;
+        viewMode?: "map" | "split" | "sequence";
+        inspectorTab?: string;
+      };
+    }
+  | {
+      type: "ui.callout";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: CanvasCallout;
+    }
+  | {
+      type: "ui.callout.clear";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: {
+        calloutId?: string;
+        constructId?: string;
+      };
+    }
+  | {
+      type: "proposal.created";
+      timestamp: string;
+      source: SyncSourceClient;
+      payload: {
+        proposal: Record<string, unknown>;
       };
     }
   | {

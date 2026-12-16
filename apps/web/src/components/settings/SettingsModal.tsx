@@ -33,8 +33,9 @@ import { REBASE_ENZYMES } from "@pstash/bio-data";
 import { FONT_PRESET_LIST } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { ConfirmModal, getTauriInvoke, useModalFocusTrap } from "../common";
+import { IntegrationsSettingsTab } from "./IntegrationsSettingsTab";
 
-type SettingsTab = "general" | "libraries" | "agents";
+type SettingsTab = "general" | "libraries" | "agents" | "integrations";
 
 type AgentTargetId = "claude_code" | "claude_desktop" | "antigravity" | "codex";
 
@@ -660,6 +661,7 @@ export const SettingsModal: React.FC = () => {
                     ["general", "General", <Settings key="g" className="w-3.5 h-3.5" />],
                     ["libraries", "Enzymes & Features", <Layers key="l" className="w-3.5 h-3.5" />],
                     ["agents", "CLI & AI Agents", <Bot key="a" className="w-3.5 h-3.5" />],
+                    ["integrations", "Notion & Google", <Globe key="i" className="w-3.5 h-3.5" />],
                   ] as const
                 ).map(([id, label, icon]) => (
                   <button
@@ -1924,6 +1926,8 @@ export const SettingsModal: React.FC = () => {
                   </div>
                 </div>
               )}
+
+              {tab === "integrations" && <IntegrationsSettingsTab isDark={isDark} />}
             </div>
           </div>
         </div>

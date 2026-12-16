@@ -216,18 +216,19 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 35 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(35);
+  it("registers all 43 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(43);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(35);
+    expect(names).toHaveLength(43);
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
     const uris = resourcesRes.resources.map((r) => r.uri);
     expect(uris).toContain("pstash://vault/constructs");
     expect(uris).toContain("pstash://vault/oligos");
+    expect(uris).toContain("pstash://ui/active-context");
 
     const constructsResource = await client.readResource({ uri: "pstash://vault/constructs" });
     const parsedRes = JSON.parse(
@@ -245,6 +246,33 @@ describe("@pstash/mcp-server E2E", () => {
       arguments: { backbone: "pUC19", inserts: "InsertWithBsaI", enzyme: "BsaI" },
     });
     expect(ggPrompt.messages.length).toBeGreaterThan(0);
+  });
+
+  it("runs AI-native diagnostics, Bio-Compiler proposal, and canvas callout tools", async () => {
+    const diag = await callJsonTool<{ ok: boolean; constructId: string; total: number }>(
+      client,
+      "construct_diagnose",
+      { nameOrPath: "InsertWithBsaI" },
+    );
+    expect(diag.ok).toBe(true);
+    expect(diag.total).toBeGreaterThanOrEqual(1);
+
+    const prop = await callJsonTool<{ ok: boolean; verdict: string; sentToDesktopForReview: boolean }>(
+      client,
+      "construct_propose_edit",
+      { nameOrPath: "InsertWithBsaI", operation: "domesticate", enzyme: "BsaI" },
+    );
+    expect(prop.ok).toBe(true);
+    expect(prop.verdict).toBe("verified");
+    expect(prop.sentToDesktopForReview).toBe(true);
+
+    const pin = await callJsonTool<{ ok: boolean; callout: { label: string } }>(
+      client,
+      "ui_add_callout",
+      { constructId: diag.constructId, start: 10, end: 25, label: "BsaI check", severity: "warning" },
+    );
+    expect(pin.ok).toBe(true);
+    expect(pin.callout.label).toBe("BsaI check");
   });
 
   it("creates, lists, fetches, edits, searches, auto-annotates, and exports constructs", async () => {

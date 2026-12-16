@@ -1,0 +1,459 @@
+import React, { useState } from "react";
+import {
+  BookOpen,
+  CheckCircle2,
+  Cloud,
+  HardDrive,
+  Key,
+  Loader2,
+  RefreshCw,
+  Search,
+  Sparkles,
+} from "lucide-react";
+import {
+  GoogleWorkspaceClient,
+  NotionClient,
+  type NotionTargetSummary,
+} from "@pstash/bio-core";
+import {
+  AI_PROVIDER_DEFAULTS,
+  type AiProviderMode,
+  createIntegrationTransport,
+} from "../../lib/ai-client";
+import { useWorkbenchStore } from "../../store/workbench-store";
+import { getTauriInvoke } from "../common";
+
+interface LocalDriveFolder {
+  account: string;
+  label: string;
+  path: string;
+  kind: string;
+}
+
+export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark }) => {
+  const aiProviderConfig = useWorkbenchStore((s) => s.aiProviderConfig);
+  const setAiProviderConfig = useWorkbenchStore((s) => s.setAiProviderConfig);
+  const notionConfig = useWorkbenchStore((s) => s.notionConfig);
+  const setNotionConfig = useWorkbenchStore((s) => s.setNotionConfig);
+  const googleConfig = useWorkbenchStore((s) => s.googleConfig);
+  const setGoogleConfig = useWorkbenchStore((s) => s.setGoogleConfig);
+  const addToast = useWorkbenchStore((s) => s.addToast);
+
+  const [testingNotion, setTestingNotion] = useState(false);
+  const [notionTargets, setNotionTargets] = useState<NotionTargetSummary[]>([]);
+  const [testingGoogle, setTestingGoogle] = useState(false);
+  const [localDrives, setLocalDrives] = useState<LocalDriveFolder[]>([]);
+
+  const cardClass = isDark
+    ? "p-4 rounded-xl border border-white/[0.08] bg-[#0B0D12] space-y-3"
+    : "p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3";
+  const inputClass = isDark
+    ? "w-full h-8 px-2.5 rounded-lg border border-white/[0.1] bg-[#131722] text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-indigo-500"
+    : "w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:border-indigo-500";
+  const mutedText = isDark ? "text-slate-400" : "text-slate-600";
+
+  const handleTestNotion = async () => {
+    if (!notionConfig.token.trim()) {
+      addToast({ kind: "info", title: "Paste a Notion Internal Integration token first" });
+      return;
+    }
+    setTestingNotion(true);
+    try {
+      const client = new NotionClient(notionConfig.token, createIntegrationTransport());
+      const conn = await client.testConnection();
+      const targets = await client.searchTargets();
+      setNotionTargets(targets);
+      setNotionConfig({
+        workspaceName: conn.workspaceName ?? conn.botName,
+        ...(targets[0] && !notionConfig.defaultParentId
+          ? {
+              defaultParentId: targets[0].id,
+              defaultParentType: targets[0].object,
+              defaultParentTitle: targets[0].title,
+            }
+          : {}),
+      });
+      addToast({
+        kind: "success",
+        title: `Connected to Notion (${conn.workspaceName ?? conn.botName})`,
+        description: `Found ${targets.length} shared page(s)/database(s)`,
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Notion connection failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingNotion(false);
+    }
+  };
+
+  const handleTestGoogle = async () => {
+    if (!googleConfig.accessToken.trim()) {
+      addToast({ kind: "info", title: "Paste a Google OAuth Access Token first" });
+      return;
+    }
+    setTestingGoogle(true);
+    try {
+      const client = new GoogleWorkspaceClient(
+        googleConfig.accessToken,
+        createIntegrationTransport(),
+      );
+      const user = await client.testConnection();
+      setGoogleConfig({ userEmail: user.emailAddress ?? user.displayName });
+      addToast({
+        kind: "success",
+        title: `Connected to Google Workspace`,
+        description: user.emailAddress ?? user.displayName,
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Google Workspace connection failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingGoogle(false);
+    }
+  };
+
+  const handleDetectLocalDrive = async () => {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      addToast({
+        kind: "info",
+        title: "Desktop-only detection",
+        description: "Open the native pStash macOS/Windows app to auto-detect Google Drive for Desktop.",
+      });
+      return;
+    }
+    try {
+      const found = await invoke<LocalDriveFolder[]>("detect_google_drive_folders");
+      setLocalDrives(found);
+      if (found.length > 0 && !googleConfig.localDriveFolderPath) {
+        setGoogleConfig({ localDriveFolderPath: found[0].path });
+      }
+      addToast({
+        kind: found.length > 0 ? "success" : "info",
+        title: found.length > 0 ? `Detected ${found.length} Google Drive mount(s)` : "No mounted Google Drive found",
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Drive scan failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* 1. In-App Bio-AI Provider */}
+      <div className={cardClass}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-indigo-400" />
+            <h3 className="text-xs font-semibold">In-App Bio-AI Copilot Provider</h3>
+          </div>
+          <span className={`text-[11px] ${mutedText}`}>
+            All DNA edits stay Bio-Compiler verified
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>Provider Mode</label>
+            <select
+              value={aiProviderConfig.mode}
+              onChange={(e) => {
+                const mode = e.target.value as AiProviderMode;
+                setAiProviderConfig({
+                  mode,
+                  model: AI_PROVIDER_DEFAULTS[mode].defaultModel,
+                });
+              }}
+              className={inputClass}
+            >
+              {(Object.keys(AI_PROVIDER_DEFAULTS) as AiProviderMode[]).map((m) => (
+                <option key={m} value={m}>
+                  {AI_PROVIDER_DEFAULTS[m].label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>Model</label>
+            <input
+              type="text"
+              value={aiProviderConfig.model}
+              onChange={(e) => setAiProviderConfig({ model: e.target.value })}
+              disabled={aiProviderConfig.mode === "local_deterministic"}
+              className={inputClass}
+            />
+          </div>
+        </div>
+
+        {aiProviderConfig.mode === "ollama" && (
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>Local Ollama Endpoint</label>
+            <input
+              type="text"
+              value={aiProviderConfig.endpoint ?? "http://127.0.0.1:11434"}
+              onChange={(e) => setAiProviderConfig({ endpoint: e.target.value })}
+              className={inputClass}
+            />
+          </div>
+        )}
+
+        {aiProviderConfig.mode !== "local_deterministic" && aiProviderConfig.mode !== "ollama" && (
+          <div className="space-y-2">
+            <div>
+              <label className={`block text-[11px] mb-1 ${mutedText}`}>
+                API Key (stored in session memory by default)
+              </label>
+              <div className="relative">
+                <Key className="w-3.5 h-3.5 absolute left-2.5 top-2.5 opacity-50" />
+                <input
+                  type="password"
+                  value={aiProviderConfig.apiKey}
+                  onChange={(e) => setAiProviderConfig({ apiKey: e.target.value })}
+                  placeholder={AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].placeholder}
+                  className={`${inputClass} pl-8`}
+                />
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-2 text-[11px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(aiProviderConfig.persistApiKeyLocally)}
+                onChange={(e) =>
+                  setAiProviderConfig({ persistApiKeyLocally: e.target.checked })
+                }
+              />
+              <span className={mutedText}>Remember key across restarts on this machine</span>
+            </label>
+          </div>
+        )}
+      </div>
+
+      {/* 2. Notion Lab Notebook Integration */}
+      <div className={cardClass}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-indigo-400" />
+            <h3 className="text-xs font-semibold">Notion Lab Notebook &amp; Plasmid Registry</h3>
+          </div>
+          {notionConfig.workspaceName && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 font-medium">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {notionConfig.workspaceName}
+            </span>
+          )}
+        </div>
+        <p className={`text-[11px] leading-relaxed ${mutedText}`}>
+          Create a Notion Internal Integration at{" "}
+          <code className="font-mono">notion.so/my-integrations</code>, share your Lab Notebook page
+          or Plasmid Database with it, and paste the secret below. (Without a token, pStash copies
+          Notion-flavored Markdown automatically.)
+        </p>
+
+        <div className="flex gap-2">
+          <input
+            type="password"
+            value={notionConfig.token}
+            onChange={(e) => setNotionConfig({ token: e.target.value })}
+            placeholder="ntn_... or secret_..."
+            className={inputClass}
+          />
+          <button
+            type="button"
+            disabled={testingNotion}
+            onClick={() => void handleTestNotion()}
+            className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            {testingNotion ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Search className="w-3.5 h-3.5" />
+            )}
+            Test &amp; List Pages
+          </button>
+        </div>
+
+        {notionTargets.length > 0 && (
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>
+              Default Notion Destination Page / Database
+            </label>
+            <select
+              value={notionConfig.defaultParentId}
+              onChange={(e) => {
+                const picked = notionTargets.find((t) => t.id === e.target.value);
+                if (picked) {
+                  setNotionConfig({
+                    defaultParentId: picked.id,
+                    defaultParentType: picked.object,
+                    defaultParentTitle: picked.title,
+                  });
+                }
+              }}
+              className={inputClass}
+            >
+              {notionTargets.map((t) => (
+                <option key={t.id} value={t.id}>
+                  [{t.object.toUpperCase()}] {t.title}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="sm:col-span-2">
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>
+              Default Parent Page or Database ID
+            </label>
+            <input
+              type="text"
+              value={notionConfig.defaultParentId}
+              onChange={(e) => setNotionConfig({ defaultParentId: e.target.value })}
+              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              className={inputClass}
+            />
+          </div>
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>Parent Type</label>
+            <select
+              value={notionConfig.defaultParentType}
+              onChange={(e) =>
+                setNotionConfig({
+                  defaultParentType: e.target.value === "database" ? "database" : "page",
+                })
+              }
+              className={inputClass}
+            >
+              <option value="page">Page (Lab Notebook)</option>
+              <option value="database">Database (Plasmid Registry)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Google Workspace (Drive, Docs, Sheets, Slides + Local Drive for Desktop) */}
+      <div className={cardClass}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Cloud className="w-4 h-4 text-sky-400" />
+            <h3 className="text-xs font-semibold">
+              Google Workspace (Drive · Docs · Sheets · Slides)
+            </h3>
+          </div>
+          {googleConfig.userEmail && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 font-medium">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {googleConfig.userEmail}
+            </span>
+          )}
+        </div>
+
+        {/* Zero-OAuth Local Google Drive for Desktop */}
+        <div
+          className={`p-3 rounded-lg border space-y-2 ${
+            isDark ? "border-emerald-500/25 bg-emerald-950/15" : "border-emerald-200 bg-emerald-50/60"
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium inline-flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+              Zero-OAuth Local Google Drive for Desktop
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleDetectLocalDrive()}
+              className="h-7 px-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Auto-Detect
+            </button>
+          </div>
+          {localDrives.length > 0 && (
+            <select
+              value={googleConfig.localDriveFolderPath}
+              onChange={(e) => setGoogleConfig({ localDriveFolderPath: e.target.value })}
+              className={inputClass}
+            >
+              {localDrives.map((d) => (
+                <option key={d.path} value={d.path}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          )}
+          <input
+            type="text"
+            value={googleConfig.localDriveFolderPath}
+            onChange={(e) => setGoogleConfig({ localDriveFolderPath: e.target.value })}
+            placeholder="~/Library/CloudStorage/GoogleDrive-you@lab.org/My Drive"
+            className={inputClass}
+          />
+        </div>
+
+        {/* Cloud Google API OAuth Token */}
+        <div className="space-y-2">
+          <p className={`text-[11px] ${mutedText}`}>
+            For direct cloud creation &amp; two-way pull of Google Docs, Sheets, Slides, and Shared
+            Drive files, paste a Google OAuth2 Access Token (scopes:{" "}
+            <code className="font-mono">drive.file</code>, <code className="font-mono">spreadsheets</code>,{" "}
+            <code className="font-mono">documents</code>). Without a token, pStash exports instant
+            Google-Sheets TSV &amp; Docs-ready HTML.
+          </p>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              value={googleConfig.accessToken}
+              onChange={(e) => setGoogleConfig({ accessToken: e.target.value })}
+              placeholder="ya29.a0..."
+              className={inputClass}
+            />
+            <button
+              type="button"
+              disabled={testingGoogle}
+              onClick={() => void handleTestGoogle()}
+              className="h-8 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {testingGoogle ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Test"}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div>
+              <label className={`block text-[11px] mb-1 ${mutedText}`}>
+                Default Shared Drive Folder ID (optional)
+              </label>
+              <input
+                type="text"
+                value={googleConfig.defaultDriveFolderId}
+                onChange={(e) => setGoogleConfig({ defaultDriveFolderId: e.target.value })}
+                placeholder="1AbCdEfGh..."
+                className={inputClass}
+              />
+            </div>
+            <div>
+              <label className={`block text-[11px] mb-1 ${mutedText}`}>
+                Master Plasmid Google Sheet ID (optional)
+              </label>
+              <input
+                type="text"
+                value={googleConfig.defaultSpreadsheetId}
+                onChange={(e) => setGoogleConfig({ defaultSpreadsheetId: e.target.value })}
+                placeholder="1XyZ..."
+                className={inputClass}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

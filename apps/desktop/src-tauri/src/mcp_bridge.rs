@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -85,6 +85,7 @@ pub struct BridgeState {
     listening: Arc<AtomicBool>,
     connected_clients: Arc<AtomicUsize>,
     events_relayed: Arc<AtomicU64>,
+    latest_ui_snapshot: Arc<RwLock<Option<String>>>,
     tx: broadcast::Sender<BroadcastEnvelope>,
 }
 
@@ -97,8 +98,22 @@ impl BridgeState {
             listening: Arc::new(AtomicBool::new(false)),
             connected_clients: Arc::new(AtomicUsize::new(0)),
             events_relayed: Arc::new(AtomicU64::new(0)),
+            latest_ui_snapshot: Arc::new(RwLock::new(None)),
             tx,
         }
+    }
+
+    pub fn cache_ui_snapshot(&self, payload: String) {
+        if let Ok(mut guard) = self.latest_ui_snapshot.write() {
+            *guard = Some(payload);
+        }
+    }
+
+    pub fn get_cached_ui_snapshot(&self) -> Option<String> {
+        self.latest_ui_snapshot
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     pub fn set_bound_port(&self, port: u16) {
@@ -238,6 +253,22 @@ async fn handle_client_connection(
                 // Validate JSON before broadcasting & emitting
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
                     state.events_relayed.fetch_add(1, Ordering::Relaxed);
+                    let ev_type = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+                    // Cache latest live workbench UI snapshot so MCP clients get instant context
+                    if ev_type == "ui.state.snapshot" {
+                        state.cache_ui_snapshot(text.clone());
+                    }
+
+                    // If an MCP/CLI client requests live UI state, immediately send cached snapshot
+                    if ev_type == "ui.state.request" {
+                        if let Some(cached) = state.get_cached_ui_snapshot() {
+                            let _ = state.tx.send(BroadcastEnvelope {
+                                sender_id: 0,
+                                payload: cached,
+                            });
+                        }
+                    }
 
                     // Relay to all other connected WebSocket clients (including apps/web App.tsx)
                     let _ = state.tx.send(BroadcastEnvelope {
@@ -249,7 +280,7 @@ async fn handle_client_connection(
                     let _ = app.emit("pstash://sync", &parsed);
 
                     // If CLI requested `pstash open` with focusWindow, bring main window forward
-                    if parsed.get("type").and_then(|v| v.as_str()) == Some("construct.opened") {
+                    if ev_type == "construct.opened" {
                         let should_focus = parsed
                             .get("payload")
                             .and_then(|p| p.get("focusWindow"))
@@ -296,6 +327,9 @@ pub fn ws_bridge_broadcast(
 ) -> Result<usize, String> {
     let serialized =
         serde_json::to_string(&event).map_err(|e| format!("Invalid SyncEvent JSON: {}", e))?;
+    if event.get("type").and_then(|v| v.as_str()) == Some("ui.state.snapshot") {
+        state.cache_ui_snapshot(serialized.clone());
+    }
     let delivered = state.broadcast_internal(serialized);
     let _ = app.emit("pstash://sync", &event);
     Ok(delivered)

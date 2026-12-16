@@ -69,6 +69,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   const openWizard = useWorkbenchStore((s) => s.openWizard);
   const setTerminalOpen = useWorkbenchStore((s) => s.setTerminalOpen);
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
+  const setInlineAiOpen = useWorkbenchStore((s) => s.setInlineAiOpen);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const addToast = useWorkbenchStore((s) => s.addToast);
   const rotateActiveOrigin = useWorkbenchStore((s) => s.rotateActiveOrigin);
@@ -785,6 +786,16 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           >
             <BookmarkPlus className={`w-3 h-3 ${addingFeature ? "text-white" : isDark ? "text-indigo-400" : "text-indigo-600"}`} />
             Feature
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setInlineAiOpen(true)}
+            title={`Inline Bio-AI Edit (${formatShortcut("J", { mod: true })})`}
+            className="cg-press h-6 px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors cursor-pointer bg-indigo-600 hover:bg-indigo-500 text-white"
+          >
+            <Sparkles className="w-3 h-3" />
+            AI Edit
           </button>
 
           <button

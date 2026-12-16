@@ -20,6 +20,13 @@ import { RightInspectorPanel } from "./components/panels";
 import { CloningWizardModal } from "./components/wizards";
 import { LimsWorkspaceModal } from "./components/lims";
 import {
+  AiCopilotSidebar,
+  BioDiagnosticsBar,
+  BioProposalDrawer,
+  InlineAiBar,
+} from "./components/ai";
+import { buildUiContextSnapshot } from "./lib/ai-client";
+import {
   ErrorBoundary,
   NewConstructModal,
   QuickStartModal,
@@ -427,6 +434,20 @@ export function App() {
         return;
       }
 
+      // Cmd+I / Ctrl+I -> Toggle Bio-AI Copilot & Integrations Sidebar
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "i" && !isEditableElement(e.target)) {
+        e.preventDefault();
+        store.setAiSidebarOpen(!store.aiSidebarOpen);
+        return;
+      }
+
+      // Cmd+J / Ctrl+J -> Toggle Inline Bio-AI Selection Edit Bar
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j" && !isEditableElement(e.target)) {
+        e.preventDefault();
+        store.setInlineAiOpen(!store.inlineAiOpen);
+        return;
+      }
+
       // Cmd+F / Ctrl+F -> Inline Sequence Find Bar
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -586,6 +607,30 @@ export function App() {
       ws.onopen = () => {
         backoffMs = 3000;
         useWorkbenchStore.getState().setWsBridgeStatus("connected");
+        // Publish initial live UI context snapshot immediately on connect
+        const st = useWorkbenchStore.getState();
+        const snap = buildUiContextSnapshot({
+          constructs: st.constructs,
+          activeConstructId: st.activeConstructId,
+          openTabIds: st.openTabIds,
+          selection: st.selection,
+          viewMode: st.viewMode,
+          mapMode: st.mapMode,
+          rightInspectorTab: st.rightInspectorTab,
+          verificationReports: st.verificationReports,
+          pendingProposalCount: st.bioProposals.length,
+        });
+        const snapEvent: SyncEvent = {
+          type: "ui.state.snapshot",
+          timestamp: new Date().toISOString(),
+          source: isTauri ? "desktop" : "web",
+          payload: snap,
+        };
+        try {
+          ws?.send(JSON.stringify(snapEvent));
+        } catch {
+          // ignore
+        }
       };
 
       ws.onmessage = (event) => {
@@ -593,6 +638,28 @@ export function App() {
           const parsed = JSON.parse(String(event.data)) as SyncEvent;
           if (parsed && typeof parsed.type === "string") {
             useWorkbenchStore.getState().handleSyncEvent(parsed);
+            if (parsed.type === "ui.state.request" && ws?.readyState === WebSocket.OPEN) {
+              const st = useWorkbenchStore.getState();
+              const snap = buildUiContextSnapshot({
+                constructs: st.constructs,
+                activeConstructId: st.activeConstructId,
+                openTabIds: st.openTabIds,
+                selection: st.selection,
+                viewMode: st.viewMode,
+                mapMode: st.mapMode,
+                rightInspectorTab: st.rightInspectorTab,
+                verificationReports: st.verificationReports,
+                pendingProposalCount: st.bioProposals.length,
+              });
+              ws.send(
+                JSON.stringify({
+                  type: "ui.state.snapshot",
+                  timestamp: new Date().toISOString(),
+                  source: isTauri ? "desktop" : "web",
+                  payload: snap,
+                } satisfies SyncEvent),
+              );
+            }
           }
         } catch {
           // Ignore malformed payloads
@@ -619,6 +686,52 @@ export function App() {
       clearTimeout(bootTimer);
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
+    };
+  }, []);
+
+  // Broadcast live UI context snapshot to Tauri WS hub whenever active construct / selection changes
+  useEffect(() => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = useWorkbenchStore.subscribe((state, prev) => {
+      if (
+        state.activeConstructId === prev.activeConstructId &&
+        state.selection === prev.selection &&
+        state.viewMode === prev.viewMode &&
+        state.mapMode === prev.mapMode &&
+        state.rightInspectorTab === prev.rightInspectorTab &&
+        state.bioProposals.length === prev.bioProposals.length &&
+        state.uiSnapshotRequestNonce === prev.uiSnapshotRequestNonce
+      ) {
+        return;
+      }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const snap = buildUiContextSnapshot({
+          constructs: state.constructs,
+          activeConstructId: state.activeConstructId,
+          openTabIds: state.openTabIds,
+          selection: state.selection,
+          viewMode: state.viewMode,
+          mapMode: state.mapMode,
+          rightInspectorTab: state.rightInspectorTab,
+          verificationReports: state.verificationReports,
+          pendingProposalCount: state.bioProposals.length,
+        });
+        void invoke("ws_bridge_broadcast", {
+          event: {
+            type: "ui.state.snapshot",
+            timestamp: new Date().toISOString(),
+            source: "desktop",
+            payload: snap,
+          },
+        }).catch(() => {});
+      }, 150);
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsub();
     };
   }, []);
 
@@ -741,6 +854,9 @@ export function App() {
 
       {/* Top Unified macOS Overlay TitleBar */}
       <TitleBar />
+
+      {/* Always-on Biological Linter, Agent Callouts & Pending Bio-Diffs Bar */}
+      <BioDiagnosticsBar />
 
       {/* Main 3-Pane IDE Workbench */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -946,9 +1062,14 @@ export function App() {
             </div>
           </>
         )}
+
+        {/* Right AI-Native Copilot, Cloning Composer, Wet-Lab Triage & Notion/Google Hub */}
+        <AiCopilotSidebar />
       </div>
 
       {/* Overlays & Modals */}
+      <InlineAiBar />
+      <BioProposalDrawer />
       <CommandPalette activeConstruct={activeConstruct} cutSites={cutSites} />
 
       <CloningWizardModal

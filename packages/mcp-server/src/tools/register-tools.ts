@@ -10,6 +10,7 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
+  type CanvasCallout,
   type CloningPart,
   type Construct,
   type ExportFormat,
@@ -20,23 +21,32 @@ import {
   type ProteaseId,
   type TargetOrganism,
   type TopoTaMode,
+  GoogleWorkspaceClient,
+  NotionClient,
   analyzeHeteroDimer,
   analyzeProtein,
   analyzeSecondaryStructure,
   autoAnnotateConstruct,
+  buildConstructNotionPayload,
+  buildElnNotionPayload,
+  buildGoogleDocHtml,
+  buildPlasmidSheetRows,
   bytesToBase64,
   calculatePairTa,
   calculateTm,
   cloneGibsonAssembly,
   cloneGoldenGate,
   cloneRestrictionLigation,
+  composeCloningPlan,
   computeChargeTitrationCurve,
   computeHydropathyProfile,
   createBaseConstruct,
+  createBioProposal,
   deleteRange,
   designCrisprGuides,
   designMutagenesis,
   designPcrPrimers,
+  diagnoseConstruct,
   diffConstructs,
   digestProteinWithProteases,
   domesticateSequence,
@@ -118,6 +128,14 @@ export const ALL_TOOL_NAMES = [
   "lims_registry_register",
   "lims_inventory_locate",
   "lims_export_worklist",
+  "ui_get_active_context",
+  "ui_focus_range",
+  "ui_add_callout",
+  "construct_diagnose",
+  "construct_propose_edit",
+  "cloning_compose_plan",
+  "notion_sync",
+  "google_workspace_sync",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -2259,6 +2277,442 @@ export function registerAllTools(
               ? exportOpentronsPython(tasks, { robotType: args.robotType })
               : exportHamiltonWorklistCsv(tasks);
         return okResult({ ok: true, format: args.format, taskCount: tasks.length, content });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 36. ui_get_active_context
+  server.registerTool(
+    "ui_get_active_context",
+    {
+      title: "Get Active Desktop Canvas Context",
+      description:
+        "Query the running pStash Desktop app for the user's live active construct, highlighted nucleotide/AA range, overlapping features, diagnostics summary, and pending Bio-Proposals.",
+      inputSchema: {
+        timeoutMs: z.number().int().min(100).max(5000).optional().default(700),
+      },
+    },
+    async (args) => {
+      const snapshot = await sync.requestUiContext(args.timeoutMs);
+      if (!snapshot) {
+        return okResult({
+          connected: false,
+          message: "No live pStash Desktop canvas responded on the loopback bridge.",
+        });
+      }
+      return okResult({ connected: true, ...snapshot });
+    },
+  );
+
+  // 37. ui_focus_range
+  server.registerTool(
+    "ui_focus_range",
+    {
+      title: "Focus Canvas Range & View",
+      description:
+        "Navigate the user's live pStash Desktop canvas to a specific construct and 0-indexed nucleotide range, optionally switching view mode or opening an inspector tab.",
+      inputSchema: {
+        constructId: z.string().optional(),
+        start: z.number().int().min(0).optional(),
+        end: z.number().int().min(0).optional(),
+        viewMode: z.enum(["map", "split", "sequence"]).optional(),
+        inspectorTab: z.string().optional(),
+      },
+    },
+    async (args) => {
+      sync.emitUiFocus(args);
+      return okResult({ ok: true, focused: args });
+    },
+  );
+
+  // 38. ui_add_callout
+  server.registerTool(
+    "ui_add_callout",
+    {
+      title: "Drop Review Callout Pin on Canvas",
+      description:
+        "Place an interactive visual callout pin on the user's live pStash Desktop canvas highlighting a nucleotide range with an explanation and severity.",
+      inputSchema: {
+        constructId: z.string(),
+        start: z.number().int().min(0),
+        end: z.number().int().min(0),
+        label: z.string().min(1),
+        note: z.string().optional(),
+        severity: z.enum(["info", "warning", "error", "success"]).optional().default("info"),
+      },
+    },
+    async (args) => {
+      const callout: CanvasCallout = {
+        id: `callout-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        constructId: args.constructId,
+        start: args.start,
+        end: args.end,
+        label: args.label,
+        note: args.note,
+        severity: args.severity,
+        source: "mcp",
+        createdAt: new Date().toISOString(),
+      };
+      sync.emitUiCallout(callout);
+      return okResult({ ok: true, callout });
+    },
+  );
+
+  // 39. construct_diagnose
+  server.registerTool(
+    "construct_diagnose",
+    {
+      title: "Run Biological Linter Diagnostics",
+      description:
+        "Run deterministic biological diagnostics on a construct (CDS frameshifts, premature stop codons, internal Type IIS BsaI/BsmBI/BbsI sites, extreme GC synthesis traps, unannotated constructs, and exact circular vault duplicates).",
+      inputSchema: {
+        nameOrPath: z.string(),
+        goldenGateEnzymes: z.array(z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"])).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.nameOrPath);
+        const allSummaries = vault.listConstructs();
+        const siblings: Construct[] = [];
+        for (const s of allSummaries.slice(0, 50)) {
+          try {
+            siblings.push(vault.loadConstruct(s.relativePath).construct);
+          } catch {
+            // skip unreadable
+          }
+        }
+        const report = diagnoseConstruct(loaded.construct, {
+          vaultConstructs: siblings,
+          goldenGateEnzymes: args.goldenGateEnzymes,
+        });
+        return okResult({ ok: true, ...report });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 40. construct_propose_edit
+  server.registerTool(
+    "construct_propose_edit",
+    {
+      title: "Propose Bio-Compiler Verified Construct Edit",
+      description:
+        "Apply a sequence edit in memory, verify it through the deterministic Bio-Compiler (frameshift, premature stop, protein identity, and forbidden Type IIS site checks), and send a reviewable Bio-Diff Proposal to the live pStash Desktop app instead of silently overwriting disk.",
+      inputSchema: {
+        nameOrPath: z.string(),
+        operation: z.enum(["replace", "insert", "delete", "domesticate", "codon_optimize"]),
+        start: z.number().int().min(0).optional(),
+        end: z.number().int().min(0).optional(),
+        sequence: z.string().optional(),
+        enzyme: z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"]).optional().default("BsaI"),
+        organism: z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]).optional().default("ecoli"),
+        title: z.string().optional(),
+        rationale: z.string().optional(),
+        preserveProteinIdentity: z.boolean().optional().default(false),
+        forbiddenEnzymes: z.array(z.string()).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const loaded = vault.loadConstruct(args.nameOrPath);
+        const before = loaded.construct;
+        let after: Construct = before;
+        let defaultTitle = `Proposed ${args.operation} on ${before.name}`;
+
+        if (args.operation === "domesticate") {
+          const dom = domesticateSequence(before, { enzyme: args.enzyme, organism: args.organism });
+          after = dom.domesticatedConstruct;
+          defaultTitle = `Domesticate ${args.enzyme} silently (${dom.mutations.length} nt)`;
+        } else if (args.operation === "codon_optimize") {
+          const cds = before.features.find((f) => f.type === "CDS" || f.type === "reporter");
+          if (!cds || cds.segments.length === 0) {
+            throw new Error("No CDS feature found on construct for codon optimization.");
+          }
+          const seg = cds.segments[0];
+          const opt = optimizeCodons(before.sequence.slice(seg.start, seg.end), {
+            organism: args.organism,
+            avoidEnzymes: args.forbiddenEnzymes,
+          });
+          after = replaceRange(before, seg.start, seg.end, opt.optimizedSequence);
+          defaultTitle = `Codon-optimize ${cds.name} for ${args.organism}`;
+        } else if (args.operation === "replace") {
+          after = replaceRange(before, args.start ?? 0, args.end ?? args.start ?? 0, args.sequence ?? "");
+        } else if (args.operation === "insert") {
+          after = insertSequence(before, args.start ?? 0, args.sequence ?? "");
+        } else {
+          after = deleteRange(before, args.start ?? 0, args.end ?? args.start ?? 0);
+        }
+
+        const proposal = createBioProposal({
+          title: args.title ?? defaultTitle,
+          rationale: args.rationale ?? `Bio-Compiler verified ${args.operation} proposal from MCP agent.`,
+          source: "mcp",
+          beforeConstruct: before,
+          afterConstruct: after,
+          invariants: {
+            preserveProteinIdentity:
+              args.preserveProteinIdentity ||
+              args.operation === "domesticate" ||
+              args.operation === "codon_optimize",
+            noNewFrameshiftsOrStops: true,
+            forbiddenEnzymes:
+              args.forbiddenEnzymes ?? (args.operation === "domesticate" ? [args.enzyme] : undefined),
+          },
+        });
+
+        sync.emitProposalCreated(proposal);
+        return okResult({
+          ok: true,
+          proposalId: proposal.id,
+          verdict: proposal.verification.verdict,
+          summaryBadges: proposal.verification.summaryBadges,
+          checks: proposal.verification.checks,
+          repairPrompt: proposal.verification.repairPrompt,
+          sentToDesktopForReview: true,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 41. cloning_compose_plan
+  server.registerTool(
+    "cloning_compose_plan",
+    {
+      title: "Compose Verified Multi-Step Cloning Kit",
+      description:
+        "Execute an end-to-end natural-language cloning plan (Golden Gate, Gibson, Restriction, or TOPO) with optional N-term tag fusion, silent domestication, freezer oligo deduplication, diagnostic agarose gel selection, and Bio-Compiler verification.",
+      inputSchema: {
+        prompt: z.string().min(3),
+        backboneNameOrPath: z.string().optional(),
+        insertNameOrPath: z.string().optional(),
+        method: z.enum(["golden_gate", "gibson", "restriction", "topo"]).optional(),
+        enzyme: z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"]).optional(),
+        organism: z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]).optional(),
+        proposeToDesktop: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const list = vault.listConstructs();
+        const constructs: Construct[] = [];
+        for (const item of list.slice(0, 40)) {
+          try {
+            constructs.push(vault.loadConstruct(item.relativePath).construct);
+          } catch {
+            // skip
+          }
+        }
+        const backbone = args.backboneNameOrPath
+          ? vault.loadConstruct(args.backboneNameOrPath).construct
+          : undefined;
+        const insert = args.insertNameOrPath
+          ? vault.loadConstruct(args.insertNameOrPath).construct
+          : undefined;
+        const oligos = vault.readOligos();
+
+        const composed = composeCloningPlan({
+          prompt: args.prompt,
+          vaultConstructs: constructs,
+          backboneId: backbone?.id,
+          insertConstructId: insert?.id,
+          method: args.method,
+          enzyme: args.enzyme,
+          organism: args.organism,
+          freezerOligos: oligos,
+        });
+        if (!composed.ok || !composed.proposal) {
+          return errResult(composed.error ?? composed.summary);
+        }
+        if (args.proposeToDesktop) {
+          sync.emitProposalCreated(composed.proposal);
+        }
+        return okResult({
+          ok: true,
+          summary: composed.summary,
+          proposalId: composed.proposal.id,
+          verdict: composed.proposal.verification.verdict,
+          planSteps: composed.proposal.planSteps,
+          primerOrders: composed.proposal.primerOrders,
+          reusedFreezerOligos: composed.proposal.reusedFreezerOligos,
+          estimatedOligoCostUsd: composed.proposal.estimatedOligoCostUsd,
+          diagnosticGel: composed.proposal.diagnosticGel,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 42. notion_sync
+  server.registerTool(
+    "notion_sync",
+    {
+      title: "Sync Construct or ELN Note with Notion",
+      description:
+        "Push a plasmid construct or ELN markdown note to a Notion Page/Database, search shared Notion targets, or pull a Notion Lab Notebook page back into pStash with automatic DNA/primer/Addgene extraction. Uses NOTION_API_KEY env var if token is omitted.",
+      inputSchema: {
+        action: z.enum(["search", "push_construct", "push_eln", "pull_page"]),
+        token: z.string().optional(),
+        parentId: z.string().optional(),
+        parentType: z.enum(["page", "database"]).optional().default("page"),
+        nameOrPath: z.string().optional(),
+        title: z.string().optional(),
+        markdownBody: z.string().optional(),
+        pageId: z.string().optional(),
+        query: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const token = args.token ?? process.env.NOTION_API_KEY;
+        if (!token) {
+          throw new Error("Notion token required (pass `token` or set NOTION_API_KEY).");
+        }
+        const client = new NotionClient(token);
+        if (args.action === "search") {
+          const targets = await client.searchTargets(args.query ?? "");
+          return okResult({ ok: true, count: targets.length, targets });
+        }
+        if (args.action === "pull_page") {
+          if (!args.pageId) throw new Error("pageId is required for pull_page.");
+          const pulled = await client.pullPage(args.pageId);
+          return okResult({ ok: true, ...pulled });
+        }
+        if (!args.parentId) {
+          throw new Error("parentId (Notion page_id or database_id) is required for push.");
+        }
+        const parent =
+          args.parentType === "database"
+            ? { database_id: args.parentId }
+            : { page_id: args.parentId };
+        if (args.action === "push_construct") {
+          if (!args.nameOrPath) throw new Error("nameOrPath is required for push_construct.");
+          const loaded = vault.loadConstruct(args.nameOrPath);
+          const payload = buildConstructNotionPayload(loaded.construct, parent);
+          const pushed = await client.pushPage(payload);
+          return okResult({ ok: true, ...pushed });
+        }
+        const payload = buildElnNotionPayload(
+          args.title ?? "pStash Lab Note",
+          args.markdownBody ?? "",
+          parent,
+        );
+        const pushed = await client.pushPage(payload);
+        return okResult({ ok: true, ...pushed });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 43. google_workspace_sync
+  server.registerTool(
+    "google_workspace_sync",
+    {
+      title: "Sync with Google Drive, Docs, Sheets & Slides",
+      description:
+        "List/upload constructs to Google Drive (My Drive or Shared Drives), create or append Plasmid/Oligo Google Sheets, create or pull Google Docs protocols, or generate a Google Slides plasmid summary deck. Uses GOOGLE_ACCESS_TOKEN env var if accessToken is omitted.",
+      inputSchema: {
+        action: z.enum([
+          "drive_list",
+          "drive_upload_construct",
+          "docs_create",
+          "docs_pull",
+          "sheets_export_vault",
+          "sheets_read",
+          "slides_create",
+        ]),
+        accessToken: z.string().optional(),
+        folderId: z.string().optional(),
+        nameOrPath: z.string().optional(),
+        format: z.enum(["pstash", "dna", "genbank", "fasta"]).optional().default("pstash"),
+        title: z.string().optional(),
+        markdownBody: z.string().optional(),
+        documentId: z.string().optional(),
+        spreadsheetId: z.string().optional(),
+        range: z.string().optional().default("A1:Z200"),
+        query: z.string().optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const token = args.accessToken ?? process.env.GOOGLE_ACCESS_TOKEN;
+        if (!token) {
+          throw new Error(
+            "Google OAuth access token required (pass `accessToken` or set GOOGLE_ACCESS_TOKEN).",
+          );
+        }
+        const client = new GoogleWorkspaceClient(token);
+        if (args.action === "drive_list") {
+          const files = await client.listDriveFiles({
+            folderId: args.folderId,
+            query: args.query,
+          });
+          return okResult({ ok: true, count: files.length, files });
+        }
+        if (args.action === "drive_upload_construct") {
+          if (!args.nameOrPath) throw new Error("nameOrPath is required.");
+          const loaded = vault.loadConstruct(args.nameOrPath);
+          const uploaded = await client.uploadConstructToDrive(loaded.construct, {
+            format: args.format,
+            folderId: args.folderId,
+          });
+          return okResult({ ok: true, file: uploaded });
+        }
+        if (args.action === "docs_create") {
+          const construct = args.nameOrPath
+            ? vault.loadConstruct(args.nameOrPath).construct
+            : undefined;
+          const html = buildGoogleDocHtml({
+            title: args.title ?? construct?.name ?? "pStash Protocol",
+            construct,
+            markdownBody: args.markdownBody,
+          });
+          const doc = await client.createGoogleDoc({
+            title: args.title ?? construct?.name ?? "pStash Protocol",
+            html,
+            folderId: args.folderId,
+          });
+          return okResult({ ok: true, ...doc });
+        }
+        if (args.action === "docs_pull") {
+          if (!args.documentId) throw new Error("documentId is required.");
+          const pulled = await client.pullGoogleDoc(args.documentId);
+          return okResult({ ok: true, ...pulled });
+        }
+        if (args.action === "sheets_export_vault") {
+          const constructs = vault
+            .listConstructs()
+            .slice(0, 100)
+            .map((item) => vault.loadConstruct(item.relativePath).construct);
+          const rows = buildPlasmidSheetRows(constructs);
+          const sheet = args.spreadsheetId
+            ? await client.appendGoogleSheetRows(args.spreadsheetId, args.range, rows.slice(1))
+            : await client.createGoogleSheet(
+                args.title ?? "pStash Plasmid Registry",
+                "Plasmids",
+                rows,
+              );
+          return okResult({ ok: true, ...sheet });
+        }
+        if (args.action === "sheets_read") {
+          if (!args.spreadsheetId) throw new Error("spreadsheetId is required.");
+          const rows = await client.readGoogleSheetRows(args.spreadsheetId, args.range);
+          return okResult({ ok: true, rowCount: rows.length, rows });
+        }
+        if (!args.nameOrPath) throw new Error("nameOrPath is required for slides_create.");
+        const loaded = vault.loadConstruct(args.nameOrPath);
+        const deck = await client.createGoogleSlidesDeck(
+          args.title ?? `${loaded.construct.name} Summary`,
+          loaded.construct,
+        );
+        return okResult({ ok: true, ...deck });
       } catch (err) {
         return errResult(err);
       }

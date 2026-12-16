@@ -10,10 +10,13 @@
 
 import WebSocket from "ws";
 import type {
+  BioProposal,
+  CanvasCallout,
   Construct,
   MigrationMergeSummary,
   SyncEvent,
   SyncSourceClient,
+  UiContextSnapshot,
   VerificationReport,
 } from "@pstash/bio-core";
 
@@ -176,6 +179,97 @@ export class SyncBridge {
       timestamp: new Date().toISOString(),
       source: this.source,
       payload: { vaultPath, sourceSuite, summary },
+    });
+  }
+
+  emitUiFocus(payload: {
+    constructId?: string;
+    start?: number;
+    end?: number;
+    viewMode?: "map" | "split" | "sequence";
+    inspectorTab?: string;
+  }): void {
+    this.emitNonBlocking({
+      type: "ui.focus",
+      timestamp: new Date().toISOString(),
+      source: this.source,
+      payload,
+    });
+  }
+
+  emitUiCallout(callout: CanvasCallout): void {
+    this.emitNonBlocking({
+      type: "ui.callout",
+      timestamp: new Date().toISOString(),
+      source: this.source,
+      payload: callout,
+    });
+  }
+
+  emitProposalCreated(proposal: BioProposal): void {
+    this.emitNonBlocking({
+      type: "proposal.created",
+      timestamp: new Date().toISOString(),
+      source: this.source,
+      payload: {
+        proposal: proposal as unknown as Record<string, unknown>,
+      },
+    });
+  }
+
+  /**
+   * Request live active canvas context (`UiContextSnapshot`) from the running pStash Desktop
+   * loopback WebSocket hub (`ws://127.0.0.1:47821`). Returns `null` cleanly if desktop is closed.
+   */
+  requestUiContext(timeoutMs = 700): Promise<UiContextSnapshot | null> {
+    if (!this.enabled) return Promise.resolve(null);
+    return new Promise<UiContextSnapshot | null>((resolve) => {
+      let settled = false;
+      let ws: WebSocket | null = null;
+
+      const finish = (snap: UiContextSnapshot | null): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+        resolve(snap);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+
+      try {
+        ws = new WebSocket(this.wsUrl, { handshakeTimeout: Math.min(timeoutMs, 400) });
+        ws.once("open", () => {
+          const reqEvent: SyncEvent = {
+            type: "ui.state.request",
+            timestamp: new Date().toISOString(),
+            source: this.source,
+            payload: { requestId: `req-${Date.now().toString(36)}` },
+          };
+          ws?.send(JSON.stringify(reqEvent));
+        });
+        ws.on("message", (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw)) as SyncEvent;
+            if (parsed.type === "ui.state.snapshot") {
+              finish(parsed.payload);
+            }
+          } catch {
+            // ignore non-matching frames
+          }
+        });
+        ws.once("error", () => finish(null));
+        ws.once("close", () => finish(null));
+      } catch {
+        finish(null);
+      }
     });
   }
 
