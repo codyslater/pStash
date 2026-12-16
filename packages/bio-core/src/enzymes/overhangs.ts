@@ -1,0 +1,192 @@
+/**
+ * Restriction overhang compatibility and ligation scar analysis.
+ *
+ * Convention:
+ * - Every `OverhangInfo.sequence` is written 5' -> 3' for that protruding single strand.
+ * - Two ends are compatible iff both are blunt, OR they share the same overhang polarity
+ *   (`5_prime` with `5_prime`, or `3_prime` with `3_prime`) and their 5'->3' overhang sequences
+ *   are exact reverse complements of each other (so they base-pair antiparallel).
+ */
+
+import type { OverhangInfo, RestrictionEnzyme } from "../types/enzymes";
+import { iupacMatches, reverseComplement } from "../sequence/iupac";
+
+export interface LigationCheckResult {
+  compatible: boolean;
+  /** Type of ligation junction ("sticky_5_prime", "sticky_3_prime", "blunt", or "incompatible"). */
+  junctionType: "sticky_5_prime" | "sticky_3_prime" | "blunt" | "incompatible";
+  /** True if the ligated junction recreates the recognition site of enzyme A (when known). */
+  recreatesSiteA?: boolean;
+  /** True if the ligated junction recreates the recognition site of enzyme B (when known). */
+  recreatesSiteB?: boolean;
+  /** True if ligating compatible ends from two different enzymes destroys both parent sites (e.g. BamHI + BglII). */
+  destroysBothSites?: boolean;
+  /** Predicted top-strand scar sequence across the ligated junction when both parent enzymes are provided. */
+  scarSequence?: string;
+  reason?: string;
+}
+
+/**
+ * Determine whether two DNA ends have compatible overhangs for T4 DNA ligase joining.
+ *
+ * Examples:
+ * - `BamHI` (5' GATC) + `BglII` (5' GATC) -> `true` (since `revComp("GATC") === "GATC"`)
+ * - `EcoRI` (5' AATT) + `MfeI` (5' AATT) -> `true`
+ * - `BsaI` right end (5' CTCC) + `BsaI` left end (5' GGAG) -> `true` (`revComp("CTCC") === "GGAG"`)
+ * - `EcoRV` (blunt) + `SmaI` (blunt) -> `true`
+ * - `EcoRI` (5' AATT) + `PstI` (3' TGCA) -> `false`
+ */
+export function areOverhangsCompatible(endA: OverhangInfo, endB: OverhangInfo): boolean {
+  if (endA.type === "blunt" && endB.type === "blunt") {
+    return true;
+  }
+  if (endA.type !== endB.type) {
+    return false;
+  }
+  const seqA = endA.sequence.toUpperCase();
+  const seqB = endB.sequence.toUpperCase();
+  if (seqA.length === 0 || seqA.length !== seqB.length) {
+    return false;
+  }
+  return seqA === reverseComplement(seqB, false);
+}
+
+/**
+ * Compute the top-strand sequence reconstructed at the junction when joining
+ * a left fragment cleaved by `leftEnzyme` (at its right end) to a right fragment
+ * cleaved by `rightEnzyme` (at its left end).
+ */
+function reconstructJunctionSequence(
+  leftEnzyme: RestrictionEnzyme,
+  rightEnzyme: RestrictionEnzyme,
+): string | undefined {
+  // Only deterministic when cleavage cuts within the recognition sequence (Type II).
+  const lRec = leftEnzyme.recognitionSeq.toUpperCase();
+  const rRec = rightEnzyme.recognitionSeq.toUpperCase();
+  const lMin = Math.min(leftEnzyme.topCutOffset, leftEnzyme.bottomCutOffset);
+  const lMax = Math.max(leftEnzyme.topCutOffset, leftEnzyme.bottomCutOffset);
+  const rMin = Math.min(rightEnzyme.topCutOffset, rightEnzyme.bottomCutOffset);
+  const rMax = Math.max(rightEnzyme.topCutOffset, rightEnzyme.bottomCutOffset);
+
+  if (lMin < 0 || lMax > lRec.length || rMin < 0 || rMax > rRec.length) {
+    return undefined;
+  }
+
+  // Left side contributes recognition bases up to lMin (5' overhang) or lMax (3' overhang) / lMin (blunt),
+  // overhang in the middle, and right side contributes recognition bases after rMax (5' overhang) or rMin (3' overhang).
+  if (leftEnzyme.overhangType === "blunt" && rightEnzyme.overhangType === "blunt") {
+    return lRec.slice(0, leftEnzyme.topCutOffset) + rRec.slice(rightEnzyme.topCutOffset);
+  }
+  if (leftEnzyme.overhangType === "5_prime" && rightEnzyme.overhangType === "5_prime") {
+    const leftPrefix = lRec.slice(0, lMin);
+    const overhang = rRec.slice(rMin, rMax);
+    const rightSuffix = rRec.slice(rMax);
+    return leftPrefix + overhang + rightSuffix;
+  }
+  if (leftEnzyme.overhangType === "3_prime" && rightEnzyme.overhangType === "3_prime") {
+    const leftPrefix = lRec.slice(0, lMin);
+    const overhang = lRec.slice(lMin, lMax);
+    const rightSuffix = rRec.slice(rMax);
+    return leftPrefix + overhang + rightSuffix;
+  }
+  return undefined;
+}
+
+/**
+ * Check whether two fragment ends can be ligated, and determine whether the resulting
+ * junction recreates or destroys the originating restriction sites (e.g., BamHI + BglII -> GGATCT scar).
+ */
+export function canLigate(
+  fragAEnd: OverhangInfo,
+  fragBEnd: OverhangInfo,
+  options?: {
+    enzymeA?: RestrictionEnzyme;
+    enzymeB?: RestrictionEnzyme;
+    resolveEnzyme?: (name: string) => RestrictionEnzyme | undefined;
+  },
+): LigationCheckResult {
+  const compatible = areOverhangsCompatible(fragAEnd, fragBEnd);
+  if (!compatible) {
+    const reason =
+      fragAEnd.type !== fragBEnd.type
+        ? `Incompatible overhang polarities: ${fragAEnd.type} vs ${fragBEnd.type}`
+        : `Non-complementary overhangs: 5'-${fragAEnd.sequence}-3' vs 5'-${fragBEnd.sequence}-3'`;
+    return {
+      compatible: false,
+      junctionType: "incompatible",
+      reason,
+    };
+  }
+
+  const junctionType: LigationCheckResult["junctionType"] =
+    fragAEnd.type === "blunt"
+      ? "blunt"
+      : fragAEnd.type === "5_prime"
+        ? "sticky_5_prime"
+        : "sticky_3_prime";
+
+  const enzymeA =
+    options?.enzymeA ??
+    (fragAEnd.enzymeName && options?.resolveEnzyme
+      ? options.resolveEnzyme(fragAEnd.enzymeName)
+      : undefined);
+  const enzymeB =
+    options?.enzymeB ??
+    (fragBEnd.enzymeName && options?.resolveEnzyme
+      ? options.resolveEnzyme(fragBEnd.enzymeName)
+      : undefined);
+
+  if (!enzymeA || !enzymeB) {
+    // If both ends came from the exact same named enzyme (and not Type IIS), site is generally recreated
+    if (
+      fragAEnd.enzymeName &&
+      fragBEnd.enzymeName &&
+      fragAEnd.enzymeName.toLowerCase() === fragBEnd.enzymeName.toLowerCase()
+    ) {
+      return {
+        compatible: true,
+        junctionType,
+        recreatesSiteA: true,
+        recreatesSiteB: true,
+        destroysBothSites: false,
+      };
+    }
+    return {
+      compatible: true,
+      junctionType,
+    };
+  }
+
+  const scarSequence = reconstructJunctionSequence(enzymeA, enzymeB);
+  if (!scarSequence) {
+    return {
+      compatible: true,
+      junctionType,
+    };
+  }
+
+  const matchesEnzyme = (enzyme: RestrictionEnzyme, seq: string): boolean => {
+    const rec = enzyme.recognitionSeq.toUpperCase();
+    const rcRec = reverseComplement(rec, false);
+    if (seq.length < rec.length) return false;
+    for (let i = 0; i <= seq.length - rec.length; i++) {
+      const sub = seq.slice(i, i + rec.length);
+      if (iupacMatches(rec, sub) || iupacMatches(rcRec, sub)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const recreatesSiteA = matchesEnzyme(enzymeA, scarSequence);
+  const recreatesSiteB = matchesEnzyme(enzymeB, scarSequence);
+
+  return {
+    compatible: true,
+    junctionType,
+    recreatesSiteA,
+    recreatesSiteB,
+    destroysBothSites: !recreatesSiteA && !recreatesSiteB,
+    scarSequence,
+  };
+}

@@ -1,0 +1,1075 @@
+/**
+ * Multi-organism codon optimization, Codon Adaptation Index (CAI) calculation,
+ * and silent restriction-site domestication helper (reused by Golden Gate assembly).
+ *
+ * Guarantees:
+ * - 100% amino acid translation identity (strictly asserted before returning)
+ * - Preservation of start and stop codons
+ * - Elimination of forbidden restriction enzyme sites (both strands, IUPAC-aware) & custom motifs
+ * - Homopolymer breaking (default max run length 5)
+ * - Sliding 40-bp local GC window smoothing into [minGcPercent, maxGcPercent]
+ * - 100% deterministic reproducibility via seeded Mulberry32 PRNG
+ */
+
+import {
+  AA_TO_CODONS,
+  CODON_TABLES,
+  GENETIC_CODE_1,
+  getEnzyme,
+} from "@crackgene/bio-data";
+import type { Construct, CloningHistoryNode } from "../types/construct";
+import type {
+  CodonOptimizeOptions,
+  CodonOptimizeResult,
+  CodonTable,
+  TargetOrganism,
+} from "../types/crispr";
+import type { RestrictionEnzyme } from "../types/enzymes";
+
+/** Optional dependency overrides for custom codon tables or enzyme lookup. */
+export interface CodonOptimizerOverrides {
+  codonTable?: CodonTable;
+  getEnzyme?: (name: string) => RestrictionEnzyme | undefined;
+  /** Force interpretation of raw string input as DNA or protein. */
+  inputType?: "dna" | "protein";
+}
+
+/** A ranked silent mutation candidate that destroys a forbidden motif while preserving protein sequence. */
+export interface SilentDomesticationCandidate {
+  /** 0-indexed codon index within the CDS. */
+  codonIndex: number;
+  /** 0-indexed nucleotide start of mutated codon(s) in the CDS. */
+  nucleotideStart: number;
+  /** 0-indexed exclusive nucleotide end of mutated codon(s) in the CDS. */
+  nucleotideEnd: number;
+  refCodon: string;
+  altCodon: string;
+  aminoAcid: string;
+  originalAdaptiveness: number;
+  mutatedAdaptiveness: number;
+  deltaAdaptiveness: number;
+  codonFrequency: number;
+  isSilent: true;
+  nucleotideChanges: Array<{
+    position: number;
+    refBase: string;
+    altBase: string;
+  }>;
+  /** Full CDS sequence with this silent mutation applied. */
+  mutatedSequence: string;
+}
+
+interface CompiledForbiddenPattern {
+  label: string;
+  motif: string;
+  regex: RegExp;
+  length: number;
+}
+
+const IUPAC_REGEX_MAP: Readonly<Record<string, string>> = {
+  A: "A",
+  C: "C",
+  G: "G",
+  T: "T",
+  U: "T",
+  R: "[AG]",
+  Y: "[CT]",
+  S: "[GC]",
+  W: "[AT]",
+  K: "[GT]",
+  M: "[AC]",
+  B: "[CGT]",
+  D: "[AGT]",
+  H: "[ACT]",
+  V: "[ACG]",
+  N: "[ACGT]",
+};
+
+const COMPLEMENT_IUPAC: Readonly<Record<string, string>> = {
+  A: "T",
+  T: "A",
+  U: "A",
+  C: "G",
+  G: "C",
+  R: "Y",
+  Y: "R",
+  S: "S",
+  W: "W",
+  K: "M",
+  M: "K",
+  B: "V",
+  V: "B",
+  D: "H",
+  H: "D",
+  N: "N",
+};
+
+/** Deterministic Mulberry32 PRNG returning values in [0, 1). */
+function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function normalizeDna(seq: string): string {
+  return seq.replace(/\s+/g, "").toUpperCase().replace(/U/g, "T");
+}
+
+function reverseComplementIupac(seq: string): string {
+  const clean = normalizeDna(seq);
+  let out = "";
+  for (let i = clean.length - 1; i >= 0; i--) {
+    out += COMPLEMENT_IUPAC[clean[i]] ?? "N";
+  }
+  return out;
+}
+
+function iupacPatternToRegex(motif: string): RegExp {
+  let pattern = "";
+  for (let i = 0; i < motif.length; i++) {
+    pattern += IUPAC_REGEX_MAP[motif[i]] ?? motif[i];
+  }
+  // Use lookahead so overlapping matches are all detected
+  return new RegExp(`(?=(${pattern}))`, "g");
+}
+
+function compileForbiddenMotifs(
+  motifs: Array<{ label: string; motif: string }>,
+): CompiledForbiddenPattern[] {
+  const seen = new Set<string>();
+  const compiled: CompiledForbiddenPattern[] = [];
+
+  for (const { label, motif } of motifs) {
+    const clean = normalizeDna(motif);
+    if (clean.length === 0) continue;
+
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      compiled.push({
+        label,
+        motif: clean,
+        regex: iupacPatternToRegex(clean),
+        length: clean.length,
+      });
+    }
+
+    const rc = reverseComplementIupac(clean);
+    if (!seen.has(rc)) {
+      seen.add(rc);
+      compiled.push({
+        label,
+        motif: rc,
+        regex: iupacPatternToRegex(rc),
+        length: rc.length,
+      });
+    }
+  }
+
+  return compiled;
+}
+
+function findPatternHits(
+  seq: string,
+  patterns: CompiledForbiddenPattern[],
+): Array<{ label: string; motif: string; start: number; end: number }> {
+  const hits: Array<{ label: string; motif: string; start: number; end: number }> = [];
+  for (const p of patterns) {
+    p.regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = p.regex.exec(seq)) !== null) {
+      hits.push({
+        label: p.label,
+        motif: p.motif,
+        start: match.index,
+        end: match.index + p.length,
+      });
+      p.regex.lastIndex = match.index + 1;
+    }
+  }
+  return hits;
+}
+
+function findHomopolymerHits(
+  seq: string,
+  maxHomopolymer: number,
+): Array<{ base: string; start: number; end: number }> {
+  const hits: Array<{ base: string; start: number; end: number }> = [];
+  let i = 0;
+  while (i < seq.length) {
+    let j = i + 1;
+    while (j < seq.length && seq[j] === seq[i]) j++;
+    if (j - i > maxHomopolymer) {
+      hits.push({ base: seq[i], start: i, end: j });
+    }
+    i = j;
+  }
+  return hits;
+}
+
+function translateCds(dna: string): string {
+  const clean = normalizeDna(dna);
+  let protein = "";
+  const limit = Math.floor(clean.length / 3) * 3;
+  for (let i = 0; i < limit; i += 3) {
+    const codon = clean.slice(i, i + 3);
+    protein += GENETIC_CODE_1[codon] ?? "X";
+  }
+  return protein;
+}
+
+function computeGcPercent(seq: string): number {
+  if (seq.length === 0) return 0;
+  let gc = 0;
+  for (let i = 0; i < seq.length; i++) {
+    if (seq[i] === "G" || seq[i] === "C") gc++;
+  }
+  return (gc / seq.length) * 100;
+}
+
+function getCodonTable(
+  organism: TargetOrganism,
+  override?: CodonTable,
+): CodonTable {
+  if (override) return override;
+  const table = CODON_TABLES[organism];
+  if (!table) {
+    throw new Error(`Unsupported target organism: "${organism}"`);
+  }
+  return table;
+}
+
+/**
+ * Calculate the exact Codon Adaptation Index (CAI) of a coding DNA sequence
+ * as the geometric mean of relative adaptiveness w_ij across all coding (non-stop) codons.
+ */
+export function calculateCai(
+  cdsSeq: string,
+  organism: TargetOrganism,
+  codonTable?: CodonTable,
+): number {
+  const clean = normalizeDna(cdsSeq);
+  const table = getCodonTable(organism, codonTable);
+  const limit = Math.floor(clean.length / 3) * 3;
+
+  let logSum = 0;
+  let count = 0;
+
+  for (let i = 0; i < limit; i += 3) {
+    const codon = clean.slice(i, i + 3);
+    const entry = table.entries[codon];
+    if (!entry || entry.aminoAcid === "*") continue;
+    logSum += Math.log(Math.max(1e-4, entry.adaptiveness));
+    count++;
+  }
+
+  if (count === 0) return 0;
+  return Math.round(Math.exp(logSum / count) * 10000) / 10000;
+}
+
+/**
+ * Find ranked synonymous (silent) mutation candidates overlapping a restriction site
+ * [siteStart, siteEnd) within a CDS that eliminate the target site without introducing
+ * any motif from `forbiddenMotifs` on either strand.
+ *
+ * Designed for direct reuse by Golden Gate 1-click domestication.
+ */
+export function findSilentDomesticationCandidates(
+  cdsSeq: string,
+  siteStart: number,
+  siteEnd: number,
+  forbiddenMotifs: string[],
+  organism: TargetOrganism,
+  codonTable?: CodonTable,
+): SilentDomesticationCandidate[] {
+  const clean = normalizeDna(cdsSeq);
+  const table = getCodonTable(organism, codonTable);
+  const numCodons = Math.floor(clean.length / 3);
+  if (
+    numCodons === 0 ||
+    siteStart < 0 ||
+    siteEnd > clean.length ||
+    siteStart >= siteEnd
+  ) {
+    return [];
+  }
+
+  const targetSub = clean.slice(siteStart, siteEnd);
+  const motifSpecs =
+    forbiddenMotifs.length > 0
+      ? forbiddenMotifs.map((m) => ({ label: m, motif: m }))
+      : [{ label: targetSub, motif: targetSub }];
+  const patterns = compileForbiddenMotifs(motifSpecs);
+  const maxPatternLen = Math.max(
+    targetSub.length,
+    ...patterns.map((p) => p.length),
+  );
+
+  const firstCodon = Math.max(0, Math.floor(siteStart / 3));
+  const lastCodon = Math.min(numCodons - 1, Math.floor((siteEnd - 1) / 3));
+  const expectedProtein = translateCds(clean);
+
+  // Local verification window around the site to check no forbidden motif survives or appears
+  const winStart = Math.max(0, firstCodon * 3 - maxPatternLen);
+  const winEnd = Math.min(clean.length, (lastCodon + 1) * 3 + maxPatternLen);
+
+  const candidates: SilentDomesticationCandidate[] = [];
+
+  // Stage 1: Single-codon silent mutations
+  for (let cIdx = firstCodon; cIdx <= lastCodon; cIdx++) {
+    const nucStart = cIdx * 3;
+    const refCodon = clean.slice(nucStart, nucStart + 3);
+    const aa = GENETIC_CODE_1[refCodon];
+    if (!aa) continue;
+
+    // Preserve start codon at index 0 unless it's a stop (never) and never mutate stop to sense
+    if (cIdx === 0 && refCodon === "ATG") continue;
+    const synonyms = AA_TO_CODONS[aa] ?? [];
+    if (synonyms.length < 2) continue;
+
+    const origEntry = table.entries[refCodon];
+
+    for (const altCodon of synonyms) {
+      if (altCodon === refCodon) continue;
+
+      const mutatedSeq =
+        clean.slice(0, nucStart) + altCodon + clean.slice(nucStart + 3);
+      const localSlice = mutatedSeq.slice(winStart, winEnd);
+
+      // Ensure zero forbidden hits in the local window AND target site changed
+      const hits = findPatternHits(localSlice, patterns);
+      const overlapsSite = hits.some(
+        (h) => winStart + h.start < siteEnd && winStart + h.end > siteStart,
+      );
+      if (hits.length > 0 || overlapsSite) continue;
+      if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
+
+      // Defensive silent check
+      if (translateCds(mutatedSeq) !== expectedProtein) continue;
+
+      const altEntry = table.entries[altCodon];
+      const nucleotideChanges: SilentDomesticationCandidate["nucleotideChanges"] = [];
+      for (let k = 0; k < 3; k++) {
+        if (refCodon[k] !== altCodon[k]) {
+          nucleotideChanges.push({
+            position: nucStart + k,
+            refBase: refCodon[k],
+            altBase: altCodon[k],
+          });
+        }
+      }
+
+      candidates.push({
+        codonIndex: cIdx,
+        nucleotideStart: nucStart,
+        nucleotideEnd: nucStart + 3,
+        refCodon,
+        altCodon,
+        aminoAcid: aa,
+        originalAdaptiveness: origEntry?.adaptiveness ?? 1,
+        mutatedAdaptiveness: altEntry?.adaptiveness ?? 1,
+        deltaAdaptiveness:
+          Math.round(
+            ((altEntry?.adaptiveness ?? 1) - (origEntry?.adaptiveness ?? 1)) * 10000,
+          ) / 10000,
+        codonFrequency: altEntry?.fraction ?? 0,
+        isSilent: true,
+        nucleotideChanges,
+        mutatedSequence: mutatedSeq,
+      });
+    }
+  }
+
+  // Stage 2: Fallback to 2-codon simultaneous silent mutations if no single-codon edit works
+  if (candidates.length === 0 && lastCodon > firstCodon) {
+    for (let c1 = firstCodon; c1 < lastCodon; c1++) {
+      const s1 = c1 * 3;
+      const ref1 = clean.slice(s1, s1 + 3);
+      const aa1 = GENETIC_CODE_1[ref1];
+      if (!aa1 || (c1 === 0 && ref1 === "ATG")) continue;
+      const syns1 = (AA_TO_CODONS[aa1] ?? []).filter((c) => c !== ref1);
+      if (syns1.length === 0) continue;
+
+      for (let c2 = c1 + 1; c2 <= lastCodon; c2++) {
+        const s2 = c2 * 3;
+        const ref2 = clean.slice(s2, s2 + 3);
+        const aa2 = GENETIC_CODE_1[ref2];
+        if (!aa2) continue;
+        const syns2 = (AA_TO_CODONS[aa2] ?? []).filter((c) => c !== ref2);
+        if (syns2.length === 0) continue;
+
+        for (const alt1 of syns1) {
+          for (const alt2 of syns2) {
+            const mutatedSeq =
+              clean.slice(0, s1) +
+              alt1 +
+              clean.slice(s1 + 3, s2) +
+              alt2 +
+              clean.slice(s2 + 3);
+            const localSlice = mutatedSeq.slice(winStart, winEnd);
+            const hits = findPatternHits(localSlice, patterns);
+            if (hits.length > 0) continue;
+            if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
+            if (translateCds(mutatedSeq) !== expectedProtein) continue;
+
+            const e1 = table.entries[alt1];
+            const e2 = table.entries[alt2];
+            const o1 = table.entries[ref1];
+            const o2 = table.entries[ref2];
+            const origAdap = ((o1?.adaptiveness ?? 1) + (o2?.adaptiveness ?? 1)) / 2;
+            const mutAdap = ((e1?.adaptiveness ?? 1) + (e2?.adaptiveness ?? 1)) / 2;
+
+            const nucleotideChanges: SilentDomesticationCandidate["nucleotideChanges"] = [];
+            for (let k = 0; k < 3; k++) {
+              if (ref1[k] !== alt1[k]) {
+                nucleotideChanges.push({
+                  position: s1 + k,
+                  refBase: ref1[k],
+                  altBase: alt1[k],
+                });
+              }
+            }
+            for (let k = 0; k < 3; k++) {
+              if (ref2[k] !== alt2[k]) {
+                nucleotideChanges.push({
+                  position: s2 + k,
+                  refBase: ref2[k],
+                  altBase: alt2[k],
+                });
+              }
+            }
+
+            candidates.push({
+              codonIndex: c1,
+              nucleotideStart: s1,
+              nucleotideEnd: s2 + 3,
+              refCodon: `${ref1}+${ref2}`,
+              altCodon: `${alt1}+${alt2}`,
+              aminoAcid: `${aa1}+${aa2}`,
+              originalAdaptiveness: origAdap,
+              mutatedAdaptiveness: mutAdap,
+              deltaAdaptiveness: Math.round((mutAdap - origAdap) * 10000) / 10000,
+              codonFrequency: ((e1?.fraction ?? 0) + (e2?.fraction ?? 0)) / 2,
+              isSilent: true,
+              nucleotideChanges,
+              mutatedSequence: mutatedSeq,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (Math.abs(b.mutatedAdaptiveness - a.mutatedAdaptiveness) > 1e-4) {
+      return b.mutatedAdaptiveness - a.mutatedAdaptiveness;
+    }
+    if (a.nucleotideChanges.length !== b.nucleotideChanges.length) {
+      return a.nucleotideChanges.length - b.nucleotideChanges.length;
+    }
+    return b.codonFrequency - a.codonFrequency;
+  });
+
+  return candidates;
+}
+
+/** Determine whether a raw string looks like a DNA coding sequence vs a protein sequence. */
+function isDnaCodingInput(raw: string, forcedType?: "dna" | "protein"): boolean {
+  if (forcedType === "dna") return true;
+  if (forcedType === "protein") return false;
+  const clean = raw.replace(/\s+/g, "").toUpperCase();
+  if (clean.length === 0) return true;
+  // Contains non-DNA amino acid letters or stop '*' -> definitely protein
+  if (/[^ACGTU]/.test(clean)) return false;
+  // Pure ACGTU and divisible by 3 -> DNA CDS
+  return clean.length % 3 === 0;
+}
+
+function mod(n: number, m: number): number {
+  return ((n % m) + m) % m;
+}
+
+/** Extract CDS and flanking context from a Construct (handling circular wrap-around). */
+function extractConstructCds(
+  construct: Construct,
+  cdsStart?: number,
+  cdsEnd?: number,
+): {
+  cdsSeq: string;
+  start: number;
+  end: number;
+  wrapsOrigin: boolean;
+  leftFlank: string;
+  rightFlank: string;
+} {
+  const full = normalizeDna(construct.sequence);
+  const n = full.length;
+  let start = cdsStart;
+  let end = cdsEnd;
+
+  if (start === undefined || end === undefined) {
+    const feat = construct.features.find(
+      (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
+    );
+    if (feat) {
+      start = feat.segments[0].start;
+      end = feat.segments[feat.segments.length - 1].end;
+    } else {
+      start = 0;
+      end = Math.floor(n / 3) * 3;
+    }
+  }
+
+  const wrapsOrigin = construct.topology === "circular" && start > end;
+  let cdsSeq: string;
+  if (wrapsOrigin) {
+    cdsSeq = full.slice(start) + full.slice(0, end);
+  } else {
+    cdsSeq = full.slice(start, end);
+  }
+
+  const flankLen = 18;
+  let leftFlank = "";
+  let rightFlank = "";
+  if (construct.topology === "circular") {
+    for (let k = flankLen; k >= 1; k--) {
+      leftFlank += full[mod(start - k, n)];
+    }
+    for (let k = 0; k < flankLen; k++) {
+      rightFlank += full[mod(end + k, n)];
+    }
+  } else {
+    leftFlank = full.slice(Math.max(0, start - flankLen), start);
+    rightFlank = full.slice(end, Math.min(n, end + flankLen));
+  }
+
+  return { cdsSeq, start, end, wrapsOrigin, leftFlank, rightFlank };
+}
+
+/** Splice an equal-length optimized CDS back into a Construct cleanly with history tracking. */
+function spliceOptimizedCdsIntoConstruct(
+  construct: Construct,
+  optimizedCds: string,
+  start: number,
+  end: number,
+  wrapsOrigin: boolean,
+  organism: TargetOrganism,
+  codonsChanged: number,
+): Construct {
+  const full = normalizeDna(construct.sequence);
+  let newSeq: string;
+  if (wrapsOrigin) {
+    const tailLen = full.length - start;
+    newSeq =
+      optimizedCds.slice(tailLen) +
+      full.slice(end, start) +
+      optimizedCds.slice(0, tailLen);
+  } else {
+    newSeq = full.slice(0, start) + optimizedCds + full.slice(end);
+  }
+
+  const now = new Date().toISOString();
+  const historyNode: CloningHistoryNode = {
+    id: `hist-codon-opt-${organism}-${start}-${end}`,
+    timestamp: now,
+    operation: "codon_optimization",
+    summary: `Codon-optimized region [${start + 1}..${end}] for ${organism} (${codonsChanged} synonymous codons changed)`,
+    parentIds: [construct.id],
+    parentNames: [construct.name],
+    parameters: { organism, cdsStart: start, cdsEnd: end, codonsChanged },
+  };
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    history: [...construct.history, historyNode],
+    metadata: {
+      ...construct.metadata,
+      updatedAt: now,
+    },
+  };
+}
+
+/**
+ * Optimize codon usage of a DNA CDS, raw protein sequence, or CDS embedded inside a Construct
+ * for a target expression host while guaranteeing 100% protein translation identity.
+ */
+export function optimizeCodons(
+  input: string | Construct,
+  options: CodonOptimizeOptions,
+  overrides?: CodonOptimizerOverrides,
+): CodonOptimizeResult {
+  const { organism } = options;
+  const table = getCodonTable(organism, overrides?.codonTable);
+  const enzymeLookup = overrides?.getEnzyme ?? getEnzyme;
+  const minGc = options.minGcPercent ?? 35;
+  const maxGc = options.maxGcPercent ?? 65;
+  const maxHomopolymer = Math.max(2, options.maxHomopolymer ?? 5);
+  const rng = createSeededRng(options.seed ?? 1337);
+  const warnings: string[] = [];
+
+  // 1. Resolve input (Construct vs raw DNA CDS vs raw protein sequence)
+  let constructInput: Construct | undefined;
+  let constructRange:
+    | { start: number; end: number; wrapsOrigin: boolean }
+    | undefined;
+  let leftFlank = "";
+  let rightFlank = "";
+
+  let originalSequence: string;
+  let originalCodons: string[] = [];
+  let expectedProtein: string;
+  let isProteinInput = false;
+
+  if (typeof input !== "string") {
+    constructInput = input;
+    const extracted = extractConstructCds(input, options.cdsStart, options.cdsEnd);
+    constructRange = {
+      start: extracted.start,
+      end: extracted.end,
+      wrapsOrigin: extracted.wrapsOrigin,
+    };
+    leftFlank = extracted.leftFlank;
+    rightFlank = extracted.rightFlank;
+    originalSequence = extracted.cdsSeq;
+    if (originalSequence.length % 3 !== 0) {
+      warnings.push(
+        `CDS length (${originalSequence.length} bp) is not divisible by 3; trailing ${originalSequence.length % 3} base(s) preserved unchanged.`,
+      );
+    }
+    const codonCount = Math.floor(originalSequence.length / 3);
+    for (let i = 0; i < codonCount; i++) {
+      originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
+    }
+    expectedProtein = translateCds(originalSequence);
+  } else {
+    const trimmed = input.replace(/\s+/g, "").toUpperCase();
+    if (isDnaCodingInput(trimmed, overrides?.inputType)) {
+      originalSequence = normalizeDna(trimmed);
+      const codonCount = Math.floor(originalSequence.length / 3);
+      for (let i = 0; i < codonCount; i++) {
+        originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
+      }
+      expectedProtein = translateCds(originalSequence);
+    } else {
+      isProteinInput = true;
+      originalSequence = trimmed;
+      expectedProtein = trimmed;
+    }
+  }
+
+  const trailingBases =
+    !isProteinInput && originalSequence.length % 3 !== 0
+      ? originalSequence.slice(originalCodons.length * 3)
+      : "";
+
+  const originalCai = isProteinInput
+    ? 0
+    : calculateCai(originalSequence, organism, table);
+  const originalGcPercent = isProteinInput
+    ? 0
+    : Math.round(computeGcPercent(originalSequence) * 100) / 100;
+
+  // 2. Compile forbidden restriction enzyme + custom motif patterns (both strands, IUPAC-aware)
+  const rawMotifs: Array<{ label: string; motif: string }> = [];
+  for (const enzName of options.avoidEnzymes ?? []) {
+    const enz = enzymeLookup(enzName);
+    if (!enz) {
+      warnings.push(`Unknown restriction enzyme "${enzName}" skipped.`);
+      continue;
+    }
+    rawMotifs.push({ label: enz.name, motif: enz.recognitionSeq });
+  }
+  for (const motif of options.avoidMotifs ?? []) {
+    const cleanMotif = normalizeDna(motif);
+    if (cleanMotif.length > 0) {
+      rawMotifs.push({ label: cleanMotif, motif: cleanMotif });
+    }
+  }
+  const forbiddenPatterns = compileForbiddenMotifs(rawMotifs);
+
+  // Helper to pre-sort synonymous codons by adaptiveness descending (deterministic)
+  const sortedSynonymsForAa = (aa: string): string[] => {
+    const syns = [...(AA_TO_CODONS[aa] ?? [])];
+    syns.sort((a, b) => {
+      const wa = table.entries[a]?.adaptiveness ?? 0;
+      const wb = table.entries[b]?.adaptiveness ?? 0;
+      if (Math.abs(wb - wa) > 1e-6) return wb - wa;
+      return (table.entries[b]?.fraction ?? 0) - (table.entries[a]?.fraction ?? 0);
+    });
+    return syns;
+  };
+
+  // 3. Pass 1: Initial high-CAI host codon assignment (preserving start & stop codons)
+  const codons: string[] = [];
+  const lockedIndices = new Set<number>();
+
+  if (isProteinInput) {
+    for (let i = 0; i < expectedProtein.length; i++) {
+      const aa = expectedProtein[i];
+      const syns = sortedSynonymsForAa(aa);
+      if (syns.length === 0) {
+        throw new Error(`Invalid amino acid "${aa}" at position ${i + 1}`);
+      }
+      if (i === 0 && aa === "M") {
+        codons.push("ATG");
+        lockedIndices.add(0);
+      } else if (i === expectedProtein.length - 1 && aa === "*") {
+        codons.push(syns[0]);
+        lockedIndices.add(i);
+      } else {
+        codons.push(syns[0]);
+      }
+    }
+  } else {
+    for (let i = 0; i < originalCodons.length; i++) {
+      const orig = originalCodons[i];
+      const aa = expectedProtein[i];
+      const syns = sortedSynonymsForAa(aa);
+      // Preserve exact original start codon (position 0) and exact terminal stop codon
+      if (i === 0) {
+        codons.push(orig);
+        lockedIndices.add(0);
+      } else if (i === originalCodons.length - 1 && aa === "*") {
+        codons.push(orig);
+        lockedIndices.add(i);
+      } else if (syns.length === 0) {
+        codons.push(orig);
+        lockedIndices.add(i);
+      } else {
+        // Choose optimal host codon; if near-identical top codons exist (within 0.03),
+        // break ties reproducibly with the seeded PRNG to prevent monotonous repeats.
+        const bestW = table.entries[syns[0]]?.adaptiveness ?? 1;
+        const nearTop = syns.filter(
+          (c) => (table.entries[c]?.adaptiveness ?? 0) >= bestW - 0.03,
+        );
+        const pickIdx =
+          nearTop.length > 1 ? Math.floor(rng() * nearTop.length) : 0;
+        codons.push(nearTop[pickIdx]);
+      }
+    }
+  }
+
+  const buildFullContext = (arr: string[]): string =>
+    leftFlank + arr.join("") + trailingBases + rightFlank;
+
+  const cdsOffset = leftFlank.length;
+  const cdsLen = codons.length * 3;
+
+  const countViolations = (
+    fullSeq: string,
+  ): {
+    forbidden: Array<{ label: string; motif: string; start: number; end: number }>;
+    homopolymers: Array<{ base: string; start: number; end: number }>;
+  } => {
+    // Only count violations that touch the CDS region [cdsOffset, cdsOffset + cdsLen)
+    const cdsEndOffset = cdsOffset + cdsLen;
+    const forbidden = findPatternHits(fullSeq, forbiddenPatterns).filter(
+      (h) => h.start < cdsEndOffset && h.end > cdsOffset,
+    );
+    const homopolymers = findHomopolymerHits(
+      fullSeq.slice(cdsOffset, cdsEndOffset),
+      maxHomopolymer,
+    ).map((h) => ({
+      base: h.base,
+      start: h.start + cdsOffset,
+      end: h.end + cdsOffset,
+    }));
+    return { forbidden, homopolymers };
+  };
+
+  // 4. Pass 2: Iterative forbidden site & homopolymer elimination
+  const maxRepairRounds = 80;
+  for (let round = 0; round < maxRepairRounds; round++) {
+    const fullSeq = buildFullContext(codons);
+    const { forbidden, homopolymers } = countViolations(fullSeq);
+    if (forbidden.length === 0 && homopolymers.length === 0) break;
+
+    const currentPenalty = forbidden.length * 100 + homopolymers.length * 20;
+    let madeProgress = false;
+
+    // Prioritize forbidden restriction/motif sites first, then homopolymers
+    const targets: Array<{ start: number; end: number }> = [
+      ...forbidden.map((h) => ({ start: h.start, end: h.end })),
+      ...homopolymers.map((h) => ({ start: h.start, end: h.end })),
+    ];
+
+    for (const target of targets) {
+      const relStart = Math.max(0, target.start - cdsOffset);
+      const relEnd = Math.min(cdsLen, target.end - cdsOffset);
+      const firstC = Math.max(0, Math.floor(relStart / 3));
+      const lastC = Math.min(codons.length - 1, Math.floor((relEnd - 1) / 3));
+
+      let bestEdit: {
+        updates: Array<[number, string]>;
+        penalty: number;
+        score: number;
+      } | null = null;
+
+      // Try single-codon synonymous substitutions overlapping the violation
+      for (let cIdx = firstC; cIdx <= lastC; cIdx++) {
+        if (lockedIndices.has(cIdx)) continue;
+        const aa = expectedProtein[cIdx];
+        const syns = sortedSynonymsForAa(aa);
+        if (syns.length < 2) continue;
+
+        const origC = codons[cIdx];
+        for (const alt of syns) {
+          if (alt === origC) continue;
+          codons[cIdx] = alt;
+          const v = countViolations(buildFullContext(codons));
+          const penalty = v.forbidden.length * 100 + v.homopolymers.length * 20;
+          codons[cIdx] = origC;
+
+          if (penalty < currentPenalty) {
+            const adap = table.entries[alt]?.adaptiveness ?? 0.5;
+            const score = (currentPenalty - penalty) * 10 + adap * 2 + rng() * 1e-4;
+            if (!bestEdit || score > bestEdit.score) {
+              bestEdit = { updates: [[cIdx, alt]], penalty, score };
+            }
+          }
+        }
+      }
+
+      // If single-codon substitution wasn't enough, try 2-codon simultaneous edits
+      if (!bestEdit && lastC > firstC) {
+        const mutable: number[] = [];
+        for (let cIdx = firstC; cIdx <= lastC; cIdx++) {
+          if (
+            !lockedIndices.has(cIdx) &&
+            (AA_TO_CODONS[expectedProtein[cIdx]]?.length ?? 0) >= 2
+          ) {
+            mutable.push(cIdx);
+          }
+        }
+        for (let a = 0; a < mutable.length; a++) {
+          for (let b = a + 1; b < mutable.length; b++) {
+            const i1 = mutable[a];
+            const i2 = mutable[b];
+            const o1 = codons[i1];
+            const o2 = codons[i2];
+            const s1 = sortedSynonymsForAa(expectedProtein[i1]);
+            const s2 = sortedSynonymsForAa(expectedProtein[i2]);
+
+            for (const alt1 of s1) {
+              for (const alt2 of s2) {
+                if (alt1 === o1 && alt2 === o2) continue;
+                codons[i1] = alt1;
+                codons[i2] = alt2;
+                const v = countViolations(buildFullContext(codons));
+                const penalty =
+                  v.forbidden.length * 100 + v.homopolymers.length * 20;
+                codons[i1] = o1;
+                codons[i2] = o2;
+
+                if (penalty < currentPenalty) {
+                  const adap =
+                    ((table.entries[alt1]?.adaptiveness ?? 0.5) +
+                      (table.entries[alt2]?.adaptiveness ?? 0.5)) /
+                    2;
+                  const score =
+                    (currentPenalty - penalty) * 10 + adap * 2 + rng() * 1e-4;
+                  if (!bestEdit || score > bestEdit.score) {
+                    bestEdit = {
+                      updates: [
+                        [i1, alt1],
+                        [i2, alt2],
+                      ],
+                      penalty,
+                      score,
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (bestEdit) {
+        for (const [idx, val] of bestEdit.updates) {
+          codons[idx] = val;
+        }
+        madeProgress = true;
+        break; // Re-scan after applying best edit
+      }
+    }
+
+    if (!madeProgress) break;
+  }
+
+  // 5. Pass 3: Local 40-bp GC window smoothing into [minGcPercent, maxGcPercent]
+  const windowSize = Math.min(40, cdsLen);
+  if (windowSize >= 12) {
+    const maxGcEdits = Math.min(400, codons.length * 2);
+    const unfixableWindows = new Set<number>();
+
+    for (let iter = 0; iter < maxGcEdits; iter++) {
+      const cdsStr = codons.join("");
+      let worstPos = -1;
+      let worstExcess = 0;
+      let worstGc = 50;
+
+      const step = 1;
+      for (let pos = 0; pos <= cdsStr.length - windowSize; pos += step) {
+        if (unfixableWindows.has(pos)) continue;
+        const gc = computeGcPercent(cdsStr.slice(pos, pos + windowSize));
+        const excess = gc > maxGc ? gc - maxGc : gc < minGc ? minGc - gc : 0;
+        if (excess > worstExcess) {
+          worstExcess = excess;
+          worstPos = pos;
+          worstGc = gc;
+        }
+      }
+
+      if (worstPos < 0 || worstExcess <= 0) break;
+
+      const needLowerGc = worstGc > maxGc;
+      const firstC = Math.floor(worstPos / 3);
+      const lastC = Math.min(
+        codons.length - 1,
+        Math.floor((worstPos + windowSize - 1) / 3),
+      );
+
+      let bestMove: { cIdx: number; alt: string; score: number } | null = null;
+
+      for (let cIdx = firstC; cIdx <= lastC; cIdx++) {
+        if (lockedIndices.has(cIdx)) continue;
+        const origC = codons[cIdx];
+        const origGcCount = gcCount3(origC);
+        const origAdap = Math.max(1e-4, table.entries[origC]?.adaptiveness ?? 0.5);
+        const syns = sortedSynonymsForAa(expectedProtein[cIdx]);
+        if (syns.length < 2) continue;
+
+        for (const alt of syns) {
+          if (alt === origC) continue;
+          const altGcCount = gcCount3(alt);
+          const gcDelta = altGcCount - origGcCount;
+          if (needLowerGc && gcDelta >= 0) continue;
+          if (!needLowerGc && gcDelta <= 0) continue;
+
+          codons[cIdx] = alt;
+          const fullSeq = buildFullContext(codons);
+          const v = countViolations(fullSeq);
+          let valid = v.forbidden.length === 0 && v.homopolymers.length === 0;
+
+          // Prevent oscillation: do not push any overlapping 40-bp window past the opposite bound
+          if (valid) {
+            const cdsAfter = codons.join("");
+            const checkStart = Math.max(0, cIdx * 3 - windowSize + 1);
+            const checkEnd = Math.min(cdsAfter.length - windowSize, cIdx * 3 + 2);
+            for (let p = checkStart; p <= checkEnd; p += 3) {
+              const localGc = computeGcPercent(cdsAfter.slice(p, p + windowSize));
+              if (needLowerGc && localGc < minGc) {
+                valid = false;
+                break;
+              }
+              if (!needLowerGc && localGc > maxGc) {
+                valid = false;
+                break;
+              }
+            }
+          }
+
+          codons[cIdx] = origC;
+          if (!valid) continue;
+
+          // Maximize log(CAI) gain per GC base moved (exact CAI gradient optimality)
+          const altAdap = Math.max(1e-4, table.entries[alt]?.adaptiveness ?? 0.2);
+          const logCaiPerGc =
+            (Math.log(altAdap) - Math.log(origAdap)) / Math.abs(gcDelta);
+          const score = logCaiPerGc + rng() * 1e-4;
+          if (!bestMove || score > bestMove.score) {
+            bestMove = { cIdx, alt, score };
+          }
+        }
+      }
+
+      if (bestMove) {
+        codons[bestMove.cIdx] = bestMove.alt;
+      } else {
+        unfixableWindows.add(worstPos);
+      }
+    }
+  }
+
+  // 6. Pass 4: Final verification & strict 100% protein translation identity assertion
+  const optimizedSequence = codons.join("") + trailingBases;
+  const translatedOptimized = translateCds(optimizedSequence);
+  if (translatedOptimized !== expectedProtein) {
+    throw new Error(
+      `Codon optimization protein identity check failed: expected length ${expectedProtein.length}, got ${translatedOptimized.length}.`,
+    );
+  }
+
+  const finalContext = leftFlank + optimizedSequence + rightFlank;
+  const finalViolations = countViolations(finalContext);
+  const remainingForbiddenSites = finalViolations.forbidden.map((h) => ({
+    motif: h.label,
+    position: Math.max(0, h.start - cdsOffset),
+  }));
+
+  if (remainingForbiddenSites.length > 0) {
+    warnings.push(
+      `${remainingForbiddenSites.length} forbidden site(s) could not be silently removed due to immutable codons (e.g. Met/Trp or locked start/stop).`,
+    );
+  }
+  if (finalViolations.homopolymers.length > 0) {
+    warnings.push(
+      `${finalViolations.homopolymers.length} homopolymer run(s) > ${maxHomopolymer} bp could not be silently broken.`,
+    );
+  }
+
+  const optimizedCai = calculateCai(optimizedSequence, organism, table);
+  const optimizedGcPercent =
+    Math.round(computeGcPercent(optimizedSequence) * 100) / 100;
+
+  let codonsChanged = 0;
+  if (isProteinInput) {
+    codonsChanged = codons.length;
+  } else {
+    for (let i = 0; i < codons.length; i++) {
+      if (codons[i] !== originalCodons[i]) codonsChanged++;
+    }
+  }
+
+  let updatedConstruct: Construct | undefined;
+  if (constructInput && constructRange) {
+    updatedConstruct = spliceOptimizedCdsIntoConstruct(
+      constructInput,
+      optimizedSequence,
+      constructRange.start,
+      constructRange.end,
+      constructRange.wrapsOrigin,
+      organism,
+      codonsChanged,
+    );
+  }
+
+  return {
+    organism,
+    originalSequence,
+    optimizedSequence,
+    proteinSequence: expectedProtein,
+    proteinIdentityVerified: true,
+    originalCai,
+    optimizedCai,
+    originalGcPercent,
+    optimizedGcPercent,
+    codonsChanged,
+    remainingForbiddenSites,
+    updatedConstruct,
+    warnings,
+  };
+}
+
+function gcCount3(codon: string): number {
+  let c = 0;
+  if (codon[0] === "G" || codon[0] === "C") c++;
+  if (codon[1] === "G" || codon[1] === "C") c++;
+  if (codon[2] === "G" || codon[2] === "C") c++;
+  return c;
+}

@@ -1,0 +1,670 @@
+/**
+ * Full binary chromatogram trace parsers:
+ * - Applied Biosystems ABIF (.ab1, .abi, .fsa)
+ * - Staden Standard Chromatogram Format (.scf v2 & v3 delta-delta)
+ * - Staden ZTR v1.2 (.ztr chunked trace decoder with RLE, Zlib, delta, follow filters)
+ */
+
+import type { Ab1TraceData, BaseChannel } from "../types/alignment";
+import {
+  computeMottTrim,
+  decodeLatin1,
+  decodeUtf8,
+  toUint8Array,
+} from "./utils";
+import { inflateZlib } from "./zip";
+
+const VALID_CHANNELS = new Set<BaseChannel>(["A", "C", "G", "T"]);
+
+function toBaseChannel(ch: string, fallback: BaseChannel): BaseChannel {
+  const upper = ch.toUpperCase() as BaseChannel;
+  return VALID_CHANNELS.has(upper) ? upper : fallback;
+}
+
+// ============================================================================
+// Applied Biosystems ABIF (.ab1 / .abi / .fsa)
+// ============================================================================
+
+interface AbifDirEntry {
+  tagName: string;
+  tagNum: number;
+  elemType: number;
+  elemSize: number;
+  numElems: number;
+  dataSize: number;
+  dataOffset: number;
+  inlineOffset: number; // byte offset in file where the 4-byte dataOffset field sits
+}
+
+function getAbifEntryBytes(
+  bytes: Uint8Array,
+  entry: AbifDirEntry
+): Uint8Array {
+  if (entry.dataSize <= 4) {
+    return bytes.subarray(entry.inlineOffset, entry.inlineOffset + entry.dataSize);
+  }
+  return bytes.subarray(entry.dataOffset, entry.dataOffset + entry.dataSize);
+}
+
+function readInt16ArrayBE(slice: Uint8Array): number[] {
+  const count = Math.floor(slice.length / 2);
+  const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+  const out = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getInt16(i * 2, false);
+  }
+  return out;
+}
+
+function readUint8Array(slice: Uint8Array): number[] {
+  const out = new Array<number>(slice.length);
+  for (let i = 0; i < slice.length; i++) {
+    out[i] = slice[i];
+  }
+  return out;
+}
+
+function readPascalOrCString(slice: Uint8Array, elemType: number): string {
+  if (slice.length === 0) return "";
+  if (elemType === 18) {
+    // pString: 1-byte length prefix
+    const len = Math.min(slice[0], slice.length - 1);
+    return decodeLatin1(slice, 1, 1 + len).trim();
+  }
+  // cString / char array
+  let end = slice.length;
+  while (end > 0 && slice[end - 1] === 0) end--;
+  return decodeLatin1(slice, 0, end).trim();
+}
+
+/**
+ * Parse an Applied Biosystems ABIF (`.ab1`, `.abi`, `.fsa`) binary buffer.
+ */
+export function parseAb1(
+  input: Uint8Array | ArrayBuffer,
+  fileName = "trace.ab1"
+): Ab1TraceData {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 34) {
+    throw new Error("Invalid ABIF file: buffer shorter than 34 bytes");
+  }
+  if (decodeLatin1(bytes, 0, 4) !== "ABIF") {
+    throw new Error('Invalid ABIF file: missing "ABIF" magic signature');
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Root directory entry sits at bytes 6..33 (28 bytes)
+  const numDirEntries = view.getUint32(18, false);
+  const dirOffset = view.getUint32(26, false);
+
+  if (dirOffset + numDirEntries * 28 > bytes.length) {
+    throw new Error("Invalid ABIF file: directory extends past end of file");
+  }
+
+  const entries = new Map<string, AbifDirEntry>();
+  for (let i = 0; i < numDirEntries; i++) {
+    const off = dirOffset + i * 28;
+    const tagName = decodeLatin1(bytes, off, off + 4);
+    const tagNum = view.getUint32(off + 4, false);
+    const elemType = view.getUint16(off + 8, false);
+    const elemSize = view.getUint16(off + 10, false);
+    const numElems = view.getUint32(off + 12, false);
+    const dataSize = view.getUint32(off + 16, false);
+    const dataOffset = view.getUint32(off + 20, false);
+    entries.set(`${tagName}${tagNum}`, {
+      tagName,
+      tagNum,
+      elemType,
+      elemSize,
+      numElems,
+      dataSize,
+      dataOffset,
+      inlineOffset: off + 20,
+    });
+  }
+
+  // Channel order: FWO_1 (typically "GATC")
+  let channelOrder: [BaseChannel, BaseChannel, BaseChannel, BaseChannel] = [
+    "G",
+    "A",
+    "T",
+    "C",
+  ];
+  const fwoEntry = entries.get("FWO_1");
+  if (fwoEntry) {
+    const fwoStr = decodeLatin1(getAbifEntryBytes(bytes, fwoEntry)).toUpperCase();
+    if (fwoStr.length >= 4) {
+      channelOrder = [
+        toBaseChannel(fwoStr[0], "G"),
+        toBaseChannel(fwoStr[1], "A"),
+        toBaseChannel(fwoStr[2], "T"),
+        toBaseChannel(fwoStr[3], "C"),
+      ];
+    }
+  }
+
+  // 4-dye processed traces: DATA9..DATA12 (fallback to raw DATA1..DATA4)
+  const traces: Record<BaseChannel, number[]> = { A: [], C: [], G: [], T: [] };
+  const hasProcessed =
+    entries.has("DATA9") &&
+    entries.has("DATA10") &&
+    entries.has("DATA11") &&
+    entries.has("DATA12");
+  const baseDataNum = hasProcessed ? 9 : 1;
+
+  for (let ch = 0; ch < 4; ch++) {
+    const entry = entries.get(`DATA${baseDataNum + ch}`);
+    const base = channelOrder[ch];
+    if (entry) {
+      traces[base] = readInt16ArrayBE(getAbifEntryBytes(bytes, entry));
+    }
+  }
+
+  // Called base sequence: PBAS2 (edited) fallback PBAS1 (raw)
+  const pbasEntry = entries.get("PBAS2") ?? entries.get("PBAS1");
+  const sequence = pbasEntry
+    ? decodeLatin1(getAbifEntryBytes(bytes, pbasEntry))
+        .replace(/[^A-Za-z]/g, "")
+        .toUpperCase()
+    : "";
+
+  // Phred quality scores: PCON2 fallback PCON1
+  const pconEntry = entries.get("PCON2") ?? entries.get("PCON1");
+  const qualities = pconEntry
+    ? readUint8Array(getAbifEntryBytes(bytes, pconEntry))
+    : new Array<number>(sequence.length).fill(0);
+
+  // Peak locations: PLOC2 fallback PLOC1
+  const plocEntry = entries.get("PLOC2") ?? entries.get("PLOC1");
+  const peakLocations = plocEntry
+    ? readInt16ArrayBE(getAbifEntryBytes(bytes, plocEntry))
+    : [];
+
+  // Sample name: SMPL1
+  const smplEntry = entries.get("SMPL1");
+  const sampleName = smplEntry
+    ? readPascalOrCString(getAbifEntryBytes(bytes, smplEntry), smplEntry.elemType)
+    : undefined;
+
+  const { trimStart, trimEnd, meanQuality } = computeMottTrim(qualities);
+
+  return {
+    fileName,
+    ...(sampleName ? { sampleName } : {}),
+    sequence,
+    qualities,
+    peakLocations,
+    traces,
+    channelOrder,
+    trimStart,
+    trimEnd,
+    meanQuality,
+  };
+}
+
+// ============================================================================
+// Staden SCF v2 / v3 (.scf)
+// ============================================================================
+
+function deltaDeltaDecodeUint16(samples: number[]): number[] {
+  const out = new Array<number>(samples.length);
+  let pDelta = 0;
+  let pSample = 0;
+  for (let i = 0; i < samples.length; i++) {
+    // Interpret stored value as signed 16-bit delta-of-delta
+    const dd = (samples[i] << 16) >> 16;
+    pDelta = ((pDelta + dd) << 16) >> 16;
+    pSample = (pSample + pDelta) & 0xffff;
+    out[i] = pSample;
+  }
+  return out;
+}
+
+function deltaDeltaDecodeUint8(samples: number[]): number[] {
+  const out = new Array<number>(samples.length);
+  let pDelta = 0;
+  let pSample = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const dd = (samples[i] << 24) >> 24;
+    pDelta = ((pDelta + dd) << 24) >> 24;
+    pSample = (pSample + pDelta) & 0xff;
+    out[i] = pSample;
+  }
+  return out;
+}
+
+/**
+ * Parse a Staden Standard Chromatogram Format (`.scf` v2.00 or v3.00) binary buffer.
+ */
+export function parseScf(
+  input: Uint8Array | ArrayBuffer,
+  fileName = "trace.scf"
+): Ab1TraceData {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 128) {
+    throw new Error("Invalid SCF file: header shorter than 128 bytes");
+  }
+  if (decodeLatin1(bytes, 0, 4) !== ".scf") {
+    throw new Error('Invalid SCF file: missing ".scf" magic signature');
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const numSamples = view.getUint32(4, false);
+  const samplesOffset = view.getUint32(8, false);
+  const numBases = view.getUint32(12, false);
+  const basesOffset = view.getUint32(24, false);
+  const commentsSize = view.getUint32(28, false);
+  const commentsOffset = view.getUint32(32, false);
+  const versionStr = decodeLatin1(bytes, 36, 40).trim();
+  const version = parseFloat(versionStr) || 3.0;
+  const sampleSize = view.getUint32(40, false) || 2; // 1 or 2 bytes per sample
+
+  const traces: Record<BaseChannel, number[]> = {
+    A: new Array<number>(numSamples),
+    C: new Array<number>(numSamples),
+    G: new Array<number>(numSamples),
+    T: new Array<number>(numSamples),
+  };
+  const channelKeys: BaseChannel[] = ["A", "C", "G", "T"];
+
+  if (version >= 3.0) {
+    // v3: sequential channels (A, then C, then G, then T), delta-delta encoded
+    let pos = samplesOffset;
+    for (const ch of channelKeys) {
+      const raw = new Array<number>(numSamples);
+      for (let i = 0; i < numSamples; i++) {
+        if (sampleSize === 1) {
+          raw[i] = bytes[pos++];
+        } else {
+          raw[i] = view.getUint16(pos, false);
+          pos += 2;
+        }
+      }
+      traces[ch] =
+        sampleSize === 1
+          ? deltaDeltaDecodeUint8(raw)
+          : deltaDeltaDecodeUint16(raw);
+    }
+
+    // v3 bases layout:
+    // peak_index[numBases] (u32be)
+    // prob_A[numBases] (u8), prob_C[numBases] (u8), prob_G[numBases] (u8), prob_T[numBases] (u8)
+    // bases[numBases] (ASCII u8)
+    let bPos = basesOffset;
+    const peakLocations = new Array<number>(numBases);
+    for (let i = 0; i < numBases; i++) {
+      peakLocations[i] = view.getUint32(bPos, false);
+      bPos += 4;
+    }
+    const probA = bytes.subarray(bPos, bPos + numBases);
+    bPos += numBases;
+    const probC = bytes.subarray(bPos, bPos + numBases);
+    bPos += numBases;
+    const probG = bytes.subarray(bPos, bPos + numBases);
+    bPos += numBases;
+    const probT = bytes.subarray(bPos, bPos + numBases);
+    bPos += numBases;
+    const sequence = decodeLatin1(bytes, bPos, bPos + numBases).toUpperCase();
+
+    const qualities = new Array<number>(numBases);
+    for (let i = 0; i < numBases; i++) {
+      const b = sequence[i];
+      if (b === "A") qualities[i] = probA[i];
+      else if (b === "C") qualities[i] = probC[i];
+      else if (b === "G") qualities[i] = probG[i];
+      else if (b === "T") qualities[i] = probT[i];
+      else qualities[i] = Math.max(probA[i], probC[i], probG[i], probT[i]);
+    }
+
+    const sampleName = extractScfSampleName(bytes, commentsOffset, commentsSize);
+    const { trimStart, trimEnd, meanQuality } = computeMottTrim(qualities);
+
+    return {
+      fileName,
+      ...(sampleName ? { sampleName } : {}),
+      sequence,
+      qualities,
+      peakLocations,
+      traces,
+      channelOrder: ["A", "C", "G", "T"],
+      trimStart,
+      trimEnd,
+      meanQuality,
+    };
+  }
+
+  // v2: interleaved sample points (A, C, G, T per sample)
+  let pos = samplesOffset;
+  for (let i = 0; i < numSamples; i++) {
+    for (const ch of channelKeys) {
+      if (sampleSize === 1) {
+        traces[ch][i] = bytes[pos++];
+      } else {
+        traces[ch][i] = view.getUint16(pos, false);
+        pos += 2;
+      }
+    }
+  }
+
+  // v2 bases: 12 bytes per base record
+  const peakLocations = new Array<number>(numBases);
+  const qualities = new Array<number>(numBases);
+  let seq = "";
+  let bPos = basesOffset;
+  for (let i = 0; i < numBases; i++) {
+    peakLocations[i] = view.getUint32(bPos, false);
+    const pA = bytes[bPos + 4];
+    const pC = bytes[bPos + 5];
+    const pG = bytes[bPos + 6];
+    const pT = bytes[bPos + 7];
+    const base = String.fromCharCode(bytes[bPos + 8]).toUpperCase();
+    seq += base;
+    if (base === "A") qualities[i] = pA;
+    else if (base === "C") qualities[i] = pC;
+    else if (base === "G") qualities[i] = pG;
+    else if (base === "T") qualities[i] = pT;
+    else qualities[i] = Math.max(pA, pC, pG, pT);
+    bPos += 12;
+  }
+
+  const sampleName = extractScfSampleName(bytes, commentsOffset, commentsSize);
+  const { trimStart, trimEnd, meanQuality } = computeMottTrim(qualities);
+
+  return {
+    fileName,
+    ...(sampleName ? { sampleName } : {}),
+    sequence: seq,
+    qualities,
+    peakLocations,
+    traces,
+    channelOrder: ["A", "C", "G", "T"],
+    trimStart,
+    trimEnd,
+    meanQuality,
+  };
+}
+
+function extractScfSampleName(
+  bytes: Uint8Array,
+  offset: number,
+  size: number
+): string | undefined {
+  if (size <= 0 || offset + size > bytes.length) return undefined;
+  const text = decodeUtf8(bytes.subarray(offset, offset + size));
+  const m = /^(?:NAME|SMPL)=(.+)$/m.exec(text);
+  return m ? m[1].trim() : undefined;
+}
+
+// ============================================================================
+// Staden ZTR v1.2 (.ztr) Chunked Trace Decoder
+// ============================================================================
+
+const ZTR_MAGIC = [0xae, 0x5a, 0x54, 0x52, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
+  let buf = payload;
+  // Unwrap nested ZTR filter headers until raw byte 0x00 is reached
+  let guard = 0;
+  while (buf.length > 0 && guard < 16) {
+    guard++;
+    const fmt = buf[0];
+    if (fmt === 0) {
+      // RAW
+      return buf.subarray(1);
+    } else if (fmt === 1) {
+      // RLE: [1][uncompLen: u32le][guardByte: u8][encoded...]
+      if (buf.length < 6) throw new Error("Truncated ZTR RLE chunk");
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const uncompLen = view.getUint32(1, true);
+      const guardByte = buf[5];
+      const out = new Uint8Array(uncompLen);
+      let src = 6;
+      let dst = 0;
+      while (src < buf.length && dst < uncompLen) {
+        const b = buf[src++];
+        if (b === guardByte) {
+          const runLen = buf[src++];
+          if (runLen === 0) {
+            out[dst++] = guardByte;
+          } else {
+            const val = buf[src++];
+            for (let r = 0; r < runLen && dst < uncompLen; r++) {
+              out[dst++] = val;
+            }
+          }
+        } else {
+          out[dst++] = b;
+        }
+      }
+      buf = out;
+    } else if (fmt === 2) {
+      // ZLIB: [2][uncompLen: u32le][zlib stream...]
+      if (buf.length < 6) throw new Error("Truncated ZTR ZLIB chunk");
+      buf = inflateZlib(buf.subarray(5));
+    } else if (fmt === 64) {
+      // DELTA1 (8-bit): [64][level: u8][data...]
+      const level = buf[1];
+      const data = buf.subarray(2).slice();
+      for (let pass = 0; pass < level; pass++) {
+        for (let i = 1; i < data.length; i++) {
+          data[i] = (data[i] + data[i - 1]) & 0xff;
+        }
+      }
+      buf = data;
+    } else if (fmt === 65) {
+      // DELTA2 (16-bit BE): [65][level: u8][data...]
+      const level = buf[1];
+      const data = buf.subarray(2).slice();
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const count = Math.floor(data.length / 2);
+      const vals = new Uint16Array(count);
+      for (let i = 0; i < count; i++) vals[i] = view.getUint16(i * 2, false);
+      for (let pass = 0; pass < level; pass++) {
+        for (let i = 1; i < count; i++) {
+          vals[i] = (vals[i] + vals[i - 1]) & 0xffff;
+        }
+      }
+      for (let i = 0; i < count; i++) view.setUint16(i * 2, vals[i], false);
+      buf = data;
+    } else if (fmt === 66) {
+      // DELTA4 (32-bit BE): [66][level: u8][pad: 2B][data...]
+      const level = buf[1];
+      const data = buf.subarray(4).slice();
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const count = Math.floor(data.length / 4);
+      const vals = new Uint32Array(count);
+      for (let i = 0; i < count; i++) vals[i] = view.getUint32(i * 4, false);
+      for (let pass = 0; pass < level; pass++) {
+        for (let i = 1; i < count; i++) {
+          vals[i] = (vals[i] + vals[i - 1]) >>> 0;
+        }
+      }
+      for (let i = 0; i < count; i++) view.setUint32(i * 4, vals[i], false);
+      buf = data;
+    } else if (fmt === 70) {
+      // 16-to-8 bit (TSHIFT / signed byte packing)
+      const outBytes: number[] = [];
+      let i = 1;
+      while (i < buf.length) {
+        const b = (buf[i++] << 24) >> 24;
+        if (b === -128 && i + 1 < buf.length) {
+          outBytes.push(buf[i++], buf[i++]);
+        } else {
+          const val16 = b & 0xffff;
+          outBytes.push((val16 >> 8) & 0xff, val16 & 0xff);
+        }
+      }
+      buf = new Uint8Array(outBytes);
+    } else if (fmt === 71) {
+      // 32-to-8 bit
+      const outBytes: number[] = [];
+      let i = 1;
+      while (i < buf.length) {
+        const b = (buf[i++] << 24) >> 24;
+        if (b === -128 && i + 3 < buf.length) {
+          outBytes.push(buf[i++], buf[i++], buf[i++], buf[i++]);
+        } else {
+          const v = b >>> 0;
+          outBytes.push(
+            (v >>> 24) & 0xff,
+            (v >>> 16) & 0xff,
+            (v >>> 8) & 0xff,
+            v & 0xff
+          );
+        }
+      }
+      buf = new Uint8Array(outBytes);
+    } else if (fmt === 72) {
+      // FOLLOW1: [72][followTable: 256B][data...]
+      if (buf.length < 257) throw new Error("Truncated ZTR FOLLOW1 chunk");
+      const table = buf.subarray(1, 257);
+      const encoded = buf.subarray(257);
+      const out = new Uint8Array(encoded.length);
+      let prev = 0;
+      for (let i = 0; i < encoded.length; i++) {
+        const val = (table[prev] - encoded[i]) & 0xff;
+        out[i] = val;
+        prev = val;
+      }
+      buf = out;
+    } else {
+      // Unrecognized filter code; treat remaining as raw
+      return buf.subarray(1);
+    }
+  }
+  return buf;
+}
+
+/**
+ * Parse a Staden ZTR v1.2 (`.ztr`) binary chromatogram file.
+ */
+export function parseZtr(
+  input: Uint8Array | ArrayBuffer,
+  fileName = "trace.ztr"
+): Ab1TraceData {
+  const bytes = toUint8Array(input);
+  if (bytes.length < 10) {
+    throw new Error("Invalid ZTR file: shorter than 10-byte header");
+  }
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== ZTR_MAGIC[i]) {
+      throw new Error("Invalid ZTR file: magic header mismatch");
+    }
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = 10; // skip 8-byte magic + major + minor
+
+  let sequence = "";
+  let qualities: number[] = [];
+  let peakLocations: number[] = [];
+  const traces: Record<BaseChannel, number[]> = { A: [], C: [], G: [], T: [] };
+  let sampleName: string | undefined;
+
+  while (pos + 12 <= bytes.length) {
+    const chunkType = decodeLatin1(bytes, pos, pos + 4);
+    const metaLen = view.getUint32(pos + 4, false);
+    pos += 8 + metaLen;
+    if (pos + 4 > bytes.length) break;
+    const dataLen = view.getUint32(pos, false);
+    pos += 4;
+    if (pos + dataLen > bytes.length) break;
+    const rawChunkData = bytes.subarray(pos, pos + dataLen);
+    pos += dataLen;
+
+    const decoded = decodeZtrFilterChain(rawChunkData);
+
+    if (chunkType === "BASE") {
+      // Byte 0 is padding/format byte; remaining bytes are ASCII base calls
+      const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
+      sequence = decodeLatin1(decoded, start).replace(/[^A-Za-z]/g, "").toUpperCase();
+    } else if (chunkType === "BPOS") {
+      // 4-byte padding followed by u32be[] peak positions (or direct u32be[] if length matches)
+      const start = decoded.length >= 4 && viewUint32BE(decoded, 0) === 0 && (decoded.length - 4) % 4 === 0 ? 4 : 0;
+      const count = Math.floor((decoded.length - start) / 4);
+      peakLocations = new Array<number>(count);
+      const dv = new DataView(decoded.buffer, decoded.byteOffset + start, count * 4);
+      for (let i = 0; i < count; i++) {
+        peakLocations[i] = dv.getUint32(i * 4, false);
+      }
+    } else if (chunkType === "CNF4") {
+      // Byte 0 is padding; next N bytes are called base confidence scores (followed by 3*N uncalled)
+      const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
+      const numBases = sequence.length || Math.floor((decoded.length - start) / 4);
+      qualities = new Array<number>(numBases);
+      for (let i = 0; i < numBases; i++) {
+        qualities[i] = decoded[start + i] ?? 0;
+      }
+    } else if (chunkType === "SMP4") {
+      // Leading 2-byte padding (if length % 8 === 2), then 4 sequential u16be channels: A, C, G, T
+      const start = decoded.length % 8 === 2 ? 2 : 0;
+      const numSamples = Math.floor((decoded.length - start) / 8);
+      const dv = new DataView(decoded.buffer, decoded.byteOffset + start, numSamples * 8);
+      const channels: BaseChannel[] = ["A", "C", "G", "T"];
+      for (let c = 0; c < 4; c++) {
+        const arr = new Array<number>(numSamples);
+        for (let i = 0; i < numSamples; i++) {
+          arr[i] = dv.getUint16((c * numSamples + i) * 2, false);
+        }
+        traces[channels[c]] = arr;
+      }
+    } else if (chunkType === "TEXT") {
+      const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
+      const parts = decodeUtf8(decoded.subarray(start)).split("\0");
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        if (parts[i] === "NAME" || parts[i] === "SMPL") {
+          sampleName = parts[i + 1].trim();
+        }
+      }
+    }
+  }
+
+  if (qualities.length === 0 && sequence.length > 0) {
+    qualities = new Array<number>(sequence.length).fill(0);
+  }
+  const { trimStart, trimEnd, meanQuality } = computeMottTrim(qualities);
+
+  return {
+    fileName,
+    ...(sampleName ? { sampleName } : {}),
+    sequence,
+    qualities,
+    peakLocations,
+    traces,
+    channelOrder: ["A", "C", "G", "T"],
+    trimStart,
+    trimEnd,
+    meanQuality,
+  };
+}
+
+function viewUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) |
+      (bytes[offset + 1] << 16) |
+      (bytes[offset + 2] << 8) |
+      bytes[offset + 3]) >>>
+    0
+  );
+}
+
+/** Auto-detect and parse `.ab1`, `.scf`, or `.ztr` chromatogram trace files. */
+export function parseTrace(
+  input: Uint8Array | ArrayBuffer,
+  fileName = "trace"
+): Ab1TraceData {
+  const bytes = toUint8Array(input);
+  if (bytes.length >= 4 && decodeLatin1(bytes, 0, 4) === "ABIF") {
+    return parseAb1(bytes, fileName);
+  }
+  if (bytes.length >= 4 && decodeLatin1(bytes, 0, 4) === ".scf") {
+    return parseScf(bytes, fileName);
+  }
+  if (
+    bytes.length >= 8 &&
+    ZTR_MAGIC.every((b, idx) => bytes[idx] === b)
+  ) {
+    return parseZtr(bytes, fileName);
+  }
+  throw new Error(`Unrecognized chromatogram trace format for "${fileName}"`);
+}

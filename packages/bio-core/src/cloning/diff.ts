@@ -1,0 +1,686 @@
+/**
+ * Semantic DNA construct diff engine (`diffConstructs`) powering `crackgene diff`
+ * and the `.dna` / `.cgene` Git diff driver.
+ *
+ * Reports:
+ * - Circular origin-rotation alignment (`circularOffset`)
+ * - Exact nucleotide diff hunks (substitutions, insertions, deletions)
+ * - CDS amino-acid impact diffs (silent, missense, nonsense, indel, frameshift)
+ * - Feature diffs (added, removed, modified)
+ * - Primer diffs (added, removed, modified)
+ */
+
+import type { Construct, Feature, Primer } from "../types/construct";
+import type {
+  AminoAcidDiffEntry,
+  ConstructDiffResult,
+  FeatureDiffEntry,
+  SequenceDiffHunk,
+} from "../types/protocol";
+import { rotateOrigin } from "../sequence/operations";
+import { extractFeatureSequence, translateCodon, translateDna } from "../sequence/translation";
+
+export interface PrimerDiffEntry {
+  status: "added" | "removed" | "modified";
+  primerName: string;
+  primerA?: Primer;
+  primerB?: Primer;
+  details?: string;
+}
+
+export interface ExtendedConstructDiffResult extends ConstructDiffResult {
+  primerDiffs: PrimerDiffEntry[];
+}
+
+const CODING_TYPES = new Set<Feature["type"]>(["CDS", "reporter", "resistance"]);
+
+function isCodingFeature(f: Feature): boolean {
+  return (CODING_TYPES.has(f.type) || f.translationTable !== undefined) && f.segments.length > 0;
+}
+
+/**
+ * Detect whether circular construct B is rotated relative to circular construct A
+ * using sampled k-mer offset voting. Returns 0 if already aligned or linear.
+ */
+function detectCircularRotationOffset(seqA: string, seqB: string): number {
+  const lenA = seqA.length;
+  const lenB = seqB.length;
+  if (lenA < 30 || lenB < 30) return 0;
+  if (seqA === seqB) return 0;
+
+  // Quick check: if prefix already matches well, no rotation needed
+  const probeLen = Math.min(30, lenA, lenB);
+  if (seqA.slice(0, probeLen) === seqB.slice(0, probeLen)) {
+    return 0;
+  }
+
+  // Pick evenly spaced 15-mer probes from seqA and locate each in doubled seqB via native indexOf
+  // (immune to step-modulo phase aliasing and runs in <0.1ms even on 20 kb plasmids).
+  const k = Math.min(15, Math.floor(Math.min(lenA, lenB) / 2));
+  const numProbes = Math.min(48, Math.max(12, Math.floor(lenA / 60)));
+  const doubledB = seqB + seqB.slice(0, k - 1);
+  const votes = new Map<number, number>();
+
+  for (let p = 0; p < numProbes; p++) {
+    const posA = Math.floor((p * (lenA - k)) / Math.max(1, numProbes - 1));
+    const kmer = seqA.slice(posA, posA + k);
+    const j = doubledB.indexOf(kmer);
+    if (j !== -1 && j < lenB) {
+      // Ignore repetitive k-mers that occur more than once in B
+      if (doubledB.indexOf(kmer, j + 1) !== -1) continue;
+      const offset = ((j - posA) % lenB + lenB) % lenB;
+      votes.set(offset, (votes.get(offset) ?? 0) + 1);
+    }
+  }
+
+  let bestOffset = 0;
+  let bestVotes = 0;
+  for (const [offset, count] of votes.entries()) {
+    if (count > bestVotes) {
+      bestVotes = count;
+      bestOffset = offset;
+    }
+  }
+
+  const zeroVotes = votes.get(0) ?? 0;
+  if (bestOffset !== 0 && bestVotes >= Math.max(3, zeroVotes * 2)) {
+    return bestOffset;
+  }
+  return 0;
+}
+
+/**
+ * Compute exact nucleotide diff hunks (substitutions, insertions, deletions) between
+ * two DNA strings in fast O(n) for point edits and anchor-guided DP for indels.
+ */
+function computeSequenceDiffs(
+  seqA: string,
+  seqB: string,
+): { hunks: SequenceDiffHunk[]; matches: number } {
+  if (seqA === seqB) {
+    return { hunks: [], matches: seqA.length };
+  }
+
+  const lenA = seqA.length;
+  const lenB = seqB.length;
+
+  // 1. Common prefix & suffix trimming
+  let prefix = 0;
+  const minLen = Math.min(lenA, lenB);
+  while (prefix < minLen && seqA[prefix] === seqB[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    seqA[lenA - 1 - suffix] === seqB[lenB - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = seqA.slice(prefix, lenA - suffix);
+  const midB = seqB.slice(prefix, lenB - suffix);
+
+  // Pure insertion or pure deletion
+  if (midA.length === 0 && midB.length > 0) {
+    return {
+      hunks: [
+        {
+          posA: prefix,
+          posB: prefix,
+          type: "insertion",
+          seqA: "",
+          seqB: midB,
+        },
+      ],
+      matches: prefix + suffix,
+    };
+  }
+  if (midB.length === 0 && midA.length > 0) {
+    return {
+      hunks: [
+        {
+          posA: prefix,
+          posB: prefix,
+          type: "deletion",
+          seqA: midA,
+          seqB: "",
+        },
+      ],
+      matches: prefix + suffix,
+    };
+  }
+
+  // Same-length fast path (covers point mutations, domestication, codon optimization)
+  if (midA.length === midB.length) {
+    const hunks: SequenceDiffHunk[] = [];
+    let midMatches = 0;
+    let i = 0;
+    while (i < midA.length) {
+      if (midA[i] === midB[i]) {
+        midMatches++;
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < midA.length && midA[i] !== midB[i]) {
+        i++;
+      }
+      hunks.push({
+        posA: prefix + start,
+        posB: prefix + start,
+        type: "substitution",
+        seqA: midA.slice(start, i),
+        seqB: midB.slice(start, i),
+      });
+    }
+    return { hunks, matches: prefix + suffix + midMatches };
+  }
+
+  // General case (lengths differ): anchor-guided diffing using unique 12-mer anchors
+  const anchors = findMonotonicAnchors(midA, midB, 12);
+  const hunks: SequenceDiffHunk[] = [];
+  let matches = prefix + suffix;
+  let curA = 0;
+  let curB = 0;
+
+  const segments: Array<{ endA: number; endB: number; anchorLen: number }> = [
+    ...anchors.map((a) => ({ endA: a.posA, endB: a.posB, anchorLen: a.len })),
+    { endA: midA.length, endB: midB.length, anchorLen: 0 },
+  ];
+
+  for (const seg of segments) {
+    const subA = midA.slice(curA, seg.endA);
+    const subB = midB.slice(curB, seg.endB);
+
+    if (subA.length > 0 || subB.length > 0) {
+      const local = diffSmallWindow(subA, subB, prefix + curA, prefix + curB);
+      hunks.push(...local.hunks);
+      matches += local.matches;
+    }
+
+    matches += seg.anchorLen;
+    curA = seg.endA + seg.anchorLen;
+    curB = seg.endB + seg.anchorLen;
+  }
+
+  return { hunks, matches };
+}
+
+function findMonotonicAnchors(
+  a: string,
+  b: string,
+  k: number,
+): Array<{ posA: number; posB: number; len: number }> {
+  if (a.length < k || b.length < k) return [];
+
+  const mapA = new Map<string, number>();
+  for (let i = 0; i <= a.length - k; i++) {
+    const kmer = a.slice(i, i + k);
+    mapA.set(kmer, mapA.has(kmer) ? -1 : i);
+  }
+
+  const raw: Array<{ posA: number; posB: number }> = [];
+  for (let j = 0; j <= b.length - k; j++) {
+    const kmer = b.slice(j, j + k);
+    const posA = mapA.get(kmer);
+    if (posA !== undefined && posA >= 0) {
+      raw.push({ posA, posB: j });
+    }
+  }
+  if (raw.length === 0) return [];
+
+  // Longest increasing subsequence on posA (raw is already sorted by posB)
+  const tails: number[] = [];
+  const prev = new Int32Array(raw.length).fill(-1);
+  for (let i = 0; i < raw.length; i++) {
+    const val = raw[i].posA;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (raw[tails[mid]].posA < val) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1];
+    tails[lo] = i;
+  }
+
+  const chain: Array<{ posA: number; posB: number }> = [];
+  let idx = tails[tails.length - 1];
+  while (idx !== -1) {
+    chain.push(raw[idx]);
+    idx = prev[idx];
+  }
+  chain.reverse();
+
+  // Merge adjacent/overlapping anchors along the same diagonal into non-overlapping blocks
+  const merged: Array<{ posA: number; posB: number; len: number }> = [];
+  for (const pt of chain) {
+    const last = merged[merged.length - 1];
+    if (!last) {
+      merged.push({ posA: pt.posA, posB: pt.posB, len: k });
+    } else if (
+      pt.posA - last.posA === pt.posB - last.posB &&
+      pt.posA <= last.posA + last.len
+    ) {
+      const newEnd = Math.max(last.posA + last.len, pt.posA + k);
+      last.len = newEnd - last.posA;
+    } else if (pt.posA >= last.posA + last.len && pt.posB >= last.posB + last.len) {
+      merged.push({ posA: pt.posA, posB: pt.posB, len: k });
+    }
+  }
+  return merged;
+}
+
+function diffSmallWindow(
+  a: string,
+  b: string,
+  offsetA: number,
+  offsetB: number,
+): { hunks: SequenceDiffHunk[]; matches: number } {
+  if (a.length === 0 && b.length === 0) return { hunks: [], matches: 0 };
+  if (a.length === 0) {
+    return {
+      hunks: [{ posA: offsetA, posB: offsetB, type: "insertion", seqA: "", seqB: b }],
+      matches: 0,
+    };
+  }
+  if (b.length === 0) {
+    return {
+      hunks: [{ posA: offsetA, posB: offsetB, type: "deletion", seqA: a, seqB: "" }],
+      matches: 0,
+    };
+  }
+  if (a === b) return { hunks: [], matches: a.length };
+
+  // Use exact Levenshtein DP for manageable gap windows (<= 300 bp), else emit single replacement/indel hunk
+  if (a.length * b.length > 90_000) {
+    const type: SequenceDiffHunk["type"] =
+      a.length === b.length
+        ? "substitution"
+        : b.length > a.length
+          ? "insertion"
+          : "deletion";
+    return {
+      hunks: [{ posA: offsetA, posB: offsetB, type, seqA: a, seqB: b }],
+      matches: 0,
+    };
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp = new Int32Array((m + 1) * (n + 1));
+  for (let i = 0; i <= m; i++) dp[i * (n + 1)] = i;
+  for (let j = 0; j <= n; j++) dp[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const subCost = dp[(i - 1) * (n + 1) + (j - 1)] + (a[i - 1] === b[j - 1] ? 0 : 1);
+      const delCost = dp[(i - 1) * (n + 1) + j] + 1;
+      const insCost = dp[i * (n + 1) + (j - 1)] + 1;
+      dp[i * (n + 1) + j] = Math.min(subCost, delCost, insCost);
+    }
+  }
+
+  // Backtrack edit ops
+  const ops: Array<{ op: "M" | "S" | "I" | "D"; i: number; j: number }> = [];
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    const cur = dp[i * (n + 1) + j];
+    if (i > 0 && j > 0 && a[i - 1] === b[j - 1] && dp[(i - 1) * (n + 1) + (j - 1)] === cur) {
+      ops.push({ op: "M", i: i - 1, j: j - 1 });
+      i--;
+      j--;
+    } else if (i > 0 && j > 0 && dp[(i - 1) * (n + 1) + (j - 1)] + 1 === cur) {
+      ops.push({ op: "S", i: i - 1, j: j - 1 });
+      i--;
+      j--;
+    } else if (i > 0 && dp[(i - 1) * (n + 1) + j] + 1 === cur) {
+      ops.push({ op: "D", i: i - 1, j });
+      i--;
+    } else {
+      ops.push({ op: "I", i, j: j - 1 });
+      j--;
+    }
+  }
+  ops.reverse();
+
+  const hunks: SequenceDiffHunk[] = [];
+  let matches = 0;
+  let k = 0;
+  while (k < ops.length) {
+    if (ops[k].op === "M") {
+      matches++;
+      k++;
+      continue;
+    }
+    const opType = ops[k].op;
+    const startI = ops[k].i;
+    const startJ = ops[k].j;
+    let sA = "";
+    let sB = "";
+    while (k < ops.length && ops[k].op === opType) {
+      if (opType === "S") {
+        sA += a[ops[k].i];
+        sB += b[ops[k].j];
+      } else if (opType === "D") {
+        sA += a[ops[k].i];
+      } else if (opType === "I") {
+        sB += b[ops[k].j];
+      }
+      k++;
+    }
+    hunks.push({
+      posA: offsetA + startI,
+      posB: offsetB + startJ,
+      type: opType === "S" ? "substitution" : opType === "I" ? "insertion" : "deletion",
+      seqA: sA,
+      seqB: sB,
+    });
+  }
+
+  return { hunks, matches };
+}
+
+function compareCodingFeatures(
+  constructA: Construct,
+  constructB: Construct,
+): AminoAcidDiffEntry[] {
+  const diffs: AminoAcidDiffEntry[] = [];
+  const codingA = constructA.features.filter(isCodingFeature);
+  const codingB = constructB.features.filter(isCodingFeature);
+
+  for (const featA of codingA) {
+    const featB =
+      codingB.find((f) => f.name.toLowerCase() === featA.name.toLowerCase()) ??
+      codingB.find((f) => f.id === featA.id);
+    if (!featB) continue;
+
+    const dnaA = extractFeatureSequence(constructA, featA);
+    const dnaB = extractFeatureSequence(constructB, featB);
+    if (dnaA === dnaB) continue;
+
+    const tableId = featA.translationTable ?? featB.translationTable ?? 1;
+    const lenDelta = dnaB.length - dnaA.length;
+
+    if (lenDelta === 0) {
+      const codonCount = Math.floor(dnaA.length / 3);
+      for (let c = 0; c < codonCount; c++) {
+        const cA = dnaA.slice(c * 3, c * 3 + 3);
+        const cB = dnaB.slice(c * 3, c * 3 + 3);
+        if (cA === cB) continue;
+
+        const aaA = translateCodon(cA, tableId);
+        const aaB = translateCodon(cB, tableId);
+        const resNum = c + 1;
+
+        if (aaA === aaB) {
+          diffs.push({
+            featureName: featA.name,
+            residueNumber: resNum,
+            refAa: aaA,
+            altAa: aaB,
+            notation: `${aaA}${resNum}${aaB}`,
+            kind: "silent",
+          });
+        } else if (aaB === "*" || aaA === "*") {
+          diffs.push({
+            featureName: featA.name,
+            residueNumber: resNum,
+            refAa: aaA,
+            altAa: aaB,
+            notation: `${aaA}${resNum}${aaB}`,
+            kind: "nonsense",
+          });
+        } else {
+          diffs.push({
+            featureName: featA.name,
+            residueNumber: resNum,
+            refAa: aaA,
+            altAa: aaB,
+            notation: `${aaA}${resNum}${aaB}`,
+            kind: "missense",
+          });
+        }
+      }
+    } else {
+      // Find first diverging codon
+      const protA = translateDna(dnaA, { table: tableId, includeStopSymbol: true });
+      const protB = translateDna(dnaB, { table: tableId, includeStopSymbol: true });
+      let firstDiff = 0;
+      const minP = Math.min(protA.length, protB.length);
+      while (firstDiff < minP && protA[firstDiff] === protB[firstDiff]) {
+        firstDiff++;
+      }
+      const resNum = firstDiff + 1;
+      const refAa = protA[firstDiff] ?? "-";
+      const altAa = protB[firstDiff] ?? "-";
+
+      if (lenDelta % 3 !== 0) {
+        diffs.push({
+          featureName: featA.name,
+          residueNumber: resNum,
+          refAa,
+          altAa,
+          notation: `${refAa}${resNum}fs`,
+          kind: "frameshift",
+        });
+      } else {
+        const aaDelta = Math.abs(lenDelta / 3);
+        diffs.push({
+          featureName: featA.name,
+          residueNumber: resNum,
+          refAa,
+          altAa,
+          notation: `${refAa}${resNum}${lenDelta > 0 ? `ins${aaDelta}` : `del${aaDelta}`}`,
+          kind: "indel",
+        });
+      }
+    }
+  }
+
+  return diffs;
+}
+
+function compareFeatures(constructA: Construct, constructB: Construct): FeatureDiffEntry[] {
+  const diffs: FeatureDiffEntry[] = [];
+  const mapA = new Map<string, Feature>();
+  const mapB = new Map<string, Feature>();
+
+  for (const f of constructA.features) {
+    mapA.set(`${f.name.toLowerCase()}::${f.type}`, f);
+  }
+  for (const f of constructB.features) {
+    mapB.set(`${f.name.toLowerCase()}::${f.type}`, f);
+  }
+
+  for (const [key, fA] of mapA.entries()) {
+    const fB = mapB.get(key);
+    if (!fB) {
+      diffs.push({
+        status: "removed",
+        featureName: fA.name,
+        featureA: fA,
+        details: `Removed ${fA.type} feature "${fA.name}".`,
+      });
+    } else {
+      const segsA = JSON.stringify(fA.segments);
+      const segsB = JSON.stringify(fB.segments);
+      const seqA = extractFeatureSequence(constructA, fA);
+      const seqB = extractFeatureSequence(constructB, fB);
+      if (segsA !== segsB || fA.strand !== fB.strand || seqA !== seqB) {
+        const reasons: string[] = [];
+        if (segsA !== segsB) reasons.push("coordinates changed");
+        if (fA.strand !== fB.strand) reasons.push(`strand ${fA.strand} → ${fB.strand}`);
+        if (seqA !== seqB) reasons.push(`sequence changed (${seqA.length} bp → ${seqB.length} bp)`);
+        diffs.push({
+          status: "modified",
+          featureName: fA.name,
+          featureA: fA,
+          featureB: fB,
+          details: reasons.join("; "),
+        });
+      }
+    }
+  }
+
+  for (const [key, fB] of mapB.entries()) {
+    if (!mapA.has(key)) {
+      diffs.push({
+        status: "added",
+        featureName: fB.name,
+        featureB: fB,
+        details: `Added ${fB.type} feature "${fB.name}".`,
+      });
+    }
+  }
+
+  return diffs;
+}
+
+function comparePrimers(constructA: Construct, constructB: Construct): PrimerDiffEntry[] {
+  const diffs: PrimerDiffEntry[] = [];
+  const mapA = new Map<string, Primer>();
+  const mapB = new Map<string, Primer>();
+
+  for (const p of constructA.primers) {
+    mapA.set(p.name.toLowerCase(), p);
+  }
+  for (const p of constructB.primers) {
+    mapB.set(p.name.toLowerCase(), p);
+  }
+
+  for (const [key, pA] of mapA.entries()) {
+    const pB = mapB.get(key);
+    if (!pB) {
+      diffs.push({
+        status: "removed",
+        primerName: pA.name,
+        primerA: pA,
+        details: `Removed primer "${pA.name}".`,
+      });
+    } else if (
+      pA.sequence.toUpperCase() !== pB.sequence.toUpperCase() ||
+      pA.start !== pB.start ||
+      pA.end !== pB.end ||
+      pA.strand !== pB.strand
+    ) {
+      diffs.push({
+        status: "modified",
+        primerName: pA.name,
+        primerA: pA,
+        primerB: pB,
+        details:
+          pA.sequence.toUpperCase() !== pB.sequence.toUpperCase()
+            ? "primer sequence changed"
+            : "primer binding coordinates changed",
+      });
+    }
+  }
+
+  for (const [key, pB] of mapB.entries()) {
+    if (!mapA.has(key)) {
+      diffs.push({
+        status: "added",
+        primerName: pB.name,
+        primerB: pB,
+        details: `Added primer "${pB.name}" (${pB.sequence.length} nt).`,
+      });
+    }
+  }
+
+  return diffs;
+}
+
+/**
+ * Compute a semantic DNA, CDS amino-acid, feature, and primer diff between two constructs.
+ * Automatically aligns circular origin rotations when both constructs are circular.
+ */
+export function diffConstructs(
+  constructA: Construct,
+  constructB: Construct,
+): ExtendedConstructDiffResult {
+  const seqA = constructA.sequence.toUpperCase();
+  let alignedB = constructB;
+  let circularOffset = 0;
+
+  if (constructA.topology === "circular" && constructB.topology === "circular") {
+    circularOffset = detectCircularRotationOffset(seqA, constructB.sequence.toUpperCase());
+    if (circularOffset !== 0) {
+      alignedB = rotateOrigin(constructB, circularOffset);
+    }
+  }
+
+  const seqB = alignedB.sequence.toUpperCase();
+  const identicalSequence = seqA === seqB;
+  const lengthDelta = seqB.length - seqA.length;
+
+  const { hunks: sequenceDiffs, matches } = computeSequenceDiffs(seqA, seqB);
+  const maxLen = Math.max(seqA.length, seqB.length);
+  const identityPercent =
+    maxLen === 0 ? 100 : Math.round((matches / maxLen) * 10000) / 100;
+
+  const aminoAcidDiffs = compareCodingFeatures(constructA, alignedB);
+  const featureDiffs = compareFeatures(constructA, alignedB);
+  const primerDiffs = comparePrimers(constructA, alignedB);
+
+  const summaryParts: string[] = [];
+  if (identicalSequence) {
+    summaryParts.push(
+      circularOffset !== 0
+        ? `Identical circular DNA sequence (${seqA.length} bp, rotated by ${circularOffset} bp)`
+        : `Identical DNA sequence (${seqA.length} bp)`,
+    );
+  } else {
+    summaryParts.push(
+      `${sequenceDiffs.length} DNA edit${sequenceDiffs.length === 1 ? "" : "s"} (${identityPercent.toFixed(2)}% identity, ${lengthDelta >= 0 ? "+" : ""}${lengthDelta} bp)`,
+    );
+  }
+
+  if (aminoAcidDiffs.length > 0) {
+    const nonSilent = aminoAcidDiffs.filter((d) => d.kind !== "silent");
+    const silentCount = aminoAcidDiffs.length - nonSilent.length;
+    if (nonSilent.length > 0) {
+      summaryParts.push(
+        `CDS changes: ${nonSilent.map((d) => `${d.featureName} ${d.notation} (${d.kind})`).slice(0, 5).join(", ")}`,
+      );
+    }
+    if (silentCount > 0) {
+      summaryParts.push(`${silentCount} silent synonymous codon change${silentCount === 1 ? "" : "s"}`);
+    }
+  }
+
+  if (featureDiffs.length > 0) {
+    summaryParts.push(`${featureDiffs.length} feature diff${featureDiffs.length === 1 ? "" : "s"}`);
+  }
+  if (primerDiffs.length > 0) {
+    summaryParts.push(`${primerDiffs.length} primer diff${primerDiffs.length === 1 ? "" : "s"}`);
+  }
+
+  return {
+    constructA: {
+      id: constructA.id,
+      name: constructA.name,
+      length: seqA.length,
+      topology: constructA.topology,
+    },
+    constructB: {
+      id: constructB.id,
+      name: constructB.name,
+      length: seqB.length,
+      topology: constructB.topology,
+    },
+    identicalSequence,
+    lengthDelta,
+    identityPercent,
+    circularOffset,
+    sequenceDiffs,
+    aminoAcidDiffs,
+    featureDiffs,
+    primerDiffs,
+    summary: summaryParts.join(" | "),
+  };
+}

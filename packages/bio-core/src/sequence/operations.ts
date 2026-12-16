@@ -1,0 +1,794 @@
+/**
+ * Circular-aware sequence operations: slicing, editing, origin rotation, and motif search
+ * (IUPAC, regex, reverse strand, circular wrap-around, and 6-frame protein translation search).
+ */
+
+import type {
+  AlignmentRecord,
+  Construct,
+  CrisprGuide,
+  Feature,
+  FeatureSegment,
+  Primer,
+  Topology,
+} from "../types/construct";
+import {
+  isPalindromicIupac,
+  iupacMatchesBase,
+  iupacToRegex,
+  normalizeSequence,
+  reverseComplement,
+} from "./iupac";
+import { translateDna } from "./translation";
+
+function mod(n: number, m: number): number {
+  return ((n % m) + m) % m;
+}
+
+/**
+ * Slice a DNA/RNA/protein sequence with circular wrap-around awareness.
+ *
+ * - For `linear`: clamps `[start, end)` to `[0, seq.length]`.
+ * - For `circular`:
+ *   - `start === end`: returns `""`.
+ *   - `start > end`: wraps around origin (`seq.slice(s) + seq.slice(0, e)`).
+ *   - `end > seq.length` or `start < 0`: extracts `end - start` characters wrapping modulo `seq.length`.
+ */
+export function sliceCircular(
+  seq: string,
+  start: number,
+  end: number,
+  topology: Topology = "circular",
+): string {
+  const len = seq.length;
+  if (len === 0) return "";
+
+  if (topology === "linear") {
+    const s = Math.max(0, Math.min(len, start));
+    const e = Math.max(0, Math.min(len, end));
+    if (s >= e) return "";
+    return seq.slice(s, e);
+  }
+
+  if (start === end) return "";
+
+  // Explicit wrap-around interval (start > end, both within/near [0, len])
+  if (start > end) {
+    const s = mod(start, len);
+    const e = mod(end, len);
+    if (e === 0) return seq.slice(s);
+    if (s < e) return seq.slice(s, e);
+    return seq.slice(s) + seq.slice(0, e);
+  }
+
+  // start < end
+  const sliceLen = end - start;
+  if (start >= 0 && end <= len) {
+    return seq.slice(start, end);
+  }
+
+  let out = "";
+  let pos = mod(start, len);
+  let remaining = sliceLen;
+  while (remaining > 0) {
+    const chunk = Math.min(remaining, len - pos);
+    out += seq.slice(pos, pos + chunk);
+    remaining -= chunk;
+    pos = 0;
+  }
+  return out;
+}
+
+/** Normalize a potentially wrap-around segment (`start > end`) into 1 or 2 linear segments in `[0, len]`. */
+function expandSegment(seg: FeatureSegment, len: number): FeatureSegment[] {
+  if (len === 0) return [];
+  if (seg.start <= seg.end) {
+    const s = Math.max(0, Math.min(len, seg.start));
+    const e = Math.max(0, Math.min(len, seg.end));
+    return e > s ? [{ start: s, end: e }] : [];
+  }
+  // Wrap-around segment
+  const out: FeatureSegment[] = [];
+  if (seg.start < len) out.push({ start: seg.start, end: len });
+  if (seg.end > 0) out.push({ start: 0, end: Math.min(len, seg.end) });
+  return out;
+}
+
+/** Merge contiguous adjacent segments (e.g. after rotating an origin-wrapping feature away from 0). */
+function mergeAdjacentSegments(segments: FeatureSegment[]): FeatureSegment[] {
+  if (segments.length <= 1) return segments;
+  const merged: FeatureSegment[] = [{ ...segments[0] }];
+  for (let i = 1; i < segments.length; i++) {
+    const prev = merged[merged.length - 1];
+    const curr = segments[i];
+    if (prev.end === curr.start) {
+      prev.end = curr.end;
+    } else {
+      merged.push({ ...curr });
+    }
+  }
+  return merged;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+/**
+ * Insert a sequence at 0-indexed `position`, updating all feature segments and primers immutably.
+ */
+export function insertSequence(
+  construct: Construct,
+  position: number,
+  insertSeq: string,
+): Construct {
+  const len = construct.sequence.length;
+  const pos =
+    construct.topology === "circular" && len > 0
+      ? position === len
+        ? len
+        : mod(position, len)
+      : Math.max(0, Math.min(len, position));
+
+  const cleanInsert = normalizeSequence(insertSeq, construct.moleculeType);
+  if (cleanInsert.length === 0) {
+    return { ...construct };
+  }
+
+  const insLen = cleanInsert.length;
+  const newSeq = construct.sequence.slice(0, pos) + cleanInsert + construct.sequence.slice(pos);
+
+  const shiftSeg = (seg: FeatureSegment): FeatureSegment => {
+    if (seg.end <= pos) return { ...seg };
+    if (seg.start >= pos) return { start: seg.start + insLen, end: seg.end + insLen };
+    // Segment spans insertion point
+    return { start: seg.start, end: seg.end + insLen };
+  };
+
+  const features: Feature[] = construct.features.map((f) => ({
+    ...f,
+    segments: f.segments.flatMap((s) => expandSegment(s, len)).map(shiftSeg),
+  }));
+
+  const primers: Primer[] = construct.primers.map((p) => {
+    if (p.start <= p.end) {
+      const updated = shiftSeg({ start: p.start, end: p.end });
+      return { ...p, start: updated.start, end: updated.end };
+    }
+    // Wrapping primer
+    const newStart = p.start >= pos ? p.start + insLen : p.start;
+    const newEnd = p.end > pos ? p.end + insLen : p.end;
+    return { ...p, start: newStart, end: newEnd };
+  });
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    features,
+    primers,
+    metadata: {
+      ...construct.metadata,
+      updatedAt: nowIso(),
+    },
+  };
+}
+
+/**
+ * Adjust a single linear segment `[seg.start, seg.end)` when deleting `[delStart, delEnd)`.
+ * Returns `null` if the segment is completely deleted.
+ */
+function adjustSegmentForLinearDelete(
+  seg: FeatureSegment,
+  delStart: number,
+  delEnd: number,
+): FeatureSegment | null {
+  const delLen = delEnd - delStart;
+  if (delLen <= 0) return { ...seg };
+
+  // Completely before deleted range
+  if (seg.end <= delStart) return { ...seg };
+  // Completely after deleted range
+  if (seg.start >= delEnd) return { start: seg.start - delLen, end: seg.end - delLen };
+  // Completely inside deleted range
+  if (seg.start >= delStart && seg.end <= delEnd) return null;
+  // Encompasses deleted range
+  if (seg.start < delStart && seg.end > delEnd) {
+    return { start: seg.start, end: seg.end - delLen };
+  }
+  // Overlaps left side of deleted range
+  if (seg.start < delStart && seg.end > delStart) {
+    return { start: seg.start, end: delStart };
+  }
+  // Overlaps right side of deleted range
+  return { start: delStart, end: seg.end - delLen };
+}
+
+/**
+ * Delete a 0-indexed half-open range `[start, end)` from a construct, updating features and primers.
+ * For circular constructs, supports wrap-around deletion when `start > end`.
+ */
+export function deleteRange(construct: Construct, start: number, end: number): Construct {
+  const len = construct.sequence.length;
+  if (len === 0 || start === end) return { ...construct };
+
+  // Wrap-around deletion on circular construct: delete [start, len) AND [0, end)
+  if (construct.topology === "circular" && start > end) {
+    const s = mod(start, len);
+    const e = mod(end, len);
+    const afterTailDelete = deleteRange(construct, s, len);
+    return deleteRange(afterTailDelete, 0, e);
+  }
+
+  const delStart = Math.max(0, Math.min(len, start));
+  const delEnd = Math.max(0, Math.min(len, end));
+  if (delStart >= delEnd) return { ...construct };
+
+  const newSeq = construct.sequence.slice(0, delStart) + construct.sequence.slice(delEnd);
+
+  const features: Feature[] = [];
+  for (const f of construct.features) {
+    const updatedSegments = f.segments
+      .flatMap((s) => expandSegment(s, len))
+      .map((s) => adjustSegmentForLinearDelete(s, delStart, delEnd))
+      .filter((s): s is FeatureSegment => s !== null && s.end > s.start);
+
+    if (updatedSegments.length > 0) {
+      features.push({
+        ...f,
+        segments: mergeAdjacentSegments(updatedSegments),
+      });
+    }
+  }
+
+  const primers: Primer[] = [];
+  for (const p of construct.primers) {
+    if (p.start <= p.end) {
+      const updated = adjustSegmentForLinearDelete({ start: p.start, end: p.end }, delStart, delEnd);
+      if (updated && updated.end > updated.start) {
+        primers.push({ ...p, start: updated.start, end: updated.end });
+      }
+    } else {
+      // Wrapping primer: adjust both pieces
+      const p1 = adjustSegmentForLinearDelete({ start: p.start, end: len }, delStart, delEnd);
+      const p2 = adjustSegmentForLinearDelete({ start: 0, end: p.end }, delStart, delEnd);
+      if (p1 && p2) {
+        primers.push({ ...p, start: p1.start, end: p2.end });
+      } else if (p1) {
+        primers.push({ ...p, start: p1.start, end: p1.end });
+      } else if (p2) {
+        primers.push({ ...p, start: p2.start, end: p2.end });
+      }
+    }
+  }
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    features,
+    primers,
+    metadata: {
+      ...construct.metadata,
+      updatedAt: nowIso(),
+    },
+  };
+}
+
+/**
+ * Replace a 0-indexed half-open range `[start, end)` with `replacementSeq`.
+ * Preserves features encompassing the replaced region (ideal for mutagenesis/substitutions).
+ */
+export function replaceRange(
+  construct: Construct,
+  start: number,
+  end: number,
+  replacementSeq: string,
+): Construct {
+  const len = construct.sequence.length;
+  const cleanRep = normalizeSequence(replacementSeq, construct.moleculeType);
+
+  if (construct.topology === "circular" && start > end) {
+    const deleted = deleteRange(construct, start, end);
+    return insertSequence(deleted, deleted.sequence.length, cleanRep);
+  }
+
+  const repStart = Math.max(0, Math.min(len, start));
+  const repEnd = Math.max(0, Math.min(len, end));
+  const delLen = Math.max(0, repEnd - repStart);
+  const insLen = cleanRep.length;
+  const delta = insLen - delLen;
+
+  const newSeq = construct.sequence.slice(0, repStart) + cleanRep + construct.sequence.slice(repEnd);
+
+  const adjustSeg = (seg: FeatureSegment): FeatureSegment | null => {
+    if (seg.end <= repStart) return { ...seg };
+    if (seg.start >= repEnd) return { start: seg.start + delta, end: seg.end + delta };
+    if (seg.start <= repStart && seg.end >= repEnd) {
+      // Feature spans or exactly matches the replaced range
+      const newEnd = seg.end + delta;
+      return newEnd > seg.start ? { start: seg.start, end: newEnd } : null;
+    }
+    if (seg.start >= repStart && seg.end <= repEnd) {
+      // Completely replaced
+      return null;
+    }
+    if (seg.start < repStart && seg.end > repStart) {
+      return { start: seg.start, end: repStart };
+    }
+    return { start: repStart + insLen, end: seg.end + delta };
+  };
+
+  const features: Feature[] = [];
+  for (const f of construct.features) {
+    const updatedSegments = f.segments
+      .flatMap((s) => expandSegment(s, len))
+      .map(adjustSeg)
+      .filter((s): s is FeatureSegment => s !== null && s.end > s.start);
+
+    if (updatedSegments.length > 0) {
+      features.push({
+        ...f,
+        segments: mergeAdjacentSegments(updatedSegments),
+      });
+    }
+  }
+
+  const primers: Primer[] = [];
+  for (const p of construct.primers) {
+    if (p.start <= p.end) {
+      const updated = adjustSeg({ start: p.start, end: p.end });
+      if (updated && updated.end > updated.start) {
+        primers.push({ ...p, start: updated.start, end: updated.end });
+      }
+    } else {
+      const p1 = adjustSeg({ start: p.start, end: len });
+      const p2 = adjustSeg({ start: 0, end: p.end });
+      if (p1 && p2) {
+        primers.push({ ...p, start: p1.start, end: p2.end });
+      } else if (p1) {
+        primers.push({ ...p, start: p1.start, end: p1.end });
+      } else if (p2) {
+        primers.push({ ...p, start: p2.start, end: p2.end });
+      }
+    }
+  }
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    features,
+    primers,
+    metadata: {
+      ...construct.metadata,
+      updatedAt: nowIso(),
+    },
+  };
+}
+
+/**
+ * Rotate the origin (position 0) of a circular construct to `newOrigin`.
+ * Accurately transforms all feature segments (splitting newly wrapping features and
+ * re-merging previously split origin-wrapping features), primers, alignments, and CRISPR guides.
+ */
+export function rotateOrigin(construct: Construct, newOrigin: number): Construct {
+  if (construct.topology !== "circular") {
+    throw new Error("Cannot rotate origin of a linear construct");
+  }
+  const len = construct.sequence.length;
+  if (len === 0) return { ...construct };
+
+  const shift = mod(newOrigin, len);
+  if (shift === 0) {
+    return {
+      ...construct,
+      features: construct.features.map((f) => ({
+        ...f,
+        segments: f.segments.map((s) => ({ ...s })),
+      })),
+      primers: construct.primers.map((p) => ({ ...p })),
+      alignments: construct.alignments.map((a) => ({ ...a })),
+      crisprGuides: construct.crisprGuides?.map((g) => ({ ...g })),
+    };
+  }
+
+  const newSeq = construct.sequence.slice(shift) + construct.sequence.slice(0, shift);
+
+  const rotateLinearSeg = (seg: FeatureSegment): FeatureSegment[] => {
+    const segLen = seg.end - seg.start;
+    if (segLen <= 0) return [];
+    const ns = mod(seg.start - shift, len);
+    if (ns + segLen <= len) {
+      return [{ start: ns, end: ns + segLen }];
+    }
+    return [
+      { start: ns, end: len },
+      { start: 0, end: ns + segLen - len },
+    ];
+  };
+
+  const features: Feature[] = construct.features.map((f) => {
+    const expanded = f.segments.flatMap((s) => expandSegment(s, len));
+    const rotated = expanded.flatMap(rotateLinearSeg);
+    return {
+      ...f,
+      segments: mergeAdjacentSegments(rotated),
+    };
+  });
+
+  const rotateSpan = (start: number, end: number): { start: number; end: number; wraps: boolean } => {
+    const spanLen = start <= end ? end - start : len - start + end;
+    const ns = mod(start - shift, len);
+    if (ns + spanLen <= len) {
+      return { start: ns, end: ns + spanLen, wraps: false };
+    }
+    return { start: ns, end: mod(ns + spanLen, len), wraps: true };
+  };
+
+  const primers: Primer[] = construct.primers.map((p) => {
+    const { start, end } = rotateSpan(p.start, p.end);
+    return { ...p, start, end };
+  });
+
+  const alignments: AlignmentRecord[] = construct.alignments.map((a) => {
+    const { start, end, wraps } = rotateSpan(a.refStart, a.refEnd);
+    return {
+      ...a,
+      refStart: start,
+      refEnd: end,
+      wrapsOrigin: wraps,
+      variants: a.variants.map((v) => ({
+        ...v,
+        refPos: mod(v.refPos - shift, len),
+        refEnd: mod(v.refEnd - shift, len),
+      })),
+    };
+  });
+
+  const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides?.map((g) => {
+    const { start, end } = rotateSpan(g.start, g.end);
+    return {
+      ...g,
+      start,
+      end,
+      cutPosition: mod(g.cutPosition - shift, len),
+    };
+  });
+
+  return {
+    ...construct,
+    sequence: newSeq,
+    features,
+    primers,
+    alignments,
+    crisprGuides,
+    metadata: {
+      ...construct.metadata,
+      updatedAt: nowIso(),
+    },
+  };
+}
+
+export type MotifSearchMode = "iupac" | "regex" | "protein";
+
+export interface MotifSearchOptions {
+  /** Search mode: "iupac" (default), "regex", or "protein" (6-frame translation search). */
+  mode?: MotifSearchMode;
+  /** Strand to search: "both" (default), 1, or -1. */
+  strand?: "both" | 1 | -1;
+  /** Sequence topology (defaults to construct.topology if Construct passed, else "linear"). */
+  topology?: Topology;
+  /** Allow overlapping matches (default: true). */
+  allowOverlaps?: boolean;
+  /** Maximum allowed mismatches (only used in "iupac" mode; default: 0). */
+  maxMismatches?: number;
+  /** Genetic code table ID for "protein" mode (default: 1). */
+  translationTable?: number;
+  /** Include reverse-strand duplicate hits for palindromic IUPAC motifs (default: false). */
+  includePalindromicReverse?: boolean;
+}
+
+export interface MotifMatch {
+  /** 0-indexed start on the forward strand. */
+  start: number;
+  /** 0-indexed exclusive end on the forward strand (for circular wrap-around, end <= start). */
+  end: number;
+  /** Length of the matched DNA region in bp. */
+  length: number;
+  strand: 1 | -1;
+  /** Matched DNA sequence oriented 5'->3' on the matching strand. */
+  matchedSequence: string;
+  wrapsOrigin: boolean;
+  mismatches?: number;
+  /** Reading frame for protein searches (1, 2, 3, -1, -2, -3). */
+  frame?: 1 | 2 | 3 | -1 | -2 | -3;
+  /** Matched amino acid sequence for protein searches. */
+  matchedProtein?: string;
+}
+
+/**
+ * Search a sequence or Construct for an IUPAC DNA motif, JavaScript regex, or
+ * amino acid sequence (across all 6 reading frames), with full circular wrap-around support.
+ */
+export function searchMotif(
+  target: string | Pick<Construct, "sequence" | "topology">,
+  query: string,
+  options: MotifSearchOptions = {},
+): MotifMatch[] {
+  const seq = (typeof target === "string" ? target : target.sequence).toUpperCase();
+  const topology: Topology =
+    options.topology ?? (typeof target === "string" ? "linear" : target.topology);
+  const {
+    mode = "iupac",
+    strand = "both",
+    allowOverlaps = true,
+    maxMismatches = 0,
+    translationTable = 1,
+    includePalindromicReverse = false,
+  } = options;
+
+  const cleanQuery = query.trim();
+  const len = seq.length;
+  if (len === 0 || cleanQuery.length === 0) return [];
+
+  if (mode === "protein") {
+    return searchProteinSixFrames(seq, cleanQuery.toUpperCase(), {
+      topology,
+      strand,
+      allowOverlaps,
+      translationTable,
+    });
+  }
+
+  if (mode === "iupac" && maxMismatches > 0) {
+    return searchIupacWithMismatches(seq, cleanQuery.toUpperCase(), {
+      topology,
+      strand,
+      maxMismatches,
+      includePalindromicReverse,
+    });
+  }
+
+  const results: MotifMatch[] = [];
+  const queryUpper = cleanQuery.toUpperCase();
+  const isPalindromic = mode === "iupac" && isPalindromicIupac(queryUpper);
+
+  const searchForward = strand === "both" || strand === 1;
+  const searchReverse =
+    (strand === "both" || strand === -1) && !(strand === "both" && isPalindromic && !includePalindromicReverse);
+
+  if (mode === "iupac") {
+    const qLen = queryUpper.length;
+    if (qLen > len) return [];
+    const searchStr = topology === "circular" ? seq + seq.slice(0, qLen - 1) : seq;
+
+    if (searchForward) {
+      const regex = iupacToRegex(queryUpper, { flags: "gi" });
+      scanRegexOnStrand(searchStr, len, regex, 1, allowOverlaps, results);
+    }
+    if (searchReverse) {
+      const rcQuery = reverseComplement(queryUpper, false);
+      const regex = iupacToRegex(rcQuery, { flags: "gi" });
+      const revHits: MotifMatch[] = [];
+      scanRegexOnStrand(searchStr, len, regex, -1, allowOverlaps, revHits);
+      for (const hit of revHits) {
+        hit.matchedSequence = reverseComplement(hit.matchedSequence, false);
+        results.push(hit);
+      }
+    }
+  } else {
+    // mode === "regex"
+    const searchStr = topology === "circular" ? seq + seq.slice(0, len - 1) : seq;
+    const regex = new RegExp(cleanQuery, "gi");
+
+    if (searchForward) {
+      scanRegexOnStrand(searchStr, len, regex, 1, allowOverlaps, results);
+    }
+    if (searchReverse) {
+      const rcSeq = reverseComplement(seq, false);
+      const rcSearchStr = topology === "circular" ? rcSeq + rcSeq.slice(0, len - 1) : rcSeq;
+      const rcRegex = new RegExp(cleanQuery, "gi");
+      const rawRcHits: MotifMatch[] = [];
+      scanRegexOnStrand(rcSearchStr, len, rcRegex, 1, allowOverlaps, rawRcHits);
+      for (const hit of rawRcHits) {
+        const matchLen = hit.length;
+        const rcEnd = hit.start + matchLen;
+        const fwdStart = mod(len - rcEnd, len);
+        const fwdEndRaw = len - hit.start;
+        const wrapsOrigin = fwdStart + matchLen > len;
+        const fwdEnd = wrapsOrigin ? mod(fwdStart + matchLen, len) : fwdEndRaw;
+        results.push({
+          start: fwdStart,
+          end: fwdEnd,
+          length: matchLen,
+          strand: -1,
+          matchedSequence: hit.matchedSequence,
+          wrapsOrigin,
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => a.start - b.start || b.strand - a.strand);
+  return results;
+}
+
+function scanRegexOnStrand(
+  searchStr: string,
+  originalLen: number,
+  regex: RegExp,
+  strand: 1 | -1,
+  allowOverlaps: boolean,
+  out: MotifMatch[],
+): void {
+  regex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(searchStr)) !== null) {
+    const start = match.index;
+    const matchedStr = match[0];
+    if (matchedStr.length === 0) {
+      regex.lastIndex = start + 1;
+      continue;
+    }
+    if (start >= originalLen) break;
+    if (matchedStr.length <= originalLen) {
+      const wrapsOrigin = start + matchedStr.length > originalLen;
+      const end = wrapsOrigin ? mod(start + matchedStr.length, originalLen) : start + matchedStr.length;
+      out.push({
+        start,
+        end,
+        length: matchedStr.length,
+        strand,
+        matchedSequence: matchedStr,
+        wrapsOrigin,
+      });
+    }
+    regex.lastIndex = allowOverlaps ? start + 1 : start + matchedStr.length;
+  }
+}
+
+function searchIupacWithMismatches(
+  seq: string,
+  pattern: string,
+  opts: {
+    topology: Topology;
+    strand: "both" | 1 | -1;
+    maxMismatches: number;
+    includePalindromicReverse: boolean;
+  },
+): MotifMatch[] {
+  const len = seq.length;
+  const pLen = pattern.length;
+  if (pLen > len) return [];
+
+  const searchStr = opts.topology === "circular" ? seq + seq.slice(0, pLen - 1) : seq;
+  const maxStart = opts.topology === "circular" ? len : len - pLen + 1;
+  const isPal = isPalindromicIupac(pattern);
+  const rcPattern = reverseComplement(pattern, false);
+  const results: MotifMatch[] = [];
+
+  const scan = (pat: string, strandVal: 1 | -1) => {
+    for (let i = 0; i < maxStart; i++) {
+      let mm = 0;
+      for (let j = 0; j < pLen; j++) {
+        if (!iupacMatchesBase(pat[j], searchStr[i + j])) {
+          mm++;
+          if (mm > opts.maxMismatches) break;
+        }
+      }
+      if (mm <= opts.maxMismatches) {
+        const wrapsOrigin = i + pLen > len;
+        const end = wrapsOrigin ? mod(i + pLen, len) : i + pLen;
+        const rawSlice = searchStr.slice(i, i + pLen);
+        results.push({
+          start: i,
+          end,
+          length: pLen,
+          strand: strandVal,
+          matchedSequence: strandVal === 1 ? rawSlice : reverseComplement(rawSlice, false),
+          wrapsOrigin,
+          mismatches: mm,
+        });
+      }
+    }
+  };
+
+  if (opts.strand === "both" || opts.strand === 1) scan(pattern, 1);
+  if (
+    (opts.strand === "both" || opts.strand === -1) &&
+    !(opts.strand === "both" && isPal && !opts.includePalindromicReverse)
+  ) {
+    scan(rcPattern, -1);
+  }
+
+  results.sort((a, b) => a.start - b.start || b.strand - a.strand);
+  return results;
+}
+
+function proteinMatches(queryAa: string, candidateAa: string): boolean {
+  if (queryAa.length !== candidateAa.length) return false;
+  for (let i = 0; i < queryAa.length; i++) {
+    if (queryAa[i] !== "X" && queryAa[i] !== candidateAa[i]) return false;
+  }
+  return true;
+}
+
+function searchProteinSixFrames(
+  seq: string,
+  aaQuery: string,
+  opts: {
+    topology: Topology;
+    strand: "both" | 1 | -1;
+    allowOverlaps: boolean;
+    translationTable: number;
+  },
+): MotifMatch[] {
+  const len = seq.length;
+  const dnaLen = aaQuery.length * 3;
+  if (dnaLen === 0 || dnaLen > len) return [];
+
+  const results: MotifMatch[] = [];
+  const seen = new Set<string>();
+
+  const scanStrand = (strandSeq: string, strandVal: 1 | -1) => {
+    const ext = opts.topology === "circular" ? strandSeq + strandSeq.slice(0, dnaLen - 1) : strandSeq;
+    for (const offset of [0, 1, 2] as const) {
+      const protein = translateDna(ext, {
+        table: opts.translationTable,
+        frame: offset,
+        includeStopSymbol: true,
+      });
+      const frame = (strandVal === 1 ? offset + 1 : -(offset + 1)) as 1 | 2 | 3 | -1 | -2 | -3;
+
+      for (let aaIdx = 0; aaIdx + aaQuery.length <= protein.length; aaIdx++) {
+        const sub = protein.slice(aaIdx, aaIdx + aaQuery.length);
+        if (!proteinMatches(aaQuery, sub)) continue;
+
+        const dnaStart = offset + aaIdx * 3;
+        if (dnaStart >= len) break;
+
+        let fwdStart: number;
+        let fwdEnd: number;
+        let wrapsOrigin: boolean;
+
+        if (strandVal === 1) {
+          fwdStart = dnaStart;
+          wrapsOrigin = dnaStart + dnaLen > len;
+          fwdEnd = wrapsOrigin ? mod(dnaStart + dnaLen, len) : dnaStart + dnaLen;
+        } else {
+          const rcEnd = dnaStart + dnaLen;
+          fwdStart = mod(len - rcEnd, len);
+          wrapsOrigin = fwdStart + dnaLen > len;
+          fwdEnd = wrapsOrigin ? mod(fwdStart + dnaLen, len) : len - dnaStart;
+        }
+
+        const key = `${strandVal}:${fwdStart}:${fwdEnd}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          results.push({
+            start: fwdStart,
+            end: fwdEnd,
+            length: dnaLen,
+            strand: strandVal,
+            matchedSequence: ext.slice(dnaStart, dnaStart + dnaLen),
+            wrapsOrigin,
+            frame,
+            matchedProtein: sub,
+          });
+        }
+
+        if (!opts.allowOverlaps) {
+          aaIdx += aaQuery.length - 1;
+        }
+      }
+    }
+  };
+
+  if (opts.strand === "both" || opts.strand === 1) {
+    scanStrand(seq, 1);
+  }
+  if (opts.strand === "both" || opts.strand === -1) {
+    scanStrand(reverseComplement(seq, false), -1);
+  }
+
+  results.sort((a, b) => a.start - b.start || b.strand - a.strand);
+  return results;
+}

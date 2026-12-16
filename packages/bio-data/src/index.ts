@@ -3,7 +3,14 @@
  * Curated open scientific datasets (REBASE enzymes, common plasmid features,
  * Potapov overhang fidelity matrices, codon tables, DNA ladders, CRISPR models).
  *
- * Wave 1 (`data-curator`) populates dataset modules and re-exports them here.
+ * Zero runtime dependencies; structurally compatible with @crackgene/bio-core types.
  */
 
 export const BIO_DATA_VERSION = "0.1.0" as const;
+
+export * from "./rebase-enzymes";
+export * from "./common-features";
+export * from "./potapov-fidelity";
+export * from "./codon-tables";
+export * from "./dna-ladders";
+export * from "./crispr-models";
