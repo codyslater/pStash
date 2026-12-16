@@ -30,9 +30,6 @@ jobs:
       - name: Typecheck all workspaces
         run: npm run typecheck
 
-      - name: Run unit & integration tests
-        run: npm test
-
       - name: Build web frontend
         run: npm run build:web
 
@@ -41,6 +38,9 @@ jobs:
 
       - name: Build MCP server package
         run: npm run build:mcp
+
+      - name: Run unit & integration tests
+        run: npm test
 
   desktop-rust-check:
     name: Tauri Desktop Cargo Check (${{ matrix.os }})
