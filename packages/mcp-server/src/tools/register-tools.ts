@@ -90,6 +90,27 @@ import {
   searchMotif,
   serializeConstruct,
   simulateAgaroseGel,
+  EXPERIMENT_STRATEGIES,
+  VENDOR_BUCKETS,
+  VendorOrderError,
+  checkTwistLimits,
+  exportIdtEblocksPlateCsv,
+  exportIdtGblocksCsv,
+  exportIdtOligoOrder,
+  exportIdtOpoolsCsv,
+  exportTwistClonalManifestTsv,
+  exportTwistFasta,
+  exportTwistUploadCsv,
+  formatTwistLimitsTsv,
+  matchInventory,
+  parseExperimentTable,
+  parseInventorySnapshot,
+  planExperimentOrders,
+  planIdtOligoOrder,
+  type ExperimentOrderSpec,
+  type InventoryRecord,
+  type ReuseCandidate,
+  type VendorSequenceEntry,
   simulateDigest,
   simulateGatewayBP,
   simulateGatewayLR,
@@ -170,6 +191,8 @@ export const ALL_TOOL_NAMES = [
   "rna_fold_mfe",
   "assay_analyze_plate",
   "assemble_sanger_contig",
+  "order_export_vendor_sheet",
+  "order_plan_experiment",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -421,6 +444,23 @@ function resolveCloningPart(
     reverseComplement: input.reverseComplement,
     label: input.label,
   };
+}
+
+function vaultInventory(vault: VaultManager, warnings: string[]): InventoryRecord[] {
+  const out: InventoryRecord[] = [];
+  for (const o of vault.readOligos()) {
+    out.push({ id: `vault-oligo:${o.id}`, name: o.name, sequence: o.sequence, kind: "oligo", source: "vault:oligos", location: o.boxLocation });
+  }
+  for (const summary of vault.listConstructs()) {
+    if (summary.moleculeType === "protein") continue;
+    try {
+      const { construct } = vault.loadConstruct(summary.relativePath);
+      out.push({ id: `vault:${summary.id}`, name: summary.name, sequence: construct.sequence, kind: "construct", source: "vault", location: summary.relativePath, topology: construct.topology });
+    } catch (e) {
+      warnings.push(`vault construct ${summary.relativePath} skipped in reuse check: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return out;
 }
 
 function normalizeExportFormat(fmt: string): ExportFormat | "svg" {
@@ -3615,6 +3655,286 @@ export function registerAllTools(
           ...(savedPath ? { savedPath } : {}),
         });
       } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+  // 52. order_export_vendor_sheet
+  server.registerTool(
+    "order_export_vendor_sheet",
+    {
+      title: "Export Vendor Order Sheet (IDT / Twist) with Reuse Check",
+      description:
+        "Build a deterministic, fail-closed order-ready upload file for IDT (oligos, plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes). Items already in the vault or in supplied inventory snapshots (exact, reverse-complement, or circular rotation) are marked HAVE_IT and excluded from the vendor file. No vendor API is contacted.",
+      inputSchema: {
+        vendorFormat: z.enum([
+          "idt_bulk_csv",
+          "idt_bulk_tsv",
+          "idt_plate",
+          "idt_gblocks_csv",
+          "idt_eblocks_plate",
+          "idt_opools_csv",
+          "twist_gene_fragments_csv",
+          "twist_clonal_genes_csv",
+        ]),
+        items: z
+          .array(
+            z.object({
+              name: z.string(),
+              sequence: z.string(),
+              kind: z.enum(["oligo", "fragment", "construct"]).optional(),
+              scale: z.enum(["25nm", "100nm", "250nm", "1um"]).optional(),
+              purification: z.enum(["STD", "PAGE", "HPLC"]).optional(),
+              vector: z.string().optional(),
+              insertionSite: z.string().optional(),
+              notes: z.string().optional(),
+              usedIn: z.array(z.string()).optional(),
+            }),
+          )
+          .min(1),
+        poolName: z.string().optional().describe("Required for idt_opools_csv"),
+        plateNamePrefix: z.string().optional(),
+        zeroPadWell: z.boolean().optional(),
+        plateFillOrder: z.enum(["row", "column"]).optional(),
+        checkVaultInventory: z.boolean().optional().default(true),
+        inventorySnapshotItems: z
+          .array(
+            z.object({
+              id: z.string(),
+              name: z.string(),
+              sequence: z.string(),
+              kind: z.enum(["oligo", "fragment", "construct"]),
+              source: z.string(),
+              location: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe("Inventory passed in by the caller (e.g. parsed past order sheets); the server reads no files outside the vault"),
+        outputPath: z.string().optional(),
+        fastaOutputPath: z.string().optional(),
+        limitsOutputPath: z.string().optional(),
+        includeContent: z.boolean().optional().default(true),
+      },
+    },
+    async (args) => {
+      try {
+        const fmt = args.vendorFormat;
+        const defaultKind = fmt.startsWith("idt_bulk") || fmt === "idt_plate" || fmt === "idt_opools_csv" ? "oligo" : "fragment";
+        const candidates: ReuseCandidate[] = args.items.map((it) => ({
+          name: it.name,
+          sequence: it.sequence,
+          kind: it.kind ?? defaultKind,
+          usedIn: it.usedIn,
+        }));
+
+        const inventory: InventoryRecord[] = [];
+        const warnings: string[] = [];
+        if (args.checkVaultInventory) inventory.push(...vaultInventory(vault, warnings));
+        for (const r of args.inventorySnapshotItems ?? []) inventory.push(r);
+
+        const matched = matchInventory(candidates, inventory);
+        const reused = matched.filter((m) => m.status === "HAVE_IT");
+        const toOrder = matched.filter((m) => m.status === "ORDER");
+        const input = new Map(args.items.map((it) => [it.name, it]));
+        const entries: VendorSequenceEntry[] = toOrder.map((m) => {
+          const it = input.get(m.name);
+          return {
+            name: m.name,
+            sequence: m.sequence,
+            scale: it?.scale,
+            purification: it?.purification,
+            notes: it?.notes,
+            vector: it?.vector,
+            insertionSite: it?.insertionSite,
+            usedIn: m.usedIn,
+          };
+        });
+
+        let content = "";
+        let fastaContent: string | undefined;
+        let keyTsv: string | undefined;
+        let limitsTsv: string | undefined;
+        let twistLimits: ReturnType<typeof checkTwistLimits>[] | undefined;
+        let orderRows: Array<Record<string, unknown>> = [];
+        const twistKind = fmt === "twist_clonal_genes_csv" ? ("clonal_gene" as const) : ("gene_fragment" as const);
+
+        if (entries.length > 0) {
+          if (fmt === "idt_bulk_csv" || fmt === "idt_bulk_tsv" || fmt === "idt_plate") {
+            const opts = { plateNamePrefix: args.plateNamePrefix, zeroPadWell: args.zeroPadWell, plateFillOrder: args.plateFillOrder };
+            content = exportIdtOligoOrder(entries, fmt, opts);
+            orderRows = planIdtOligoOrder(entries, { ...opts, plate: fmt === "idt_plate" }).map((r, i) => ({
+              name: r.name, length: r.baseLength, scale: r.scale, purification: r.purification,
+              ...(r.wellPosition ? { wellPosition: r.wellPosition, plate: r.plateNumber } : {}),
+              ...(r.notes.length ? { notes: r.notes } : {}), usedIn: entries[i].usedIn,
+            }));
+          } else if (fmt === "idt_gblocks_csv") {
+            content = exportIdtGblocksCsv(entries);
+          } else if (fmt === "idt_eblocks_plate") {
+            content = exportIdtEblocksPlateCsv(entries, { plateNamePrefix: args.plateNamePrefix, zeroPadWell: args.zeroPadWell, plateFillOrder: args.plateFillOrder });
+          } else if (fmt === "idt_opools_csv") {
+            if (!args.poolName) throw new Error("poolName is required for idt_opools_csv");
+            const pool = exportIdtOpoolsCsv(entries, args.poolName);
+            content = pool.csv;
+            keyTsv = pool.keyTsv;
+          } else {
+            content = exportTwistUploadCsv(entries, twistKind);
+            fastaContent = exportTwistFasta(entries, twistKind);
+            twistLimits = entries.map((e) => checkTwistLimits(e.name, e.sequence, twistKind));
+            limitsTsv = formatTwistLimitsTsv(twistLimits);
+            if (twistKind === "clonal_gene") keyTsv = exportTwistClonalManifestTsv(entries);
+          }
+          if (orderRows.length === 0) {
+            orderRows = entries.map((e) => ({ name: e.name, length: e.sequence.replace(/\s+/g, "").length, usedIn: e.usedIn }));
+          }
+        }
+        if (twistLimits) {
+          const flagged = twistLimits.filter((r) => r.overall !== "PASS");
+          for (const r of flagged) warnings.push(`${r.name}: Twist published-limits ${r.overall} (see twistLimits)`);
+        }
+
+        const writtenPaths: string[] = [];
+        if (entries.length > 0) {
+          if (args.outputPath) writtenPaths.push(vault.writeOutputFile(args.outputPath, content, false));
+          if (args.fastaOutputPath && fastaContent) writtenPaths.push(vault.writeOutputFile(args.fastaOutputPath, fastaContent, false));
+          if (args.limitsOutputPath && limitsTsv) writtenPaths.push(vault.writeOutputFile(args.limitsOutputPath, limitsTsv, false));
+        } else if (args.outputPath || args.fastaOutputPath || args.limitsOutputPath) {
+          warnings.push("Nothing to order after the reuse check; no vendor file was written.");
+        }
+
+        return okResult({
+          ok: true,
+          vendorFormat: fmt,
+          totalInputItems: args.items.length,
+          deduplicatedCount: matched.length,
+          reusedCount: reused.length,
+          orderCount: toOrder.length,
+          reusedItems: reused.map((m) => ({
+            name: m.name, aliases: m.aliases, matchedId: m.matchedId, matchedName: m.matchedName, matchedSource: m.matchedSource,
+            matchedLocation: m.matchedLocation, matchMode: m.matchMode, usedIn: m.usedIn,
+          })),
+          orderItems: orderRows,
+          ...(twistLimits ? { twistLimits: { passCount: twistLimits.filter((r) => r.overall === "PASS").length, flagCount: twistLimits.filter((r) => r.overall === "FLAG").length, failCount: twistLimits.filter((r) => r.overall === "FAIL").length, reports: twistLimits } } : {}),
+          warnings,
+          ...(args.includeContent ? { content, ...(fastaContent ? { fastaContent } : {}), ...(keyTsv ? { keyTsv } : {}), ...(limitsTsv ? { limitsTsv } : {}) } : {}),
+          writtenPaths,
+        });
+      } catch (err) {
+        if (err instanceof VendorOrderError) {
+          return errResult(new Error(err.message));
+        }
+        return errResult(err);
+      }
+    },
+  );
+
+  // 53. order_plan_experiment
+  server.registerTool(
+    "order_plan_experiment",
+    {
+      title: "Plan an Experiment's Orders (cloning, PCR and synthesis, IDT + Twist)",
+      description:
+        "Plan a mixed batch of constructs (restriction_swap, gibson, golden_gate, pcr_amplicon, sdm, direct_fragment, clonal_gene) from a structured list or a CSV/TSV construct table. Designs/validates every primer pair (Tm, Ta, hairpin, self- and hetero-dimer dG), deduplicates all oligos and fragments, subtracts what the vault, the freezer oligo list and imported past order sheets already hold (HAVE_IT, plus REUSE_CANDIDATE freezer oligos that could amplify a template), and returns fail-closed IDT/Twist upload sheets, PCR and cloning tables, expected digest bands and gel, and a bench checklist. No vendor API is contacted; nothing is ordered.",
+      inputSchema: {
+        constructs: z
+          .array(
+            z.object({
+              id: z.string(),
+              strategy: z.enum(EXPERIMENT_STRATEGIES),
+              backbone: z.string().optional().describe("Vector/template: vault construct (optionally `name:start-end:rc`) or raw DNA"),
+              insert: z.string().optional().describe("Insert: raw DNA or vault construct (optionally sliced); several joined with `|`"),
+              enzymes: z.array(z.string()).optional(),
+              insertEnzymes: z.array(z.string()).optional(),
+              fwdPrimer: z.string().optional(),
+              revPrimer: z.string().optional(),
+              fwdName: z.string().optional(),
+              revName: z.string().optional(),
+              mutation: z.string().optional().describe("sdm: protein-level change, e.g. Y66H"),
+              cdsFeature: z.string().optional(),
+              vendor: z.enum(VENDOR_BUCKETS).optional(),
+              verifyEnzymes: z.array(z.string()).optional(),
+              vector: z.string().optional(),
+              insertionSite: z.string().optional(),
+              notes: z.string().optional(),
+            }),
+          )
+          .optional(),
+        constructsTable: z.string().optional().describe("CSV/TSV text with a header row; alternative to `constructs`"),
+        inventorySheets: z
+          .array(z.object({ name: z.string(), content: z.string(), kind: z.enum(["oligo", "fragment", "construct"]).optional() }))
+          .optional()
+          .describe("Past IDT/Twist order sheets or inventory tables (CSV/TSV/FASTA text) whose items count as already owned"),
+        checkVaultInventory: z.boolean().optional().default(true),
+        plateThreshold: z.number().int().min(1).max(96).optional().default(24),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        poolName: z.string().optional(),
+        outputDir: z.string().optional().describe("Vault-relative directory to write every file into"),
+        saveConstructs: z.boolean().optional().default(false).describe("Save each planned product construct into the vault"),
+        includeFiles: z.boolean().optional().default(false).describe("Return the full text of every generated file"),
+      },
+    },
+    async (args) => {
+      try {
+        if ((args.constructs ? 1 : 0) + (args.constructsTable ? 1 : 0) !== 1) {
+          throw new Error("Provide exactly one of `constructs` or `constructsTable`.");
+        }
+        const spec: ExperimentOrderSpec = args.constructsTable
+          ? parseExperimentTable(args.constructsTable)
+          : { constructs: args.constructs as ExperimentOrderSpec["constructs"] };
+        const warnings: string[] = [];
+        const oligos: InventoryRecord[] = [];
+        const inventory: InventoryRecord[] = [];
+        if (args.checkVaultInventory) {
+          for (const r of vaultInventory(vault, warnings)) (r.kind === "oligo" ? oligos : inventory).push(r);
+        }
+        for (const sheet of args.inventorySheets ?? []) {
+          for (const r of parseInventorySnapshot(sheet.content, sheet.name, sheet.kind)) (r.kind === "oligo" ? oligos : inventory).push(r);
+        }
+        const plan = planExperimentOrders(
+          spec,
+          {
+            loadConstruct: (ref) => {
+              const c = vault.loadConstruct(ref).construct;
+              assertDnaConstruct(c, "order_plan_experiment");
+              return c;
+            },
+            oligos,
+            inventory,
+          },
+          { plateThreshold: args.plateThreshold, polymerase: args.polymerase as PolymeraseId, poolName: args.poolName },
+        );
+
+        const writtenPaths: string[] = [];
+        if (args.outputDir) {
+          const dir = args.outputDir.replace(/[\\/]+$/, "");
+          for (const [name, content] of Object.entries(plan.files)) {
+            writtenPaths.push(vault.writeOutputFile(`${dir}/${name}`, content, false));
+          }
+        }
+        const savedConstructs: string[] = [];
+        if (args.saveConstructs) {
+          for (const [id, construct] of Object.entries(plan.products)) {
+            const saved = vault.saveConstruct(construct, {});
+            savedConstructs.push(saved.relativePath);
+            sync.emitConstructCreated(construct, saved.absolutePath, true);
+            void id;
+          }
+        }
+        return okResult({
+          ok: plan.ok,
+          constructs: plan.constructs,
+          pcrReactions: plan.pcrReactions,
+          reusedItems: plan.reusedItems,
+          orderBlocks: plan.orderBlocks,
+          fileNames: Object.keys(plan.files),
+          orderSummaryMarkdown: plan.files["order_summary.md"],
+          problems: plan.problems,
+          warnings: [...warnings, ...plan.warnings],
+          writtenPaths,
+          savedConstructs,
+          ...(args.includeFiles ? { files: plan.files } : {}),
+        });
+      } catch (err) {
+        if (err instanceof VendorOrderError) return errResult(new Error(`${err.message}${err.issues.length ? `: ${err.issues.join("; ")}` : ""}`));
         return errResult(err);
       }
     },

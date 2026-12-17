@@ -94,4 +94,51 @@ export function registerVaultPrompts(server: McpServer): void {
       };
     },
   );
+  server.registerPrompt(
+    "design_experiment_and_orders",
+    {
+      title: "Design an Experiment and Its IDT / Twist Orders",
+      description:
+        "Turn an experiment (several constructs, cloning and PCR steps) into a deduplicated, reuse-checked set of IDT and Twist upload files, a PCR table, a cloning summary and an expected gel. Every number comes from a tool call.",
+      argsSchema: {
+        goal: z.string().describe("What the experiment must produce, in plain words"),
+        constructs: z
+          .string()
+          .optional()
+          .describe("Optional construct table (CSV/TSV text) or a list of construct names to start from"),
+        pastOrderSheets: z
+          .string()
+          .optional()
+          .describe("Optional note on past IDT/Twist order sheets or freezer lists to count as already owned"),
+      },
+    },
+    async ({ goal, constructs, pastOrderSheets }) => ({
+      description: `Plan the constructs, reactions and vendor orders for: ${goal}`,
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Plan the experiment and its vendor orders: ${goal}`,
+              constructs ? `Starting list: ${constructs}` : "",
+              pastOrderSheets ? `Past order sheets / inventory to reuse: ${pastOrderSheets}` : "",
+              "",
+              "Rules: the tools do the arithmetic. Never write a sequence, size, Tm, Ta or count that did not come from a tool result, and cite the tool for each number you report. Nothing is ordered and no vendor is contacted: the output is upload files for a person to review and submit.",
+              "",
+              "Follow these steps using pStash MCP tools:",
+              "1. Inspect what already exists: call `vault_list_constructs` for plasmids and fragments, and `lims_inventory_locate` for freezer items, before designing anything new. Call `construct_get` on every backbone or template you will use.",
+              "2. Draft a structured construct list (one row per construct: id, strategy, backbone, insert, enzymes, primers or cds_feature, mutation, verify_enzymes). Strategies: restriction_swap, gibson, golden_gate, pcr_amplicon, sdm, direct_fragment, clonal_gene. Reference existing parts by vault name (slices like `pUC19:400-2200:rc` are allowed). Do not invent sequences: leave primers empty so the tools design them, and ask the user for any insert sequence you do not have.",
+              "3. Call `order_plan_experiment` with that list (or a CSV/TSV `constructsTable`), `checkVaultInventory` on, and any past order sheets as `inventorySheets`. It computes the cloning products, primer-pair Tm/Ta and hairpin/dimer checks, expected digest bands and gel, and subtracts everything already owned (HAVE_IT), listing freezer oligos that could already amplify a template (REUSE_CANDIDATE).",
+              "4. For any construct reported with an ERROR or BLOCKED status, or any FLAG/WARN, fix the input and call the tool again; report vendor-limit failures as they are. Use `order_export_vendor_sheet` for a single vendor format, and `construct_synthesis_screen` to inspect a synthesis problem.",
+              "5. Write the files into the vault with `outputDir`. Report them grouped by vendor and order type: IDT tubes or 96-well plate, gBlocks, eBlocks, oPools; Twist gene fragments and clonal genes; plus the PCR reaction table, cloning summary, expected gel, reused items and the order summary checklist.",
+              "6. State plainly what is calculated and what is not: these are simulations, the vendor portal makes the final acceptance decision, and every HAVE_IT or REUSE_CANDIDATE item should be confirmed in the freezer before anyone relies on it.",
+            ]
+              .filter((l, i, a) => l !== "" || a[i - 1] !== "")
+              .join("\n"),
+          },
+        },
+      ],
+    }),
+  );
 }

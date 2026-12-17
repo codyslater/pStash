@@ -175,7 +175,7 @@ Or manually add `pstash` to your Claude Desktop / Cowork config file:
 }
 ```
 
-Restart Claude Desktop / Cowork. You will see all **51 pStash tools**, **4 resources**, and **2 cloning/verification prompts** registered under the `pstash` server.
+Restart Claude Desktop / Cowork. You will see all **53 pStash tools**, **4 resources**, and **3 cloning/verification/ordering prompts** registered under the `pstash` server.
 
 ---
 
@@ -302,7 +302,7 @@ From then on, `git diff` and `git log -p` show clean, human- and agent-readable 
 
 ## 5. Complete 51-Tool `pstash-mcp` Reference
 
-All 51 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
+All 53 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
 
 ### Vault & Construct Management (7 tools)
 | Tool | Purpose |
@@ -341,6 +341,12 @@ All 51 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | `mutagenesis_design` | Codon-aware SDM (e.g., `Y66H` on `eGFP`) using NEB Q5 back-to-back or QuikChange strategies. |
 | `clone_combinatorial_batch` | Cartesian multi-slot library assembly (e.g., 4×4 constructs) with 96-well IDT plate layout (`A1`–`H12`). |
 | `oligo_thermodynamics` | Nearest-neighbor SantaLucia + Owczarzy $T_m$, pair $T_a$, self-hairpin $\Delta G$, and hetero-dimer check. |
+
+### Vendor Order Sheets & Experiment Planning (2 tools)
+| Tool | Purpose |
+| :--- | :--- |
+| `order_export_vendor_sheet` | Build a deterministic, fail-closed IDT (oligo tube/plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes) upload sheet from an item list. Items already in the vault or in supplied inventory sheets are marked `HAVE_IT` and left out; Twist published limits are screened. Offline: no vendor API is contacted; output stays inside the vault. |
+| `order_plan_experiment` | Plan a mixed batch (`restriction_swap`, `gibson`, `golden_gate`, `pcr_amplicon`, `sdm`, `direct_fragment`, `clonal_gene`) from a structured list or a CSV/TSV construct table: primer-pair Tm/Ta/hairpin/dimer QC, deduplicated oligos and fragments, reuse of vault items, freezer oligos and past order sheets (`HAVE_IT`, `REUSE_CANDIDATE`), vendor upload sheets, PCR and cloning tables, expected digest gel, and a bench checklist. |
 
 ### Verification, CRISPR, Codon Optimization, Diff & Migration (8 tools)
 | Tool | Purpose |
@@ -392,6 +398,7 @@ All 51 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 - **Prompts:**
   - `design_golden_gate_cloning` — Guided Golden Gate + domestication + digest-verification workflow.
   - `verify_sequencing_run` — Guided Sanger `.ab1` or Nanopore verification + plain-English reporting workflow.
+  - `design_experiment_and_orders` — Plan a multi-construct experiment and its IDT/Twist upload files with every number computed by a tool, vault and freezer reuse, and an offline limits check.
 
 ---
 

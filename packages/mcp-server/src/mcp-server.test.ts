@@ -216,12 +216,12 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 51 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(51);
+  it("registers all 53 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(53);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(51);
+    expect(names).toHaveLength(53);
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
@@ -240,12 +240,144 @@ describe("@pstash/mcp-server E2E", () => {
     const promptNames = promptsRes.prompts.map((p) => p.name);
     expect(promptNames).toContain("design_golden_gate_cloning");
     expect(promptNames).toContain("verify_sequencing_run");
+    expect(promptNames).toContain("design_experiment_and_orders");
+    const orderPrompt = await client.getPrompt({ name: "design_experiment_and_orders", arguments: { goal: "test two constructs" } });
+    const orderText = JSON.stringify(orderPrompt.messages);
+    expect(orderText).toMatch(/order_plan_experiment/);
+    expect(orderText).toMatch(/vault_list_constructs/);
+    expect(orderText).toMatch(/Never write a sequence/);
 
     const ggPrompt = await client.getPrompt({
       name: "design_golden_gate_cloning",
       arguments: { backbone: "pUC19", inserts: "InsertWithBsaI", enzyme: "BsaI" },
     });
     expect(ggPrompt.messages.length).toBeGreaterThan(0);
+  });
+
+  it("order_export_vendor_sheet: reuse-check, fail-closed gates, and vault-contained writes", async () => {
+    const dna = (n: number, seed: number) => {
+      let x = seed;
+      let out = "";
+      for (let i = 0; i < n; i++) {
+        x = (x * 1103515245 + 12345) & 0x7fffffff;
+        out += "ACGT"[(x >> 16) & 3];
+      }
+      return out;
+    };
+    const have = dna(320, 5);
+    const fresh = dna(330, 8);
+    const rc = (q: string) => q.split("").reverse().map((c) => ({ A: "T", T: "A", C: "G", G: "C" })[c as "A"]).join("");
+
+    const r = await callJsonTool<{
+      reusedCount: number; orderCount: number; deduplicatedCount: number;
+      reusedItems: Array<{ name: string; matchMode: string; matchedSource: string; usedIn: string[] }>;
+      orderItems: Array<{ name: string }>; content: string; fastaContent: string; limitsTsv: string; writtenPaths: string[];
+    }>(client, "order_export_vendor_sheet", {
+      vendorFormat: "twist_gene_fragments_csv",
+      items: [
+        { name: "fragA", sequence: have, usedIn: ["C1"] },
+        { name: "fragA_rc", sequence: rc(have), usedIn: ["C2"] },
+        { name: "fragB", sequence: fresh, usedIn: ["C3"] },
+        { name: "fragC", sequence: PUC19_CONSTRUCT.sequence, usedIn: ["C4"] },
+      ],
+      inventorySnapshotItems: [{ id: "lab:1", name: "fragA-in-freezer", sequence: have, kind: "fragment", source: "freezer.tsv", location: "Box 2" }],
+      outputPath: "orders/twist.csv",
+      fastaOutputPath: "orders/twist.fasta",
+      limitsOutputPath: "orders/twist_limits.tsv",
+    });
+    expect(r.deduplicatedCount).toBe(3);
+    expect(r.reusedCount).toBe(2); // fragA via snapshot, fragC via the vault's pUC19
+    expect(r.orderItems.map((i) => i.name)).toEqual(["fragB"]);
+    const fragA = r.reusedItems.find((i) => i.name === "fragA")!;
+    expect(fragA).toMatchObject({ matchedSource: "freezer.tsv", matchMode: "exact" });
+    expect(fragA.usedIn.sort()).toEqual(["C1", "C2"]);
+    expect(r.content).toBe(`Name,Sequence\nfragB,${fresh}\n`);
+    expect(r.writtenPaths).toHaveLength(3);
+    expect(fs.readFileSync(r.writtenPaths[0], "utf8")).toBe(r.content);
+    expect(r.limitsTsv.split("\n")[0]).toContain("longest_inverted_repeat_stem_nt");
+
+    for (const [args, re] of [
+      [{ vendorFormat: "twist_gene_fragments_csv", items: [{ name: "short", sequence: dna(299, 3) }] }, /outside the Twist gene fragment range/],
+      [{ vendorFormat: "idt_opools_csv", poolName: "p", items: [{ name: "m", sequence: `/5Phos/${dna(60, 4)}` }] }, /oPools do not accept/],
+      [{ vendorFormat: "idt_gblocks_csv", items: [{ name: "g", sequence: dna(100, 6) }] }, /gBlocks range 125\.\.3000/],
+      [{ vendorFormat: "twist_gene_fragments_csv", items: [{ name: "d", sequence: dna(400, 1) }, { name: "d", sequence: dna(400, 2) }] }, /duplicate name/],
+      [{ vendorFormat: "idt_bulk_csv", items: [{ name: "=cmd|calc", sequence: dna(30, 2) }] }, /formula|starts with/i],
+      [{ vendorFormat: "idt_bulk_csv", items: [{ name: "ok", sequence: dna(30, 2) }], outputPath: "../escape.csv" }, /escapes the vault|outside/],
+    ] as const) {
+      const res = await client.callTool({ name: "order_export_vendor_sheet", arguments: { ...args, checkVaultInventory: false } });
+      expect(res.isError, JSON.stringify(args).slice(0, 60)).toBe(true);
+      expect(JSON.stringify(res.content)).toMatch(re);
+    }
+
+    const mod = `/5Phos/${dna(24, 9)}NNNNNNNN${dna(30, 10)}`;
+    const idt = await callJsonTool<{ content: string; orderItems: Array<{ length: number }> }>(client, "order_export_vendor_sheet", {
+      vendorFormat: "idt_bulk_csv", items: [{ name: "mod1", sequence: mod }], checkVaultInventory: false,
+    });
+    expect(idt.content).toContain(mod);
+    expect(idt.orderItems[0].length).toBe(62);
+    const none = await callJsonTool<{ orderCount: number; writtenPaths: string[]; warnings: string[] }>(client, "order_export_vendor_sheet", {
+      vendorFormat: "idt_bulk_csv", items: [{ name: "mod1", sequence: mod }], checkVaultInventory: false, outputPath: "orders/none.csv",
+      inventorySnapshotItems: [{ id: "x", name: "have-mod1", sequence: mod, kind: "oligo", source: "past-order.csv" }],
+    });
+    expect(none.orderCount).toBe(0);
+    expect(none.writtenPaths).toEqual([]);
+    expect(none.warnings.join(" ")).toMatch(/Nothing to order/);
+  });
+
+  it("order_plan_experiment: plans a mixed batch from a table, reuses past order sheets, writes only inside the vault", async () => {
+    const insert = "GAATTC" + "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA".repeat(5) + "AAGCTT";
+    const table =
+      "construct_id,strategy,backbone,insert,enzymes,verify_enzymes\n" +
+      `T1,restriction_swap,pUC19,${insert},EcoRI;HindIII,EcoRI;HindIII\n` +
+      "T2,pcr_amplicon,pUC19,,,\n";
+    const bad = await client.callTool({ name: "order_plan_experiment", arguments: { constructsTable: table, checkVaultInventory: false } });
+    // T2 has no primers and no cds_feature: reported per construct, batch still returns
+    const first = JSON.parse((bad.content as Array<{ text: string }>)[0].text) as {
+      ok: boolean; constructs: Array<{ constructId: string; qcStatus: string; productBp: number }>; fileNames: string[]; problems: string[];
+      orderBlocks: Array<{ bucket: string; ordered: number }>;
+    };
+    expect(first.ok).toBe(false);
+    expect(first.constructs.find((c) => c.constructId === "T1")!.qcStatus).toBe("OK");
+    expect(first.constructs.find((c) => c.constructId === "T2")!.qcStatus).toMatch(/^ERROR/);
+    expect(first.fileNames).toContain("cloning_summary.tsv");
+
+    const spec = [
+      { id: "P1", strategy: "pcr_amplicon" as const, backbone: "pUC19", cdsFeature: "AmpR", verifyEnzymes: ["EcoRI"] },
+      { id: "D1", strategy: "direct_fragment" as const, insert: "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA".repeat(6) },
+    ];
+    const planned = await callJsonTool<{
+      ok: boolean; orderBlocks: Array<{ bucket: string; ordered: number; reused: number; files: string[] }>; writtenPaths: string[];
+      pcrReactions: Array<{ taC: number; heteroDimerDg: number }>; files: Record<string, string>; savedConstructs: string[];
+    }>(client, "order_plan_experiment", {
+      constructs: spec, checkVaultInventory: false, outputDir: "orders/plan1", includeFiles: true, saveConstructs: true,
+    });
+    expect(planned.ok).toBe(true);
+    expect(planned.pcrReactions).toHaveLength(1);
+    expect(Number.isFinite(planned.pcrReactions[0].taC)).toBe(true);
+    expect(planned.orderBlocks.find((b) => b.bucket === "idt_oligos")!.ordered).toBe(2);
+    expect(planned.writtenPaths.every((p) => p.startsWith(vaultDir))).toBe(true);
+    expect(fs.existsSync(path.join(vaultDir, "orders/plan1/order_summary.md"))).toBe(true);
+    expect(planned.savedConstructs.length).toBe(2);
+
+    // the past order sheets we just produced make everything HAVE_IT
+    const again = await callJsonTool<{ orderBlocks: Array<{ ordered: number }>; fileNames: string[] }>(client, "order_plan_experiment", {
+      constructs: spec, checkVaultInventory: false,
+      inventorySheets: [
+        { name: "past_oligos.csv", content: planned.files["idt_oligos.csv"] },
+        { name: "past_fragments.csv", content: planned.files["twist_gene_fragments.csv"] ?? "Name,Sequence\n" },
+      ],
+    });
+    expect(again.orderBlocks.every((b) => b.ordered === 0)).toBe(true);
+    expect(again.fileNames.some((f) => f.startsWith("idt_") || f.startsWith("twist_"))).toBe(false);
+
+    for (const args of [
+      { constructs: spec, outputDir: "../outside-plan" },
+      { constructs: spec, constructsTable: table },
+      {},
+    ]) {
+      const res = await client.callTool({ name: "order_plan_experiment", arguments: { checkVaultInventory: false, ...args } });
+      expect(res.isError, JSON.stringify(args).slice(0, 50)).toBe(true);
+    }
   });
 
   it("runs AI-native diagnostics, Bio-Compiler proposal, and canvas callout tools", async () => {
