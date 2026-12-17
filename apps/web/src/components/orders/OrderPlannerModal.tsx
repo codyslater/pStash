@@ -479,6 +479,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
 
               {mode === "table" ? (
                 <div className="overflow-x-auto">
+                  <datalist id={`backbones-${titleId}`}>{constructs.map((c) => <option key={c.id} value={c.name} />)}</datalist>
                   <table className="w-full min-w-[980px] border-collapse text-xs" aria-label="Construct table">
                     <thead>
                       <tr>
@@ -493,7 +494,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                         const needsEnzymes = st === "restriction_swap" || st === "golden_gate";
                         return (
                           <tr key={i}>
-                            <td className={td}><input aria-label={`Construct ID row ${i + 1}`} className={`${input} w-24`} value={r.id} onChange={(e) => updateRow(i, { id: e.target.value })} /></td>
+                            <td className={td}><input aria-label={`Construct ID row ${i + 1}`} className={`${input} w-36`} value={r.id} onChange={(e) => updateRow(i, { id: e.target.value })} /></td>
                             <td className={td}>
                               <select aria-label={`Strategy row ${i + 1}`} className={input} value={st} onChange={(e) => updateRow(i, { strategy: e.target.value as ExperimentConstructSpec["strategy"] })}>
                                 {PLANNER_STRATEGIES.map((s) => <option key={s} value={s}>{s}</option>)}
@@ -505,7 +506,6 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                               ) : (
                                 <>
                                   <input aria-label={`Backbone row ${i + 1}`} list={`backbones-${titleId}`} className={`${input} w-44`} placeholder="pUC19 or pUC19:400-2200:rc" value={r.backbone ?? ""} onChange={(e) => updateRow(i, { backbone: e.target.value })} />
-                                  <datalist id={`backbones-${titleId}`}>{constructs.map((c) => <option key={c.id} value={c.name} />)}</datalist>
                                 </>
                               )}
                             </td>
@@ -539,7 +539,19 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                               <input aria-label={`Verify enzymes row ${i + 1}`} className={`${input} w-28`} placeholder="EcoRI, BamHI" value={(r.verifyEnzymes ?? []).join(", ")} onChange={(e) => updateRow(i, { verifyEnzymes: listField(e.target.value) })} />
                             </td>
                             <td className={td}>
-                              <button type="button" aria-label={`Remove row ${i + 1}`} onClick={() => { setRows((rs) => (rs.length > 1 ? rs.filter((_, k) => k !== i) : rs)); setVendorChoice({}); }} className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}>
+                              <button type="button" aria-label={`Remove row ${i + 1}`} onClick={() => {
+                                if (rows.length <= 1) return;
+                                setRows((rs) => rs.filter((_, k) => k !== i));
+                                setVendorChoice((vc) => {
+                                  const next: Record<number, VendorChoice> = {};
+                                  for (const [k, v] of Object.entries(vc)) {
+                                    const idx = Number(k);
+                                    if (idx < i) next[idx] = v;
+                                    else if (idx > i) next[idx - 1] = v;
+                                  }
+                                  return next;
+                                });
+                              }} className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}>
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
                             </td>
@@ -565,7 +577,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                   />
                   <label className={`inline-flex items-center gap-2 text-xs ${p.textMuted}`}>
                     Upload table
-                    <input type="file" accept=".csv,.tsv,.txt" aria-label="Upload construct table" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setPasteText(await f.text()); e.target.value = ""; }} />
+                    <input type="file" accept=".csv,.tsv,.txt" aria-label="Upload construct table" className={`text-[11px] file:mr-2 file:cursor-pointer file:rounded-md file:border-0 file:px-2 file:py-0.5 file:text-[11px] file:font-medium ${p.isDark ? "file:bg-[#1A1E2B] file:text-slate-200 hover:file:bg-[#23283A]" : "file:bg-slate-100 file:text-slate-700 hover:file:bg-slate-200"}`} onChange={async (e) => { const f = e.target.files?.[0]; if (f) setPasteText(await f.text()); e.target.value = ""; }} />
                   </label>
                 </div>
               )}
@@ -587,7 +599,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                 </label>
                 <label className={`text-[11px] ${p.textMuted}`}>
                   Attach Past Order Sheets
-                  <input aria-label="Attach past order sheets" type="file" multiple accept={SHEET_ACCEPT} className="ml-1 text-[11px]" onChange={(e) => { void handleSheetFiles(e.target.files); e.target.value = ""; }} />
+                  <input aria-label="Attach past order sheets" type="file" multiple accept={SHEET_ACCEPT} className={`ml-1 text-[11px] file:mr-2 file:cursor-pointer file:rounded-md file:border-0 file:px-2 file:py-0.5 file:text-[11px] file:font-medium ${p.isDark ? "file:bg-[#1A1E2B] file:text-slate-200 hover:file:bg-[#23283A]" : "file:bg-slate-100 file:text-slate-700 hover:file:bg-slate-200"}`} onChange={(e) => { void handleSheetFiles(e.target.files); e.target.value = ""; }} />
                 </label>
                 {sheets.map((s) => (
                   <span key={s.name} className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] ${p.chipInactive}`}>
@@ -615,7 +627,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
               <p className={`text-xs ${p.textMuted}`}>Paste or upload a past IDT or Twist order sheet (CSV, TSV or FASTA). Items the workspace already holds are marked and never imported twice.</p>
               <div className="flex flex-wrap items-center gap-2">
                 <input aria-label="Order sheet label" className={`${input} w-44`} value={importLabel} onChange={(e) => setImportLabel(e.target.value)} />
-                <input type="file" aria-label="Upload order sheet" accept={SHEET_ACCEPT} onChange={async (e) => { const f = e.target.files?.[0]; if (f) { setImportText(await f.text()); setImportLabel(f.name); } e.target.value = ""; }} className="text-[11px]" />
+                <input type="file" aria-label="Upload order sheet" accept={SHEET_ACCEPT} onChange={async (e) => { const f = e.target.files?.[0]; if (f) { setImportText(await f.text()); setImportLabel(f.name); } e.target.value = ""; }} className={`text-[11px] file:mr-2 file:cursor-pointer file:rounded-md file:border-0 file:px-2 file:py-0.5 file:text-[11px] file:font-medium ${p.isDark ? "file:bg-[#1A1E2B] file:text-slate-200 hover:file:bg-[#23283A]" : "file:bg-slate-100 file:text-slate-700 hover:file:bg-slate-200"}`} />
               </div>
               <textarea aria-label="Order sheet text" value={importText} onChange={(e) => setImportText(e.target.value)} rows={6} placeholder={"Name,Sequence\nmy_primer,ACGTACGTACGTACGTACGT"} className={`w-full rounded-md px-2 py-1.5 font-mono text-xs ${p.input}`} />
               {importRows.length > 0 && (
@@ -743,8 +755,8 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                   <table className="w-full border-collapse" aria-label="Limit check results">
                     <thead><tr>{["Name", "Length", "GC %", "50-bp window GC", "Homopolymer", "Repeats", "Oligo class", "Result", "Note"].map((h) => <th key={h} className={th}>{h}</th>)}</tr></thead>
                     <tbody className={`divide-y ${p.divider}`}>
-                      {limitResult.rows.map((r) => (
-                        <tr key={r.name}>
+                      {limitResult.rows.map((r, idx) => (
+                        <tr key={`${r.name}-${idx}`}>
                           <td className={td}>{r.name}</td><td className={td}>{r.length}</td><td className={td}>{r.gcPct.toFixed(1)}</td><td className={td}>{r.windowGc ?? ""}</td>
                           <td className={td}>{r.homopolymer}</td><td className={td}>{r.repeats}</td><td className={td}>{r.oligoClass}</td>
                           <td className={td}><Badge kind={statusKind(r.overall)} p={p}>{r.overall}</Badge></td><td className={td}>{r.note}</td>

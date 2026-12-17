@@ -483,7 +483,7 @@ export function planExperimentOrders(
   for (let i = 0; i < gelLanes.length; i += 12) {
     const chunk = gelLanes.slice(i, i + 12);
     const sim = simulateAgaroseGel(chunk.map((l) => ({ label: l.label, kind: "digest" as const, construct: l.construct, enzymes: l.enzymes })));
-    files[i === 0 ? "expected_gel.svg" : `expected_gel_${i / 12 + 1}.svg`] = exportGelSvg(sim, { theme: "light", title: "Expected digest gel (simulated)" });
+    files[i === 0 ? "expected_gel.svg" : `expected_gel_${i / 12 + 1}.svg`] = exportGelSvg(sim, { theme: "light", title: "Expected digest gel (simulated)", width: Math.max(660, 140 + (chunk.length + 1) * 145) });
   }
 
   // ---- summary ----

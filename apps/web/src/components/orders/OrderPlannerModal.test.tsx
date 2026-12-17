@@ -49,6 +49,15 @@ function render(open = true, props: Partial<React.ComponentProps<typeof OrderPla
 }
 
 describe("OrderPlannerModal (static render)", () => {
+  it("has no duplicate element ids and styles its file inputs", () => {
+    const html = render();
+    const ids = [...html.matchAll(/ id="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(html.match(/<datalist/g)?.length ?? 0).toBe(1);
+    expect(html).toContain("file:rounded-md");
+    expect(html).toContain("w-36");
+  });
+
   it("renders nothing when closed and the offline banner, tabs and builder when open", () => {
     expect(render(false)).toBe("");
     const html = render();
@@ -123,6 +132,8 @@ describe("order planner end to end (real plan, rendered results)", () => {
     const sample = runPlanner({ spec, constructs, oligos: [], sheets: [], plateThreshold: 24, polymerase: "q5" });
     expect(spec.constructs.length).toBeGreaterThanOrEqual(2);
     expect(sample.problems).toEqual([]);
+    expect(spec.constructs.some((c) => (c.verifyEnzymes ?? []).length > 0)).toBe(true);
+    expect(sample.files["expected_gel.svg"]).toContain("<svg"); // one click on Plan Orders also shows the gel
     expect(runPlanner({ spec: { constructs: [{ id: "X", strategy: "gibson", backbone: "nope", insert: dna(300, 1) }] }, constructs, oligos: [], sheets: [], plateThreshold: 24, polymerase: "q5" }).problems.join(" ")).toMatch(/not a construct in the open workspace/);
   });
 

@@ -1259,12 +1259,18 @@ describe("@pstash/cli E2E", () => {
     expect(twRun.status).toBe(1);
     const tw = JSON.parse(twRun.stdout) as { ok: boolean; counts: { fail: number }; reports: Array<{ name: string; overall: string }> };
     expect(tw.counts.fail).toBeGreaterThanOrEqual(1);
+    expect(tw.ok).toBe(false); // ok matches the non-zero exit code
     expect(tw.reports.find((r) => r.name === "short_block")!.overall).toBe("FAIL");
     expect(fs.readFileSync(path.join(dir, "tw_limits.tsv"), "utf8").split("\n")[0]).toContain("avg_GC_pct");
     const idt = JSON.parse(runCliCmd(["order", "check-idt", fa, "--kind", "gblock", "--json"]).stdout) as { basis: string; reports: Array<{ name: string; overall: string; atHomopolymerStatus: string }> };
     expect(idt.basis).toBe("offline_published_guidelines");
+    expect((idt as unknown as { ok: boolean }).ok).toBe(false);
     expect(idt.reports.find((r) => r.name === "short_block")!.overall).toBe("FAIL");
     expect(idt.reports.find((r) => r.name === "homopolymer")!.atHomopolymerStatus).toBe("FLAG");
+    const goodFa = path.join(dir, "good.fasta");
+    fs.writeFileSync(goodFa, `>g\n${dna(400, 9)}\n`);
+    const good = runCliCmd(["order", "check-idt", goodFa, "--kind", "gblock", "--json"]);
+    expect(JSON.parse(good.stdout).ok).toBe(good.status === 0);
     expect(runCliCmd(["order", "check-idt", fa, "--kind", "bogus", "--json"]).status).toBe(1);
     const human = runCliCmd(["order", "check-idt", fa, "--kind", "gblock"]);
     expect(human.stdout).toMatch(/not the live IDT Complexity Score/);

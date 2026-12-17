@@ -447,7 +447,7 @@ export function registerOrderCommand(program: Command): void {
         const counts = { pass: reports.filter((r) => r.overall === "PASS").length, flag: reports.filter((r) => r.overall === "FLAG").length, fail: reports.filter((r) => r.overall === "FAIL").length };
         if (counts.fail > 0 || errors.length > 0) process.exitCode = 1;
         if (opts.json) {
-          printJson({ ok: errors.length === 0, basis: "offline_published_limits", kind, counts, reports, errors, ...(opts.out ? { out: path.resolve(opts.out) } : {}) });
+          printJson({ ok: counts.fail === 0 && errors.length === 0, basis: "offline_published_limits", kind, counts, reports, errors, ...(opts.out ? { out: path.resolve(opts.out) } : {}) });
           return;
         }
         console.log(
@@ -488,7 +488,7 @@ export function registerOrderCommand(program: Command): void {
         const counts = { pass: reports.filter((r) => r.overall === "PASS").length, flag: reports.filter((r) => r.overall === "FLAG").length, fail: reports.filter((r) => r.overall === "FAIL").length };
         if (counts.fail > 0 || errors.length > 0) process.exitCode = 1;
         if (opts.json) {
-          printJson({ ok: errors.length === 0, basis: "offline_published_guidelines", kind, counts, reports, errors, ...(opts.out ? { out: path.resolve(opts.out) } : {}) });
+          printJson({ ok: counts.fail === 0 && errors.length === 0, basis: "offline_published_guidelines", kind, counts, reports, errors, ...(opts.out ? { out: path.resolve(opts.out) } : {}) });
           return;
         }
         console.log(

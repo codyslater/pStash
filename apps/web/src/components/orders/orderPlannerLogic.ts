@@ -27,6 +27,7 @@ import {
   formatTwistLimitsTsv,
   isUnsafeItemName,
   matchInventory,
+  simulateDigest,
   parseInventorySnapshot,
   planExperimentOrders,
   type PolymeraseId,
@@ -115,10 +116,16 @@ export function sampleSpec(constructs: readonly Construct[]): ExperimentOrderSpe
   if (!backbone) return { constructs: [blankRow(1)] };
   const cds = backbone.features.find((f) => f.type === "CDS" && f.segments.length > 0);
   const rows: ExperimentConstructSpec[] = [
-    { id: "SAMPLE_PCR_1", strategy: "pcr_amplicon", backbone: backbone.name, insert: `${Math.floor(backbone.sequence.length * 0.2)}-${Math.floor(backbone.sequence.length * 0.2) + 600}`, verifyEnzymes: [] },
+    { id: "SAMPLE_PCR_1", strategy: "pcr_amplicon", backbone: backbone.name, insert: `${Math.floor(backbone.sequence.length * 0.2)}-${Math.floor(backbone.sequence.length * 0.2) + 600}` },
   ];
   if (cds) rows.push({ id: "SAMPLE_PCR_2", strategy: "pcr_amplicon", backbone: backbone.name, cdsFeature: cds.name });
   rows.push({ id: "SAMPLE_FRAGMENT_1", strategy: "direct_fragment", insert: sampleSequence(420) });
+  // a cloning row with a diagnostic digest so one click on Plan Orders also shows the expected gel
+  if (backbone.topology === "circular") {
+    const cutters = ["EcoRI", "HindIII", "BamHI", "XbaI", "NdeI", "SalI", "PstI"];
+    const enzyme = cutters.find((e) => { try { return simulateDigest(backbone, [e]).length >= 2; } catch { return false; } }) ?? cutters.find((e) => { try { return simulateDigest(backbone, [e]).length >= 1; } catch { return false; } });
+    if (enzyme) rows.push({ id: "SAMPLE_GIBSON_1", strategy: "gibson", backbone: backbone.name, insert: sampleSequence(500), verifyEnzymes: [enzyme] });
+  }
   return { constructs: rows };
 }
 

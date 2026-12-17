@@ -182,6 +182,14 @@ describe("planExperimentOrders", () => {
     expect(bad.constructs[0].qcStatus).toMatch(/ERROR.*start < end/);
   });
 
+  it("sizes the expected gel so the title, subtitle and lane headers have room", () => {
+    const p = planExperimentOrders({ constructs: [fullSpec.constructs[0], fullSpec.constructs[1]] }, resolver());
+    const width = Number(/<svg[^>]* width="(\d+)"/.exec(p.files["expected_gel.svg"])![1]);
+    expect(width).toBe(Math.max(660, 140 + (2 + 1) * 145));
+    const wide = planExperimentOrders({ constructs: fullSpec.constructs.filter((c) => c.verifyEnzymes) }, resolver());
+    expect(Number(/<svg[^>]* width="(\d+)"/.exec(wide.files["expected_gel.svg"])![1])).toBeGreaterThanOrEqual(660);
+  });
+
   it("plans from a spreadsheet table", () => {
     const table = `construct_id,strategy,backbone,insert,enzymes,verify_enzymes\nT1,restriction_swap,pUC19,${INSERT},EcoRI;HindIII,EcoRI;HindIII\nT2,direct_fragment,,${dna(350, 9)},,\n`;
     const p = planExperimentOrders(parseExperimentTable(table), resolver());
