@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- **Custom `pstash://` Deep Links & Zero-Backend Interactive `#embed=` Viewer (`deep_link.rs`, `deep-link.ts`, `ReadOnlyEmbedViewer.tsx`):** Added OS-level `pstash://` URI scheme registration (`tauri-plugin-deep-link`) with strict read-only navigation validation (`pstash://open?construct=...&view=...&feature=...&range=...&tab=...&entity=...&note=...`), launch/runtime dispatch in `App.tsx`, Export menu deep-link & `#embed=<v1.token>` copy actions in `TitleBar.tsx`, and a standalone client-side read-only plasmid viewer (`ReadOnlyEmbedViewer`) for `#embed=` URL hashes.
+- **Notion Plasmid Map Uploads & Two-Way Registry Database Sync (`integrations.rs`, `notion.ts`, `snapshot-png.ts`, `IntegrationsSettingsTab.tsx`, CLI `pstash notion-sync`, MCP #52 `notion_sync_database`):** Extended the hardened desktop proxy with bounded binary `body_base64` uploads (16 MiB cap); implemented Notion `/v1/file_uploads` + multipart `/send` image uploads rasterizing crisp 2x plasmid map PNGs onto Notion pages; prepended clickable `pstash://open?...` callouts, verification badges, and cloning lineage chains in Notion pushes; and added two-way Notion Database schema inspection/sync (`push | pull | both` + `--dry-run` diff preview + conflict policies) across Settings UI, CLI, and MCP (`52` tools).
+- **Full-Canvas Split ELN, Live Bio-Embeds, Vault `notes/*.md` & 1-Click Wizard Logging (`SplitNotebookView.tsx`, `LiveBioEmbedBlock.tsx`, `ReactionTableBlock.tsx`, `eln-templates.ts`, `workbench-store.ts`):** Added first-class `notebook` View Mode (`TitleBar` toggle & `Cmd/Ctrl+Shift+N`), resizable Markdown ELN + synced Live Construct Studio, plain Markdown persistence (`<vault>/notes/*.md` with YAML frontmatter + `<vault>/notes/assets/` raster bench gel photos), 5 dated cloning/QC/CRISPR/daily ELN templates, `/` slash commands, `[[@...]]` construct & LIMS autocomplete, interactive live embeds (`![[map:...]]`, `![[verify:...]]`, `![[gel:...|bench=...]]`, `![[oligos:...]]`, and stoichiometry `![[reaction:...]]` tables), and 1-click **Log to Today's Note** across cloning wizards, `VerificationPanel`, and `CrisprPanel`.
+- **Runnable Scientific Validation & Trust Surface (`self-test.ts`, `ScientificValidationModal.tsx`, `QuickStartModal.tsx`, `README.md`):** Added deterministic `<150 ms` `runScientificSelfTest()` (12 scientific invariants spanning genetic codes, origin-wrapping restriction/cloning/CRISPR/Cas13/Sanger verification, and `.dna`/`.gb` roundtrips), accessible from **Help → Scientific Validation & Self-Test…**, Quick-Start Tour, and `README.md`.
+
+---
+
 ## [0.1.6] - 2026-12-17
 
 ### Fixed & Hardened

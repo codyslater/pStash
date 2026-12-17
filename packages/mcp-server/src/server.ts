@@ -14,7 +14,7 @@ import { SyncBridge } from "./sync-bridge";
 import { ALL_TOOL_NAMES, registerAllTools } from "./tools/register-tools";
 import { VaultManager } from "./vault-io";
 
-export const MCP_SERVER_VERSION = "0.1.6" as const;
+export const MCP_SERVER_VERSION = "0.2.0" as const;
 
 export interface PStashMcpServerOptions {
   vaultDir?: string;

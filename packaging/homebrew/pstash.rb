@@ -1,5 +1,5 @@
 cask "pstash" do
-  version "0.1.6"
+  version "0.2.0"
   sha256 :no_check
 
   url "https://github.com/jameshyojaelee/pStash/releases/download/v#{version}/pStash_#{version}_universal.dmg"

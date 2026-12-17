@@ -4,7 +4,7 @@
  * Liquid-Handler Export, and Structured ELN Engine.
  */
 
-export const LIMS_CORE_VERSION = "0.1.6" as const;
+export const LIMS_CORE_VERSION = "0.2.0" as const;
 
 export * from "./types";
 export * from "./canonical-hash";
