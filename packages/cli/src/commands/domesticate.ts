@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { Command } from "commander";
 import { type TargetOrganism, domesticateSequence } from "@pstash/bio-core";
 import { ansi, printError, printJson, renderTable } from "../formatters";
@@ -33,7 +34,7 @@ export function registerDomesticateCommand(program: Command): void {
         },
       ) => {
         try {
-          const { construct } = loadConstructFromArg(file);
+          const { construct, filePath, sourceRecordIndex } = loadConstructFromArg(file);
           assertDnaConstruct(construct, "domesticate");
           const enzymes = parseEnzymeList(opts.enzyme);
           if (enzymes.length === 0) {
@@ -49,7 +50,11 @@ export function registerDomesticateCommand(program: Command): void {
 
           let outputPath: string | undefined;
           if (opts.output) {
-            outputPath = writeConstructToFile(result.domesticatedConstruct, opts.output).absolutePath;
+            const sameFile =
+              filePath !== undefined && path.resolve(opts.output) === path.resolve(filePath);
+            outputPath = writeConstructToFile(result.domesticatedConstruct, opts.output, {
+              sourceRecordIndex: sameFile ? sourceRecordIndex : undefined,
+            }).absolutePath;
           }
           if (opts.sync) {
             await syncConstructCreated(result.domesticatedConstruct, outputPath);

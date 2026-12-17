@@ -242,7 +242,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
       },
     ],
     tags: [
-      { name: "MCP", description: `Streamable HTTP Model Context Protocol endpoint (${ALL_TOOL_NAMES.length} tools, 3 resources, 2 prompts)` },
+      { name: "MCP", description: `Streamable HTTP Model Context Protocol endpoint (${ALL_TOOL_NAMES.length} tools, 4 resources, 2 prompts)` },
       { name: "Inspect", description: "Plasmid topology, GC%, auto-annotation, ORF, and motif inspection" },
       { name: "Digest", description: "REBASE restriction mapping, in-silico digests, and Ferguson-plot agarose gels" },
       { name: "Cloning", description: "Golden Gate, Gibson/HiFi, restriction/ligation, PCR, SDM, and domestication" },

@@ -493,6 +493,13 @@ export function cloneRestrictionLigation(
       }
     }
 
+    const unblockedInsertCuts = insSites.filter((s) => !s.methylationBlocked);
+    if (unblockedInsertCuts.length === 0 && workingConstruct.topology === "circular") {
+      throw new Error(
+        `Circular insert "${workingConstruct.name}" is not cut by ${insertEnzymes.join(", ")} and cannot be ligated without linearization.`,
+      );
+    }
+
     const insFrags = simulateDigest(workingConstruct, insertEnzymes, {
       enzymes: options.enzymes,
     });

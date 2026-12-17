@@ -610,7 +610,7 @@ describe("Scientific Correctness Audit — Part B Regression Suite", () => {
       expect((report.consensusSequence + report.consensusSequence).includes(mutatedCirc)).toBe(true);
     });
 
-    it("keeps reference base in consensusSequence when alt reads fail minDepth/minAlleleFraction", () => {
+    it("refuses to verify uncallable depth < minDepth, and keeps reference base when rare alt noise fails minAlleleFraction", () => {
       const refSeq = PUC19_CONSTRUCT.sequence.slice(0, 400);
       const ref = makeConstruct({
         name: "SubThreshold",
@@ -619,23 +619,41 @@ describe("Scientific Correctness Audit — Part B Regression Suite", () => {
       });
       const altBase = refSeq[100] === "A" ? "G" : "A";
       const mutSeq = refSeq.slice(0, 100) + altBase + refSeq.slice(101);
-      // 3 alt reads + 1 ref read = depth 4 < minDepth 5 (so NO variant is called, status === "verified")
-      const reads = [
+      // 3 alt reads + 1 ref read = depth 4 < explicit minDepth 5 -> MUST be insufficient_coverage (never falsely verified!)
+      const lowDepthReads = [
         { id: "r1", sequence: mutSeq },
         { id: "r2", sequence: mutSeq },
         { id: "r3", sequence: mutSeq },
         { id: "r4", sequence: refSeq },
       ];
 
-      const report = verifyWholePlasmid(ref, reads, {
+      const lowDepthReport = verifyWholePlasmid(ref, lowDepthReads, {
         verificationMode: "read_pile",
         minDepth: 5,
         minAlleleFraction: 0.4,
       });
 
-      expect(report.status).toBe("verified");
-      expect(report.variants).toHaveLength(0);
-      expect(report.consensusSequence).toBe(refSeq);
+      expect(lowDepthReport.status).toBe("insufficient_coverage");
+      expect(lowDepthReport.passed).toBe(false);
+      expect(lowDepthReport.variants).toHaveLength(0);
+
+      // 1 rare sequencing-noise read + 5 WT reads = depth 6 >= minDepth 5, alt fraction 16.7% < 40%
+      const noisyReads = [
+        { id: "r1", sequence: mutSeq },
+        { id: "r2", sequence: refSeq },
+        { id: "r3", sequence: refSeq },
+        { id: "r4", sequence: refSeq },
+        { id: "r5", sequence: refSeq },
+        { id: "r6", sequence: refSeq },
+      ];
+      const noisyReport = verifyWholePlasmid(ref, noisyReads, {
+        verificationMode: "read_pile",
+        minDepth: 5,
+        minAlleleFraction: 0.4,
+      });
+      expect(noisyReport.status).toBe("verified");
+      expect(noisyReport.variants).toHaveLength(0);
+      expect(noisyReport.consensusSequence).toBe(refSeq);
     });
 
     it("rotates assembled circular consensus accurately to refPos=0 even with upstream indels", () => {

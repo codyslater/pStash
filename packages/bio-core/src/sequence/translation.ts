@@ -151,6 +151,26 @@ export interface TranslateOptions {
   convertStartCodonToM?: boolean;
 }
 
+function isUnambiguousStartCodon(codon: string, code: GeneticCodeTable): boolean {
+  if (code.startCodons.has(codon)) return true;
+  if (codon.length !== 3) return false;
+  const b0 = IUPAC_DNA_CODES[codon[0]];
+  const b1 = IUPAC_DNA_CODES[codon[1]];
+  const b2 = IUPAC_DNA_CODES[codon[2]];
+  if (!b0 || !b1 || !b2) return false;
+
+  for (let i = 0; i < b0.length; i++) {
+    for (let j = 0; j < b1.length; j++) {
+      for (let k = 0; k < b2.length; k++) {
+        if (!code.startCodons.has(b0[i] + b1[j] + b2[k])) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 /**
  * Translate a DNA or RNA sequence into a single-letter amino acid string.
  */
@@ -170,7 +190,7 @@ export function translateDna(seq: string, options: TranslateOptions = {}): strin
   for (let i = frame; i + 3 <= clean.length; i += 3) {
     const codon = clean.slice(i, i + 3);
     let aa = code.codons[codon] ?? translateCodon(codon, table);
-    if (i === frame && convertStartCodonToM && code.startCodons.has(codon)) {
+    if (i === frame && convertStartCodonToM && isUnambiguousStartCodon(codon, code)) {
       aa = "M";
     }
     if (aa === "*") {
@@ -248,21 +268,26 @@ export function translateSixFrames(
  * Handles multi-segment spliced exons and circular origin-wrapping segments.
  */
 export function extractFeatureSequence(
-  construct: Pick<Construct, "sequence" | "topology">,
+  construct: Pick<Construct, "sequence" | "topology"> & {
+    moleculeType?: Construct["moleculeType"];
+  },
   feature: Pick<Feature, "segments" | "strand">,
 ): string {
   const topology: Topology = construct.topology;
   const joined = feature.segments
     .map((seg) => sliceCircular(construct.sequence, seg.start, seg.end, topology))
     .join("");
-  return feature.strand === -1 ? reverseComplement(joined, false) : joined;
+  const isRna = construct.moleculeType === "RNA";
+  return feature.strand === -1 ? reverseComplement(joined, isRna) : joined;
 }
 
 /**
  * Translate a Construct feature (supporting circular wrap-around and multi-segment spliced CDS).
  */
 export function translateFeature(
-  construct: Pick<Construct, "sequence" | "topology">,
+  construct: Pick<Construct, "sequence" | "topology"> & {
+    moleculeType?: Construct["moleculeType"];
+  },
   feature: Feature,
   options: TranslateOptions = {},
 ): string {

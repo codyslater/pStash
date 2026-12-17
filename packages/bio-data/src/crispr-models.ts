@@ -228,6 +228,22 @@ export const CRISPR_CLONING_VECTORS: Record<string, CrisprCloningVectorPreset> =
     reversePrefix: "AAAC",
     prependGForU6: true,
   },
+  pX601_BsaI: {
+    id: "pX601_BsaI",
+    name: "pX601 SaCas9 AAV (BsaI · Addgene #61591)",
+    enzyme: "BsaI",
+    forwardPrefix: "CACC",
+    reversePrefix: "AAAC",
+    prependGForU6: true,
+  },
+  pY010_BsmBI: {
+    id: "pY010_BsmBI",
+    name: "pY010 AsCas12a / Cpf1 (BsmBI · Addgene #69982)",
+    enzyme: "BsmBI",
+    forwardPrefix: "AGAT",
+    reversePrefix: "AAAA",
+    prependGForU6: false,
+  },
 };
 
 export interface DoenchRs2Weights {

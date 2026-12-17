@@ -4,7 +4,7 @@
  */
 
 import { decodeLatin1, fileExtension, toText, toUint8Array } from "./utils";
-import { isZipBytes, readZipEntries } from "./zip";
+import { gunzip, isZipBytes, readZipEntries } from "./zip";
 
 export type DetectedFormatId =
   // Tier 1 (Full Read + Write)
@@ -291,11 +291,129 @@ function sniffCsvSubtype(text: string): DetectedFormatId | null {
   return null;
 }
 
+function isFastqText(text: string): boolean {
+  if (!text.startsWith("@")) return false;
+  const lines = text.split(/\r?\n/);
+  if (lines.length < 4) return false;
+  const header = lines[0].trim();
+  if (header.length < 2) return false;
+
+  // Scan past 1 or more wrapped sequence lines until '+' separator
+  let seqLen = 0;
+  let i = 1;
+  while (i < lines.length && i < 2048) {
+    const line = lines[i].trim();
+    if (line.startsWith("+")) {
+      break;
+    }
+    if (!line) {
+      i++;
+      continue;
+    }
+    if (!/^[A-Za-z.\-*]+$/.test(line)) {
+      return false;
+    }
+    seqLen += line.length;
+    i++;
+  }
+  if (seqLen === 0 || i >= lines.length || !lines[i].trim().startsWith("+")) {
+    return false;
+  }
+
+  // Must have at least one non-empty quality line after '+'
+  let qualLen = 0;
+  for (let j = i + 1; j < lines.length && qualLen < seqLen; j++) {
+    const qLine = lines[j].trim();
+    if (!qLine) continue;
+    // Printable ASCII quality characters (33..126)
+    for (let k = 0; k < qLine.length; k++) {
+      const code = qLine.charCodeAt(k);
+      if (code < 33 || code > 126) return false;
+    }
+    qualLen += qLine.length;
+  }
+  return qualLen > 0;
+}
+
 function isPureIupacText(text: string): boolean {
   const stripped = text.replace(/[\s0-9\r\n]/g, "");
   if (stripped.length < 4) return false;
-  // Valid IUPAC nucleotides + standard 20 amino acids + stop `*`
-  return /^[ACGTURYSWKMBDHVNacgturyswkmbdhvnEFILPQZJefilpqzj*]+$/.test(stripped);
+  // Valid IUPAC nucleotides + standard 20 amino acids + B/Z/J/X + stop `*`
+  if (!/^[ACGTURYSWKMBDHVNacgturyswkmbdhvnEFILPQZJXefilpqzjx*]+$/.test(stripped)) {
+    return false;
+  }
+
+  // Pure canonical DNA/RNA (A/C/G/T/U/N only)
+  const isPureCoreNuc = /^[ACGTUNacgtun]+$/.test(stripped);
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (isPureCoreNuc) {
+    // Guard against rare Title-Case English phrases that happen to use only A/C/G/T/U/N (e.g. "A cat")
+    const alphaTokens = text
+      .trim()
+      .split(/\s+/)
+      .filter((t) => /[A-Za-z]/.test(t));
+    if (
+      alphaTokens.length >= 2 &&
+      /^[A-Z][a-z]*$/.test(alphaTokens[0]) &&
+      alphaTokens.some((t) => /^[a-z]+$/.test(t))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  // Non-pure-ACGTUN (degenerate DNA or protein, including `X` and `*`):
+  // Reject English prose by inspecting line tokenization and casing.
+  const hasUpper = /[A-Z]/.test(stripped);
+  const hasLower = /[a-z]/.test(stripped);
+  const upperStripped = stripped.toUpperCase();
+  let coreNucCount = 0;
+  for (let i = 0; i < upperStripped.length; i++) {
+    const c = upperStripped[i];
+    if (c === "A" || c === "C" || c === "G" || c === "T" || c === "U" || c === "N") {
+      coreNucCount++;
+    }
+  }
+  const coreNucRatio = coreNucCount / upperStripped.length;
+
+  // Reject mixed-case prose unless overwhelmingly DNA/RNA (e.g. annotated lowercase/uppercase DNA)
+  if (hasUpper && hasLower && coreNucRatio < 0.75) {
+    return false;
+  }
+
+  for (const line of lines) {
+    const alphaTokens = line
+      .split(/\s+/)
+      .filter((t) => /[A-Za-z*]/.test(t));
+    if (alphaTokens.length >= 2) {
+      // Allow uniform-width sequence blocks (e.g., 10-mer blocks `MVSKGEELFT GVVPILVELD`)
+      // but reject varying-length space-separated words (e.g., "Please read this file").
+      const firstLen = alphaTokens[0].length;
+      if (firstLen < 5) return false;
+      for (let i = 1; i < alphaTokens.length; i++) {
+        const isLast = i === alphaTokens.length - 1;
+        if (isLast ? alphaTokens[i].length > firstLen : alphaTokens[i].length !== firstLen) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Single-word lowercase strings that aren't predominantly ACGTUN (e.g. "readme", "license") are likely prose
+  if (hasLower && !hasUpper && coreNucRatio < 0.75 && stripped.length < 20) {
+    return false;
+  }
+
+  // Very short all-caps words like "README" or "LICENSE" (no `*` and low ACGTUN ratio) are likely prose
+  if (!stripped.includes("*") && coreNucRatio < 0.75 && stripped.length < 10) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -365,9 +483,10 @@ export function detectFormat(
     return sniffZipSubtype(bytes, ext);
   }
 
-  // Gzip (.fastq.gz / .fq.gz)
+  // Gzip (.fastq.gz / .fq.gz — check extension before assuming fastq-gz so .gb.gz/.fasta.gz aren't misdetected)
   if (matchesBytes(bytes, 0, [0x1f, 0x8b])) {
-    if (ext === ".bam") {
+    const lowerFile = (filename?.split(/[\\/]/).pop() ?? "").toLowerCase();
+    if (ext === ".bam" || lowerFile.endsWith(".bam")) {
       return {
         format: "unsupported-proprietary",
         tier: 3,
@@ -378,12 +497,53 @@ export function detectFormat(
           "Convert BAM to SAM or FASTQ using `samtools fastq` or `samtools view` before importing.",
       };
     }
-    return {
-      format: "fastq-gz",
-      tier: 2,
-      mimeType: "application/gzip",
-      extension: ext || ".fastq.gz",
-    };
+    if (ext === ".fastq.gz" || ext === ".fq.gz") {
+      return {
+        format: "fastq-gz",
+        tier: 2,
+        mimeType: "application/gzip",
+        extension: ext,
+      };
+    }
+    // If filename has an explicit non-FASTQ inner extension (e.g. .gb.gz, .gbk.gz, .fasta.gz, .fa.gz, .gff3.gz),
+    // do not misclassify it as fastq-gz.
+    const compoundGzMatch = /(\.[a-z0-9]+)\.gz$/i.exec(lowerFile);
+    if (compoundGzMatch) {
+      const innerExt = compoundGzMatch[1].toLowerCase();
+      if (innerExt !== ".fastq" && innerExt !== ".fq") {
+        return {
+          format: "unknown",
+          tier: 3,
+          mimeType: "application/gzip",
+          extension: `${innerExt}.gz`,
+        };
+      }
+    }
+    // No contradicting extension: inspect decompressed payload if valid gzip to confirm FASTQ
+    try {
+      const decompressed = toText(gunzip(bytes)).trimStart();
+      if (isFastqText(decompressed)) {
+        return {
+          format: "fastq-gz",
+          tier: 2,
+          mimeType: "application/gzip",
+          extension: ext || ".fastq.gz",
+        };
+      }
+      return {
+        format: "unknown",
+        tier: 3,
+        mimeType: "application/gzip",
+        extension: ext || ".gz",
+      };
+    } catch {
+      return {
+        format: "unknown",
+        tier: 3,
+        mimeType: "application/gzip",
+        extension: ext || ".gz",
+      };
+    }
   }
 
   // DNA Strider / SerialCloner (.xdna)
@@ -484,7 +644,7 @@ export function detectFormat(
   }
 
   // EMBL / UniProt
-  if (/^ID\s{2,}/m.test(text.slice(0, 512)) && (/^SQ\s{2,}/m.test(text) || /^FT\s{2,}/m.test(text))) {
+  if (/^ID\s{2,}/m.test(text.slice(0, 512)) && (/^SQ(?:\s{2,}|\s*$)/m.test(text) || /^FT\s{2,}/m.test(text))) {
     if (
       /^DE\s+RecName:/m.test(text) ||
       /^SQ\s+SEQUENCE\s+\d+\s+AA/m.test(text) ||
@@ -553,8 +713,12 @@ export function detectFormat(
     };
   }
 
-  // FASTA
-  if (text.startsWith(">")) {
+  // FASTA (including leading `;`-commented FASTA)
+  const firstNonCommentLine = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith(";"));
+  if (firstNonCommentLine?.startsWith(">")) {
     return {
       format: "fasta",
       tier: 1,
@@ -563,17 +727,14 @@ export function detectFormat(
     };
   }
 
-  // FASTQ (4-line check: line 0 starts with '@', line 2 starts with '+')
-  if (text.startsWith("@")) {
-    const lines = text.split(/\r?\n/, 4);
-    if (lines.length >= 4 && lines[2].startsWith("+")) {
-      return {
-        format: "fastq",
-        tier: 2,
-        mimeType: "text/plain",
-        extension: ext || ".fastq",
-      };
-    }
+  // FASTQ (single-line or multi-line wrapped sequence scanning past sequence lines for '+')
+  if (isFastqText(text)) {
+    return {
+      format: "fastq",
+      tier: 2,
+      mimeType: "text/plain",
+      extension: ext || ".fastq",
+    };
   }
 
   // CSV/TSV oligo, feature, or collection tables

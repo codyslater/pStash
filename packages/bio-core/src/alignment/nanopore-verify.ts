@@ -178,27 +178,36 @@ function verifyAssembledConsensus(
   let rawVariants: VariantCall[] = [];
 
   if (isFullCircularLength && Math.max(fwdHits, revHits) > 0) {
-    const useRev = revHits > fwdHits;
+    const runCircularAnchor = (useRev: boolean) => {
+      const q = useRev ? rcQuery : rawQuery;
+      const bestCluster = (useRev ? revClusters : fwdClusters)[0];
+      const anchorRef = mod(bestCluster.bestAnchorRef, refLen);
+      const anchorQuery = mod(bestCluster.bestAnchorQuery, q.length);
+      const rotRef = refSeq.slice(anchorRef) + refSeq.slice(0, anchorRef);
+      const rotQuery = q.slice(anchorQuery) + q.slice(0, anchorQuery);
+      const aln = alignPairwise(rotRef, rotQuery, {
+        ...options,
+        mode: "global",
+        autoOrient: false,
+        circularReference: false,
+        readName: read.id,
+      });
+      return { useRev, q, anchorRef, anchorQuery, aln };
+    };
+
+    const primaryUseRev = revHits > fwdHits;
+    let chosen = runCircularAnchor(primaryUseRev);
+    const altHits = primaryUseRev ? fwdHits : revHits;
+    if (chosen.aln.identityPercent < 70 && altHits > 0) {
+      const alt = runCircularAnchor(!primaryUseRev);
+      if (alt.aln.score > chosen.aln.score) {
+        chosen = alt;
+      }
+    }
+
+    const { useRev, q, anchorRef, anchorQuery, aln } = chosen;
     strand = useRev ? -1 : 1;
-    orientedQuery = useRev ? rcQuery : rawQuery;
-    const bestCluster = (useRev ? revClusters : fwdClusters)[0];
-
-    // Cut BOTH circular sequences inside an exact k-mer anchor match so mutations near
-    // origin 0 are never split across the alignment boundary.
-    const anchorRef = mod(bestCluster.bestAnchorRef, refLen);
-    const anchorQuery = mod(bestCluster.bestAnchorQuery, orientedQuery.length);
-
-    const rotRef = refSeq.slice(anchorRef) + refSeq.slice(0, anchorRef);
-    const rotQuery =
-      orientedQuery.slice(anchorQuery) + orientedQuery.slice(0, anchorQuery);
-
-    const aln = alignPairwise(rotRef, rotQuery, {
-      ...options,
-      mode: "global",
-      autoOrient: false,
-      circularReference: false,
-      readName: read.id,
-    });
+    orientedQuery = q;
 
     identityPercent = aln.identityPercent;
     alignedLength = orientedQuery.length;
@@ -230,7 +239,7 @@ function verifyAssembledConsensus(
     alignedConsensus =
       orientedQuery.slice(shiftToOrigin) + orientedQuery.slice(0, shiftToOrigin);
 
-    // Map variant coordinates back to original reference coordinates
+    // Map variant coordinates back to original reference and raw input read coordinates
     rawVariants = aln.variants.map((v, idx) => {
       const origPos = mod(v.refPos + anchorRef, refLen);
       let origEnd: number;
@@ -242,26 +251,58 @@ function verifyAssembledConsensus(
       } else {
         origEnd = origPos + 1;
       }
+      const alignedQPos = mod(v.readPos + anchorQuery, orientedQuery.length);
+      const mappedReadPos =
+        strand === 1
+          ? alignedQPos
+          : v.type === "insertion"
+            ? mod(orientedQuery.length - (alignedQPos + v.readBase.length), orientedQuery.length)
+            : mod(orientedQuery.length - 1 - alignedQPos, orientedQuery.length);
       return {
         ...v,
         id: `wp-var-${idx + 1}`,
         refPos: origPos,
         refEnd: origEnd,
-        readPos: mod(v.readPos + anchorQuery, orientedQuery.length),
+        readPos: mappedReadPos,
       };
     });
 
-    // Mark covered reference positions
-    coverageByBase.fill(1);
+    // Guard against unrelated junk that matched a single random 11-mer:
+    // do not blindly claim 100% coverage when alignment identity is low.
+    if (aln.identityPercent >= 70) {
+      coverageByBase.fill(1);
+    } else if (aln.identityPercent >= 65 && aln.alignedRef.length > 0) {
+      let rPos = 0;
+      for (let k = 0; k < aln.alignedRef.length; k++) {
+        const rCh = aln.alignedRef[k];
+        const qCh = aln.alignedRead[k];
+        if (rCh !== "-") {
+          if (rCh === qCh && rCh !== "N") {
+            coverageByBase[mod(rPos + anchorRef, refLen)] = 1;
+          }
+          rPos++;
+        }
+      }
+    }
   } else {
-    // Partial contig or linear construct: semi-global circular-aware alignment
+    // Full-length linear consensus uses global alignment with generous band so >96 bp indels align cleanly;
+    // partial contigs use semi-global circular-aware alignment.
+    const isFullLinearLength =
+      !circular && Math.abs(rawQuery.length - refLen) <= Math.max(250, refLen * 0.25);
     const aln = alignPairwise(refSeq, rawQuery, {
       ...options,
-      mode: "semi_global",
+      mode: isFullLinearLength ? "global" : "semi_global",
       autoOrient: true,
       circularReference: circular,
       readName: read.id,
       referenceIndex: refIndex,
+      ...(isFullLinearLength
+        ? {
+            bandWidth:
+              options.bandWidth ??
+              Math.max(128, Math.abs(rawQuery.length - refLen) + 128),
+          }
+        : {}),
     });
 
     strand = aln.strand;
@@ -272,13 +313,25 @@ function verifyAssembledConsensus(
     refStart = aln.refStart;
     refEnd = aln.refEnd;
     wrapsOrigin = aln.wrapsOrigin;
-    rawVariants = aln.variants;
+    rawVariants =
+      strand === 1
+        ? aln.variants
+        : aln.variants.map((v) => ({
+            ...v,
+            readPos:
+              v.type === "insertion"
+                ? Math.max(0, orientedQuery.length - (v.readPos + v.readBase.length))
+                : Math.max(0, orientedQuery.length - 1 - v.readPos),
+          }));
 
-    if (aln.alignedRef.length > 0) {
+    if (aln.alignedRef.length > 0 && aln.identityPercent >= 65) {
       let rPos = aln.refStart;
       for (let k = 0; k < aln.alignedRef.length; k++) {
         if (aln.alignedRef[k] !== "-") {
-          coverageByBase[circular ? mod(rPos, refLen) : rPos]++;
+          const p = circular ? mod(rPos, refLen) : rPos;
+          if (p >= 0 && p < refLen) {
+            coverageByBase[p] = 1;
+          }
           rPos++;
         }
       }
@@ -302,7 +355,7 @@ function verifyAssembledConsensus(
   let verificationStatus: VerificationStatus;
   let passed: boolean;
 
-  if (coveragePercent < minCoveragePercent) {
+  if (coveragePercent < minCoveragePercent || identityPercent < 65) {
     status = "insufficient_coverage";
     verificationStatus = "unverified";
     passed = false;
@@ -327,16 +380,20 @@ function verifyAssembledConsensus(
     alignedLength,
     identityPercent,
     variants: classifiedVariants,
-    passed: classifiedVariants.length === 0 && coveragePercent >= minCoveragePercent,
+    passed:
+      classifiedVariants.length === 0 &&
+      coveragePercent >= minCoveragePercent &&
+      identityPercent >= 65,
     createdAt: verifiedAt,
   };
 
+  const consensusLabel = circular ? "circular consensus verified" : "linear consensus verified";
   const summary =
     status === "verified"
-      ? `100% identity across ${coveredBases.toLocaleString()} bp (circular consensus verified)`
+      ? `100% identity across ${coveredBases.toLocaleString()} bp (${consensusLabel})`
       : status === "mismatches"
         ? `${classifiedVariants.length} variant${classifiedVariants.length === 1 ? "" : "s"} called across ${coveredBases.toLocaleString()} bp (${identityPercent}% identity)`
-        : `Insufficient coverage (${coveragePercent}% of ${refLen.toLocaleString()} bp)`;
+        : `Insufficient coverage (${coveragePercent}% of ${refLen.toLocaleString()} bp, ${identityPercent}% identity)`;
 
   return {
     constructId: reference.id,
@@ -369,28 +426,53 @@ function verifyNanoporeReadPile(
   const refLen = refSeq.length;
   const circular = options.circularReference ?? reference.topology === "circular";
   const minAlleleFraction = options.minAlleleFraction ?? 0.35;
-  const minDepth = options.minDepth ?? 5;
   const minCoveragePercent = options.minCoveragePercent ?? 95;
   const minReadIdentity = options.minReadIdentity ?? 75;
-  const minAltReads = minDepth <= 2 ? 1 : 2;
 
   const refIndex = createReferenceKmerIndex(refSeq, circular, 11);
   const codingFeatures = indexCodingFeatures(reference);
 
-  // Per-base pileup accumulators
+  // Per-base pileup accumulators (insCounts has length refLen + 1 to support linear 3'-end insertions)
   const coverageByBase = new Array<number>(refLen).fill(0);
   const baseCounts = new Uint32Array(refLen * 4);
   const baseQualSums = new Uint32Array(refLen * 4);
-  const insCounts: Array<Map<string, number> | null> = new Array(refLen).fill(null);
+  const delSpanCounts = new Uint32Array(refLen);
+  const ambigCounts = new Uint32Array(refLen);
+  const insCounts: Array<Map<string, number> | null> = new Array(refLen + 1).fill(null);
   const delCounts: Array<Map<string, number> | null> = new Array(refLen).fill(null);
 
   const alignments: AlignmentRecord[] = [];
   let acceptedReads = 0;
+  let acceptedIdentitySum = 0;
 
   for (let rIdx = 0; rIdx < reads.length; rIdx++) {
     const read = reads[rIdx];
     const cleanSeq = read.sequence.toUpperCase().replace(/U/g, "T").replace(/\s+/g, "");
-    if (cleanSeq.length < 20) continue;
+    const meanQual =
+      read.qualities && read.qualities.length > 0
+        ? Math.round(
+            (read.qualities.reduce((a, b) => a + b, 0) / read.qualities.length) * 100,
+          ) / 100
+        : undefined;
+
+    if (cleanSeq.length < 20) {
+      alignments.push({
+        id: `aln-ont-${rIdx + 1}`,
+        readName: read.id,
+        readFormat: read.qualities && read.qualities.length > 0 ? "fastq" : "fasta",
+        strand: 1,
+        refStart: 0,
+        refEnd: 0,
+        wrapsOrigin: false,
+        alignedLength: 0,
+        identityPercent: 0,
+        meanQuality: meanQual,
+        variants: [],
+        passed: false,
+        createdAt: verifiedAt,
+      });
+      continue;
+    }
 
     const aln = alignPairwise(refSeq, cleanSeq, {
       ...options,
@@ -400,13 +482,6 @@ function verifyNanoporeReadPile(
       readName: read.id,
       referenceIndex: refIndex,
     });
-
-    const meanQual =
-      read.qualities && read.qualities.length > 0
-        ? Math.round(
-            (read.qualities.reduce((a, b) => a + b, 0) / read.qualities.length) * 100,
-          ) / 100
-        : undefined;
 
     if (aln.alignedRef.length === 0 || aln.identityPercent < minReadIdentity) {
       alignments.push({
@@ -428,8 +503,12 @@ function verifyNanoporeReadPile(
     }
 
     acceptedReads++;
+    acceptedIdentitySum += aln.identityPercent;
 
-    // Accumulate pileup from gapped alignment
+    // Accumulate pileup from gapped alignment, tracking per-read visited positions so
+    // >1x concatemer reads only contribute at most 1x depth & allele count per ref position.
+    const seenInRead = new Uint8Array(refLen);
+    const seenInsInRead = new Uint8Array(refLen + 1);
     const aRef = aln.alignedRef;
     const aRead = aln.alignedRead;
     const aLen = aRef.length;
@@ -452,7 +531,9 @@ function verifyNanoporeReadPile(
           k++;
         }
         const pos = circular ? mod(rPos, refLen) : rPos;
-        if (pos >= 0 && pos < refLen) {
+        const inBounds = circular ? pos >= 0 && pos < refLen : pos >= 0 && pos <= refLen;
+        if (inBounds && seenInsInRead[pos] === 0) {
+          seenInsInRead[pos] = 1;
           let map = insCounts[pos];
           if (!map) {
             map = new Map<string, number>();
@@ -462,26 +543,32 @@ function verifyNanoporeReadPile(
         }
       } else if (qCh === "-") {
         const startR = rPos;
+        const startPos = circular ? mod(startR, refLen) : startR;
+        const startAlreadySeen = startPos >= 0 && startPos < refLen && seenInRead[startPos] === 1;
         let delSeq = "";
         while (k < aLen && aRead[k] === "-") {
           const p = circular ? mod(rPos, refLen) : rPos;
-          if (p >= 0 && p < refLen) coverageByBase[p]++;
+          if (p >= 0 && p < refLen && seenInRead[p] === 0) {
+            seenInRead[p] = 1;
+            coverageByBase[p]++;
+            delSpanCounts[p]++;
+          }
           delSeq += aRef[k];
           rPos++;
           k++;
         }
-        const pos = circular ? mod(startR, refLen) : startR;
-        if (pos >= 0 && pos < refLen) {
-          let map = delCounts[pos];
+        if (startPos >= 0 && startPos < refLen && !startAlreadySeen) {
+          let map = delCounts[startPos];
           if (!map) {
             map = new Map<string, number>();
-            delCounts[pos] = map;
+            delCounts[startPos] = map;
           }
           map.set(delSeq, (map.get(delSeq) ?? 0) + 1);
         }
       } else {
         const pos = circular ? mod(rPos, refLen) : rPos;
-        if (pos >= 0 && pos < refLen) {
+        if (pos >= 0 && pos < refLen && seenInRead[pos] === 0) {
+          seenInRead[pos] = 1;
           coverageByBase[pos]++;
           const bIdx = baseToIndex(qCh);
           if (bIdx >= 0) {
@@ -492,6 +579,8 @@ function verifyNanoporeReadPile(
                 baseQualSums[pos * 4 + bIdx] += quals[rawQIdx];
               }
             }
+          } else {
+            ambigCounts[pos]++;
           }
         }
         rPos++;
@@ -516,6 +605,13 @@ function verifyNanoporeReadPile(
       createdAt: verifiedAt,
     });
   }
+
+  // Adaptive minDepth when not explicitly provided so small piles (e.g. 2-4 reads) still call variants
+  const effectiveMinDepth =
+    options.minDepth !== undefined
+      ? Math.max(1, options.minDepth)
+      : Math.min(5, Math.max(1, acceptedReads));
+  const minAltReads = effectiveMinDepth <= 2 ? 1 : 2;
 
   // Call true consensus variants from pileup using a 2-pass loop so origin-wrapping deletions
   // populate `deletedMask[0..k]` BEFORE bases `0..k` are emitted into `consensusParts`.
@@ -583,22 +679,28 @@ function verifyNanoporeReadPile(
     return { seq: bestSeq, count: bestCount };
   };
 
-  // Pass 1: Call all deletions across 0..refLen-1 and populate `deletedMask` (including origin-wrapping spans)
+  // Pass 1: Call all deletions across 0..refLen-1 and populate `deletedMask` (including origin-wrapping spans
+  // and noisy-length homopolymer deletions whose aggregate deletion rate meets `minAlleleFraction`).
   for (let pos = 0; pos < refLen; pos++) {
     if (deletedMask[pos] === 1) continue;
     const depth = coverageByBase[pos];
     const dMap = delCounts[pos];
-    if (!dMap || depth < minDepth) continue;
+    if (!dMap || depth < effectiveMinDepth) continue;
 
     let bestDel = "";
     let bestCount = 0;
+    let totalDelCount = 0;
     for (const [seq, count] of dMap.entries()) {
-      if (count > bestCount) {
+      totalDelCount += count;
+      if (count > bestCount || (count === bestCount && seq.length > bestDel.length)) {
         bestCount = count;
         bestDel = seq;
       }
     }
-    if (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
+    if (
+      (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) ||
+      (totalDelCount >= minAltReads && totalDelCount / depth >= minAlleleFraction)
+    ) {
       const rawEnd = pos + bestDel.length;
       const normEnd = circular && rawEnd > refLen ? mod(rawEnd, refLen) : rawEnd;
       rawVariants.push({
@@ -618,13 +720,13 @@ function verifyNanoporeReadPile(
     }
   }
 
-  // Pass 2: Emit insertions, skip deleted positions, and call substitutions / reference consensus
+  // Pass 2: Emit insertions, skip deleted positions, and call substitutions / low-ref-support variants
   for (let pos = 0; pos < refLen; pos++) {
     const depth = coverageByBase[pos];
 
     // 1. Check insertions immediately before pos
     const iMap = insCounts[pos];
-    if (iMap && depth >= minDepth) {
+    if (iMap && depth >= effectiveMinDepth) {
       const { seq: bestIns, count: bestCount } = resolveInsertionCall(iMap);
       if (bestIns.length > 0 && bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
         rawVariants.push({
@@ -646,10 +748,11 @@ function verifyNanoporeReadPile(
       continue;
     }
 
-    // 3. Check substitutions and emit consensus base (always emit refCh when no variant is called)
+    // 3. Check substitutions & reference allele fraction; emit consensus base
     const refCh = refSeq[pos];
     const refBaseIdx = baseToIndex(refCh);
     const offset = pos * 4;
+    const refCount = refBaseIdx >= 0 ? baseCounts[offset + refBaseIdx] : 0;
 
     let bestAltIdx = -1;
     let bestAltCount = 0;
@@ -663,7 +766,7 @@ function verifyNanoporeReadPile(
     }
 
     if (
-      depth >= minDepth &&
+      depth >= effectiveMinDepth &&
       bestAltIdx >= 0 &&
       bestAltCount >= minAltReads &&
       bestAltCount / depth >= minAlleleFraction
@@ -680,15 +783,87 @@ function verifyNanoporeReadPile(
         readPos: pos,
         refBase: refCh,
         readBase: altBase,
-        type: "substitution",
+        type: refBaseIdx < 0 ? "ambiguous" : "substitution",
         impact: "non_coding",
         quality: meanAltQual,
       });
       consensusParts.push(altBase);
+    } else if (depth >= effectiveMinDepth && refCount / depth < 0.5) {
+      // Reference allele has <50% support (e.g. split multi-allelic SNPs, all-N bases, or
+      // staggered deletions spanning pos): never silently verify as reference!
+      const delSpan = delSpanCounts[pos];
+      const ambig = ambigCounts[pos];
+      if (delSpan >= minAltReads && delSpan >= bestAltCount && delSpan >= ambig) {
+        rawVariants.push({
+          id: `pileup-v-${++varCounter}`,
+          refPos: pos,
+          refEnd: pos + 1,
+          readPos: pos,
+          refBase: refCh,
+          readBase: "",
+          type: "deletion",
+          impact: "non_coding",
+        });
+      } else if (bestAltIdx >= 0 && bestAltCount >= ambig && bestAltCount > 0) {
+        const altBase = BASES[bestAltIdx];
+        const qualSum = baseQualSums[offset + bestAltIdx];
+        const meanAltQual =
+          qualSum > 0 ? Math.round(qualSum / bestAltCount) : undefined;
+        rawVariants.push({
+          id: `pileup-v-${++varCounter}`,
+          refPos: pos,
+          refEnd: pos + 1,
+          readPos: pos,
+          refBase: refCh,
+          readBase: altBase,
+          type: refBaseIdx < 0 ? "ambiguous" : "substitution",
+          impact: "non_coding",
+          quality: meanAltQual,
+        });
+        consensusParts.push(altBase);
+      } else {
+        rawVariants.push({
+          id: `pileup-v-${++varCounter}`,
+          refPos: pos,
+          refEnd: pos + 1,
+          readPos: pos,
+          refBase: refCh,
+          readBase: "N",
+          type: "ambiguous",
+          impact: "non_coding",
+        });
+        consensusParts.push("N");
+      }
     } else {
       // No variant met calling thresholds: keep reference base so `status: "verified"` never
       // contradicts `consensusSequence`.
       consensusParts.push(refCh);
+    }
+  }
+
+  // Linear 3'-end insertions immediately after the last reference base (`pos === refLen`)
+  if (!circular && refLen > 0) {
+    const endInsMap = insCounts[refLen];
+    const endDepth = coverageByBase[refLen - 1];
+    if (endInsMap && endDepth >= effectiveMinDepth) {
+      const { seq: bestIns, count: bestCount } = resolveInsertionCall(endInsMap);
+      if (
+        bestIns.length > 0 &&
+        bestCount >= minAltReads &&
+        bestCount / endDepth >= minAlleleFraction
+      ) {
+        rawVariants.push({
+          id: `pileup-v-${++varCounter}`,
+          refPos: refLen,
+          refEnd: refLen,
+          readPos: refLen,
+          refBase: "",
+          readBase: bestIns,
+          type: "insertion",
+          impact: "non_coding",
+        });
+        consensusParts.push(bestIns);
+      }
     }
   }
 
@@ -700,17 +875,27 @@ function verifyNanoporeReadPile(
   const depthStats = computeDepthStats(coverageByBase);
 
   let coveredBases = 0;
+  let callableCoveredBases = 0;
   for (let i = 0; i < refLen; i++) {
     if (coverageByBase[i] > 0) coveredBases++;
+    if (coverageByBase[i] >= effectiveMinDepth) callableCoveredBases++;
   }
   const coveragePercent =
     refLen > 0 ? Math.round((coveredBases / refLen) * 10000) / 100 : 0;
+  const callableCoveragePercent =
+    refLen > 0 ? Math.round((callableCoveredBases / refLen) * 10000) / 100 : 0;
+  const meanReadIdentity =
+    acceptedReads > 0 ? Math.round((acceptedIdentitySum / acceptedReads) * 100) / 100 : 0;
 
   let status: VerificationReport["status"];
   let verificationStatus: VerificationStatus;
   let passed: boolean;
 
-  if (acceptedReads === 0 || coveragePercent < minCoveragePercent) {
+  if (
+    acceptedReads === 0 ||
+    coveragePercent < minCoveragePercent ||
+    callableCoveragePercent < minCoveragePercent
+  ) {
     status = "insufficient_coverage";
     verificationStatus = "unverified";
     passed = false;
@@ -724,12 +909,23 @@ function verifyNanoporeReadPile(
     passed = true;
   }
 
-  const summary =
-    status === "verified"
-      ? `100% identity across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${reads.length} reads, ${depthStats.meanDepth}x mean depth)`
-      : status === "mismatches"
-        ? `${classifiedVariants.length} consensus variant${classifiedVariants.length === 1 ? "" : "s"} called across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${reads.length} reads, ${depthStats.meanDepth}x mean depth)`
-        : `Insufficient coverage (${coveragePercent}% of ${refLen.toLocaleString()} bp, ${acceptedReads}/${reads.length} reads aligned)`;
+  let summary: string;
+  if (status === "verified") {
+    summary =
+      meanReadIdentity < 99.99
+        ? `Consensus matches reference across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${reads.length} reads, ${depthStats.meanDepth}x mean depth, ${meanReadIdentity.toFixed(1)}% mean read identity)`
+        : `100% identity across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${reads.length} reads, ${depthStats.meanDepth}x mean depth)`;
+  } else if (status === "mismatches") {
+    summary = `${classifiedVariants.length} consensus variant${classifiedVariants.length === 1 ? "" : "s"} called across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${reads.length} reads, ${depthStats.meanDepth}x mean depth)`;
+  } else if (
+    acceptedReads > 0 &&
+    coveragePercent >= minCoveragePercent &&
+    callableCoveragePercent < minCoveragePercent
+  ) {
+    summary = `Insufficient callable coverage (${callableCoveragePercent}% >= ${effectiveMinDepth}x depth, ${coveragePercent}% covered across ${refLen.toLocaleString()} bp, ${acceptedReads}/${reads.length} reads aligned)`;
+  } else {
+    summary = `Insufficient coverage (${coveragePercent}% of ${refLen.toLocaleString()} bp, ${acceptedReads}/${reads.length} reads aligned)`;
+  }
 
   return {
     constructId: reference.id,
@@ -797,8 +993,12 @@ export function verifyWholePlasmid(
         ? "consensus"
         : "read_pile";
 
-  if (mode === "consensus") {
+  if (mode === "consensus" && reads.length === 1) {
     return verifyAssembledConsensus(reference, reads[0], options, verifiedAt);
   }
-  return verifyNanoporeReadPile(reference, reads, options, verifiedAt);
+  const pileOptions =
+    mode === "consensus" && reads.length > 1 && options.minDepth === undefined && reads.length <= 2
+      ? { ...options, minDepth: 1 }
+      : options;
+  return verifyNanoporeReadPile(reference, reads, pileOptions, verifiedAt);
 }

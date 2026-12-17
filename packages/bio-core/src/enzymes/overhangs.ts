@@ -12,6 +12,11 @@ import { getEnzyme as getDefaultEnzyme } from "@pstash/bio-data";
 import type { OverhangInfo, RestrictionEnzyme } from "../types/enzymes";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
 
+export interface OverhangEnd extends OverhangInfo {
+  /** Strand orientation of the cleavage site that generated this end (1 or -1). */
+  strand?: 1 | -1;
+}
+
 export interface LigationCheckResult {
   compatible: boolean;
   /** Type of ligation junction ("sticky_5_prime", "sticky_3_prime", "blunt", or "incompatible"). */
@@ -37,7 +42,7 @@ export interface LigationCheckResult {
  * - `EcoRV` (blunt) + `SmaI` (blunt) -> `true`
  * - `EcoRI` (5' AATT) + `PstI` (3' TGCA) -> `false`
  */
-export function areOverhangsCompatible(endA: OverhangInfo, endB: OverhangInfo): boolean {
+export function areOverhangsCompatible(endA: OverhangEnd, endB: OverhangEnd): boolean {
   if (endA.type === "blunt" && endB.type === "blunt") {
     return true;
   }
@@ -52,6 +57,46 @@ export function areOverhangsCompatible(endA: OverhangInfo, endB: OverhangInfo): 
   return seqA === reverseComplement(seqB, false);
 }
 
+function orientEnzymeForEnd(
+  enzyme: RestrictionEnzyme,
+  end: OverhangEnd | undefined,
+  concreteTopOh: string | undefined,
+): { rec: string; topCut: number; bottomCut: number } {
+  const fwdRec = enzyme.recognitionSeq.toUpperCase();
+  let strand: 1 | -1 = end?.strand ?? 1;
+
+  if (
+    end?.strand === undefined &&
+    !enzyme.isPalindromic &&
+    concreteTopOh &&
+    concreteTopOh.length > 0
+  ) {
+    const minCut = Math.min(enzyme.topCutOffset, enzyme.bottomCutOffset);
+    const maxCut = Math.max(enzyme.topCutOffset, enzyme.bottomCutOffset);
+    if (minCut >= 0 && maxCut <= fwdRec.length) {
+      const fwdOh = fwdRec.slice(minCut, maxCut);
+      const revOh = reverseComplement(fwdOh, false);
+      if (!iupacMatches(fwdOh, concreteTopOh) && iupacMatches(revOh, concreteTopOh)) {
+        strand = -1;
+      }
+    }
+  }
+
+  if (strand === -1) {
+    return {
+      rec: reverseComplement(fwdRec, false),
+      topCut: fwdRec.length - enzyme.bottomCutOffset,
+      bottomCut: fwdRec.length - enzyme.topCutOffset,
+    };
+  }
+
+  return {
+    rec: fwdRec,
+    topCut: enzyme.topCutOffset,
+    bottomCut: enzyme.bottomCutOffset,
+  };
+}
+
 /**
  * Compute the top-strand sequence reconstructed at the junction when joining
  * a left fragment cleaved by `leftEnzyme` (at its right end `fragAEnd`) to a right fragment
@@ -60,53 +105,62 @@ export function areOverhangsCompatible(endA: OverhangInfo, endB: OverhangInfo): 
 function reconstructJunctionSequence(
   leftEnzyme: RestrictionEnzyme,
   rightEnzyme: RestrictionEnzyme,
-  fragAEnd?: OverhangInfo,
-  fragBEnd?: OverhangInfo,
+  fragAEnd?: OverhangEnd,
+  fragBEnd?: OverhangEnd,
 ): string | undefined {
   // Only deterministic when cleavage cuts within the recognition sequence (Type II).
   if (leftEnzyme.enzymeClass === "TypeIIS" || rightEnzyme.enzymeClass === "TypeIIS") {
     return undefined;
   }
-  const lRec = leftEnzyme.recognitionSeq.toUpperCase();
-  const rRec = rightEnzyme.recognitionSeq.toUpperCase();
-  const lMin = Math.min(leftEnzyme.topCutOffset, leftEnzyme.bottomCutOffset);
-  const lMax = Math.max(leftEnzyme.topCutOffset, leftEnzyme.bottomCutOffset);
-  const rMin = Math.min(rightEnzyme.topCutOffset, rightEnzyme.bottomCutOffset);
-  const rMax = Math.max(rightEnzyme.topCutOffset, rightEnzyme.bottomCutOffset);
 
-  if (lMin < 0 || lMax > lRec.length || rMin < 0 || rMax > rRec.length) {
-    return undefined;
-  }
-
-  // Left side contributes recognition bases up to lMin (5' overhang) or lMax (3' overhang) / lMin (blunt),
+  // Left side contributes recognition bases up to lMin (5' overhang) or lMax (3' overhang) / topCut (blunt),
   // overhang in the middle (using actual concrete overhang bases when available for degenerate/non-palindromic sites),
   // and right side contributes recognition bases after rMax.
   if (leftEnzyme.overhangType === "blunt" && rightEnzyme.overhangType === "blunt") {
-    return lRec.slice(0, leftEnzyme.topCutOffset) + rRec.slice(rightEnzyme.topCutOffset);
+    const l = orientEnzymeForEnd(leftEnzyme, fragAEnd, undefined);
+    const r = orientEnzymeForEnd(rightEnzyme, fragBEnd, undefined);
+    if (l.topCut < 0 || l.topCut > l.rec.length || r.topCut < 0 || r.topCut > r.rec.length) {
+      return undefined;
+    }
+    return l.rec.slice(0, l.topCut) + r.rec.slice(r.topCut);
   }
   if (leftEnzyme.overhangType === "5_prime" && rightEnzyme.overhangType === "5_prime") {
-    const leftPrefix = lRec.slice(0, lMin);
-    const expectedOhLen = rMax - rMin;
+    const expectedOhLen = Math.abs(rightEnzyme.bottomCutOffset - rightEnzyme.topCutOffset);
     const concreteOh =
       fragBEnd && fragBEnd.sequence.length === expectedOhLen
         ? fragBEnd.sequence.toUpperCase()
         : fragAEnd && fragAEnd.sequence.length === expectedOhLen
           ? reverseComplement(fragAEnd.sequence.toUpperCase(), false)
-          : rRec.slice(rMin, rMax);
-    const rightSuffix = rRec.slice(rMax);
-    return leftPrefix + concreteOh + rightSuffix;
+          : undefined;
+    const l = orientEnzymeForEnd(leftEnzyme, fragAEnd, concreteOh);
+    const r = orientEnzymeForEnd(rightEnzyme, fragBEnd, concreteOh);
+    const lMin = Math.min(l.topCut, l.bottomCut);
+    const lMax = Math.max(l.topCut, l.bottomCut);
+    const rMin = Math.min(r.topCut, r.bottomCut);
+    const rMax = Math.max(r.topCut, r.bottomCut);
+    if (lMin < 0 || lMax > l.rec.length || rMin < 0 || rMax > r.rec.length) {
+      return undefined;
+    }
+    return l.rec.slice(0, lMin) + (concreteOh ?? r.rec.slice(rMin, rMax)) + r.rec.slice(rMax);
   }
   if (leftEnzyme.overhangType === "3_prime" && rightEnzyme.overhangType === "3_prime") {
-    const leftPrefix = lRec.slice(0, lMin);
-    const expectedOhLen = lMax - lMin;
+    const expectedOhLen = Math.abs(leftEnzyme.bottomCutOffset - leftEnzyme.topCutOffset);
     const concreteOh =
       fragAEnd && fragAEnd.sequence.length === expectedOhLen
         ? fragAEnd.sequence.toUpperCase()
         : fragBEnd && fragBEnd.sequence.length === expectedOhLen
           ? reverseComplement(fragBEnd.sequence.toUpperCase(), false)
-          : lRec.slice(lMin, lMax);
-    const rightSuffix = rRec.slice(rMax);
-    return leftPrefix + concreteOh + rightSuffix;
+          : undefined;
+    const l = orientEnzymeForEnd(leftEnzyme, fragAEnd, concreteOh);
+    const r = orientEnzymeForEnd(rightEnzyme, fragBEnd, concreteOh);
+    const lMin = Math.min(l.topCut, l.bottomCut);
+    const lMax = Math.max(l.topCut, l.bottomCut);
+    const rMin = Math.min(r.topCut, r.bottomCut);
+    const rMax = Math.max(r.topCut, r.bottomCut);
+    if (lMin < 0 || lMax > l.rec.length || rMin < 0 || rMax > r.rec.length) {
+      return undefined;
+    }
+    return l.rec.slice(0, lMin) + (concreteOh ?? l.rec.slice(lMin, lMax)) + r.rec.slice(rMax);
   }
   return undefined;
 }
@@ -116,8 +170,8 @@ function reconstructJunctionSequence(
  * junction recreates or destroys the originating restriction sites (e.g., BamHI + BglII -> GGATCT scar).
  */
 export function canLigate(
-  fragAEnd: OverhangInfo,
-  fragBEnd: OverhangInfo,
+  fragAEnd: OverhangEnd,
+  fragBEnd: OverhangEnd,
   options?: {
     enzymeA?: RestrictionEnzyme;
     enzymeB?: RestrictionEnzyme;

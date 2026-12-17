@@ -219,21 +219,23 @@ export function simulateAgaroseGel(
     if (input.kind === "undigested") {
       const sizeBp = input.construct.sequence.length;
       const bands: GelBand[] = [];
-      if (input.construct.topology === "circular") {
-        const scFrac = Math.max(0.1, Math.min(0.95, input.supercoiledFraction ?? 0.8));
-        const ocFrac = 1 - scFrac;
-        bands.push(
-          makeBand(sizeBp, "supercoiled", scFrac, agarosePercent, voltageV, runTimeMin, {
-            label: `${formatBandSize(sizeBp)} (SC)`,
-          }),
-          makeBand(sizeBp, "nicked_circular", Math.max(0.2, ocFrac * 1.2), agarosePercent, voltageV, runTimeMin, {
-            label: `${formatBandSize(sizeBp)} (OC)`,
-          }),
-        );
-      } else {
-        bands.push(makeBand(sizeBp, "linear", 0.9, agarosePercent, voltageV, runTimeMin));
+      if (sizeBp > 0) {
+        if (input.construct.topology === "circular") {
+          const scFrac = Math.max(0.1, Math.min(0.95, input.supercoiledFraction ?? 0.8));
+          const ocFrac = 1 - scFrac;
+          bands.push(
+            makeBand(sizeBp, "supercoiled", scFrac, agarosePercent, voltageV, runTimeMin, {
+              label: `${formatBandSize(sizeBp)} (SC)`,
+            }),
+            makeBand(sizeBp, "nicked_circular", Math.max(0.2, ocFrac * 1.2), agarosePercent, voltageV, runTimeMin, {
+              label: `${formatBandSize(sizeBp)} (OC)`,
+            }),
+          );
+        } else {
+          bands.push(makeBand(sizeBp, "linear", 0.9, agarosePercent, voltageV, runTimeMin));
+        }
+        bands.sort((a, b) => a.relativeMigration - b.relativeMigration);
       }
-      bands.sort((a, b) => a.relativeMigration - b.relativeMigration);
       lanes.push({
         id: laneId,
         label: input.label,

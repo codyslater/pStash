@@ -1,5 +1,5 @@
 /**
- * Registration of all 27 typed, Zod-validated pStash MCP tools.
+ * Registration of all 50 typed, Zod-validated pStash MCP tools.
  *
  * Every tool wraps deterministic `@pstash/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
@@ -12,8 +12,10 @@ import { z } from "zod";
 import {
   type CanvasCallout,
   type CloningPart,
+  type CodonOptimizeOptions,
   type Construct,
   type ExportFormat,
+  type Feature,
   type GoldenGateEnzyme,
   type MigrationCategory,
   type NanoporeReadInput,
@@ -77,6 +79,7 @@ import {
   parsePlateTable,
   predictSecondaryStructure,
   replaceRange,
+  resolveEnzymes,
   rotateOrigin,
   runCombinatorialBatch,
   runLocalBlast,
@@ -89,6 +92,7 @@ import {
   simulateGatewayLR,
   simulatePcr,
   simulateTopoTaCloning,
+  sliceCircular,
   translateDna,
   translateFeature,
   verifySangerTraces,
@@ -105,7 +109,11 @@ import {
   type SchemaFieldValue,
 } from "@pstash/lims-core";
 import type { SyncBridge } from "../sync-bridge";
-import type { VaultManager } from "../vault-io";
+import {
+  type VaultManager,
+  formatFromFilename,
+  sanitizeFilename,
+} from "../vault-io";
 
 export const ALL_TOOL_NAMES = [
   "vault_list_constructs",
@@ -175,6 +183,177 @@ const CasEnzymeEnum = z.enum([
   "LwaCas13a",
   "PspCas13b",
 ]);
+
+const KNOWN_DNA_LADDER_IDS = [
+  "neb_1kb_plus",
+  "neb_1kb",
+  "neb_100bp",
+  "thermo_generuler_1kb_plus",
+  "lambda_hindiii",
+] as const;
+
+const KNOWN_DNA_LADDER_SET = new Set<string>(KNOWN_DNA_LADDER_IDS);
+const VALID_OLIGO_SEQ_RE = /^[ACGTURYKMSWBDHVN]+$/i;
+const VALID_PROTEIN_SEQ_RE = /^[ACDEFGHIKLMNPQRSTVWYBXZJUO*]+$/i;
+const VALID_RNA_SEQ_RE = /^[ACGTU]+$/i;
+
+function assertKnownEnzymes(enzymes: readonly string[]): void {
+  const unknown = enzymes.filter((name) => resolveEnzymes([name]).length === 0);
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown restriction enzyme(s): ${unknown.join(", ")}. Verify spelling against REBASE (e.g. EcoRI, HindIII, BsaI).`,
+    );
+  }
+}
+
+function assertKnownLadder(ladderId: string): void {
+  if (!KNOWN_DNA_LADDER_SET.has(ladderId)) {
+    throw new Error(
+      `Unknown DNA ladder "${ladderId}". Known ladders: ${KNOWN_DNA_LADDER_IDS.join(", ")}.`,
+    );
+  }
+}
+
+function assertValidOligoSequence(seq: string, label: string): string {
+  const cleaned = seq.replace(/\s+/g, "").toUpperCase();
+  if (cleaned.length < 5 || !VALID_OLIGO_SEQ_RE.test(cleaned)) {
+    throw new Error(
+      `Invalid ${label} "${seq}". Expected an IUPAC nucleotide sequence of at least 5 valid bases (A/C/G/T/U/R/Y/K/M/S/W/B/D/H/V/N).`,
+    );
+  }
+  return cleaned;
+}
+
+function assertValidProteinSequence(seq: string, label: string, minLength = 1): string {
+  const cleaned = seq.replace(/\s+/g, "").toUpperCase();
+  const residueCount = cleaned.replace(/\*/g, "").length;
+  if (residueCount < minLength || !VALID_PROTEIN_SEQ_RE.test(cleaned)) {
+    throw new Error(
+      `Invalid ${label}: expected at least ${minLength} valid amino-acid residue(s) (A-Z / *).`,
+    );
+  }
+  return cleaned;
+}
+
+function assertValidRnaSequence(seq: string, minLength = 6): string {
+  const cleaned = seq.replace(/\s+/g, "").toUpperCase();
+  if (cleaned.length < minLength || !VALID_RNA_SEQ_RE.test(cleaned)) {
+    throw new Error(
+      `Invalid RNA sequence "${seq}". Expected at least ${minLength} valid RNA/DNA nucleotide bases (A, C, G, U, T).`,
+    );
+  }
+  return cleaned;
+}
+
+function assertExportFormatCompatible(construct: Construct, format: ExportFormat | "svg"): void {
+  if (construct.moleculeType === "protein" && (format === "dna" || format === "rna")) {
+    throw new Error(
+      `Cannot export protein construct "${construct.name}" to nucleotide format "${format}". Use "prot", "fasta", "genbank", "pstash", or "svg".`,
+    );
+  }
+  if (construct.moleculeType !== "protein" && format === "prot") {
+    throw new Error(
+      `Cannot export ${construct.moleculeType} construct "${construct.name}" as a SnapGene protein (.prot) file.`,
+    );
+  }
+  if (construct.moleculeType === "RNA" && format === "dna") {
+    throw new Error(
+      `Cannot export RNA construct "${construct.name}" as a SnapGene DNA (.dna) file. Use "rna" (.rna), "fasta", "genbank", or "pstash" instead.`,
+    );
+  }
+}
+
+function replaceFastaExtWithPstash(filePath: string): string {
+  return filePath.replace(/\.(fasta|fas|fna|faa|fa)$/i, ".pstash.json");
+}
+
+function resolveRichMetadataSaveTarget(
+  vault: VaultManager,
+  loaded: {
+    absolutePath: string;
+    relativePath: string;
+    sourceRecordIndex?: number;
+  },
+  explicitOutputPath: string | undefined,
+  hasRichMetadata: boolean,
+): {
+  relativePath: string | undefined;
+  format: ExportFormat | undefined;
+  sourceRecordIndex: number | undefined;
+  warning: string | undefined;
+} {
+  const defaultRel =
+    vault.isInsideVault(loaded.absolutePath) || vault.allowExternalPaths
+      ? loaded.relativePath
+      : undefined;
+  const targetRel = explicitOutputPath ?? defaultRel;
+  if (targetRel && hasRichMetadata && formatFromFilename(targetRel) === "fasta") {
+    const pstashPath = replaceFastaExtWithPstash(targetRel);
+    return {
+      relativePath: pstashPath,
+      format: "pstash",
+      sourceRecordIndex: undefined,
+      warning: `FASTA format cannot store features or alignments; saved construct to "${pstashPath}" instead and left "${targetRel}" untouched.`,
+    };
+  }
+  const sameFile = !explicitOutputPath || explicitOutputPath === loaded.relativePath;
+  return {
+    relativePath: targetRel,
+    format: undefined,
+    sourceRecordIndex: sameFile ? loaded.sourceRecordIndex : undefined,
+    warning: undefined,
+  };
+}
+
+function optimizeConstructFeature(
+  construct: Construct,
+  feat: Feature,
+  options: Omit<CodonOptimizeOptions, "cdsStart" | "cdsEnd" | "cdsStrand">,
+) {
+  if (feat.segments.length === 0) {
+    throw new Error(`Feature "${feat.name}" on "${construct.name}" has no coordinate segments.`);
+  }
+  const cdsStart = feat.segments[0].start;
+  const cdsEnd = feat.segments[feat.segments.length - 1].end;
+  const cdsStrand: 1 | -1 = feat.strand === -1 ? -1 : 1;
+  // Isolate the matched feature so optimizeCodons always extracts & splices its exact segments and strand
+  const isolated: Construct = {
+    ...construct,
+    features: [feat],
+  };
+  const result = optimizeCodons(isolated, {
+    ...options,
+    cdsStart,
+    cdsEnd,
+    cdsStrand,
+  });
+  if (result.updatedConstruct) {
+    result.updatedConstruct = {
+      ...result.updatedConstruct,
+      features: construct.features,
+    };
+  }
+  return result;
+}
+
+function validateLinearOrCircularRange(
+  construct: Construct,
+  start: number,
+  end: number,
+  label: string,
+): void {
+  const len = construct.sequence.length;
+  if (start < 0 || start > len || end < 0 || end > len) {
+    throw new Error(
+      `${label} coordinates [${start}, ${end}) are out of bounds for construct "${construct.name}" of length ${len}.`,
+    );
+  }
+  if (construct.topology === "linear" && start > end) {
+    throw new Error(
+      `Invalid linear ${label} range [${start}, ${end}): start (${start}) cannot exceed end (${end}) for linear construct "${construct.name}".`,
+    );
+  }
+}
 
 function assertDnaConstruct(construct: Construct, toolName: string): void {
   if (construct.moleculeType === "protein" || construct.moleculeType === "RNA") {
@@ -356,15 +535,30 @@ export function registerAllTools(
       try {
         const loaded = vault.loadConstruct(args.construct);
         const c = loaded.construct;
-        const seq = args.includeSequence
-          ? args.start !== undefined || args.end !== undefined
-            ? c.sequence.slice(args.start ?? 0, args.end ?? c.sequence.length)
-            : c.sequence
-          : undefined;
+        let seq: string | undefined;
+        if (args.start !== undefined || args.end !== undefined) {
+          const sliceStart = args.start ?? 0;
+          const sliceEnd = args.end ?? c.sequence.length;
+          validateLinearOrCircularRange(c, sliceStart, sliceEnd, "Slice");
+          if (args.includeSequence) {
+            seq =
+              c.topology === "circular"
+                ? sliceCircular(c.sequence, sliceStart, sliceEnd, "circular")
+                : c.sequence.slice(sliceStart, sliceEnd);
+          }
+        } else if (args.includeSequence) {
+          seq = c.sequence;
+        }
         return okResult({
           ok: true,
           relativePath: loaded.relativePath,
           absolutePath: loaded.absolutePath,
+          ...(loaded.sourceRecordCount && loaded.sourceRecordCount > 1
+            ? {
+                sourceRecordIndex: loaded.sourceRecordIndex,
+                sourceRecordCount: loaded.sourceRecordCount,
+              }
+            : {}),
           construct: {
             ...c,
             sequence: seq,
@@ -395,7 +589,7 @@ export function registerAllTools(
         tags: z.array(z.string()).optional(),
         folder: z.string().optional().describe("Optional vault subfolder"),
         format: z
-          .enum(["pstash", "dna", "genbank", "ape", "fasta", "embl", "gff3"])
+          .enum(["pstash", "dna", "rna", "prot", "genbank", "ape", "fasta", "embl", "gff3"])
           .optional()
           .default("pstash"),
         autoAnnotate: z
@@ -403,6 +597,11 @@ export function registerAllTools(
           .optional()
           .default(false)
           .describe("Automatically run common-feature annotation on creation"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Allow overwriting an existing construct file with the same path (default: false)"),
       },
     },
     async (args) => {
@@ -419,6 +618,18 @@ export function registerAllTools(
           moleculeType: args.moleculeType,
           tags: args.tags ?? [],
         });
+
+        assertExportFormatCompatible(construct, args.format);
+
+        const target = vault.resolveSaveTargetPath(construct.name, {
+          folder: args.folder,
+          format: args.format,
+        });
+        if (fs.existsSync(target.absolutePath) && !args.overwrite) {
+          throw new Error(
+            `Construct file "${target.relativePath}" already exists; pass overwrite: true or choose a different name.`,
+          );
+        }
 
         let annotatedFeatureCount = 0;
         if (args.autoAnnotate && construct.moleculeType !== "protein") {
@@ -475,24 +686,38 @@ export function registerAllTools(
     async (args) => {
       try {
         const loaded = vault.loadConstruct(args.construct);
+        const target = loaded.construct;
+        const seqLen = target.sequence.length;
         let updated: Construct;
         let summary: string;
 
         switch (args.operation) {
           case "insert": {
             const pos = args.position ?? args.start;
-            if (pos === undefined || !args.sequence) {
+            if (pos === undefined || args.sequence === undefined) {
               throw new Error("insert requires `position` and `sequence`.");
             }
-            updated = insertSequence(loaded.construct, pos, args.sequence);
-            summary = `Inserted ${args.sequence.length} bp at position ${pos}`;
+            if (pos < 0 || pos > seqLen) {
+              throw new Error(
+                `Insert position ${pos} is out of bounds for construct "${target.name}" of length ${seqLen} (valid range: 0..${seqLen}).`,
+              );
+            }
+            const cleanInsert = normalizeSequence(args.sequence, target.moleculeType);
+            if (!cleanInsert) {
+              throw new Error(
+                `Insert sequence "${args.sequence}" contains no valid ${target.moleculeType} residues.`,
+              );
+            }
+            updated = insertSequence(target, pos, cleanInsert);
+            summary = `Inserted ${cleanInsert.length} ${target.moleculeType === "protein" ? "aa" : "bp"} at position ${pos}`;
             break;
           }
           case "delete": {
             if (args.start === undefined || args.end === undefined) {
               throw new Error("delete requires `start` and `end`.");
             }
-            updated = deleteRange(loaded.construct, args.start, args.end);
+            validateLinearOrCircularRange(target, args.start, args.end, "Delete");
+            updated = deleteRange(target, args.start, args.end);
             summary = `Deleted range [${args.start}, ${args.end})`;
             break;
           }
@@ -500,8 +725,15 @@ export function registerAllTools(
             if (args.start === undefined || args.end === undefined || args.sequence === undefined) {
               throw new Error("replace requires `start`, `end`, and `sequence`.");
             }
-            updated = replaceRange(loaded.construct, args.start, args.end, args.sequence);
-            summary = `Replaced [${args.start}, ${args.end}) with ${args.sequence.length} bp`;
+            validateLinearOrCircularRange(target, args.start, args.end, "Replace");
+            const cleanRep = normalizeSequence(args.sequence, target.moleculeType);
+            if (args.sequence.length > 0 && !cleanRep) {
+              throw new Error(
+                `Replacement sequence "${args.sequence}" contains no valid ${target.moleculeType} residues.`,
+              );
+            }
+            updated = replaceRange(target, args.start, args.end, cleanRep);
+            summary = `Replaced [${args.start}, ${args.end}) with ${cleanRep.length} ${target.moleculeType === "protein" ? "aa" : "bp"}`;
             break;
           }
           case "rotate_origin": {
@@ -509,7 +741,12 @@ export function registerAllTools(
             if (pos === undefined) {
               throw new Error("rotate_origin requires `position`.");
             }
-            updated = rotateOrigin(loaded.construct, pos);
+            if (pos < 0 || (seqLen > 0 ? pos >= seqLen : pos > 0)) {
+              throw new Error(
+                `Origin rotation position ${pos} is out of bounds for construct "${target.name}" of length ${seqLen} (valid range: 0..${Math.max(0, seqLen - 1)}).`,
+              );
+            }
+            updated = rotateOrigin(target, pos);
             summary = `Rotated circular origin to ${pos}`;
             break;
           }
@@ -517,8 +754,15 @@ export function registerAllTools(
 
         let savedPath = loaded.relativePath;
         if (args.save) {
+          const targetRel =
+            args.outputPath ??
+            (vault.isInsideVault(loaded.absolutePath) || vault.allowExternalPaths
+              ? loaded.relativePath
+              : undefined);
+          const sameFile = !args.outputPath || args.outputPath === loaded.relativePath;
           const saved = vault.saveConstruct(updated, {
-            relativePath: args.outputPath ?? (vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined),
+            relativePath: targetRel,
+            sourceRecordIndex: sameFile ? loaded.sourceRecordIndex : undefined,
           });
           savedPath = saved.relativePath;
           sync.emitConstructUpdated(updated, saved.absolutePath, summary);
@@ -603,16 +847,7 @@ export function registerAllTools(
       try {
         const { construct } = vault.loadConstruct(args.construct);
         const normalized = normalizeExportFormat(args.format);
-        if (construct.moleculeType === "protein" && (normalized === "dna" || normalized === "rna")) {
-          throw new Error(
-            `Cannot export protein construct "${construct.name}" to nucleotide format "${normalized}". Use "prot", "fasta", "genbank", "pstash", or "svg".`,
-          );
-        }
-        if (construct.moleculeType !== "protein" && normalized === "prot") {
-          throw new Error(
-            `Cannot export ${construct.moleculeType} construct "${construct.name}" as a SnapGene protein (.prot) file.`,
-          );
-        }
+        assertExportFormatCompatible(construct, normalized);
         let data: string | Uint8Array;
         let isBinary = false;
 
@@ -696,13 +931,21 @@ export function registerAllTools(
         });
 
         let savedPath: string | undefined;
+        let warning: string | undefined;
         if (args.save || args.outputPath) {
+          const saveTarget = resolveRichMetadataSaveTarget(
+            vault,
+            loaded,
+            args.outputPath,
+            result.construct.features.length > 0 || result.construct.alignments.length > 0,
+          );
           const saved = vault.saveConstruct(result.construct, {
-            relativePath:
-              args.outputPath ??
-              (vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined),
+            relativePath: saveTarget.relativePath,
+            format: saveTarget.format,
+            sourceRecordIndex: saveTarget.sourceRecordIndex,
           });
           savedPath = saved.relativePath;
+          warning = saveTarget.warning;
           sync.emitConstructUpdated(
             result.construct,
             saved.absolutePath,
@@ -723,6 +966,7 @@ export function registerAllTools(
             color: f.color,
           })),
           savedPath,
+          ...(warning ? { warning } : {}),
         });
       } catch (err) {
         return errResult(err);
@@ -803,6 +1047,9 @@ export function registerAllTools(
       try {
         const { construct } = vault.loadConstruct(args.construct);
         assertDnaConstruct(construct, "construct_find_restriction_sites");
+        if (args.enzymes && args.enzymes.length > 0) {
+          assertKnownEnzymes(args.enzymes);
+        }
         const sites = findRestrictionSites(construct, {
           enzymeNames: args.enzymes,
           uniqueOnly: args.uniqueOnly,
@@ -839,6 +1086,7 @@ export function registerAllTools(
       try {
         const { construct } = vault.loadConstruct(args.construct);
         assertDnaConstruct(construct, "construct_simulate_digest");
+        assertKnownEnzymes(args.enzymes);
         const fragments = simulateDigest(construct, args.enzymes);
         return okResult({
           ok: true,
@@ -894,10 +1142,12 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        assertKnownLadder(args.ladderId);
         const gelLanes = args.lanes.map((lane) => {
           const { construct } = vault.loadConstruct(lane.construct);
           assertDnaConstruct(construct, "construct_simulate_gel");
           if (lane.enzymes && lane.enzymes.length > 0) {
+            assertKnownEnzymes(lane.enzymes);
             return {
               label: lane.label,
               kind: "digest" as const,
@@ -967,6 +1217,7 @@ export function registerAllTools(
         if (!aaSeq) {
           throw new Error("Provide either `proteinSequence` or `construct` (with optional `featureName`).");
         }
+        aaSeq = assertValidProteinSequence(aaSeq, "proteinSequence", 1);
 
         const analysis = analyzeProtein(aaSeq);
         return okResult({
@@ -1002,6 +1253,10 @@ export function registerAllTools(
       try {
         const vector = vault.loadConstruct(args.vector).construct;
         assertDnaConstruct(vector, "clone_restriction_ligation");
+        assertKnownEnzymes(args.vectorEnzymes);
+        if (args.insertEnzymes && args.insertEnzymes.length > 0) {
+          assertKnownEnzymes(args.insertEnzymes);
+        }
         const inserts = args.inserts.map((p) =>
           resolveCloningPart(vault, p, "clone_restriction_ligation"),
         );
@@ -1177,6 +1432,7 @@ export function registerAllTools(
       try {
         const loaded = vault.loadConstruct(args.construct);
         assertDnaConstruct(loaded.construct, "sequence_domesticate");
+        assertKnownEnzymes(args.enzymes && args.enzymes.length > 0 ? args.enzymes : [args.enzyme]);
         const result = domesticateSequence(loaded.construct, {
           enzyme: args.enzyme,
           enzymes: args.enzymes,
@@ -1438,8 +1694,22 @@ export function registerAllTools(
         const savedPaths: string[] = [];
         const savedAbsolutePaths: string[] = [];
         if (args.save || args.saveFolder) {
+          const usedRelPaths = new Set<string>();
           for (const c of result.constructs) {
-            const saved = vault.saveConstruct(c, { folder: args.saveFolder });
+            const baseStem = sanitizeFilename(c.name);
+            let candidateName = `${baseStem}.pstash.json`;
+            let relPath = args.saveFolder
+              ? path.posix.join(args.saveFolder, candidateName)
+              : candidateName;
+            let suffix = 2;
+            while (usedRelPaths.has(relPath.toLowerCase())) {
+              candidateName = `${baseStem}_${suffix++}.pstash.json`;
+              relPath = args.saveFolder
+                ? path.posix.join(args.saveFolder, candidateName)
+                : candidateName;
+            }
+            usedRelPaths.add(relPath.toLowerCase());
+            const saved = vault.saveConstruct(c, { relativePath: relPath, format: "pstash" });
             savedPaths.push(saved.relativePath);
             savedAbsolutePaths.push(saved.absolutePath);
           }
@@ -1491,6 +1761,11 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        const cleanSeq = assertValidOligoSequence(args.sequence, "sequence");
+        const cleanPairSeq =
+          args.pairSequence !== undefined
+            ? assertValidOligoSequence(args.pairSequence, "pairSequence")
+            : undefined;
         const thermo = {
           polymerase: args.polymerase as PolymeraseId,
           primerConcentrationNm: args.primerConcentrationNm,
@@ -1498,8 +1773,8 @@ export function registerAllTools(
           mg2Mm: args.mg2Mm,
           dntpMm: args.dntpMm,
         };
-        const tm = calculateTm(args.sequence, thermo);
-        const secondary = analyzeSecondaryStructure(args.sequence, thermo);
+        const tm = calculateTm(cleanSeq, thermo);
+        const secondary = analyzeSecondaryStructure(cleanSeq, thermo);
 
         let pairAnalysis:
           | {
@@ -1510,12 +1785,12 @@ export function registerAllTools(
             }
           | undefined;
 
-        if (args.pairSequence) {
+        if (cleanPairSeq) {
           pairAnalysis = {
-            tm: calculateTm(args.pairSequence, thermo),
-            secondary: analyzeSecondaryStructure(args.pairSequence, thermo),
-            pairTa: calculatePairTa(args.sequence, args.pairSequence, thermo),
-            heteroDimer: analyzeHeteroDimer(args.sequence, args.pairSequence, thermo),
+            tm: calculateTm(cleanPairSeq, thermo),
+            secondary: analyzeSecondaryStructure(cleanPairSeq, thermo),
+            pairTa: calculatePairTa(cleanSeq, cleanPairSeq, thermo),
+            heteroDimer: analyzeHeteroDimer(cleanSeq, cleanPairSeq, thermo),
           };
         }
 
@@ -1584,6 +1859,8 @@ export function registerAllTools(
           minCoveragePercent: args.minCoveragePercent,
         });
 
+        let savedPath: string | undefined;
+        let warning: string | undefined;
         if (args.updateConstruct) {
           const updated: Construct = {
             ...loaded.construct,
@@ -1597,13 +1874,29 @@ export function registerAllTools(
               },
             },
           };
-          vault.saveConstruct(updated, {
-            relativePath: vault.isInsideVault(loaded.absolutePath) ? loaded.relativePath : undefined,
+          const saveTarget = resolveRichMetadataSaveTarget(
+            vault,
+            loaded,
+            undefined,
+            updated.features.length > 0 || updated.alignments.length > 0,
+          );
+          const saved = vault.saveConstruct(updated, {
+            relativePath: saveTarget.relativePath,
+            format: saveTarget.format,
+            sourceRecordIndex: saveTarget.sourceRecordIndex,
           });
+          savedPath = saved.relativePath;
+          warning = saveTarget.warning;
+          sync.emitConstructUpdated(updated, saved.absolutePath, "Updated Sanger verification alignments");
         }
 
         sync.emitVerificationCompleted(report);
-        return okResult({ ok: true, report });
+        return okResult({
+          ok: true,
+          report,
+          ...(savedPath ? { savedPath } : {}),
+          ...(warning ? { warning } : {}),
+        });
       } catch (err) {
         return errResult(err);
       }
@@ -1632,7 +1925,12 @@ export function registerAllTools(
           .describe("Optional inline read records"),
         minCoveragePercent: z.number().min(0).max(100).optional().default(95),
         minAlleleFraction: z.number().min(0).max(1).optional().default(0.35),
-        minDepth: z.number().int().min(1).optional().default(5),
+        minDepth: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("Minimum read depth for read-pile variant calling (defaults to adaptive up to 5)"),
         verificationMode: z.enum(["auto", "consensus", "read_pile"]).optional().default("auto"),
       },
     },
@@ -1748,44 +2046,74 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        let input: string | Construct;
-        let cdsStart = args.cdsStart;
-        let cdsEnd = args.cdsEnd;
-        let loadedRelPath: string | undefined;
+        if (args.avoidEnzymes && args.avoidEnzymes.length > 0) {
+          assertKnownEnzymes(args.avoidEnzymes);
+        }
+        let result: ReturnType<typeof optimizeCodons>;
+        let loadedRef:
+          | {
+              absolutePath: string;
+              relativePath: string;
+              sourceRecordIndex?: number;
+            }
+          | undefined;
 
         if (args.construct) {
           const loaded = vault.loadConstruct(args.construct);
           assertDnaConstruct(loaded.construct, "codon_optimize");
-          input = loaded.construct;
-          loadedRelPath = loaded.relativePath;
-          if (args.featureName && (cdsStart === undefined || cdsEnd === undefined)) {
+          loadedRef = loaded;
+
+          if (args.featureName && (args.cdsStart === undefined || args.cdsEnd === undefined)) {
             const feat = findFeatureByName(loaded.construct, args.featureName);
             if (!feat || feat.segments.length === 0) {
               throw new Error(`Feature "${args.featureName}" not found on "${loaded.construct.name}".`);
             }
-            cdsStart = feat.segments[0].start;
-            cdsEnd = feat.segments[feat.segments.length - 1].end;
+            result = optimizeConstructFeature(loaded.construct, feat, {
+              organism: args.organism as TargetOrganism,
+              avoidEnzymes: args.avoidEnzymes,
+              avoidMotifs: args.avoidMotifs,
+              maxHomopolymer: args.maxHomopolymer,
+              seed: args.seed,
+            });
+          } else {
+            result = optimizeCodons(loaded.construct, {
+              organism: args.organism as TargetOrganism,
+              avoidEnzymes: args.avoidEnzymes,
+              avoidMotifs: args.avoidMotifs,
+              maxHomopolymer: args.maxHomopolymer,
+              cdsStart: args.cdsStart,
+              cdsEnd: args.cdsEnd,
+              seed: args.seed,
+            });
           }
         } else if (args.sequence) {
-          input = args.sequence;
+          result = optimizeCodons(args.sequence, {
+            organism: args.organism as TargetOrganism,
+            avoidEnzymes: args.avoidEnzymes,
+            avoidMotifs: args.avoidMotifs,
+            maxHomopolymer: args.maxHomopolymer,
+            cdsStart: args.cdsStart,
+            cdsEnd: args.cdsEnd,
+            seed: args.seed,
+          });
         } else {
           throw new Error("Provide either `construct` or `sequence`.");
         }
 
-        const result = optimizeCodons(input, {
-          organism: args.organism as TargetOrganism,
-          avoidEnzymes: args.avoidEnzymes,
-          avoidMotifs: args.avoidMotifs,
-          maxHomopolymer: args.maxHomopolymer,
-          cdsStart,
-          cdsEnd,
-          seed: args.seed,
-        });
-
         let savedPath: string | undefined;
         if ((args.save || args.outputPath) && result.updatedConstruct) {
+          const targetRel =
+            args.outputPath ??
+            (loadedRef &&
+            (vault.isInsideVault(loadedRef.absolutePath) || vault.allowExternalPaths)
+              ? loadedRef.relativePath
+              : undefined);
+          const sameFile =
+            loadedRef !== undefined &&
+            (!args.outputPath || args.outputPath === loadedRef.relativePath);
           const saved = vault.saveConstruct(result.updatedConstruct, {
-            relativePath: args.outputPath ?? loadedRelPath,
+            relativePath: targetRel,
+            sourceRecordIndex: sameFile ? loadedRef?.sourceRecordIndex : undefined,
           });
           savedPath = saved.relativePath;
           sync.emitConstructUpdated(
@@ -1964,11 +2292,13 @@ export function registerAllTools(
     async (args) => {
       try {
         const vec = vault.loadConstruct(args.vector).construct;
+        assertDnaConstruct(vec, "clone_gateway");
         const result =
           args.reaction === "BP"
             ? (() => {
                 if (!args.insert) throw new Error("`insert` is required for Gateway BP.");
                 const ins = vault.loadConstruct(args.insert).construct;
+                assertDnaConstruct(ins, "clone_gateway");
                 return simulateGatewayBP({
                   insert: ins,
                   donorVector: vec,
@@ -1980,7 +2310,11 @@ export function registerAllTools(
                 if (!args.entryClones || args.entryClones.length === 0) {
                   throw new Error("`entryClones` (1-4 entries) is required for Gateway LR.");
                 }
-                const entries = args.entryClones.map((c) => vault.loadConstruct(c).construct);
+                const entries = args.entryClones.map((c) => {
+                  const entry = vault.loadConstruct(c).construct;
+                  assertDnaConstruct(entry, "clone_gateway");
+                  return entry;
+                });
                 return simulateGatewayLR({
                   entryClones: entries,
                   destinationVector: vec,
@@ -2033,6 +2367,8 @@ export function registerAllTools(
       try {
         const ins = vault.loadConstruct(args.insert).construct;
         const vec = vault.loadConstruct(args.vector).construct;
+        assertDnaConstruct(ins, "clone_topo_ta");
+        assertDnaConstruct(vec, "clone_topo_ta");
         const result = simulateTopoTaCloning({
           mode: args.mode as TopoTaMode,
           insert: ins,
@@ -2109,6 +2445,7 @@ export function registerAllTools(
           }
         }
         if (!aa) throw new Error("Provide `aminoAcidSequence` or `construct`.");
+        aa = assertValidProteinSequence(aa, "aminoAcidSequence", 1);
 
         const props = analyzeProtein(aa);
         const hydropathy = computeHydropathyProfile(aa, args.windowSize);
@@ -2154,7 +2491,7 @@ export function registerAllTools(
         const pdfBytes = exportConstructPdf(construct, { pageSize: args.pageSize });
         let savedPath: string | undefined;
         if (args.outputPath) {
-          savedPath = vault.writeOutputFile(args.outputPath, pdfBytes, false);
+          savedPath = vault.writeOutputFile(args.outputPath, pdfBytes, vault.allowExternalPaths);
         }
         return okResult({
           ok: true,
@@ -2184,10 +2521,27 @@ export function registerAllTools(
     async (args) => {
       try {
         const { db } = loadVaultLims();
-        const schema = args.schemaPrefix ? db.getSchema(args.schemaPrefix) : undefined;
+        if (args.schemaPrefix) {
+          const schema = db.getSchema(args.schemaPrefix);
+          if (!schema) {
+            return okResult({
+              ok: true,
+              count: 0,
+              entities: [],
+            });
+          }
+          const entities = db.listEntities({
+            query: args.query,
+            schemaId: schema.id,
+          });
+          return okResult({
+            ok: true,
+            count: entities.length,
+            entities,
+          });
+        }
         const entities = db.listEntities({
           query: args.query,
-          schemaId: schema?.id,
         });
         return okResult({
           ok: true,
@@ -2247,9 +2601,23 @@ export function registerAllTools(
     async (args) => {
       try {
         const { db } = loadVaultLims();
-        const entity = args.entityIdOrRegistryId ? db.getEntity(args.entityIdOrRegistryId) : undefined;
-        const containers = db.listContainers(entity ? { entityId: entity.id } : undefined);
         const boxes = db.listBoxes();
+        let containers = [] as ReturnType<typeof db.listContainers>;
+        if (args.entityIdOrRegistryId) {
+          const entity = db.getEntity(args.entityIdOrRegistryId);
+          if (!entity) {
+            return okResult({
+              ok: true,
+              boxCount: boxes.length,
+              containerCount: 0,
+              containers: [],
+              lowStockAlerts: args.includeLowStockAlerts ? db.getLowStockAlerts() : undefined,
+            });
+          }
+          containers = db.listContainers({ entityId: entity.id });
+        } else {
+          containers = db.listContainers();
+        }
         const enriched = containers.map((c) => {
           const box = db.getBox(c.boxId);
           return {
@@ -2418,7 +2786,8 @@ export function registerAllTools(
         const siblings: Construct[] = [];
         for (const s of allSummaries.slice(0, 50)) {
           try {
-            siblings.push(vault.loadConstruct(s.relativePath).construct);
+            const ref = s.recordCount > 1 ? `${s.relativePath}#${s.recordIndex}` : s.relativePath;
+            siblings.push(vault.loadConstruct(ref).construct);
           } catch {
             // skip unreadable
           }
@@ -2444,9 +2813,11 @@ export function registerAllTools(
       inputSchema: {
         nameOrPath: z.string(),
         operation: z.enum(["replace", "insert", "delete", "domesticate", "codon_optimize"]),
+        position: z.number().int().min(0).optional(),
         start: z.number().int().min(0).optional(),
         end: z.number().int().min(0).optional(),
         sequence: z.string().optional(),
+        featureName: z.string().optional(),
         enzyme: z.enum(["BsaI", "BsmBI", "BbsI", "SapI", "PaqCI"]).optional().default("BsaI"),
         organism: z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]).optional().default("ecoli"),
         title: z.string().optional(),
@@ -2459,31 +2830,74 @@ export function registerAllTools(
       try {
         const loaded = vault.loadConstruct(args.nameOrPath);
         const before = loaded.construct;
+        const seqLen = before.sequence.length;
+        if (args.forbiddenEnzymes && args.forbiddenEnzymes.length > 0) {
+          assertKnownEnzymes(args.forbiddenEnzymes);
+        }
         let after: Construct = before;
         let defaultTitle = `Proposed ${args.operation} on ${before.name}`;
 
         if (args.operation === "domesticate") {
+          assertDnaConstruct(before, "construct_propose_edit");
           const dom = domesticateSequence(before, { enzyme: args.enzyme, organism: args.organism });
           after = dom.domesticatedConstruct;
           defaultTitle = `Domesticate ${args.enzyme} silently (${dom.mutations.length} nt)`;
         } else if (args.operation === "codon_optimize") {
-          const cds = before.features.find((f) => f.type === "CDS" || f.type === "reporter");
+          assertDnaConstruct(before, "construct_propose_edit");
+          const cds = args.featureName
+            ? findFeatureByName(before, args.featureName)
+            : before.features.find((f) => f.type === "CDS" || f.type === "reporter");
           if (!cds || cds.segments.length === 0) {
-            throw new Error("No CDS feature found on construct for codon optimization.");
+            throw new Error(
+              args.featureName
+                ? `Feature "${args.featureName}" not found on construct "${before.name}".`
+                : "No CDS feature found on construct for codon optimization.",
+            );
           }
-          const seg = cds.segments[0];
-          const opt = optimizeCodons(before.sequence.slice(seg.start, seg.end), {
+          const opt = optimizeConstructFeature(before, cds, {
             organism: args.organism,
             avoidEnzymes: args.forbiddenEnzymes,
           });
-          after = replaceRange(before, seg.start, seg.end, opt.optimizedSequence);
+          if (!opt.updatedConstruct) {
+            throw new Error("Codon optimization did not produce an updated construct.");
+          }
+          after = opt.updatedConstruct;
           defaultTitle = `Codon-optimize ${cds.name} for ${args.organism}`;
         } else if (args.operation === "replace") {
-          after = replaceRange(before, args.start ?? 0, args.end ?? args.start ?? 0, args.sequence ?? "");
+          if (args.start === undefined || args.end === undefined || args.sequence === undefined) {
+            throw new Error("construct_propose_edit replace requires explicit `start`, `end`, and `sequence`.");
+          }
+          validateLinearOrCircularRange(before, args.start, args.end, "Replace");
+          const cleanRep = normalizeSequence(args.sequence, before.moleculeType);
+          if (args.sequence.length > 0 && !cleanRep) {
+            throw new Error(
+              `Replacement sequence "${args.sequence}" contains no valid ${before.moleculeType} residues.`,
+            );
+          }
+          after = replaceRange(before, args.start, args.end, cleanRep);
         } else if (args.operation === "insert") {
-          after = insertSequence(before, args.start ?? 0, args.sequence ?? "");
+          const pos = args.position ?? args.start;
+          if (pos === undefined || args.sequence === undefined) {
+            throw new Error("construct_propose_edit insert requires explicit `position` (or `start`) and `sequence`.");
+          }
+          if (pos < 0 || pos > seqLen) {
+            throw new Error(
+              `Insert position ${pos} is out of bounds for construct "${before.name}" of length ${seqLen} (valid range: 0..${seqLen}).`,
+            );
+          }
+          const cleanInsert = normalizeSequence(args.sequence, before.moleculeType);
+          if (!cleanInsert) {
+            throw new Error(
+              `Insert sequence "${args.sequence}" contains no valid ${before.moleculeType} residues.`,
+            );
+          }
+          after = insertSequence(before, pos, cleanInsert);
         } else {
-          after = deleteRange(before, args.start ?? 0, args.end ?? args.start ?? 0);
+          if (args.start === undefined || args.end === undefined) {
+            throw new Error("construct_propose_edit delete requires explicit `start` and `end`.");
+          }
+          validateLinearOrCircularRange(before, args.start, args.end, "Delete");
+          after = deleteRange(before, args.start, args.end);
         }
 
         const proposal = createBioProposal({
@@ -2542,7 +2956,9 @@ export function registerAllTools(
         const constructs: Construct[] = [];
         for (const item of list.slice(0, 40)) {
           try {
-            constructs.push(vault.loadConstruct(item.relativePath).construct);
+            const ref =
+              item.recordCount > 1 ? `${item.relativePath}#${item.recordIndex}` : item.relativePath;
+            constructs.push(vault.loadConstruct(ref).construct);
           } catch {
             // skip
           }
@@ -2729,7 +3145,13 @@ export function registerAllTools(
           const constructs = vault
             .listConstructs()
             .slice(0, 100)
-            .map((item) => vault.loadConstruct(item.relativePath).construct);
+            .map((item) => {
+              const ref =
+                item.recordCount > 1
+                  ? `${item.relativePath}#${item.recordIndex}`
+                  : item.relativePath;
+              return vault.loadConstruct(ref).construct;
+            });
           const rows = buildPlasmidSheetRows(constructs);
           const sheet = args.spreadsheetId
             ? await client.appendGoogleSheetRows(args.spreadsheetId, args.range, rows.slice(1))
@@ -2786,8 +3208,9 @@ export function registerAllTools(
                   : await fetchIgemPart(args.accessionOrSymbol);
         let savedPath: string | undefined;
         if (args.saveToVault) {
-          savedPath = vault.saveConstruct(res.construct).relativePath;
-          sync.emitConstructCreated(res.construct, savedPath, true);
+          const saved = vault.saveConstruct(res.construct);
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(res.construct, saved.absolutePath, true);
         }
         return okResult({
           ok: true,
@@ -2826,7 +3249,9 @@ export function registerAllTools(
         const subjects: Construct[] = [];
         for (const item of list.slice(0, 100)) {
           try {
-            subjects.push(vault.loadConstruct(item.relativePath).construct);
+            const ref =
+              item.recordCount > 1 ? `${item.relativePath}#${item.recordIndex}` : item.relativePath;
+            subjects.push(vault.loadConstruct(ref).construct);
           } catch {
             // skip unreadable
           }
@@ -2857,13 +3282,23 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        const target = args.sequence
-          ? args.sequence
-          : args.nameOrPath
-            ? vault.loadConstruct(args.nameOrPath).construct
-            : (() => {
-                throw new Error("Provide either nameOrPath or sequence.");
-              })();
+        if (args.forbiddenEnzymes && args.forbiddenEnzymes.length > 0) {
+          assertKnownEnzymes(args.forbiddenEnzymes);
+        }
+        let target: string | Construct;
+        if (args.sequence !== undefined) {
+          const cleaned = normalizeSequence(args.sequence, "dsDNA");
+          if (!cleaned) {
+            throw new Error("Input DNA sequence contains no valid nucleotides after normalization.");
+          }
+          target = cleaned;
+        } else if (args.nameOrPath) {
+          const loaded = vault.loadConstruct(args.nameOrPath);
+          assertDnaConstruct(loaded.construct, "construct_synthesis_screen");
+          target = loaded.construct;
+        } else {
+          throw new Error("Provide either nameOrPath or sequence.");
+        }
         const report = screenForSynthesis(target, { forbiddenEnzymes: args.forbiddenEnzymes });
         return okResult({ ok: true, ...report });
       } catch (err) {
@@ -2893,6 +3328,15 @@ export function registerAllTools(
       try {
         const { construct } = vault.loadConstruct(args.construct);
         assertDnaConstruct(construct, "crispr_design_prime_editing");
+        if (
+          construct.sequence.length === 0 ||
+          args.editPosition < 0 ||
+          args.editPosition >= construct.sequence.length
+        ) {
+          throw new Error(
+            `editPosition ${args.editPosition} is out of bounds for construct "${construct.name}" of length ${construct.sequence.length} bp (valid range: 0..${Math.max(0, construct.sequence.length - 1)}).`,
+          );
+        }
         const result = designPrimeEditing(construct, {
           editPosition: args.editPosition,
           mode: args.mode,
@@ -2921,7 +3365,12 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        return okResult({ ok: true, ...analyzeAntibody(args.aminoAcidSequence) });
+        const cleanAa = assertValidProteinSequence(
+          args.aminoAcidSequence,
+          "aminoAcidSequence",
+          20,
+        );
+        return okResult({ ok: true, ...analyzeAntibody(cleanAa) });
       } catch (err) {
         return errResult(err);
       }
@@ -2941,7 +3390,8 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        return okResult({ ok: true, ...foldRnaMfe(args.sequence) });
+        const cleanRna = assertValidRnaSequence(args.sequence, 6);
+        return okResult({ ok: true, ...foldRnaMfe(cleanRna) });
       } catch (err) {
         return errResult(err);
       }
@@ -2985,7 +3435,12 @@ export function registerAllTools(
           return okResult({ ok: true, results: analyzeQpcrDdCt(args.qpcrSamples ?? []) });
         }
         if (args.mode === "dose_response_4pl") {
-          return okResult({ ok: true, ...fitDoseResponse4PL(args.dosePoints ?? []) });
+          if (!args.dosePoints || args.dosePoints.length === 0) {
+            throw new Error(
+              "dose_response_4pl requires a non-empty `dosePoints` array (provide concentration/response points).",
+            );
+          }
+          return okResult({ ok: true, ...fitDoseResponse4PL(args.dosePoints) });
         }
         return okResult({ ok: true, ...analyzeGrowthCurve(args.growthPoints ?? []) });
       } catch (err) {

@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import { ansi, printError, printJson } from "../formatters";
-import { assertOneOf, loadConstructFromArg, writeConstructToFile } from "../io-helpers";
+import { assertOneOf, loadConstructsFromArg, writeConstructsToFile } from "../io-helpers";
 
 export function registerConvertCommand(program: Command): void {
   program
@@ -23,25 +23,36 @@ export function registerConvertCommand(program: Command): void {
         },
       ) => {
         try {
-          const { construct } = loadConstructFromArg(input);
+          const { constructs } = loadConstructsFromArg(input);
           const theme = assertOneOf(opts.theme, ["dark", "light"] as const, "--theme");
           const mapType = opts.mapType
             ? assertOneOf(opts.mapType, ["circular", "linear"] as const, "--map-type")
             : undefined;
-          const written = writeConstructToFile(construct, opts.output, {
+          const written = writeConstructsToFile(constructs, opts.output, {
             format: opts.format,
             theme,
             mapType,
           });
 
+          const primary = constructs[0];
           const payload = {
             ok: true,
             input,
             outputPath: written.absolutePath,
             format: written.format,
-            constructName: construct.name,
-            length: construct.sequence.length,
-            topology: construct.topology,
+            recordCount: written.recordCount,
+            constructName: primary.name,
+            length: primary.sequence.length,
+            topology: primary.topology,
+            ...(constructs.length > 1
+              ? {
+                  constructs: constructs.map((c) => ({
+                    name: c.name,
+                    length: c.sequence.length,
+                    topology: c.topology,
+                  })),
+                }
+              : {}),
             sizeBytes: written.sizeBytes,
           };
 
@@ -50,9 +61,15 @@ export function registerConvertCommand(program: Command): void {
             return;
           }
 
-          console.log(
-            `${ansi.boldGreen("Converted")} ${construct.name} (${construct.sequence.length} bp) → ${ansi.bold(written.absolutePath)} ${ansi.dim(`[${written.format}, ${written.sizeBytes} bytes]`)}`,
-          );
+          if (constructs.length > 1) {
+            console.log(
+              `${ansi.boldGreen("Converted")} ${constructs.length} records (${constructs.map((c) => c.name).join(", ")}) → ${ansi.bold(written.absolutePath)} ${ansi.dim(`[${written.format}, ${written.sizeBytes} bytes]`)}`,
+            );
+          } else {
+            console.log(
+              `${ansi.boldGreen("Converted")} ${primary.name} (${primary.sequence.length} bp) → ${ansi.bold(written.absolutePath)} ${ansi.dim(`[${written.format}, ${written.sizeBytes} bytes]`)}`,
+            );
+          }
         } catch (err) {
           printError(err instanceof Error ? err.message : String(err), opts.json);
           process.exitCode = 1;

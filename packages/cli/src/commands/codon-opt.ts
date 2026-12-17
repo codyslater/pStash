@@ -1,5 +1,6 @@
+import path from "node:path";
 import type { Command } from "commander";
-import { type TargetOrganism, optimizeCodons } from "@pstash/bio-core";
+import { type Construct, type TargetOrganism, optimizeCodons } from "@pstash/bio-core";
 import { ansi, printError, printJson } from "../formatters";
 import {
   VALID_ORGANISMS,
@@ -45,7 +46,7 @@ export function registerCodonOptCommand(program: Command): void {
         },
       ) => {
         try {
-          const { construct } = loadConstructFromArg(file);
+          const { construct, filePath, sourceRecordIndex } = loadConstructFromArg(file);
           assertDnaConstruct(construct, "codon-opt");
           const organism = assertOneOf(opts.organism, VALID_ORGANISMS, "--organism") as TargetOrganism;
           let cdsStart =
@@ -58,7 +59,11 @@ export function registerCodonOptCommand(program: Command): void {
           if (avoidEnzymes && avoidEnzymes.length > 0) {
             assertKnownEnzymes(avoidEnzymes);
           }
+          const avoidMotifs = opts.avoidMotifs
+            ? opts.avoidMotifs.split(/[,\s]+/).filter(Boolean)
+            : undefined;
 
+          let result: ReturnType<typeof optimizeCodons>;
           if ((cdsStart === undefined || cdsEnd === undefined) && opts.feature) {
             const feat = findFeatureByName(construct, opts.feature);
             if (!feat || feat.segments.length === 0) {
@@ -66,22 +71,41 @@ export function registerCodonOptCommand(program: Command): void {
             }
             cdsStart = feat.segments[0].start;
             cdsEnd = feat.segments[feat.segments.length - 1].end;
+            const cdsStrand: 1 | -1 = feat.strand === -1 ? -1 : 1;
+            const isolated: Construct = { ...construct, features: [feat] };
+            result = optimizeCodons(isolated, {
+              organism,
+              avoidEnzymes,
+              avoidMotifs,
+              cdsStart,
+              cdsEnd,
+              cdsStrand,
+              seed,
+            });
+            if (result.updatedConstruct) {
+              result.updatedConstruct = {
+                ...result.updatedConstruct,
+                features: construct.features,
+              };
+            }
+          } else {
+            result = optimizeCodons(construct, {
+              organism,
+              avoidEnzymes,
+              avoidMotifs,
+              cdsStart,
+              cdsEnd,
+              seed,
+            });
           }
-
-          const result = optimizeCodons(construct, {
-            organism,
-            avoidEnzymes,
-            avoidMotifs: opts.avoidMotifs
-              ? opts.avoidMotifs.split(/[,\s]+/).filter(Boolean)
-              : undefined,
-            cdsStart,
-            cdsEnd,
-            seed,
-          });
 
           let outputPath: string | undefined;
           if (opts.output && result.updatedConstruct) {
-            outputPath = writeConstructToFile(result.updatedConstruct, opts.output).absolutePath;
+            const sameFile =
+              filePath !== undefined && path.resolve(opts.output) === path.resolve(filePath);
+            outputPath = writeConstructToFile(result.updatedConstruct, opts.output, {
+              sourceRecordIndex: sameFile ? sourceRecordIndex : undefined,
+            }).absolutePath;
           }
           if (opts.sync && result.updatedConstruct) {
             await syncConstructUpdated(

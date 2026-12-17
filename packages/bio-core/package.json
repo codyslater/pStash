@@ -1,6 +1,6 @@
 {
   "name": "@pstash/bio-core",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -32,7 +32,7 @@
     }
   },
   "dependencies": {
-    "@pstash/bio-data": "0.1.0"
+    "@pstash/bio-data": "0.1.2"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

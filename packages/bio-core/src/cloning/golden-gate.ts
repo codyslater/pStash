@@ -674,6 +674,7 @@ function score3bpOverhangs(overhangs: string[]): ExtendedGoldenGateFidelityRepor
           reason: `Low 3-bp overhang fidelity (${((perOverhangFidelity[norm[i]] ?? 0) * 100).toFixed(1)}%).`,
         });
         usedSet.add(replacement);
+        usedSet.add(reverseComplementOverhang(replacement));
       }
     }
   }

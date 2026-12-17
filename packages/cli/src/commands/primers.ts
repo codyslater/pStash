@@ -82,12 +82,41 @@ export function registerPrimersCommand(program: Command): void {
             if (!feat || feat.segments.length === 0) {
               throw new Error(`Feature "${opts.feature}" not found on "${construct.name}".`);
             }
-            start = feat.segments[0].start;
-            end = feat.segments[feat.segments.length - 1].end;
+            start = start ?? feat.segments[0].start;
+            end = end ?? feat.segments[feat.segments.length - 1].end;
           }
-          if (start === undefined || end === undefined) {
+          if (start === undefined && end === undefined) {
             start = 0;
             end = Math.min(construct.sequence.length, 500);
+          } else if (start !== undefined && end === undefined) {
+            if (start >= construct.sequence.length) {
+              throw new Error(
+                `Invalid --start ${start} for construct "${construct.name}" of length ${construct.sequence.length} bp.`,
+              );
+            }
+            end = Math.min(construct.sequence.length, start + 500);
+          } else if (start === undefined && end !== undefined) {
+            if (end > construct.sequence.length) {
+              throw new Error(
+                `Invalid --end ${end} for construct "${construct.name}" of length ${construct.sequence.length} bp.`,
+              );
+            }
+            start = Math.max(0, end - 500);
+          }
+          if (
+            start === undefined ||
+            end === undefined ||
+            start > construct.sequence.length ||
+            end > construct.sequence.length
+          ) {
+            throw new Error(
+              `Target coordinates [${start}, ${end}) are out of bounds for construct "${construct.name}" of length ${construct.sequence.length} bp.`,
+            );
+          }
+          if (construct.topology === "linear" && start >= end) {
+            throw new Error(
+              `Invalid linear target range [${start}, ${end}): --start must be less than --end.`,
+            );
           }
 
           const targetTm =

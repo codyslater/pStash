@@ -16,11 +16,11 @@
 <br />
 
 <p>
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_universal.dmg">
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_universal.dmg">
     <img src="docs/assets/btn-macos.svg" alt="Download for macOS (Apple Silicon & Intel)" height="54" />
   </a>
   &nbsp;
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64-setup.exe">
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64-setup.exe">
     <img src="docs/assets/btn-windows.svg" alt="Download for Windows" height="54" />
   </a>
 </p>
@@ -69,7 +69,7 @@
 
 ## Run Locally
 
-**Desktop App:** Direct downloads — [**macOS Universal — Apple Silicon + Intel (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_universal.dmg) · [**Windows x64 Setup (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.1_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
+**Desktop App:** Direct downloads — [**macOS Universal — Apple Silicon + Intel (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_universal.dmg) · [**Windows x64 Setup (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
 
 **Web Workbench:**
 ```bash

@@ -235,16 +235,9 @@ export function scanPrimerBindings(
     const oligoLen = fullSeq.length;
     if (oligoLen < minAnnealLength || minAnnealLength > seqLen) continue;
 
-    // Seed with the 3'-most `seedLen` bases so primers with arbitrary 5' tails (Gibson,
-    // Golden Gate, restriction overhangs) are always discovered automatically.
-    const annotatedAnnealLen =
-      oligo.tailLength && oligo.tailLength > 0 && oligoLen - oligo.tailLength >= minAnnealLength
-        ? oligoLen - oligo.tailLength
-        : null;
-    const seedLen = Math.min(
-      oligoLen,
-      annotatedAnnealLen ? Math.min(annotatedAnnealLen, Math.max(minAnnealLength, 18)) : Math.min(oligoLen, Math.max(minAnnealLength, 15)),
-    );
+    // Seed with the 3'-most `seedLen` bases (honoring `minAnnealLength < 15` and never inflating
+    // above `minAnnealLength` from a stale `oligo.tailLength`), then extend 5'-ward.
+    const seedLen = Math.min(oligoLen, minAnnealLength);
     const seedSeq = fullSeq.slice(oligoLen - seedLen);
 
     const rawMatches = searchMotif(

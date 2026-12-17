@@ -6,7 +6,9 @@ import {
   assertNucleicConstruct,
   loadConstructFromArg,
   loadVaultCustomFeatures,
+  normalizeCliFormat,
   parseStrictFloat,
+  replaceFastaExtWithPstash,
   writeConstructToFile,
 } from "../io-helpers";
 import { syncConstructUpdated } from "../sync-client";
@@ -38,7 +40,7 @@ export function registerAnnotateCommand(program: Command): void {
         },
       ) => {
         try {
-          const { construct, filePath } = loadConstructFromArg(file);
+          const { construct, filePath, sourceRecordIndex } = loadConstructFromArg(file);
           assertNucleicConstruct(construct, "annotate");
 
           if (opts.save && !opts.output && !filePath) {
@@ -80,9 +82,23 @@ export function registerAnnotateCommand(program: Command): void {
           });
 
           let savedPath: string | undefined;
+          let warning: string | undefined;
           const targetOut = opts.output ?? (opts.save ? filePath : undefined);
           if (targetOut) {
-            savedPath = writeConstructToFile(result.construct, targetOut).absolutePath;
+            const targetFormat = normalizeCliFormat(undefined, targetOut);
+            if (targetFormat === "fasta" && result.construct.features.length > 0) {
+              const pstashOut = replaceFastaExtWithPstash(targetOut);
+              savedPath = writeConstructToFile(result.construct, pstashOut, {
+                format: "pstash",
+              }).absolutePath;
+              warning = `FASTA format cannot store annotations; saved annotated construct to "${savedPath}" instead and left "${path.resolve(targetOut)}" untouched.`;
+            } else {
+              const sameFile =
+                filePath !== undefined && path.resolve(targetOut) === path.resolve(filePath);
+              savedPath = writeConstructToFile(result.construct, targetOut, {
+                sourceRecordIndex: sameFile ? sourceRecordIndex : undefined,
+              }).absolutePath;
+            }
           }
           if (opts.sync) {
             await syncConstructUpdated(
@@ -105,6 +121,7 @@ export function registerAnnotateCommand(program: Command): void {
               color: f.color,
             })),
             savedPath,
+            ...(warning ? { warning } : {}),
           };
 
           if (opts.json) {
@@ -132,6 +149,9 @@ export function registerAnnotateCommand(program: Command): void {
                 ]),
               ),
             );
+          }
+          if (warning) {
+            console.log(ansi.yellow(`⚠ ${warning}`));
           }
           if (savedPath) {
             console.log(ansi.dim(`Saved → ${savedPath}`));

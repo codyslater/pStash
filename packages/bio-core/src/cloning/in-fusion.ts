@@ -30,7 +30,7 @@ export function simulateSeamlessHomology(options: SeamlessHomologyOptions): Clon
   const preset = presetDefaults[method];
   const res = cloneGibsonAssembly({
     ...options,
-    overlapLength: options.overlapLength ?? preset.overlapLength,
+    ...(options.overlapLength !== undefined ? { overlapLength: options.overlapLength } : {}),
     targetOverlapTm: options.targetOverlapTm ?? preset.targetOverlapTm,
   });
 

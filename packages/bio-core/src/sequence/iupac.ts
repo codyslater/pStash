@@ -349,12 +349,15 @@ export function cleanPastedDna(raw: string, allowAmbiguous = true): CleanedDnaRe
       continue;
     }
 
-    // Strip 5'- / -3' / 5′ / 3′ / 5p- / -3p polarity markers cleanly before base extraction
+    // Strip 5'- / -3' / 5′ / 3′ / 5'P- / -3'OH / 5p- / -3p polarity markers cleanly before base extraction
     let cleanedLine = line;
     const withoutPolarity = cleanedLine
-      .replace(/(?:^|[\s\-–—,;:])[53](?:['′`´]|p)?\s*[-–—]+/gi, " ")
-      .replace(/[-–—]+\s*[53](?:['′`´]|p)?(?=$|[\s\-–—,;:])/gi, " ")
-      .replace(/(?:^|\s)[53]['′`´](?=$|\s)/g, " ");
+      .replace(
+        /(?:(?:^|[\s\-–—,;:])(?:po4|oh|p)\s*[-–—]+\s*|[-–—]+\s*)?[53]['′`´]\s*(?:[-–—]*\s*(?:po4|oh|p)(?=$|[\s\-–—,;:]|[acgturyswkmbdhvn]))?(?:\s*[-–—]+)?/gi,
+        " ",
+      )
+      .replace(/(?:^|[\s\-–—,;:])[53]p?\s*[-–—]+/gi, " ")
+      .replace(/[-–—]+\s*[53]p?(?=$|[\s\-–—,;:])/gi, " ");
     if (withoutPolarity !== cleanedLine) {
       strippedPolarity = true;
       cleanedLine = withoutPolarity;

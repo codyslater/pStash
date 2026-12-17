@@ -1,6 +1,6 @@
 {
   "name": "@pstash/plugin-sdk",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "description": "Official Plugin & Bio-Pack SDK for extending pStash with custom enzymes, feature packs, cloning protocols, and liquid-handler exporters.",
   "license": "MIT",
@@ -19,7 +19,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@pstash/bio-core": "0.1.0"
+    "@pstash/bio-core": "0.1.2"
   },
   "devDependencies": {
     "typescript": "^5.8.3"

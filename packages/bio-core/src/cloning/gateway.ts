@@ -217,6 +217,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
   let payloadSeq: string;
   let payloadStart = start;
   let payloadEnd = end;
+  let kozakPrepended = false;
   if (existingB1 && existingB2 && existingB1.end < existingB2.start) {
     payloadStart = existingB1.end;
     payloadEnd = existingB2.start;
@@ -227,7 +228,8 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       thermo: options.thermo,
     });
     primerOrders.push(designed.forward, designed.reverse);
-    payloadSeq = (options.addKozak ? "GCCACC" : "") + insSeq.slice(start, end);
+    kozakPrepended = Boolean(options.addKozak);
+    payloadSeq = (kozakPrepended ? "GCCACC" : "") + insSeq.slice(start, end);
   }
 
   const leftCut = Math.min(attP1.start, attP2.start);
@@ -256,7 +258,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
   const afterOffset = attL2Start + attL2RevSeq.length;
 
   const features: Feature[] = [
-    ...remapFeaturesFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0),
+    ...remapFeaturesFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0, "donor1"),
     ...remapFeaturesFromSpan(
       donorVector,
       rightCut,
@@ -265,6 +267,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       false,
       false,
       afterOffset,
+      "donor2",
     ),
     ...remapFeaturesFromSpan(
       insert,
@@ -273,7 +276,8 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       payloadEnd - payloadStart,
       false,
       false,
-      payloadOffset + (options.addKozak && !existingB1 ? 6 : 0),
+      payloadOffset + (kozakPrepended ? 6 : 0),
+      "ins",
     ),
     {
       id: makeUniqueId("feat-attL1"),
@@ -296,7 +300,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
   ];
 
   const primers: Primer[] = [
-    ...remapPrimersFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0),
+    ...remapPrimersFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0, "donor1"),
     ...remapPrimersFromSpan(
       donorVector,
       rightCut,
@@ -305,6 +309,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       false,
       false,
       afterOffset,
+      "donor2",
     ),
   ];
 
@@ -449,6 +454,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
     payload: string;
     start: number;
     end: number;
+    reversed: boolean;
   }> = [];
 
   for (const clone of entryClones) {
@@ -461,6 +467,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
         payload: seq.slice(l1.end, l2.start),
         start: l1.end,
         end: l2.start,
+        reversed: false,
       });
     } else if (l1 && l2 && l2.end < l1.start) {
       extractedPayloads.push({
@@ -468,6 +475,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
         payload: reverseComplement(seq.slice(l2.end, l1.start), false),
         start: l2.end,
         end: l1.start,
+        reversed: true,
       });
     } else {
       throw new Error(
@@ -484,7 +492,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
   let cursor = backboneBefore.length;
   let assembledSeq = backboneBefore;
   const features: Feature[] = [
-    ...remapFeaturesFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0),
+    ...remapFeaturesFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0, "dest1"),
   ];
   const sourceSpans: HistorySourceSpan[] = [
     {
@@ -528,8 +536,9 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
         item.end,
         item.end - item.start,
         false,
-        false,
+        item.reversed,
         pStart,
+        `ent${i + 1}`,
       ),
     );
     sourceSpans.push({
@@ -539,18 +548,32 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
       parentEnd: item.end,
       childStart: pStart,
       childEnd: cursor,
+      ...(item.reversed ? { inverted: true } : {}),
       color: pickProvenanceColor(i + 1),
     });
 
-    if (item.payload.length % 3 !== 0) {
+    const frameSpanLen = i === 0 ? attB1Seq.length + item.payload.length : item.payload.length;
+    if (frameSpanLen % 3 !== 0) {
       inFrameAcrossScars = false;
     }
 
-    const junctionAa = translateDna(attB1Seq.slice(1) + item.payload.slice(0, 60), { frame: 0 });
-    if (i === 0 && junctionAa.includes("*")) {
-      warnings.push(
-        `Possible in-frame stop codon across attB1 -> ${item.clone.name} junction (${junctionAa.slice(0, 18)}). Verify N-terminal tag reading frame.`,
-      );
+    if (i === 0) {
+      // Translate from index 0 of attB1 (25 bp: T S L Y K K A G + T) + payload so 2-bp-padded
+      // N-terminal fusion clones (25 + 2 + 3k = 27 + 3k) are read in exact Gateway fusion frame.
+      const junctionSeq = attB1Seq + item.payload.slice(0, 60);
+      const junctionAa = translateDna(junctionSeq, { frame: 0 });
+      const checkAa =
+        item.payload.length <= 60 &&
+        (attB1Seq.length + item.payload.length) % 3 === 0 &&
+        junctionAa.endsWith("*")
+          ? junctionAa.slice(0, -1)
+          : junctionAa;
+      if (checkAa.includes("*")) {
+        inFrameAcrossScars = false;
+        warnings.push(
+          `Possible in-frame stop codon across attB1 -> ${item.clone.name} junction (${junctionAa.slice(0, 18)}). Verify N-terminal tag reading frame.`,
+        );
+      }
     }
 
     if (i < extractedPayloads.length - 1) {
@@ -606,6 +629,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
   });
   cursor += attB2RevSeq.length;
 
+  const afterOffset = cursor;
   assembledSeq += backboneAfter;
   features.push(
     ...remapFeaturesFromSpan(
@@ -615,7 +639,8 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
       destSeq.length - rightCut,
       false,
       false,
-      cursor,
+      afterOffset,
+      "dest2",
     ),
   );
   sourceSpans.push({
@@ -623,7 +648,7 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
     parentName: destinationVector.name,
     parentStart: rightCut,
     parentEnd: destSeq.length,
-    childStart: cursor,
+    childStart: afterOffset,
     childEnd: assembledSeq.length,
     color: pickProvenanceColor(0),
   });
@@ -662,7 +687,19 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
     sourceSpans,
   });
 
-  const primers = remapPrimersFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0);
+  const primers: Primer[] = [
+    ...remapPrimersFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0, "dest1"),
+    ...remapPrimersFromSpan(
+      destinationVector,
+      rightCut,
+      destSeq.length,
+      destSeq.length - rightCut,
+      false,
+      false,
+      afterOffset,
+      "dest2",
+    ),
+  ];
   const construct = buildAssembledConstruct({
     name: outputName,
     description: `Gateway ${isMultiSite ? "MultiSite " : ""}LR expression clone in ${destinationVector.name}.`,

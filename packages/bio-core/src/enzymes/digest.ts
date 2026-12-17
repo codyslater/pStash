@@ -20,6 +20,7 @@ import type {
 import { gcContent, iupacToRegex, reverseComplement } from "../sequence/iupac";
 import { sliceCircular } from "../sequence/operations";
 import { buildMethylationMasks, evaluateSiteMethylation } from "./methylation";
+import type { OverhangEnd } from "./overhangs";
 
 const DEFAULT_METHYLATION: MethylationState = {
   dam: true,
@@ -261,14 +262,13 @@ export function findRestrictionSites(
       addSite(pos, 1);
     }
 
-    // Reverse strand scan for asymmetric recognition sequences
+    // Reverse strand scan for asymmetric enzymes (including palindromic recognition sequences with asymmetric cleavage)
     if (!enzyme.isPalindromic) {
       const rcRec = reverseComplement(rec, false);
-      if (rcRec !== rec) {
-        const revPositions = findPatternPositions(searchStr, rcRec, maxStart);
-        for (const pos of revPositions) {
-          addSite(pos, -1);
-        }
+      const revPositions =
+        rcRec === rec ? fwdPositions : findPatternPositions(searchStr, rcRec, maxStart);
+      for (const pos of revPositions) {
+        addSite(pos, -1);
       }
     }
 
@@ -292,6 +292,7 @@ export function findRestrictionSites(
   allSites.sort(
     (a, b) =>
       a.topCut - b.topCut ||
+      a.bottomCut - b.bottomCut ||
       a.recognitionStart - b.recognitionStart ||
       a.enzymeName.localeCompare(b.enzymeName),
   );
@@ -310,14 +311,16 @@ export interface SimulateDigestOptions {
 /**
  * Derive the 5'->3' single-stranded overhang on the left or right end of a digested fragment.
  */
-function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangInfo {
+function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangEnd {
   const oh = cut.overhang;
+  const strandMeta = cut.strand === -1 ? { strand: -1 as const } : {};
   if (oh.type === "blunt" || oh.length === 0) {
     return {
       type: "blunt",
       sequence: "",
       length: 0,
       enzymeName: cut.enzymeName,
+      ...strandMeta,
     };
   }
   if (oh.type === "5_prime") {
@@ -328,6 +331,7 @@ function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangInfo {
       sequence: side === "left" ? oh.sequence : reverseComplement(oh.sequence, false),
       length: oh.length,
       enzymeName: cut.enzymeName,
+      ...strandMeta,
     };
   }
   // 3_prime overhang:
@@ -338,6 +342,7 @@ function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangInfo {
     sequence: side === "right" ? oh.sequence : reverseComplement(oh.sequence, false),
     length: oh.length,
     enzymeName: cut.enzymeName,
+    ...strandMeta,
   };
 }
 
@@ -372,15 +377,16 @@ export function simulateDigest(
         })
       : [];
 
-  // Deduplicate identical topCut coordinates (e.g. isoschizomers cutting at the same phosphodiester bond)
+  // Deduplicate identical (topCut, bottomCut) pairs (e.g. isoschizomers cutting at the exact same phosphodiester bonds)
   const uniqueCuts: CutSite[] = [];
-  const seenPos = new Set<number>();
+  const seenPos = new Set<string>();
   for (const cut of rawCuts) {
     if (construct.topology === "linear" && (cut.topCut <= 0 || cut.topCut >= len)) {
       continue;
     }
-    if (!seenPos.has(cut.topCut)) {
-      seenPos.add(cut.topCut);
+    const key = `${cut.topCut}:${cut.bottomCut}`;
+    if (!seenPos.has(key)) {
+      seenPos.add(key);
       uniqueCuts.push(cut);
     }
   }
@@ -428,8 +434,10 @@ export function simulateDigest(
       const leftCut = uniqueCuts[i];
       const rightCut = uniqueCuts[(i + 1) % uniqueCuts.length];
       const start = leftCut.topCut;
-      const end = rightCut.topCut;
-      const wrapsOrigin = i === uniqueCuts.length - 1 && end <= start;
+      const rawEnd = rightCut.topCut;
+      const isLast = i === uniqueCuts.length - 1;
+      const wrapsOrigin = isLast && rawEnd > 0 && rawEnd <= start;
+      const end = isLast && rawEnd === 0 ? len : rawEnd;
       const fragSeq = wrapsOrigin ? seq.slice(start) + seq.slice(0, end) : seq.slice(start, end);
 
       fragments.push({

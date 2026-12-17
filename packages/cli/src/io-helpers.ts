@@ -16,12 +16,16 @@ import {
   STARTER_PLASMIDS,
   exportCircularMapSvg,
   exportLinearMapSvg,
-  parseConstruct,
   parseFasta,
   parseFastq,
+  parseMultipleConstructs,
   parseTrace,
   resolveEnzymes,
   serializeConstruct,
+  writeEmbl,
+  writeFasta,
+  writeGenBank,
+  writeGff3,
   writePstash,
 } from "@pstash/bio-core";
 
@@ -30,6 +34,13 @@ export type CliOutputFormat = ExportFormat | "svg";
 export const VALID_POLYMERASES = ["q5", "phusion", "taq", "basic"] as const;
 export const VALID_ORGANISMS = ["ecoli", "human", "mouse", "yeast", "cho", "insect"] as const;
 export const VALID_GOLDEN_GATE_ENZYMES = ["BsaI", "BsmBI", "BbsI", "Esp3I", "SapI", "PaqCI"] as const;
+export const VALID_DNA_LADDERS = [
+  "neb_1kb_plus",
+  "neb_1kb",
+  "neb_100bp",
+  "thermo_generuler_1kb_plus",
+  "lambda_hindiii",
+] as const;
 export const VALID_PRIMER_ORDER_FORMATS = [
   "idt_bulk_tsv",
   "idt_bulk_csv",
@@ -37,6 +48,64 @@ export const VALID_PRIMER_ORDER_FORMATS = [
   "twist_csv",
   "genscript_csv",
 ] as const;
+
+const MULTI_RECORD_FORMATS = new Set<ExportFormat>([
+  "genbank",
+  "ape",
+  "fasta",
+  "embl",
+  "gff3",
+]);
+
+export function serializeMultipleConstructsLocal(
+  constructs: readonly Construct[],
+  format: ExportFormat,
+): string | Uint8Array {
+  if (constructs.length === 0) {
+    throw new Error("Cannot serialize an empty construct list.");
+  }
+  if (constructs.length === 1) {
+    return format === "pstash"
+      ? writePstash(constructs[0], true)
+      : serializeConstruct(constructs[0], format);
+  }
+  switch (format) {
+    case "fasta":
+      return writeFasta([...constructs]);
+    case "genbank":
+      return `${constructs.map((c) => writeGenBank(c, { apeColors: false }).trimEnd()).join("\n")}\n`;
+    case "ape":
+      return `${constructs.map((c) => writeGenBank(c, { apeColors: true }).trimEnd()).join("\n")}\n`;
+    case "embl":
+      return `${constructs.map((c) => writeEmbl(c).trimEnd()).join("\n")}\n`;
+    case "gff3": {
+      const featureLines: string[] = ["##gff-version 3"];
+      const fastaConstructs: Construct[] = [];
+      for (const c of constructs) {
+        const body = writeGff3(c, { includeFasta: false }).trimEnd();
+        const lines = body.split(/\r?\n/).filter((line) => line !== "##gff-version 3");
+        featureLines.push(...lines);
+        if (c.sequence.length > 0) {
+          const seqId = c.name.replace(/\s+/g, "_") || "construct";
+          fastaConstructs.push({ ...c, name: seqId });
+        }
+      }
+      if (fastaConstructs.length > 0) {
+        featureLines.push("##FASTA");
+        featureLines.push(writeFasta(fastaConstructs).trimEnd());
+      }
+      return `${featureLines.join("\n")}\n`;
+    }
+    default:
+      throw new Error(
+        `Format "${format}" does not support storing multiple constructs (${constructs.length} records) in a single file.`,
+      );
+  }
+}
+
+export function replaceFastaExtWithPstash(filePath: string): string {
+  return filePath.replace(/\.(fasta|fas|fna|faa|fa)$/i, ".pstash.json");
+}
 
 export function assertDnaConstruct(construct: Construct, commandName: string): void {
   if (construct.moleculeType === "protein" || construct.moleculeType === "RNA") {
@@ -169,17 +238,82 @@ export function loadVaultCustomFeatures(
   return { features: [] };
 }
 
+function selectRecordBySelector(
+  records: Construct[],
+  selector: string,
+  fileLabel: string,
+): { construct: Construct; index: number } {
+  const trimmed = selector.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const idx = Number.parseInt(trimmed, 10);
+    if (idx < 0 || idx >= records.length) {
+      throw new Error(
+        `Record index #${idx} out of range for "${fileLabel}" (contains ${records.length} record(s): 0..${records.length - 1}).`,
+      );
+    }
+    return { construct: records[idx], index: idx };
+  }
+  const lower = trimmed.toLowerCase();
+  const idMatches = records
+    .map((construct, index) => ({ construct, index }))
+    .filter((item) => item.construct.id.toLowerCase() === lower);
+  if (idMatches.length === 1) return idMatches[0];
+
+  const nameMatches = records
+    .map((construct, index) => ({ construct, index }))
+    .filter((item) => item.construct.name.toLowerCase() === lower);
+  if (nameMatches.length === 1) return nameMatches[0];
+  if (nameMatches.length > 1) {
+    throw new Error(
+      `Ambiguous record selector "#${trimmed}" in "${fileLabel}". Use a 0-based index (e.g. "${fileLabel}#${nameMatches[0].index}").`,
+    );
+  }
+  throw new Error(
+    `Record "${trimmed}" not found in "${fileLabel}". Available records: ${records.map((r, i) => `#${i}:${r.name}`).join(", ")}.`,
+  );
+}
+
 export function loadConstructFromArg(fileOrStarter: string): {
   construct: Construct;
   filePath?: string;
+  sourceRecordIndex?: number;
+  sourceRecordCount?: number;
 } {
   const resolved = path.resolve(fileOrStarter);
   if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
     const bytes = new Uint8Array(fs.readFileSync(resolved));
+    const records = parseMultipleConstructs(bytes, path.basename(resolved));
+    if (records.length === 0) {
+      throw new Error(`No construct records found in "${fileOrStarter}"`);
+    }
     return {
-      construct: parseConstruct(bytes, path.basename(resolved)),
+      construct: records[0],
       filePath: resolved,
+      sourceRecordIndex: 0,
+      sourceRecordCount: records.length,
     };
+  }
+
+  // Support `file.gb#RecordName` or `file.gb#1` multi-record selector
+  const hashIdx = fileOrStarter.lastIndexOf("#");
+  if (hashIdx > 0 && hashIdx < fileOrStarter.length - 1) {
+    const filePart = fileOrStarter.slice(0, hashIdx);
+    const selectorPart = fileOrStarter.slice(hashIdx + 1);
+    const resolvedBase = path.resolve(filePart);
+    if (fs.existsSync(resolvedBase) && fs.statSync(resolvedBase).isFile()) {
+      const bytes = new Uint8Array(fs.readFileSync(resolvedBase));
+      const records = parseMultipleConstructs(bytes, path.basename(resolvedBase));
+      if (records.length === 0) {
+        throw new Error(`No construct records found in "${filePart}"`);
+      }
+      const selected = selectRecordBySelector(records, selectorPart, filePart);
+      return {
+        construct: selected.construct,
+        filePath: resolvedBase,
+        sourceRecordIndex: selected.index,
+        sourceRecordCount: records.length,
+      };
+    }
   }
 
   // Convenience fallback: allow referencing bundled starter plasmids by name/id (e.g. "pUC19", "pET28a-eGFP")
@@ -188,10 +322,29 @@ export function loadConstructFromArg(fileOrStarter: string): {
     (s) => s.id.toLowerCase() === lower || s.name.toLowerCase() === lower,
   );
   if (starter) {
-    return { construct: structuredClone(starter) };
+    return { construct: structuredClone(starter), sourceRecordIndex: 0, sourceRecordCount: 1 };
   }
 
   throw new Error(`Construct file not found: "${fileOrStarter}"`);
+}
+
+export function loadConstructsFromArg(fileOrStarter: string): {
+  constructs: Construct[];
+  filePath?: string;
+} {
+  const resolved = path.resolve(fileOrStarter);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    const bytes = new Uint8Array(fs.readFileSync(resolved));
+    const records = parseMultipleConstructs(bytes, path.basename(resolved));
+    if (records.length === 0) {
+      throw new Error(`No construct records found in "${fileOrStarter}"`);
+    }
+    return { constructs: records, filePath: resolved };
+  }
+
+  // If an explicit `#selector` was passed, return just that selected record
+  const loaded = loadConstructFromArg(fileOrStarter);
+  return { constructs: [loaded.construct], filePath: loaded.filePath };
 }
 
 export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutputFormat {
@@ -243,11 +396,13 @@ export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutput
       case ".gb":
       case ".gbk":
       case ".genbank":
+      case ".gp":
         return "genbank";
       case ".ape":
         return "ape";
       case ".fa":
       case ".fasta":
+      case ".fas":
       case ".fna":
       case ".faa":
         return "fasta";
@@ -265,16 +420,7 @@ export function normalizeCliFormat(raw?: string, outputPath?: string): CliOutput
   return "pstash";
 }
 
-export function writeConstructToFile(
-  construct: Construct,
-  outputPath: string,
-  options: {
-    format?: string;
-    theme?: "dark" | "light";
-    mapType?: "circular" | "linear";
-  } = {},
-): { absolutePath: string; format: CliOutputFormat; sizeBytes: number } {
-  const format = normalizeCliFormat(options.format, outputPath);
+function assertFormatCompatible(construct: Construct, format: CliOutputFormat): void {
   if (construct.moleculeType === "protein" && (format === "dna" || format === "rna")) {
     throw new Error(
       `Cannot write protein construct "${construct.name}" as SnapGene nucleotide format "${format}". Use .prot, .fa, .gb, .pstash.json, or .svg.`,
@@ -285,20 +431,79 @@ export function writeConstructToFile(
       `Cannot write ${construct.moleculeType} construct "${construct.name}" as SnapGene protein format (.prot).`,
     );
   }
+  if (construct.moleculeType === "RNA" && format === "dna") {
+    throw new Error(
+      `Cannot write RNA construct "${construct.name}" as SnapGene DNA format (.dna). Use .rna, .fa, .gb, or .pstash.json instead.`,
+    );
+  }
+}
+
+export function writeConstructToFile(
+  construct: Construct,
+  outputPath: string,
+  options: {
+    format?: string;
+    theme?: "dark" | "light";
+    mapType?: "circular" | "linear";
+    sourceRecordIndex?: number;
+  } = {},
+): { absolutePath: string; format: CliOutputFormat; sizeBytes: number } {
+  const format = normalizeCliFormat(options.format, outputPath);
+  assertFormatCompatible(construct, format);
   const absPath = path.resolve(outputPath);
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
 
-  let payload: string | Uint8Array;
-  if (format === "svg") {
-    const layout = options.mapType ?? construct.topology;
-    payload =
-      layout === "circular"
-        ? exportCircularMapSvg(construct, { theme: options.theme ?? "light" })
-        : exportLinearMapSvg(construct, { theme: options.theme ?? "light" });
-  } else if (format === "pstash") {
-    payload = writePstash(construct, true);
-  } else {
-    payload = serializeConstruct(construct, format);
+  let payload: string | Uint8Array | undefined;
+  if (
+    format !== "svg" &&
+    MULTI_RECORD_FORMATS.has(format) &&
+    fs.existsSync(absPath) &&
+    fs.statSync(absPath).isFile()
+  ) {
+    try {
+      const existingBytes = new Uint8Array(fs.readFileSync(absPath));
+      const existingRecords = parseMultipleConstructs(existingBytes, path.basename(absPath));
+      if (existingRecords.length > 1) {
+        let targetIdx = -1;
+        if (
+          options.sourceRecordIndex !== undefined &&
+          options.sourceRecordIndex >= 0 &&
+          options.sourceRecordIndex < existingRecords.length
+        ) {
+          targetIdx = options.sourceRecordIndex;
+        }
+        if (targetIdx === -1) {
+          targetIdx = existingRecords.findIndex((r) => r.id === construct.id);
+        }
+        if (targetIdx === -1) {
+          const lowerName = construct.name.toLowerCase();
+          targetIdx = existingRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
+        }
+        const nextRecords = [...existingRecords];
+        if (targetIdx >= 0) {
+          nextRecords[targetIdx] = construct;
+        } else {
+          nextRecords.push(construct);
+        }
+        payload = serializeMultipleConstructsLocal(nextRecords, format);
+      }
+    } catch {
+      // Existing file unreadable; fall back to standard single-record write
+    }
+  }
+
+  if (payload === undefined) {
+    if (format === "svg") {
+      const layout = options.mapType ?? construct.topology;
+      payload =
+        layout === "circular"
+          ? exportCircularMapSvg(construct, { theme: options.theme ?? "light" })
+          : exportLinearMapSvg(construct, { theme: options.theme ?? "light" });
+    } else if (format === "pstash") {
+      payload = writePstash(construct, true);
+    } else {
+      payload = serializeConstruct(construct, format);
+    }
   }
 
   if (typeof payload === "string") {
@@ -309,11 +514,59 @@ export function writeConstructToFile(
   return { absolutePath: absPath, format, sizeBytes: payload.byteLength };
 }
 
+export function writeConstructsToFile(
+  constructs: readonly Construct[],
+  outputPath: string,
+  options: {
+    format?: string;
+    theme?: "dark" | "light";
+    mapType?: "circular" | "linear";
+  } = {},
+): { absolutePath: string; format: CliOutputFormat; sizeBytes: number; recordCount: number } {
+  if (constructs.length === 0) {
+    throw new Error("No constructs to write.");
+  }
+  if (constructs.length === 1) {
+    const written = writeConstructToFile(constructs[0], outputPath, options);
+    return { ...written, recordCount: 1 };
+  }
+
+  const format = normalizeCliFormat(options.format, outputPath);
+  for (const c of constructs) {
+    assertFormatCompatible(c, format);
+  }
+  if (format === "svg" || !MULTI_RECORD_FORMATS.has(format)) {
+    throw new Error(
+      `Cannot write ${constructs.length} constructs into single-record format "${format}". Select a single record (e.g. "file#0" or "file#${constructs[0].name}") or convert to a multi-record format (genbank, ape, fasta, embl, gff3).`,
+    );
+  }
+
+  const absPath = path.resolve(outputPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  const payload = serializeMultipleConstructsLocal(constructs, format);
+  if (typeof payload === "string") {
+    fs.writeFileSync(absPath, payload, "utf8");
+    return {
+      absolutePath: absPath,
+      format,
+      sizeBytes: Buffer.byteLength(payload, "utf8"),
+      recordCount: constructs.length,
+    };
+  }
+  fs.writeFileSync(absPath, payload);
+  return {
+    absolutePath: absPath,
+    format,
+    sizeBytes: payload.byteLength,
+    recordCount: constructs.length,
+  };
+}
+
 /**
  * Parse a cloning part spec:
  * - `file.gb`
  * - `file.gb:100-900` (0-indexed half-open range)
- * - `file.gb:100-900:rc` (reverse-complemented)
+ * - `file.gb:100-900:rc` or `file.gb:rc:100-900` (reverse-complemented)
  * - `file.gb:rc`
  */
 export function parsePartSpec(spec: string): CloningPart {
@@ -322,17 +575,23 @@ export function parsePartSpec(spec: string): CloningPart {
   let start: number | undefined;
   let end: number | undefined;
 
-  if (remaining.toLowerCase().endsWith(":rc")) {
-    reverseComplement = true;
-    remaining = remaining.slice(0, -3);
-  }
-
-  // Check for trailing `:start-end` (careful with Windows drive letters like C:\...)
-  const rangeMatch = /^(.*):(\d+)-(\d+)$/.exec(remaining);
-  if (rangeMatch && rangeMatch[1].length > 1) {
-    remaining = rangeMatch[1];
-    start = Number.parseInt(rangeMatch[2], 10);
-    end = Number.parseInt(rangeMatch[3], 10);
+  for (let pass = 0; pass < 2; pass++) {
+    if (!reverseComplement && remaining.toLowerCase().endsWith(":rc")) {
+      reverseComplement = true;
+      remaining = remaining.slice(0, -3);
+      continue;
+    }
+    // Check for trailing `:start-end` (careful with Windows drive letters like C:\...)
+    if (start === undefined) {
+      const rangeMatch = /^(.*):(\d+)-(\d+)$/.exec(remaining);
+      if (rangeMatch && rangeMatch[1].length > 1) {
+        remaining = rangeMatch[1];
+        start = Number.parseInt(rangeMatch[2], 10);
+        end = Number.parseInt(rangeMatch[3], 10);
+        continue;
+      }
+    }
+    break;
   }
 
   const { construct } = loadConstructFromArg(remaining);

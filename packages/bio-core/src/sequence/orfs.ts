@@ -92,15 +92,39 @@ export function findOrfs(
 
         if (code.stopCodons.has(codon)) {
           if (pendingStarts.length > 0) {
-            const candidateStarts = nested === "longest" ? [pendingStarts[0]] : pendingStarts;
-            for (const startPos of candidateStarts) {
+            const exceedsLen: number[] = [];
+            const withinLen: number[] = [];
+            for (const startPos of pendingStarts) {
               if (startPos >= len) continue;
-              const lengthBp = pos + 3 - startPos;
-              if (lengthBp > len) continue;
-              const lengthAa = lengthBp / 3 - 1;
-              if (lengthAa < minAaLength) continue;
+              if (pos + 3 - startPos > len) {
+                exceedsLen.push(startPos);
+              } else {
+                withinLen.push(startPos);
+              }
+            }
 
-              emitOrf(startPos, lengthBp, codon, strandSeq, scanSeq, len, strandVal, frame, table, seen, results);
+            // On circular plasmids with requireStopCodon: false, starts whose first stop occurs
+            // past one full revolution (> len bp) represent open-ended full-circle ORFs.
+            if (!requireStopCodon && topology === "circular" && exceedsLen.length > 0) {
+              const openStarts = nested === "longest" ? [exceedsLen[0]] : exceedsLen;
+              const fullCircleBp = Math.floor(len / 3) * 3;
+              const fullCircleAa = fullCircleBp / 3;
+              if (fullCircleAa >= minAaLength) {
+                for (const startPos of openStarts) {
+                  emitOrf(startPos, fullCircleBp, null, strandSeq, scanSeq, len, strandVal, frame, table, seen, results);
+                }
+              }
+            }
+
+            if (withinLen.length > 0) {
+              const candidateStarts = nested === "longest" ? [withinLen[0]] : withinLen;
+              for (const startPos of candidateStarts) {
+                const lengthBp = pos + 3 - startPos;
+                const lengthAa = lengthBp / 3 - 1;
+                if (lengthAa < minAaLength) continue;
+
+                emitOrf(startPos, lengthBp, codon, strandSeq, scanSeq, len, strandVal, frame, table, seen, results);
+              }
             }
             pendingStarts.length = 0;
           }

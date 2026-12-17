@@ -391,13 +391,22 @@ class OffTargetIndex {
   }
 }
 
+export type ExtendedCrisprCloningVector =
+  | NonNullable<CrisprOptions["cloningVector"]>
+  | "pY010_BsmBI"
+  | "pX601_BsaI";
+
+export interface ExtendedCrisprOptions extends Omit<CrisprOptions, "cloningVector"> {
+  cloningVector?: ExtendedCrisprCloningVector;
+}
+
 /**
  * Generate ready-to-order forward & reverse cloning duplex oligos with smart U6 G-prepend rule.
  */
 function buildCloningOligos(
   spacer: string,
   casEnzyme: CasEnzymeType,
-  cloningVector: CrisprOptions["cloningVector"],
+  cloningVector: ExtendedCrisprCloningVector | undefined,
 ): CrisprGuide["cloningOligos"] | undefined {
   if (cloningVector === "none") return undefined;
 
@@ -443,7 +452,7 @@ function buildCloningOligos(
 
 function resolveTargetMask(
   construct: Construct,
-  options: CrisprOptions,
+  options: ExtendedCrisprOptions,
   warnings: string[],
 ): { mask: Uint8Array; targetStart: number; targetEnd: number; found: boolean } {
   const n = construct.sequence.length;
@@ -563,7 +572,7 @@ function isSpacerInMask(
  */
 export function designCrisprGuides(
   construct: Construct,
-  options: CrisprOptions = {},
+  options: ExtendedCrisprOptions = {},
 ): CrisprResult {
   const casEnzyme: CasEnzymeType = options.casEnzyme ?? "SpCas9";
   if (isCas13Enzyme(casEnzyme)) {

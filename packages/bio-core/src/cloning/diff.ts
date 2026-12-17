@@ -10,14 +10,14 @@
  * - Primer diffs (added, removed, modified)
  */
 
-import type { Construct, Feature, Primer } from "../types/construct";
+import type { Construct, Feature, FeatureSegment, MoleculeType, Primer } from "../types/construct";
 import type {
   AminoAcidDiffEntry,
   ConstructDiffResult,
   FeatureDiffEntry,
   SequenceDiffHunk,
 } from "../types/protocol";
-import { rotateOrigin } from "../sequence/operations";
+import { reverseComplementConstruct, rotateOrigin } from "../sequence/operations";
 import { extractFeatureSequence, translateCodon, translateDna } from "../sequence/translation";
 
 export interface PrimerDiffEntry {
@@ -30,6 +30,14 @@ export interface PrimerDiffEntry {
 
 export interface ExtendedConstructDiffResult extends ConstructDiffResult {
   primerDiffs: PrimerDiffEntry[];
+  /** True when construct B matched construct A in reverse-complement orientation. */
+  reverseComplemented?: boolean;
+}
+
+function moleculeFamily(moleculeType: MoleculeType): "dna" | "rna" | "protein" {
+  if (moleculeType === "protein") return "protein";
+  if (moleculeType === "RNA") return "rna";
+  return "dna";
 }
 
 const CODING_TYPES = new Set<Feature["type"]>(["CDS", "reporter", "resistance"]);
@@ -40,23 +48,57 @@ function isCodingFeature(f: Feature): boolean {
 
 /**
  * Detect whether circular construct B is rotated relative to circular construct A
- * using sampled k-mer offset voting. Returns 0 if already aligned or linear.
+ * using exact doubled-string search, exhaustive short-sequence scoring (< 30 bp),
+ * and sampled k-mer offset voting for longer mutated plasmids.
+ * Returns 0 if already aligned or linear.
  */
 function detectCircularRotationOffset(seqA: string, seqB: string): number {
   const lenA = seqA.length;
   const lenB = seqB.length;
-  if (lenA < 30 || lenB < 30) return 0;
+  if (lenA === 0 || lenB === 0) return 0;
   if (seqA === seqB) return 0;
 
-  // Quick check: if prefix already matches well, no rotation needed
-  const probeLen = Math.min(30, lenA, lenB);
-  if (seqA.slice(0, probeLen) === seqB.slice(0, probeLen)) {
+  // 1. Exact rotation check (O(n), handles any length including < 30 bp and repeated prefixes)
+  if (lenA === lenB) {
+    const exactIdx = (seqB + seqB).indexOf(seqA);
+    if (exactIdx !== -1 && exactIdx < lenB) {
+      return exactIdx;
+    }
+  }
+
+  // 2. Exhaustive rotation scoring for short circular constructs (< 30 bp)
+  if (Math.min(lenA, lenB) < 30) {
+    const cmpLen = Math.min(lenA, lenB);
+    const doubledB = seqB + seqB;
+    let zeroMatches = 0;
+    let bestOffset = 0;
+    let bestMatches = 0;
+
+    for (let offset = 0; offset < lenB; offset++) {
+      let matches = 0;
+      for (let i = 0; i < cmpLen; i++) {
+        if (seqA[i] === doubledB[offset + i]) matches++;
+      }
+      if (offset === 0) zeroMatches = matches;
+      if (matches > bestMatches) {
+        bestMatches = matches;
+        bestOffset = offset;
+      }
+    }
+
+    if (
+      bestOffset !== 0 &&
+      bestMatches > zeroMatches &&
+      bestMatches >= Math.ceil(cmpLen * 0.6)
+    ) {
+      return bestOffset;
+    }
     return 0;
   }
 
-  // Pick evenly spaced 15-mer probes from seqA and locate each in doubled seqB via native indexOf
-  // (immune to step-modulo phase aliasing and runs in <0.1ms even on 20 kb plasmids).
-  const k = Math.min(15, Math.floor(Math.min(lenA, lenB) / 2));
+  // 3. Pick evenly spaced k-mer probes from seqA and locate each in doubled seqB via native indexOf
+  // (immune to step-modulo phase aliasing and repeated prefixes, runs in <0.1ms even on 20 kb plasmids).
+  const k = Math.min(15, Math.max(4, Math.floor(Math.min(lenA, lenB) / 3)));
   const numProbes = Math.min(48, Math.max(12, Math.floor(lenA / 60)));
   const doubledB = seqB + seqB.slice(0, k - 1);
   const votes = new Map<number, number>();
@@ -447,10 +489,332 @@ function pairGroupedItems<T extends { id: string }>(
   return pairs;
 }
 
+function normalizeFeatureSegments(
+  segments: readonly FeatureSegment[],
+  seqLen: number,
+): FeatureSegment[] {
+  const expanded: FeatureSegment[] = [];
+  if (seqLen === 0) return expanded;
+  for (const seg of segments) {
+    if (seg.start <= seg.end) {
+      const s = Math.max(0, Math.min(seqLen, seg.start));
+      const e = Math.max(0, Math.min(seqLen, seg.end));
+      if (e > s) expanded.push({ start: s, end: e });
+    } else {
+      if (seg.start < seqLen) expanded.push({ start: seg.start, end: seqLen });
+      if (seg.end > 0) expanded.push({ start: 0, end: Math.min(seqLen, seg.end) });
+    }
+  }
+  const merged: FeatureSegment[] = [];
+  for (const seg of expanded) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.end === seg.start) {
+      prev.end = seg.end;
+    } else {
+      merged.push({ ...seg });
+    }
+  }
+  return merged;
+}
+
+/**
+ * Align two differing protein substrings with Gotoh affine-gap DP (match=0, mismatch=2,
+ * gapOpen=3, gapExtend=1) so co-occurring upstream/downstream substitutions and indels
+ * are separated cleanly instead of misaligning the entire region between them.
+ */
+function alignProteinInFrame(
+  featureName: string,
+  protA: string,
+  protB: string,
+): AminoAcidDiffEntry[] {
+  const diffs: AminoAcidDiffEntry[] = [];
+  if (protA === protB) return diffs;
+
+  let prefix = 0;
+  const minLen = Math.min(protA.length, protB.length);
+  while (prefix < minLen && protA[prefix] === protB[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    protA[protA.length - 1 - suffix] === protB[protB.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const midA = protA.slice(prefix, protA.length - suffix);
+  const midB = protB.slice(prefix, protB.length - suffix);
+
+  if (midA.length === 0 && midB.length > 0) {
+    const resNum = prefix + 1;
+    const refAa = protA[prefix] ?? "-";
+    const altAa = midB[0] ?? "-";
+    diffs.push({
+      featureName,
+      residueNumber: resNum,
+      refAa,
+      altAa,
+      notation: `${refAa}${resNum}ins${midB.length}`,
+      kind: "indel",
+    });
+    for (let k = 0; k < midB.length; k++) {
+      const insPos = prefix + k;
+      if (midB[k] === "*" && insPos < protB.length - 1) {
+        diffs.push({
+          featureName,
+          residueNumber: insPos + 1,
+          refAa: "-",
+          altAa: "*",
+          notation: `-${insPos + 1}*`,
+          kind: "nonsense",
+        });
+      }
+    }
+    return diffs;
+  }
+
+  if (midB.length === 0 && midA.length > 0) {
+    const resNum = prefix + 1;
+    const refAa = midA[0] ?? "-";
+    const altAa = protB[prefix] ?? "-";
+    diffs.push({
+      featureName,
+      residueNumber: resNum,
+      refAa,
+      altAa,
+      notation: `${refAa}${resNum}del${midA.length}`,
+      kind: "indel",
+    });
+    return diffs;
+  }
+
+  const m = midA.length;
+  const n = midB.length;
+
+  // Fallback for huge differing regions: anchor-guided diffing on protein strings
+  if (m * n > 250_000) {
+    const { hunks } = computeSequenceDiffs(midA, midB);
+    for (const h of hunks) {
+      if (h.type === "substitution") {
+        for (let k = 0; k < Math.min(h.seqA.length, h.seqB.length); k++) {
+          const aaA = h.seqA[k];
+          const aaB = h.seqB[k];
+          if (aaA === aaB) continue;
+          const resNum = prefix + h.posA + k + 1;
+          diffs.push({
+            featureName,
+            residueNumber: resNum,
+            refAa: aaA,
+            altAa: aaB,
+            notation: `${aaA}${resNum}${aaB}`,
+            kind: aaB === "*" || aaA === "*" ? "nonsense" : "missense",
+          });
+        }
+      } else if (h.type === "insertion") {
+        const resNum = prefix + h.posA + 1;
+        const refAa = protA[prefix + h.posA] ?? "-";
+        const altAa = h.seqB[0] ?? "-";
+        diffs.push({
+          featureName,
+          residueNumber: resNum,
+          refAa,
+          altAa,
+          notation: `${refAa}${resNum}ins${h.seqB.length}`,
+          kind: "indel",
+        });
+        for (let k = 0; k < h.seqB.length; k++) {
+          const insPos = prefix + h.posB + k;
+          if (h.seqB[k] === "*" && insPos < protB.length - 1) {
+            diffs.push({
+              featureName,
+              residueNumber: insPos + 1,
+              refAa: "-",
+              altAa: "*",
+              notation: `-${insPos + 1}*`,
+              kind: "nonsense",
+            });
+          }
+        }
+      } else {
+        const resNum = prefix + h.posA + 1;
+        const refAa = h.seqA[0] ?? "-";
+        const altAa = protB[prefix + h.posB] ?? "-";
+        diffs.push({
+          featureName,
+          residueNumber: resNum,
+          refAa,
+          altAa,
+          notation: `${refAa}${resNum}del${h.seqA.length}`,
+          kind: "indel",
+        });
+      }
+    }
+    return diffs;
+  }
+
+  const INF = 1e9;
+  const SUB_COST = 2;
+  const GAP_OPEN = 3;
+  const GAP_EXT = 1;
+  const cols = n + 1;
+  const M = new Int32Array((m + 1) * cols).fill(INF);
+  const D = new Int32Array((m + 1) * cols).fill(INF);
+  const I = new Int32Array((m + 1) * cols).fill(INF);
+
+  M[0] = 0;
+  for (let i = 1; i <= m; i++) {
+    D[i * cols] = GAP_OPEN + (i - 1) * GAP_EXT;
+  }
+  for (let j = 1; j <= n; j++) {
+    I[j] = GAP_OPEN + (j - 1) * GAP_EXT;
+  }
+
+  for (let i = 1; i <= m; i++) {
+    const row = i * cols;
+    const prevRow = (i - 1) * cols;
+    const chA = midA[i - 1];
+    for (let j = 1; j <= n; j++) {
+      const idx = row + j;
+      const diag = prevRow + (j - 1);
+      const up = prevRow + j;
+      const left = row + (j - 1);
+
+      const sub = chA === midB[j - 1] ? 0 : SUB_COST;
+      M[idx] = Math.min(M[diag], D[diag], I[diag]) + sub;
+      D[idx] = Math.min(M[up] + GAP_OPEN, D[up] + GAP_EXT, I[up] + GAP_OPEN);
+      I[idx] = Math.min(M[left] + GAP_OPEN, I[left] + GAP_EXT, D[left] + GAP_OPEN);
+    }
+  }
+
+  // Backtrack optimal affine-gap edit script
+  const ops: Array<{ op: "M" | "S" | "D" | "I"; i: number; j: number }> = [];
+  let i = m;
+  let j = n;
+  let state: "M" | "D" | "I";
+  const endIdx = m * cols + n;
+  if (M[endIdx] <= D[endIdx] && M[endIdx] <= I[endIdx]) state = "M";
+  else if (D[endIdx] <= I[endIdx]) state = "D";
+  else state = "I";
+
+  while (i > 0 || j > 0) {
+    const idx = i * cols + j;
+    if (state === "M") {
+      const sub = midA[i - 1] === midB[j - 1] ? 0 : SUB_COST;
+      ops.push({ op: sub === 0 ? "M" : "S", i: i - 1, j: j - 1 });
+      const diag = (i - 1) * cols + (j - 1);
+      const target = M[idx] - sub;
+      if (M[diag] === target) state = "M";
+      else if (D[diag] === target) state = "D";
+      else state = "I";
+      i--;
+      j--;
+    } else if (state === "D") {
+      ops.push({ op: "D", i: i - 1, j });
+      const up = (i - 1) * cols + j;
+      if (D[up] + GAP_EXT === D[idx]) state = "D";
+      else if (M[up] + GAP_OPEN === D[idx]) state = "M";
+      else state = "I";
+      i--;
+    } else {
+      ops.push({ op: "I", i, j: j - 1 });
+      const left = i * cols + (j - 1);
+      if (I[left] + GAP_EXT === I[idx]) state = "I";
+      else if (M[left] + GAP_OPEN === I[idx]) state = "M";
+      else state = "D";
+      j--;
+    }
+  }
+  ops.reverse();
+
+  let k = 0;
+  while (k < ops.length) {
+    const cur = ops[k];
+    if (cur.op === "M") {
+      k++;
+      continue;
+    }
+    if (cur.op === "S") {
+      const resNum = prefix + cur.i + 1;
+      const aaA = midA[cur.i];
+      const aaB = midB[cur.j];
+      diffs.push({
+        featureName,
+        residueNumber: resNum,
+        refAa: aaA,
+        altAa: aaB,
+        notation: `${aaA}${resNum}${aaB}`,
+        kind: aaB === "*" || aaA === "*" ? "nonsense" : "missense",
+      });
+      k++;
+      continue;
+    }
+    if (cur.op === "D") {
+      const startI = cur.i;
+      const startJ = cur.j;
+      let runLen = 0;
+      while (k < ops.length && ops[k].op === "D") {
+        runLen++;
+        k++;
+      }
+      const resNum = prefix + startI + 1;
+      const refAa = midA[startI] ?? "-";
+      const altAa = protB[prefix + startJ] ?? "-";
+      diffs.push({
+        featureName,
+        residueNumber: resNum,
+        refAa,
+        altAa,
+        notation: `${refAa}${resNum}del${runLen}`,
+        kind: "indel",
+      });
+      continue;
+    }
+    // cur.op === "I"
+    const startI = cur.i;
+    const startJ = cur.j;
+    let runLen = 0;
+    while (k < ops.length && ops[k].op === "I") {
+      runLen++;
+      k++;
+    }
+    const resNum = prefix + startI + 1;
+    const refAa = protA[prefix + startI] ?? "-";
+    const altAa = midB[startJ] ?? "-";
+    diffs.push({
+      featureName,
+      residueNumber: resNum,
+      refAa,
+      altAa,
+      notation: `${refAa}${resNum}ins${runLen}`,
+      kind: "indel",
+    });
+    for (let r = 0; r < runLen; r++) {
+      const insPos = prefix + startJ + r;
+      if (midB[startJ + r] === "*" && insPos < protB.length - 1) {
+        diffs.push({
+          featureName,
+          residueNumber: insPos + 1,
+          refAa: "-",
+          altAa: "*",
+          notation: `-${insPos + 1}*`,
+          kind: "nonsense",
+        });
+      }
+    }
+  }
+
+  return diffs;
+}
+
 function compareCodingFeatures(
   constructA: Construct,
   constructB: Construct,
 ): AminoAcidDiffEntry[] {
+  if (constructA.moleculeType === "protein" || constructB.moleculeType === "protein") {
+    return [];
+  }
   const diffs: AminoAcidDiffEntry[] = [];
   const codingA = constructA.features.filter(isCodingFeature);
   const codingB = constructB.features.filter(isCodingFeature);
@@ -490,8 +854,8 @@ function compareCodingFeatures(
   }
 
   for (const { featA, featB } of pairedCoding) {
-    const dnaA = extractFeatureSequence(constructA, featA);
-    const dnaB = extractFeatureSequence(constructB, featB);
+    const dnaA = extractFeatureSequence(constructA, featA).toUpperCase();
+    const dnaB = extractFeatureSequence(constructB, featB).toUpperCase();
     if (dnaA === dnaB) continue;
 
     const tableId = featA.translationTable ?? featB.translationTable ?? 1;
@@ -538,19 +902,55 @@ function compareCodingFeatures(
         }
       }
     } else {
-      // Find first diverging codon
       const protA = translateDna(dnaA, { table: tableId, includeStopSymbol: true });
       const protB = translateDna(dnaB, { table: tableId, includeStopSymbol: true });
-      let firstDiff = 0;
-      const minP = Math.min(protA.length, protB.length);
-      while (firstDiff < minP && protA[firstDiff] === protB[firstDiff]) {
-        firstDiff++;
-      }
-      const resNum = firstDiff + 1;
-      const refAa = protA[firstDiff] ?? "-";
-      const altAa = protB[firstDiff] ?? "-";
 
       if (lenDelta % 3 !== 0) {
+        // Locate the first frameshifting DNA hunk so upstream in-frame mutations are reported accurately
+        const { hunks } = computeSequenceDiffs(dnaA, dnaB);
+        const fsHunk = hunks.find((h) => (h.seqB.length - h.seqA.length) % 3 !== 0);
+        const fsCodonFloor = fsHunk ? Math.floor(fsHunk.posA / 3) : 0;
+
+        // Report any upstream point mutations occurring strictly before the frameshift codon
+        if (fsHunk && fsHunk.posA === fsHunk.posB && fsCodonFloor > 0) {
+          for (let c = 0; c < fsCodonFloor; c++) {
+            const cA = dnaA.slice(c * 3, c * 3 + 3);
+            const cB = dnaB.slice(c * 3, c * 3 + 3);
+            if (cA === cB) continue;
+            const aaA = translateCodon(cA, tableId);
+            const aaB = translateCodon(cB, tableId);
+            const resNum = c + 1;
+            if (aaA === aaB) {
+              diffs.push({
+                featureName: featA.name,
+                residueNumber: resNum,
+                refAa: aaA,
+                altAa: aaB,
+                notation: `${aaA}${resNum}${aaB}`,
+                kind: "silent",
+              });
+            } else {
+              diffs.push({
+                featureName: featA.name,
+                residueNumber: resNum,
+                refAa: aaA,
+                altAa: aaB,
+                notation: `${aaA}${resNum}${aaB}`,
+                kind: aaB === "*" || aaA === "*" ? "nonsense" : "missense",
+              });
+            }
+          }
+        }
+
+        let firstDiff = fsCodonFloor;
+        const minP = Math.min(protA.length, protB.length);
+        while (firstDiff < minP && protA[firstDiff] === protB[firstDiff]) {
+          firstDiff++;
+        }
+        const resNum = firstDiff + 1;
+        const refAa = protA[firstDiff] ?? "-";
+        const altAa = protB[firstDiff] ?? "-";
+
         diffs.push({
           featureName: featA.name,
           residueNumber: resNum,
@@ -560,51 +960,7 @@ function compareCodingFeatures(
           kind: "frameshift",
         });
       } else {
-        const aaDelta = Math.abs(lenDelta / 3);
-        diffs.push({
-          featureName: featA.name,
-          residueNumber: resNum,
-          refAa,
-          altAa,
-          notation: `${refAa}${resNum}${lenDelta > 0 ? `ins${aaDelta}` : `del${aaDelta}`}`,
-          kind: "indel",
-        });
-
-        // Check for premature stop codons introduced inside an inserted segment
-        if (lenDelta > 0) {
-          for (let k = 0; k < aaDelta; k++) {
-            const insPos = firstDiff + k;
-            if (protB[insPos] === "*" && insPos < protB.length - 1) {
-              diffs.push({
-                featureName: featA.name,
-                residueNumber: insPos + 1,
-                refAa: "-",
-                altAa: "*",
-                notation: `-${insPos + 1}*`,
-                kind: "nonsense",
-              });
-            }
-          }
-        }
-
-        // Compare downstream aligned residues after the in-frame indel to catch secondary substitutions & premature stops
-        const tailAStart = firstDiff + (lenDelta < 0 ? aaDelta : 0);
-        const tailBStart = firstDiff + (lenDelta > 0 ? aaDelta : 0);
-        const tailLen = Math.min(protA.length - tailAStart, protB.length - tailBStart);
-        for (let k = 0; k < tailLen; k++) {
-          const aaA = protA[tailAStart + k];
-          const aaB = protB[tailBStart + k];
-          if (aaA === aaB) continue;
-          const tailResNum = tailAStart + k + 1;
-          diffs.push({
-            featureName: featA.name,
-            residueNumber: tailResNum,
-            refAa: aaA,
-            altAa: aaB,
-            notation: `${aaA}${tailResNum}${aaB}`,
-            kind: aaB === "*" || aaA === "*" ? "nonsense" : "missense",
-          });
-        }
+        diffs.push(...alignProteinInFrame(featA.name, protA, protB));
       }
     }
   }
@@ -653,10 +1009,14 @@ function compareFeatures(constructA: Construct, constructB: Construct): FeatureD
           details: `Added ${fB.type} feature "${fB.name}"${copyTag}.`,
         });
       } else if (fA && fB) {
-        const segsA = JSON.stringify(fA.segments);
-        const segsB = JSON.stringify(fB.segments);
-        const seqA = extractFeatureSequence(constructA, fA);
-        const seqB = extractFeatureSequence(constructB, fB);
+        const segsA = JSON.stringify(
+          normalizeFeatureSegments(fA.segments, constructA.sequence.length),
+        );
+        const segsB = JSON.stringify(
+          normalizeFeatureSegments(fB.segments, constructB.sequence.length),
+        );
+        const seqA = extractFeatureSequence(constructA, fA).toUpperCase();
+        const seqB = extractFeatureSequence(constructB, fB).toUpperCase();
         if (segsA !== segsB || fA.strand !== fB.strand || seqA !== seqB) {
           const reasons: string[] = [];
           if (segsA !== segsB) reasons.push("coordinates changed");
@@ -750,18 +1110,50 @@ export function diffConstructs(
   constructA: Construct,
   constructB: Construct,
 ): ExtendedConstructDiffResult {
+  if (moleculeFamily(constructA.moleculeType) !== moleculeFamily(constructB.moleculeType)) {
+    throw new Error(
+      `Cannot diff constructs with incompatible molecule types: ${constructA.moleculeType} vs ${constructB.moleculeType}`,
+    );
+  }
+
   const seqA = constructA.sequence.toUpperCase();
+  const rawSeqB = constructB.sequence.toUpperCase();
+  const bothCircular = constructA.topology === "circular" && constructB.topology === "circular";
+
   let alignedB = constructB;
   let circularOffset = 0;
+  let reverseComplemented = false;
 
-  if (constructA.topology === "circular" && constructB.topology === "circular") {
-    circularOffset = detectCircularRotationOffset(seqA, constructB.sequence.toUpperCase());
+  if (bothCircular) {
+    circularOffset = detectCircularRotationOffset(seqA, rawSeqB);
     if (circularOffset !== 0) {
       alignedB = rotateOrigin(constructB, circularOffset);
     }
   }
 
-  const seqB = alignedB.sequence.toUpperCase();
+  let seqB = alignedB.sequence.toUpperCase();
+
+  // For dsDNA constructs, check reverse-complement orientation when forward orientation does not match identically
+  if (
+    seqA !== seqB &&
+    constructA.moleculeType === "dsDNA" &&
+    constructB.moleculeType === "dsDNA" &&
+    seqA.length > 0 &&
+    seqA.length === rawSeqB.length
+  ) {
+    const rcConstructB = reverseComplementConstruct(constructB);
+    const rawRcSeqB = rcConstructB.sequence.toUpperCase();
+    const rcOffset = bothCircular ? detectCircularRotationOffset(seqA, rawRcSeqB) : 0;
+    const rcSeqB =
+      rcOffset !== 0 ? rawRcSeqB.slice(rcOffset) + rawRcSeqB.slice(0, rcOffset) : rawRcSeqB;
+    if (seqA === rcSeqB) {
+      reverseComplemented = true;
+      circularOffset = rcOffset;
+      alignedB = rcOffset !== 0 ? rotateOrigin(rcConstructB, rcOffset) : rcConstructB;
+      seqB = rcSeqB;
+    }
+  }
+
   const identicalSequence = seqA === seqB;
   const lengthDelta = seqB.length - seqA.length;
 
@@ -776,11 +1168,21 @@ export function diffConstructs(
 
   const summaryParts: string[] = [];
   if (identicalSequence) {
-    summaryParts.push(
-      circularOffset !== 0
-        ? `Identical circular DNA sequence (${seqA.length} bp, rotated by ${circularOffset} bp)`
-        : `Identical DNA sequence (${seqA.length} bp)`,
-    );
+    if (reverseComplemented && circularOffset !== 0) {
+      summaryParts.push(
+        `Identical circular DNA sequence (${seqA.length} bp, reverse-complemented and rotated by ${circularOffset} bp)`,
+      );
+    } else if (reverseComplemented) {
+      summaryParts.push(
+        `Identical ${constructA.topology === "circular" ? "circular " : ""}DNA sequence (${seqA.length} bp, reverse-complemented)`,
+      );
+    } else if (circularOffset !== 0) {
+      summaryParts.push(
+        `Identical circular DNA sequence (${seqA.length} bp, rotated by ${circularOffset} bp)`,
+      );
+    } else {
+      summaryParts.push(`Identical DNA sequence (${seqA.length} bp)`);
+    }
   } else {
     summaryParts.push(
       `${sequenceDiffs.length} DNA edit${sequenceDiffs.length === 1 ? "" : "s"} (${identityPercent.toFixed(2)}% identity, ${lengthDelta >= 0 ? "+" : ""}${lengthDelta} bp)`,
@@ -821,6 +1223,7 @@ export function diffConstructs(
       topology: constructB.topology,
     },
     identicalSequence,
+    reverseComplemented,
     lengthDelta,
     identityPercent,
     circularOffset,

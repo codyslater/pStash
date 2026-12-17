@@ -12,9 +12,7 @@
  */
 
 import {
-  AA_TO_CODONS,
   CODON_TABLES,
-  GENETIC_CODE_1,
   getEnzyme,
 } from "@pstash/bio-data";
 import type {
@@ -37,6 +35,15 @@ import type {
   TargetOrganism,
 } from "../types/crispr";
 import type { RestrictionEnzyme } from "../types/enzymes";
+
+declare module "../types/crispr" {
+  interface CodonOptimizeOptions {
+    /** Optional explicit feature name to select a target CDS on a Construct (disambiguating overlapping opposite-strand features). */
+    featureName?: string;
+    /** Optional NCBI genetic code table ID (defaults to matchedFeature.translationTable ?? 1). */
+    translationTable?: number;
+  }
+}
 
 /** Optional dependency overrides for custom codon tables or enzyme lookup. */
 export interface CodonOptimizerOverrides {
@@ -222,13 +229,24 @@ function findHomopolymerHits(
   return hits;
 }
 
-function translateCds(dna: string): string {
+function buildAaToCodonsMap(translationTable = 1): Record<string, string[]> {
+  const geneticCode = getGeneticCode(translationTable);
+  const map: Record<string, string[]> = {};
+  for (const [codon, aa] of Object.entries(geneticCode.codons)) {
+    if (!map[aa]) map[aa] = [];
+    map[aa].push(codon);
+  }
+  return map;
+}
+
+function translateCds(dna: string, translationTable = 1): string {
   const clean = normalizeDna(dna);
+  const geneticCode = getGeneticCode(translationTable);
   let protein = "";
   const limit = Math.floor(clean.length / 3) * 3;
   for (let i = 0; i < limit; i += 3) {
     const codon = clean.slice(i, i + 3);
-    protein += GENETIC_CODE_1[codon] ?? "X";
+    protein += geneticCode.codons[codon] ?? "X";
   }
   return protein;
 }
@@ -262,9 +280,11 @@ export function calculateCai(
   cdsSeq: string,
   organism: TargetOrganism,
   codonTable?: CodonTable,
+  translationTable = 1,
 ): number {
   const clean = normalizeDna(cdsSeq);
   const table = getCodonTable(organism, codonTable);
+  const geneticCode = getGeneticCode(translationTable);
   const limit = Math.floor(clean.length / 3) * 3;
 
   let logSum = 0;
@@ -272,9 +292,11 @@ export function calculateCai(
 
   for (let i = 0; i < limit; i += 3) {
     const codon = clean.slice(i, i + 3);
+    const aa = geneticCode.codons[codon];
+    if (!aa || aa === "*") continue;
     const entry = table.entries[codon];
-    if (!entry || entry.aminoAcid === "*") continue;
-    logSum += Math.log(Math.max(1e-4, entry.adaptiveness));
+    const adaptiveness = entry && entry.adaptiveness > 0 ? entry.adaptiveness : 1e-4;
+    logSum += Math.log(Math.max(1e-4, adaptiveness));
     count++;
   }
 
@@ -334,11 +356,42 @@ export function findSilentDomesticationCandidates(
   const lastCodon = Math.min(numCodons - 1, Math.floor((siteEnd - 1) / 3));
   const expectedProtein = translateWithTable(clean);
 
-  // Local verification window around the site to check no forbidden motif survives or appears
+  // Local verification window around the site: track pre-existing hits so tandem/adjacent sites
+  // in the same window never cause valid edits to be rejected, while strictly rejecting any edit
+  // that fails to destroy the target site or introduces a new forbidden motif.
   const winStart = Math.max(0, firstCodon * 3 - maxPatternLen);
   const winEnd = Math.min(clean.length, (lastCodon + 1) * 3 + maxPatternLen);
+  const origWindowHits = findPatternHits(clean.slice(winStart, winEnd), patterns);
+  const hitKey = (h: { label: string; motif: string; start: number; end: number }) =>
+    `${h.label}:${h.motif}:${winStart + h.start}:${winStart + h.end}`;
+  const origWindowHitKeys = new Set(origWindowHits.map(hitKey));
 
-  const candidates: SilentDomesticationCandidate[] = [];
+  const isDomesticationEditValid = (mutatedSeq: string): { ok: boolean; remainingHits: number } => {
+    if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) {
+      return { ok: false, remainingHits: origWindowHits.length };
+    }
+    const localSlice = mutatedSeq.slice(winStart, winEnd);
+    const hits = findPatternHits(localSlice, patterns);
+    const targetStillPresent = hits.some(
+      (h) => winStart + h.start === siteStart && winStart + h.end === siteEnd,
+    );
+    if (targetStillPresent) {
+      return { ok: false, remainingHits: hits.length };
+    }
+    // Reject if any *new* forbidden site appeared in the local window
+    for (const h of hits) {
+      if (!origWindowHitKeys.has(hitKey(h))) {
+        return { ok: false, remainingHits: hits.length };
+      }
+    }
+    // Total forbidden sites in the window must strictly decrease
+    if (origWindowHits.length > 0 && hits.length >= origWindowHits.length) {
+      return { ok: false, remainingHits: hits.length };
+    }
+    return { ok: true, remainingHits: hits.length };
+  };
+
+  const candidates: Array<SilentDomesticationCandidate & { _remainingHits: number }> = [];
 
   // Stage 1: Single-codon silent mutations
   for (let cIdx = firstCodon; cIdx <= lastCodon; cIdx++) {
@@ -359,15 +412,9 @@ export function findSilentDomesticationCandidates(
 
       const mutatedSeq =
         clean.slice(0, nucStart) + altCodon + clean.slice(nucStart + 3);
-      const localSlice = mutatedSeq.slice(winStart, winEnd);
 
-      // Ensure zero forbidden hits in the local window AND target site changed
-      const hits = findPatternHits(localSlice, patterns);
-      const overlapsSite = hits.some(
-        (h) => winStart + h.start < siteEnd && winStart + h.end > siteStart,
-      );
-      if (hits.length > 0 || overlapsSite) continue;
-      if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
+      const check = isDomesticationEditValid(mutatedSeq);
+      if (!check.ok) continue;
 
       // Defensive silent check
       if (translateWithTable(mutatedSeq) !== expectedProtein) continue;
@@ -401,6 +448,7 @@ export function findSilentDomesticationCandidates(
         isSilent: true,
         nucleotideChanges,
         mutatedSequence: mutatedSeq,
+        _remainingHits: check.remainingHits,
       });
     }
   }
@@ -431,10 +479,8 @@ export function findSilentDomesticationCandidates(
               clean.slice(s1 + 3, s2) +
               alt2 +
               clean.slice(s2 + 3);
-            const localSlice = mutatedSeq.slice(winStart, winEnd);
-            const hits = findPatternHits(localSlice, patterns);
-            if (hits.length > 0) continue;
-            if (mutatedSeq.slice(siteStart, siteEnd) === targetSub) continue;
+            const check = isDomesticationEditValid(mutatedSeq);
+            if (!check.ok) continue;
             if (translateWithTable(mutatedSeq) !== expectedProtein) continue;
 
             const e1 = table.entries[alt1];
@@ -478,6 +524,7 @@ export function findSilentDomesticationCandidates(
               isSilent: true,
               nucleotideChanges,
               mutatedSequence: mutatedSeq,
+              _remainingHits: check.remainingHits,
             });
           }
         }
@@ -486,6 +533,9 @@ export function findSilentDomesticationCandidates(
   }
 
   candidates.sort((a, b) => {
+    if (a._remainingHits !== b._remainingHits) {
+      return a._remainingHits - b._remainingHits;
+    }
     if (Math.abs(b.mutatedAdaptiveness - a.mutatedAdaptiveness) > 1e-4) {
       return b.mutatedAdaptiveness - a.mutatedAdaptiveness;
     }
@@ -495,7 +545,7 @@ export function findSilentDomesticationCandidates(
     return b.codonFrequency - a.codonFrequency;
   });
 
-  return candidates;
+  return candidates.map(({ _remainingHits: _, ...rest }) => rest);
 }
 
 /** Determine whether a raw string looks like a DNA coding sequence vs a protein sequence. */
@@ -531,22 +581,101 @@ const CODING_FEATURE_TYPES = new Set([
   "gene",
 ]);
 
+interface CodingExonFlank {
+  /** 0-indexed start offset within `cdsSeq`. */
+  cdsStart: number;
+  /** 0-indexed exclusive end offset within `cdsSeq`. */
+  cdsEnd: number;
+  /** Genomic upstream flank (in coding 5'->3' orientation). */
+  leftFlank: string;
+  /** Genomic downstream flank (in coding 5'->3' orientation). */
+  rightFlank: string;
+}
+
+function findFeatureByNameForOptimization(
+  construct: Construct,
+  featureName: string,
+  cdsStrand?: 1 | -1,
+): Feature | undefined {
+  const query = featureName.trim().toLowerCase();
+  const filterPool = (matches: Feature[]): Feature | undefined => {
+    if (matches.length === 0) return undefined;
+    const strandFiltered =
+      cdsStrand !== undefined
+        ? matches.filter((f) => f.strand === cdsStrand)
+        : matches;
+    const pool = strandFiltered.length > 0 ? strandFiltered : matches;
+    return pool.find((f) => CODING_FEATURE_TYPES.has(f.type)) ?? pool[0];
+  };
+
+  const exact = construct.features.filter(
+    (f) =>
+      f.segments.length > 0 &&
+      (f.name.toLowerCase() === query || f.label?.toLowerCase() === query),
+  );
+  if (exact.length > 0) return filterPool(exact);
+
+  const partial = construct.features.filter(
+    (f) =>
+      f.segments.length > 0 &&
+      (f.name.toLowerCase().includes(query) ||
+        (f.label && f.label.toLowerCase().includes(query))),
+  );
+  return filterPool(partial);
+}
+
 function findMatchingFeatureForRange(
   construct: Construct,
   cdsStart: number,
   cdsEnd: number,
+  cdsStrand?: 1 | -1,
+  featureName?: string,
 ): Feature | undefined {
   const exactMatches = construct.features.filter(
     (f) =>
       f.segments.length > 0 &&
       f.segments[0].start === cdsStart &&
-      f.segments[f.segments.length - 1].end === cdsEnd,
+      f.segments[f.segments.length - 1].end === cdsEnd &&
+      (cdsStrand === undefined || f.strand === cdsStrand),
   );
   if (exactMatches.length === 0) return undefined;
+  if (featureName) {
+    const query = featureName.trim().toLowerCase();
+    const byName = exactMatches.find(
+      (f) => f.name.toLowerCase() === query || f.label?.toLowerCase() === query,
+    );
+    if (byName) return byName;
+  }
   return (
     exactMatches.find((f) => CODING_FEATURE_TYPES.has(f.type)) ??
     exactMatches[0]
   );
+}
+
+function getGenomicFlanks(
+  full: string,
+  segStart: number,
+  segEnd: number,
+  topology: Construct["topology"],
+  flankLen = 18,
+): { fwdLeft: string; fwdRight: string } {
+  const n = full.length;
+  if (n === 0) return { fwdLeft: "", fwdRight: "" };
+  if (topology === "circular") {
+    let fwdLeft = "";
+    let fwdRight = "";
+    for (let k = flankLen; k >= 1; k--) {
+      fwdLeft += full[mod(segStart - k, n)];
+    }
+    for (let k = 0; k < flankLen; k++) {
+      fwdRight += full[mod(segEnd + k, n)];
+    }
+    return { fwdLeft, fwdRight };
+  }
+  return {
+    fwdLeft: full.slice(Math.max(0, segStart - flankLen), segStart),
+    fwdRight: full.slice(segEnd, Math.min(n, segEnd + flankLen)),
+  };
 }
 
 /** Extract CDS and flanking context from a Construct (handling reverse strand, multi-segment exons, and circular wrap-around). */
@@ -555,6 +684,7 @@ function extractConstructCds(
   cdsStart?: number,
   cdsEnd?: number,
   cdsStrand?: 1 | -1,
+  featureName?: string,
 ): {
   cdsSeq: string;
   start: number;
@@ -565,6 +695,7 @@ function extractConstructCds(
   wrapsOrigin: boolean;
   leftFlank: string;
   rightFlank: string;
+  exonFlanks: CodingExonFlank[];
 } {
   const full = normalizeDna(construct.sequence);
   const n = full.length;
@@ -573,8 +704,31 @@ function extractConstructCds(
   let matchedFeature: Feature | undefined;
   let segments: FeatureSegment[];
 
-  if (start === undefined || end === undefined) {
+  if (featureName !== undefined && (start === undefined || end === undefined)) {
+    const feat = findFeatureByNameForOptimization(construct, featureName, cdsStrand);
+    if (!feat) {
+      throw new Error(
+        `Feature "${featureName}" not found on construct "${construct.name}".`,
+      );
+    }
+    matchedFeature = feat;
+    segments = feat.segments.map((s) => ({ start: s.start, end: s.end }));
+    start = feat.segments[0].start;
+    end = feat.segments[feat.segments.length - 1].end;
+  } else if (start === undefined || end === undefined) {
     const feat =
+      construct.features.find(
+        (f) =>
+          (f.type === "CDS" || f.type === "reporter") &&
+          f.segments.length > 0 &&
+          (cdsStrand === undefined || f.strand === cdsStrand),
+      ) ??
+      construct.features.find(
+        (f) =>
+          f.type === "resistance" &&
+          f.segments.length > 0 &&
+          (cdsStrand === undefined || f.strand === cdsStrand),
+      ) ??
       construct.features.find(
         (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
       ) ??
@@ -604,7 +758,18 @@ function extractConstructCds(
         `Invalid CDS range [${start}, ${end}) for construct "${construct.name}" of length ${n} bp.`,
       );
     }
-    matchedFeature = findMatchingFeatureForRange(construct, start, end);
+    if (construct.topology === "linear" && start > end) {
+      throw new RangeError(
+        `Invalid inverted CDS range [${start}, ${end}) for linear construct "${construct.name}".`,
+      );
+    }
+    matchedFeature = findMatchingFeatureForRange(
+      construct,
+      start,
+      end,
+      cdsStrand,
+      featureName,
+    );
     segments = matchedFeature
       ? matchedFeature.segments.map((s) => ({ start: s.start, end: s.end }))
       : [{ start, end }];
@@ -617,32 +782,49 @@ function extractConstructCds(
     construct.topology === "circular" &&
     (start > end || segments.some((s) => s.start > s.end));
 
-  const fwdJoined = segments
-    .map((seg) => sliceCircular(full, seg.start, seg.end, construct.topology))
-    .join("");
+  const segSeqs = segments.map((seg) =>
+    sliceCircular(full, seg.start, seg.end, construct.topology),
+  );
+  const fwdJoined = segSeqs.join("");
 
   const flankLen = 18;
-  let fwdLeftFlank = "";
-  let fwdRightFlank = "";
-  if (n > 0) {
-    if (construct.topology === "circular") {
-      for (let k = flankLen; k >= 1; k--) {
-        fwdLeftFlank += full[mod(start - k, n)];
-      }
-      for (let k = 0; k < flankLen; k++) {
-        fwdRightFlank += full[mod(end + k, n)];
-      }
-    } else {
-      fwdLeftFlank = full.slice(Math.max(0, start - flankLen), start);
-      fwdRightFlank = full.slice(end, Math.min(n, end + flankLen));
-    }
-  }
+  const outerFlanks = getGenomicFlanks(full, start, end, construct.topology, flankLen);
 
   const cdsSeq = strand === -1 ? reverseComplementIupac(fwdJoined) : fwdJoined;
   const leftFlank =
-    strand === -1 ? reverseComplementIupac(fwdRightFlank) : fwdLeftFlank;
+    strand === -1 ? reverseComplementIupac(outerFlanks.fwdRight) : outerFlanks.fwdLeft;
   const rightFlank =
-    strand === -1 ? reverseComplementIupac(fwdLeftFlank) : fwdRightFlank;
+    strand === -1 ? reverseComplementIupac(outerFlanks.fwdLeft) : outerFlanks.fwdRight;
+
+  // Build per-exon genomic flanks in coding 5'->3' order so exon-intron junctions are checked accurately
+  const exonFlanks: CodingExonFlank[] = [];
+  if (strand === 1) {
+    let cursor = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const len = segSeqs[i].length;
+      const fl = getGenomicFlanks(full, segments[i].start, segments[i].end, construct.topology, flankLen);
+      exonFlanks.push({
+        cdsStart: cursor,
+        cdsEnd: cursor + len,
+        leftFlank: fl.fwdLeft,
+        rightFlank: fl.fwdRight,
+      });
+      cursor += len;
+    }
+  } else {
+    let cursor = 0;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const len = segSeqs[i].length;
+      const fl = getGenomicFlanks(full, segments[i].start, segments[i].end, construct.topology, flankLen);
+      exonFlanks.push({
+        cdsStart: cursor,
+        cdsEnd: cursor + len,
+        leftFlank: reverseComplementIupac(fl.fwdRight),
+        rightFlank: reverseComplementIupac(fl.fwdLeft),
+      });
+      cursor += len;
+    }
+  }
 
   return {
     cdsSeq,
@@ -654,6 +836,7 @@ function extractConstructCds(
     wrapsOrigin,
     leftFlank,
     rightFlank,
+    exonFlanks,
   };
 }
 
@@ -749,6 +932,8 @@ export function optimizeCodons(
     | undefined;
   let leftFlank = "";
   let rightFlank = "";
+  let exonFlanks: CodingExonFlank[] = [];
+  let translationTable = options.translationTable ?? 1;
 
   let originalSequence: string;
   let originalCodons: string[] = [];
@@ -785,6 +970,7 @@ export function optimizeCodons(
         options.cdsStart,
         options.cdsEnd,
         options.cdsStrand,
+        options.featureName,
       );
       constructRange = {
         start: extracted.start,
@@ -796,6 +982,9 @@ export function optimizeCodons(
       };
       leftFlank = extracted.leftFlank;
       rightFlank = extracted.rightFlank;
+      exonFlanks = extracted.exonFlanks;
+      translationTable =
+        extracted.matchedFeature?.translationTable ?? options.translationTable ?? 1;
       originalSequence = extracted.cdsSeq;
       if (originalSequence.length % 3 !== 0) {
         warnings.push(
@@ -806,7 +995,7 @@ export function optimizeCodons(
       for (let i = 0; i < codonCount; i++) {
         originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
       }
-      expectedProtein = translateCds(originalSequence);
+      expectedProtein = translateCds(originalSequence, translationTable);
     }
   } else {
     const trimmed = input.replace(/\s+/g, "").toUpperCase();
@@ -821,13 +1010,15 @@ export function optimizeCodons(
       for (let i = 0; i < codonCount; i++) {
         originalCodons.push(originalSequence.slice(i * 3, i * 3 + 3));
       }
-      expectedProtein = translateCds(originalSequence);
+      expectedProtein = translateCds(originalSequence, translationTable);
     } else {
       isProteinInput = true;
       originalSequence = trimmed;
       expectedProtein = trimmed;
     }
   }
+
+  const aaToCodons = buildAaToCodonsMap(translationTable);
 
   const trailingBases =
     !isProteinInput && originalSequence.length % 3 !== 0
@@ -836,7 +1027,7 @@ export function optimizeCodons(
 
   const originalCai = isProteinInput
     ? 0
-    : calculateCai(originalSequence, organism, table);
+    : calculateCai(originalSequence, organism, table, translationTable);
   const originalGcPercent = isProteinInput
     ? 0
     : Math.round(computeGcPercent(originalSequence) * 100) / 100;
@@ -861,7 +1052,7 @@ export function optimizeCodons(
 
   // Helper to pre-sort synonymous codons by adaptiveness descending (deterministic)
   const sortedSynonymsForAa = (aa: string): string[] => {
-    const syns = [...(AA_TO_CODONS[aa] ?? [])];
+    const syns = [...(aaToCodons[aa] ?? [])];
     syns.sort((a, b) => {
       const wa = table.entries[a]?.adaptiveness ?? 0;
       const wb = table.entries[b]?.adaptiveness ?? 0;
@@ -935,9 +1126,40 @@ export function optimizeCodons(
   } => {
     // Only count violations that touch the CDS region [cdsOffset, cdsOffset + cdsLen)
     const cdsEndOffset = cdsOffset + cdsLen;
-    const forbidden = findPatternHits(fullSeq, forbiddenPatterns).filter(
-      (h) => h.start < cdsEndOffset && h.end > cdsOffset,
-    );
+    let forbidden: Array<{ label: string; motif: string; start: number; end: number }>;
+    if (exonFlanks.length > 1) {
+      // Multi-exon CDS: scan each exon with its true genomic intron/outer flanks so
+      // restriction sites straddling exon-intron boundaries are detected and eliminated.
+      const cdsWithTrailing = fullSeq.slice(cdsOffset, cdsEndOffset + trailingBases.length);
+      forbidden = [];
+      for (const ex of exonFlanks) {
+        const exonSeq = cdsWithTrailing.slice(ex.cdsStart, ex.cdsEnd);
+        const exLeftLen = ex.leftFlank.length;
+        const exContext = ex.leftFlank + exonSeq + ex.rightFlank;
+        const exHits = findPatternHits(exContext, forbiddenPatterns).filter(
+          (h) => h.start < exLeftLen + exonSeq.length && h.end > exLeftLen,
+        );
+        for (const h of exHits) {
+          const hitCdsStart = Math.max(ex.cdsStart, ex.cdsStart + (h.start - exLeftLen));
+          const hitCdsEnd = Math.min(
+            Math.min(cdsLen, ex.cdsEnd),
+            ex.cdsStart + (h.end - exLeftLen),
+          );
+          if (hitCdsEnd > hitCdsStart) {
+            forbidden.push({
+              label: h.label,
+              motif: h.motif,
+              start: cdsOffset + hitCdsStart,
+              end: cdsOffset + hitCdsEnd,
+            });
+          }
+        }
+      }
+    } else {
+      forbidden = findPatternHits(fullSeq, forbiddenPatterns).filter(
+        (h) => h.start < cdsEndOffset && h.end > cdsOffset,
+      );
+    }
     const homopolymers = findHomopolymerHits(
       fullSeq.slice(cdsOffset, cdsEndOffset),
       maxHomopolymer,
@@ -950,7 +1172,9 @@ export function optimizeCodons(
   };
 
   // 4. Pass 2: Iterative forbidden site & homopolymer elimination
-  const maxRepairRounds = 80;
+  const initialViolations = countViolations(buildFullContext(codons));
+  const initialForbiddenCount = initialViolations.forbidden.length;
+  const maxRepairRounds = Math.max(80, initialForbiddenCount * 3 + 40);
   for (let round = 0; round < maxRepairRounds; round++) {
     const fullSeq = buildFullContext(codons);
     const { forbidden, homopolymers } = countViolations(fullSeq);
@@ -1008,7 +1232,7 @@ export function optimizeCodons(
         for (let cIdx = firstC; cIdx <= lastC; cIdx++) {
           if (
             !lockedIndices.has(cIdx) &&
-            (AA_TO_CODONS[expectedProtein[cIdx]]?.length ?? 0) >= 2
+            (aaToCodons[expectedProtein[cIdx]]?.length ?? 0) >= 2
           ) {
             mutable.push(cIdx);
           }
@@ -1170,7 +1394,7 @@ export function optimizeCodons(
 
   // 6. Pass 4: Final verification & strict 100% protein translation identity assertion
   const optimizedSequence = codons.join("") + trailingBases;
-  const translatedOptimized = translateCds(optimizedSequence);
+  const translatedOptimized = translateCds(optimizedSequence, translationTable);
   if (translatedOptimized !== expectedProtein) {
     throw new Error(
       `Codon optimization protein identity check failed: expected length ${expectedProtein.length}, got ${translatedOptimized.length}.`,
@@ -1195,7 +1419,7 @@ export function optimizeCodons(
     );
   }
 
-  const optimizedCai = calculateCai(optimizedSequence, organism, table);
+  const optimizedCai = calculateCai(optimizedSequence, organism, table, translationTable);
   const optimizedGcPercent =
     Math.round(computeGcPercent(optimizedSequence) * 100) / 100;
 
@@ -1243,11 +1467,11 @@ export function optimizeCodons(
       };
       const origStrandProtein = translateDna(
         extractFeatureSequence(constructInput, syntheticFeat),
-        { table: 1, includeStopSymbol: true },
+        { table: translationTable, includeStopSymbol: true },
       );
       const updatedStrandProtein = translateDna(
         extractFeatureSequence(updatedConstruct, syntheticFeat),
-        { table: 1, includeStopSymbol: true },
+        { table: translationTable, includeStopSymbol: true },
       );
       if (origStrandProtein !== updatedStrandProtein) {
         throw new Error(

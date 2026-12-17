@@ -185,9 +185,17 @@ export function computeBasicTm(seq: string): number {
   let at = 0;
   for (let i = 0; i < n; i++) {
     const c = clean[i];
-    if (c === "G" || c === "C") gc++;
-    else if (c === "A" || c === "T") at++;
-    else {
+    if (c === "G" || c === "C" || c === "S") {
+      gc += 1;
+    } else if (c === "A" || c === "T" || c === "W") {
+      at += 1;
+    } else if (c === "B" || c === "V") {
+      gc += 2 / 3;
+      at += 1 / 3;
+    } else if (c === "D" || c === "H") {
+      gc += 1 / 3;
+      at += 2 / 3;
+    } else {
       gc += 0.5;
       at += 0.5;
     }

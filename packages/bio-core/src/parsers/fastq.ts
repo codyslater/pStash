@@ -30,9 +30,11 @@ function detectPhredOffset(rawQuals: string[]): 33 | 64 {
       if (code > maxCode) maxCode = code;
     }
   }
-  // Phred+33 uses ASCII 33..93 (Q0..Q60, covering modern ONT/HiFi Q31..Q50 = ASCII 64..83);
-  // Legacy Illumina Phred+64 uses ASCII 64..105+ (maxCode > 93).
-  if (minCode >= 64 && maxCode > 93) {
+  // Modern Sanger / ONT / PacBio HiFi / Plasmidsaurus Phred+33 uses ASCII 33..126 (Q0..Q93,
+  // including high-Q HiFi reads with Q31..Q93 = ASCII 64..126 `'@'`..`'~'`).
+  // Legacy Illumina 1.3-1.7 Phred+64 strictly uses ASCII 64..104 (Q0..Q40, `'@'`..`'h'`)
+  // and never emits high Phred+33 markers above 104 (e.g. `'~'` = 126).
+  if (minCode >= 64 && maxCode > 93 && maxCode <= 104) {
     return 64;
   }
   return 33;
@@ -149,11 +151,11 @@ export function writeFastq(reads: FastqRead[]): string {
   for (const r of reads) {
     const header = r.description ? `@${r.id} ${r.description}` : `@${r.id}`;
     const qStr =
-      r.qualityString && r.qualityString.length === r.sequence.length
-        ? r.qualityString
-        : r.qualities
-            .map((q) => String.fromCharCode(Math.min(126, Math.max(33, q + 33))))
-            .join("");
+      r.qualities && r.qualities.length === r.sequence.length
+        ? r.qualities
+            .map((q) => String.fromCharCode(Math.min(126, Math.max(33, Math.round(q) + 33))))
+            .join("")
+        : r.qualityString;
     lines.push(header, r.sequence.toUpperCase(), "+", qStr);
   }
   return lines.join("\n") + "\n";

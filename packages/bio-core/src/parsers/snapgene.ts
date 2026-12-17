@@ -118,10 +118,134 @@ function parseXmlAttrs(attrString: string): Record<string, string> {
   return attrs;
 }
 
+function findTagEnd(xml: string, startIdx: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = startIdx; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+interface ScannedXmlTag {
+  index: number;
+  end: number;
+  isClose: boolean;
+  selfClosing: boolean;
+  rawHeader: string;
+}
+
+/**
+ * Quote-aware XML tag scanner that finds the next opening or closing `<tagName ...>`
+ * starting at `fromPos`, ignoring `>` inside single- or double-quoted attribute values.
+ */
+function findNextTag(
+  xml: string,
+  tagName: string,
+  fromPos: number,
+  caseInsensitive = false
+): ScannedXmlTag | null {
+  const target = caseInsensitive ? tagName.toLowerCase() : tagName;
+  let pos = fromPos;
+
+  while (pos < xml.length) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) return null;
+
+    // Skip XML comments, CDATA, and processing instructions
+    if (xml.startsWith("<!--", lt)) {
+      const endComment = xml.indexOf("-->", lt + 4);
+      pos = endComment === -1 ? xml.length : endComment + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const endCdata = xml.indexOf("]]>", lt + 9);
+      pos = endCdata === -1 ? xml.length : endCdata + 3;
+      continue;
+    }
+    if (xml[lt + 1] === "?") {
+      const endPi = xml.indexOf("?>", lt + 2);
+      pos = endPi === -1 ? xml.length : endPi + 2;
+      continue;
+    }
+
+    let cursor = lt + 1;
+    const isClose = xml[cursor] === "/";
+    if (isClose) cursor++;
+
+    const nameEnd = cursor + tagName.length;
+    if (nameEnd > xml.length) return null;
+    const candidate = xml.slice(cursor, nameEnd);
+    const matchesName = caseInsensitive
+      ? candidate.toLowerCase() === target
+      : candidate === target;
+
+    if (matchesName) {
+      const nextCh = xml[nameEnd];
+      if (
+        nextCh === ">" ||
+        nextCh === "/" ||
+        nextCh === " " ||
+        nextCh === "\t" ||
+        nextCh === "\r" ||
+        nextCh === "\n"
+      ) {
+        const tagEnd = findTagEnd(xml, nameEnd);
+        if (tagEnd === -1) return null;
+        const rawHeader = xml.slice(nameEnd, tagEnd);
+        const selfClosing = !isClose && rawHeader.trimEnd().endsWith("/");
+        return {
+          index: lt,
+          end: tagEnd + 1,
+          isClose,
+          selfClosing,
+          rawHeader,
+        };
+      }
+    }
+
+    pos = lt + 1;
+  }
+
+  return null;
+}
+
 function getTagText(xml: string, tag: string): string | undefined {
-  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "i");
-  const m = re.exec(xml);
-  return m ? unescapeXml(m[1]).trim() : undefined;
+  let pos = 0;
+  while (pos < xml.length) {
+    const open = findNextTag(xml, tag, pos, true);
+    if (!open) return undefined;
+    if (open.isClose) {
+      pos = open.end;
+      continue;
+    }
+    if (open.selfClosing) {
+      return "";
+    }
+    let depth = 1;
+    let scanPos = open.end;
+    while (scanPos < xml.length) {
+      const tok = findNextTag(xml, tag, scanPos, true);
+      if (!tok) return undefined;
+      if (tok.isClose) {
+        depth--;
+        if (depth === 0) {
+          return unescapeXml(xml.slice(open.end, tok.index)).trim();
+        }
+      } else if (!tok.selfClosing) {
+        depth++;
+      }
+      scanPos = tok.end;
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 interface XmlElementNode {
@@ -130,26 +254,26 @@ interface XmlElementNode {
   body: string;
 }
 
-/** Extract top-level occurrences of a named element (supports nested & self-closing elements). */
+/** Extract top-level occurrences of a named element (quote-aware, supports nested & self-closing elements). */
 function extractTopLevelElements(xml: string, tagName: string): XmlElementNode[] {
   const results: XmlElementNode[] = [];
-  const openRe = new RegExp(`<${tagName}(?=\\s|\\/|>)([^>]*)>`, "g");
   const closeTag = `</${tagName}>`;
   let searchPos = 0;
 
   while (searchPos < xml.length) {
-    openRe.lastIndex = searchPos;
-    const match = openRe.exec(xml);
-    if (!match) break;
+    const open = findNextTag(xml, tagName, searchPos, false);
+    if (!open) break;
+    if (open.isClose) {
+      searchPos = open.end;
+      continue;
+    }
 
-    const rawHeader = match[1] ?? "";
-    const trimmedHeader = rawHeader.trimEnd();
-    const selfClosing = trimmedHeader.endsWith("/");
-    const attrPart = selfClosing ? trimmedHeader.slice(0, -1) : rawHeader;
+    const trimmedHeader = open.rawHeader.trimEnd();
+    const attrPart = open.selfClosing ? trimmedHeader.slice(0, -1) : open.rawHeader;
     const attrs = parseXmlAttrs(attrPart);
-    const afterOpen = match.index + match[0].length;
+    const afterOpen = open.end;
 
-    if (selfClosing) {
+    if (open.selfClosing) {
       results.push({ tag: tagName, attrs, body: "" });
       searchPos = afterOpen;
       continue;
@@ -157,28 +281,24 @@ function extractTopLevelElements(xml: string, tagName: string): XmlElementNode[]
 
     // Track nesting depth to find the matching closing tag
     let depth = 1;
-    const tagTokenRe = new RegExp(
-      `<(\\/?)${tagName}(?=\\s|\\/|>)([^>]*)>`,
-      "g"
-    );
-    tagTokenRe.lastIndex = afterOpen;
+    let scanPos = afterOpen;
     let bodyEnd = xml.length;
     let nextPos = xml.length;
 
-    let tok: RegExpExecArray | null;
-    while ((tok = tagTokenRe.exec(xml)) !== null) {
-      const isClose = tok[1] === "/";
-      const isSelf = !isClose && (tok[2] ?? "").trimEnd().endsWith("/");
-      if (isClose) {
+    while (scanPos < xml.length) {
+      const tok = findNextTag(xml, tagName, scanPos, false);
+      if (!tok) break;
+      if (tok.isClose) {
         depth--;
         if (depth === 0) {
           bodyEnd = tok.index;
-          nextPos = tok.index + tok[0].length;
+          nextPos = tok.end;
           break;
         }
-      } else if (!isSelf) {
+      } else if (!tok.selfClosing) {
         depth++;
       }
+      scanPos = tok.end;
     }
 
     if (depth > 0) {
@@ -403,6 +523,10 @@ function decodeNotesXml(xml: string): {
 function mapSnapGeneOperation(op?: string): HistoryOperation {
   if (!op) return "import";
   const lower = op.toLowerCase();
+  if (lower.includes("crispr")) return "crispr_edit";
+  if (lower.includes("domesticat")) return "domestication";
+  if (lower.includes("codon") || lower.includes("optimiz")) return "codon_optimization";
+  if (lower.includes("combinatorial")) return "combinatorial_batch";
   if (lower.includes("gibson")) return "gibson_assembly";
   if (lower.includes("golden")) return "golden_gate";
   if (lower.includes("pcr") || lower.includes("amplify")) return "pcr_amplification";
@@ -428,7 +552,11 @@ function decodeHistoryTreeXml(xml: string): CloningHistoryNode[] {
     const nodeEls = extractTopLevelElements(fragment, "Node");
     const ids: string[] = [];
     for (const el of nodeEls) {
-      const id = el.attrs.ID ? `sg-node-${el.attrs.ID}` : makeSlugId("sg-node", el.attrs.name ?? "step", nodes.length);
+      const id = el.attrs.ID
+        ? el.attrs.ID.startsWith("sg-node-")
+          ? el.attrs.ID
+          : `sg-node-${el.attrs.ID}`
+        : makeSlugId("sg-node", el.attrs.name ?? "step", nodes.length);
       ids.push(id);
 
       // Extract child <Node> elements inside <InputSeq> or directly inside <Node>
@@ -747,14 +875,20 @@ export function parseSnapGeneDetailed(
       case 0x07:
         historyXml = decodeUtf8(payload);
         break;
-      case 0x11:
-        // Oligos packet: parse primers if XML, and also preserve verbatim
-        oligosXml = decodeUtf8(payload);
-        preservedPackets.push({
-          packetType,
-          payloadBase64: bytesToBase64(payload),
-        });
+      case 0x11: {
+        // Oligos packet: decode primers into construct.primers and do NOT also preserve
+        // verbatim once decoded, preventing deleted/edited primers from resurrecting on roundtrip.
+        const text = decodeUtf8(payload);
+        if (text.includes("<Primer") || text.includes("<Oligo")) {
+          oligosXml = text;
+        } else {
+          preservedPackets.push({
+            packetType,
+            payloadBase64: bytesToBase64(payload),
+          });
+        }
         break;
+      }
       case 0x10:
       case 0x14: {
         // AlignableSequences / Alignments / CustomDNAColors: parse alignments if present AND preserve verbatim
@@ -815,6 +949,12 @@ export function parseSnapGeneDetailed(
     construct.metadata.inventory = {
       ...(construct.metadata.inventory ?? {}),
       sequenceVerified: "verified",
+    };
+  }
+  if (notes.notesText) {
+    construct.metadata.customFields = {
+      ...(construct.metadata.customFields ?? {}),
+      snapgene_comments: notes.notesText,
     };
   }
   if (preservedPackets.length > 0) {
@@ -903,28 +1043,36 @@ function encodeFeaturesXml(construct: Construct): string {
       }
     }
 
-    // Emit qualifiers
-    const emittedKeys = new Set<string>();
+    // Emit current f.notes, f.label, and f.translationTable FIRST so stale f.qualifiers
+    // never overwrite user edits on roundtrip.
+    const emittedKeys = new Set<string>(["_gb_key"]);
+    if (f.notes !== undefined) {
+      emittedKeys.add("note");
+      if (f.notes.length > 0) {
+        lines.push(`    <Q name="note"><V text="${escapeXml(f.notes)}"/></Q>`);
+      }
+    }
+    if (f.label !== undefined) {
+      emittedKeys.add("label");
+      if (f.label.length > 0) {
+        lines.push(`    <Q name="label"><V text="${escapeXml(f.label)}"/></Q>`);
+      }
+    }
+    if (f.translationTable !== undefined) {
+      emittedKeys.add("transl_table");
+      lines.push(
+        `    <Q name="transl_table"><V int="${f.translationTable}"/></Q>`
+      );
+    }
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
-        if (!vals || vals.length === 0) continue;
+        if (emittedKeys.has(k) || !vals || vals.length === 0) continue;
         emittedKeys.add(k);
         const vTags = vals
           .map((v) => `<V text="${escapeXml(v)}"/>`)
           .join("");
         lines.push(`    <Q name="${escapeXml(k)}">${vTags}</Q>`);
       }
-    }
-    if (f.notes && !emittedKeys.has("note")) {
-      lines.push(`    <Q name="note"><V text="${escapeXml(f.notes)}"/></Q>`);
-    }
-    if (f.label && !emittedKeys.has("label")) {
-      lines.push(`    <Q name="label"><V text="${escapeXml(f.label)}"/></Q>`);
-    }
-    if (f.translationTable && !emittedKeys.has("transl_table")) {
-      lines.push(
-        `    <Q name="transl_table"><V int="${f.translationTable}"/></Q>`
-      );
     }
 
     lines.push("  </Feature>");
@@ -991,6 +1139,10 @@ function encodeNotesXml(construct: Construct): string {
   lines.push(`  <UseCustomMapLabel>1</UseCustomMapLabel>`);
   if (construct.description) {
     lines.push(`  <Description>${escapeXml(construct.description)}</Description>`);
+  }
+  const sgComments = construct.metadata.customFields?.snapgene_comments;
+  if (sgComments) {
+    lines.push(`  <Comments>${escapeXml(sgComments)}</Comments>`);
   }
   lines.push("</Notes>");
   return lines.join("\n");

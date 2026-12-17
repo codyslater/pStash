@@ -6,18 +6,18 @@ import type { Construct } from "../types/construct";
 import { parsePstash, writePstash } from "./pstash";
 import { collectionRowsToConstructs, parseCollectionTable } from "./csv-tables";
 import { detectFormat } from "./detect";
-import { parseEmbl, writeEmbl } from "./embl";
+import { parseEmblMulti, writeEmbl, writeEmblMulti } from "./embl";
 import { parseFasta, writeFasta } from "./fasta";
 import { parseFastq } from "./fastq";
-import { parseGenBankMulti, writeGenBank } from "./genbank";
-import { parseGff3, writeGff3 } from "./gff3";
+import { parseGenBankMulti, writeGenBank, writeGenBankMulti } from "./genbank";
+import { parseGff3, writeGff3, writeGff3Multi } from "./gff3";
 import {
   parseClustal,
   parseGcg,
   parseGeneious,
   parseRawSequence,
   parseSbol,
-  parseVectorNti,
+  parseVectorNtiMulti,
   parseXdna,
 } from "./legacy-formats";
 import { parseSnapGene, writeSnapGene } from "./snapgene";
@@ -73,14 +73,14 @@ export function parseMultipleConstructs(
       return parseGenBankMulti(input, filename);
 
     case "vector-nti":
-      return [parseVectorNti(input, filename)];
+      return parseVectorNtiMulti(input, filename);
 
     case "fasta":
       return parseFasta(input, filename);
 
     case "embl":
     case "uniprot":
-      return [parseEmbl(input, filename)];
+      return parseEmblMulti(input, filename);
 
     case "gff3":
       return parseGff3(input, filename).constructs;
@@ -186,6 +186,45 @@ export function serializeConstruct(
       return writeEmbl(construct);
     case "gff3":
       return writeGff3(construct, { includeFasta: true });
+    default: {
+      const exhaustive: never = format;
+      throw new Error(`Unsupported export format: ${String(exhaustive)}`);
+    }
+  }
+}
+
+/**
+ * Serialize multiple canonical `Construct` objects to any multi-record Tier 1 writable format
+ * (or a single-construct format when `constructs.length === 1`).
+ */
+export function serializeMultipleConstructs(
+  constructs: Construct[],
+  format: ExportFormat
+): string | Uint8Array {
+  if (constructs.length === 0) {
+    throw new Error("Cannot serialize an empty construct list");
+  }
+  if (constructs.length === 1) {
+    return serializeConstruct(constructs[0], format);
+  }
+  switch (format) {
+    case "genbank":
+      return writeGenBankMulti(constructs, { apeColors: false });
+    case "ape":
+      return writeGenBankMulti(constructs, { apeColors: true });
+    case "fasta":
+      return writeFasta(constructs);
+    case "embl":
+      return writeEmblMulti(constructs);
+    case "gff3":
+      return writeGff3Multi(constructs, { includeFasta: true });
+    case "pstash":
+    case "dna":
+    case "rna":
+    case "prot":
+      throw new Error(
+        `Format "${format}" supports only a single construct (got ${constructs.length}); use genbank, ape, fasta, embl, or gff3 for multi-record export.`
+      );
     default: {
       const exhaustive: never = format;
       throw new Error(`Unsupported export format: ${String(exhaustive)}`);

@@ -20,7 +20,7 @@ import type {
   Topology,
 } from "../types/construct";
 import { extractFeatureSequence } from "../sequence/translation";
-import { parseGenBank } from "./genbank";
+import { parseGenBankMulti } from "./genbank";
 import {
   createBaseConstruct,
   decodeLatin1,
@@ -170,29 +170,36 @@ const VNTI_KEY_COLORS: Record<string, string> = {
   "43": "#F43F5E", // terminator
 };
 
+function applyVectorNtiPostProcessing(construct: Construct): Construct {
+  if (!construct.metadata.tags.includes("vector-nti")) {
+    construct.metadata.tags.push("vector-nti");
+  }
+  // Apply Vector NTI vntifkey colors where no explicit color was set
+  for (const f of construct.features) {
+    const vntKey = f.qualifiers?.vntifkey?.[0]?.trim();
+    if (vntKey && VNTI_KEY_COLORS[vntKey] && !f.qualifiers?.ApEinfo_fwdcolor) {
+      f.color = VNTI_KEY_COLORS[vntKey];
+    }
+  }
+  return construct;
+}
+
 /**
- * Parse Vector NTI text `.ma4` / `.pa4` archives (both GenBank-derived and VNTNAME| format).
+ * Parse single- or multi-record Vector NTI text `.ma4` / `.pa4` archives
+ * (both GenBank-derived multi-record files and standalone `VNTNAME|` format).
  */
-export function parseVectorNti(
+export function parseVectorNtiMulti(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
-): Construct {
+): Construct[] {
   const text = toText(input);
 
-  // Standard Vector NTI text .ma4/.pa4 is GenBank-formatted with VNTNAME| comments
+  // Standard Vector NTI text .ma4/.pa4 is GenBank-formatted with VNTNAME| or Vector NTI comments
   if (/^LOCUS\s+/m.test(text)) {
-    const construct = parseGenBank(text, filename);
-    if (!construct.metadata.tags.includes("vector-nti")) {
-      construct.metadata.tags.push("vector-nti");
+    const constructs = parseGenBankMulti(text, filename);
+    if (constructs.length > 0) {
+      return constructs.map((c) => applyVectorNtiPostProcessing(c));
     }
-    // Apply Vector NTI vntifkey colors where no explicit color was set
-    for (const f of construct.features) {
-      const vntKey = f.qualifiers?.vntifkey?.[0]?.trim();
-      if (vntKey && VNTI_KEY_COLORS[vntKey] && !f.qualifiers?.ApEinfo_fwdcolor) {
-        f.color = VNTI_KEY_COLORS[vntKey];
-      }
-    }
-    return construct;
   }
 
   // Fallback: standalone VNTNAME| key-value + sequence section
@@ -209,14 +216,26 @@ export function parseVectorNti(
         .replace(/[^A-Za-z*]/g, "")
         .toUpperCase();
 
-  return createBaseConstruct({
-    name: nameMatch?.[1]?.trim() || fileStem(filename) || "VectorNTI Construct",
-    description: descMatch?.[1]?.trim(),
-    sequence: rawSeq,
-    topology: circular ? "circular" : "linear",
-    moleculeType: detectMoleculeType(rawSeq),
-    tags: ["vector-nti"],
-  });
+  return [
+    createBaseConstruct({
+      name: nameMatch?.[1]?.trim() || fileStem(filename) || "VectorNTI Construct",
+      description: descMatch?.[1]?.trim(),
+      sequence: rawSeq,
+      topology: circular ? "circular" : "linear",
+      moleculeType: detectMoleculeType(rawSeq),
+      tags: ["vector-nti"],
+    }),
+  ];
+}
+
+/**
+ * Parse Vector NTI text `.ma4` / `.pa4` archives (both GenBank-derived and VNTNAME| format).
+ */
+export function parseVectorNti(
+  input: Uint8Array | ArrayBuffer | string,
+  filename?: string
+): Construct {
+  return parseVectorNtiMulti(input, filename)[0];
 }
 
 // ============================================================================

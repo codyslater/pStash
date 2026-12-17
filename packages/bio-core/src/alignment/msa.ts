@@ -83,33 +83,47 @@ function blosum62Score(a: string, b: string): number {
   return a === b ? 4 : -1;
 }
 
+const IUPAC_NUCLEOTIDE_CHARS = new Set([
+  "A",
+  "C",
+  "G",
+  "T",
+  "U",
+  "N",
+  "R",
+  "Y",
+  "S",
+  "W",
+  "K",
+  "M",
+  "B",
+  "D",
+  "H",
+  "V",
+]);
+
+const PROTEIN_ONLY_CHARS = new Set(["E", "F", "I", "L", "P", "Q", "X", "Z", "*", "J", "O"]);
+
 function detectProteinAlphabet(seqs: Array<{ sequence: string }>): boolean {
   let total = 0;
   let nonNuc = 0;
   for (const s of seqs) {
     for (let i = 0; i < s.sequence.length; i++) {
       const ch = s.sequence[i];
-      if (
-        ch === "E" ||
-        ch === "F" ||
-        ch === "I" ||
-        ch === "L" ||
-        ch === "P" ||
-        ch === "Q" ||
-        ch === "Z" ||
-        ch === "*" ||
-        ch === "J" ||
-        ch === "O"
-      ) {
+      if (PROTEIN_ONLY_CHARS.has(ch)) {
         return true;
       }
       total++;
-      if (ch !== "A" && ch !== "C" && ch !== "G" && ch !== "T" && ch !== "U" && ch !== "N") {
+      if (!IUPAC_NUCLEOTIDE_CHARS.has(ch)) {
         nonNuc++;
       }
     }
   }
   return total > 0 && nonNuc / total > 0.2;
+}
+
+function normNuc(ch: string): string {
+  return ch === "U" ? "T" : ch;
 }
 
 type PairScoreFn = (a: string, b: string) => number;
@@ -312,7 +326,10 @@ function alignProfiles(
   };
 }
 
-function computeIdentityMatrixFromAligned(alignedSeqs: string[]): number[][] {
+function computeIdentityMatrixFromAligned(
+  alignedSeqs: string[],
+  normalizeUtoT: boolean,
+): number[][] {
   const n = alignedSeqs.length;
   const matrix: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(100));
   const alnLen = alignedSeqs[0]?.length ?? 0;
@@ -326,7 +343,9 @@ function computeIdentityMatrixFromAligned(alignedSeqs: string[]): number[][] {
       for (let c = 0; c < alnLen; c++) {
         if (a[c] === "-" && b[c] === "-") continue;
         activeCols++;
-        if (a[c] === b[c]) matches++;
+        const ca = normalizeUtoT ? normNuc(a[c]) : a[c];
+        const cb = normalizeUtoT ? normNuc(b[c]) : b[c];
+        if (ca === cb) matches++;
       }
       const pct =
         activeCols > 0 ? Math.round((matches / activeCols) * 10000) / 100 : 100;
@@ -385,7 +404,7 @@ export function alignMultipleSequences(
   const gapExtend = Math.abs(options.gapExtendPenalty ?? 1);
   const scorePair: PairScoreFn = isProtein
     ? blosum62Score
-    : (a, b) => (a === b ? matchScore : mismatchScore);
+    : (a, b) => (normNuc(a) === normNuc(b) ? matchScore : mismatchScore);
 
   // Step 1: Compute pairwise distance matrix via global pairwise alignments
   // (using BLOSUM62 amino acid DP for proteins — never DNA IUPAC rules!)
@@ -489,12 +508,19 @@ export function alignMultipleSequences(
   for (let c = 0; c < alignmentLength; c++) {
     const counts = new Map<string, number>();
     let gapCount = 0;
+    let rawTCount = 0;
+    let rawUCount = 0;
     for (let r = 0; r < n; r++) {
-      const ch = orderedAligned[r][c];
-      if (ch === "-") {
+      const rawCh = orderedAligned[r][c];
+      if (rawCh === "-") {
         gapCount++;
       } else {
-        counts.set(ch, (counts.get(ch) ?? 0) + 1);
+        if (!isProtein) {
+          if (rawCh === "T") rawTCount++;
+          else if (rawCh === "U") rawUCount++;
+        }
+        const key = isProtein ? rawCh : normNuc(rawCh);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
       }
     }
 
@@ -507,11 +533,15 @@ export function alignMultipleSequences(
       }
     }
 
+    if (!isProtein && modalChar === "T" && (options.alphabet === "rna" || (rawUCount > 0 && rawTCount === 0))) {
+      modalChar = "U";
+    }
+
     consensusChars[c] = gapCount > n / 2 ? "-" : modalChar;
     conservation[c] = Math.round((modalCount / n) * 10000) / 10000;
   }
 
-  const identityMatrix = computeIdentityMatrixFromAligned(orderedAligned);
+  const identityMatrix = computeIdentityMatrixFromAligned(orderedAligned, !isProtein);
 
   return {
     sequences: cleaned.map((s, idx) => ({

@@ -60,14 +60,9 @@ function validateFeatureSegment(
       `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] (${start}..${end}) exceeds sequence length (${seqLen})`
     );
   }
-  if (topology === "linear" && start >= end) {
+  if (topology === "linear" && start > end) {
     throw new Error(
-      `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] linear segment must have start < end (${start}..${end})`
-    );
-  }
-  if (topology === "circular" && start === end && seqLen > 0) {
-    throw new Error(
-      `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] cannot be empty (${start}..${end})`
+      `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] linear segment must have start <= end (${start}..${end})`
     );
   }
   return { start, end };

@@ -783,7 +783,8 @@ export const REBASE_ENZYMES: RestrictionEnzyme[] = (() => {
     const isPalindromic =
       enzymeClass !== "Nicking" &&
       enzymeClass !== "Homing" &&
-      iupacReverseComplement(seq) === seq;
+      iupacReverseComplement(seq) === seq &&
+      topCutOffset + bottomCutOffset === seq.length;
     const overhangType = inferOverhangType(
       topCutOffset,
       bottomCutOffset,

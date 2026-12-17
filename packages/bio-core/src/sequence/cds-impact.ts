@@ -220,7 +220,7 @@ export function checkEditCdsImpact(
       newCds.length > 0 &&
       newFirstStop !== -1 &&
       ((newHasInternalStop && (!oldHadInternalStop || newFirstStop < oldFirstStop)) ||
-        (newFirstStop < oldAaLength && (!oldHasTerminalStop || newFirstStop < oldProteinRaw.length - 1)));
+        (newFirstStop < oldAaLength && (!oldHasTerminalStop || newFirstStop < newProteinRaw.length - 1)));
 
     let impact: CdsEditImpactKind;
     let summary: string;

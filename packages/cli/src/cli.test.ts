@@ -5,10 +5,15 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import {
+  type Construct,
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
+  createBaseConstruct,
   createZipArchive,
   encodeUtf8,
+  parseMultipleConstructs,
+  reverseComplement,
+  translateFeature,
   writePstash,
   writeGenBank,
   writeSnapGene,
@@ -638,5 +643,304 @@ describe("@pstash/cli E2E", () => {
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("Examples:");
     expect(help.stdout).toContain("pUC19:400-2200:rc");
+  });
+
+  it("preserves untouched multi-record entries across convert, annotate --save, codon-opt, and domesticate; redirects FASTA annotate --save to .pstash.json", () => {
+    const rec0 = createBaseConstruct({
+      name: "MultiZero",
+      sequence:
+        "ATGAAACGCATTAGCACCACCATTGGTCTCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA",
+      topology: "linear",
+      moleculeType: "dsDNA",
+    });
+    rec0.features = [
+      {
+        id: "cds-0",
+        name: "ZeroCds",
+        type: "CDS",
+        strand: 1,
+        segments: [{ start: 0, end: 69 }],
+        color: "#22c55e",
+      },
+    ];
+    const rec1 = createBaseConstruct({
+      name: "MultiOne",
+      sequence:
+        "ATGAGAAGGCTAATACCCGGACTAAGAAGGCTAATACCCGGACTAAGAAGGCTAATACCCGGACTATAA",
+      topology: "linear",
+      moleculeType: "dsDNA",
+    });
+    rec1.features = [
+      {
+        id: "cds-1",
+        name: "OneCds",
+        type: "CDS",
+        strand: 1,
+        segments: [{ start: 0, end: 69 }],
+        color: "#3b82f6",
+      },
+    ];
+
+    const multiGb = path.join(tmpDir, "cli_multi.gb");
+    fs.writeFileSync(
+      multiGb,
+      `${writeGenBank(rec0).trimEnd()}\n${writeGenBank(rec1).trimEnd()}\n`,
+      "utf8",
+    );
+
+    // 1. convert multi.gb -o out.fasta converts ALL records
+    const outFa = path.join(tmpDir, "cli_multi_out.fasta");
+    const convAll = runCliJson<{ ok: boolean; recordCount: number }>([
+      "convert",
+      multiGb,
+      "-o",
+      outFa,
+      "--json",
+    ]);
+    expect(convAll.ok).toBe(true);
+    expect(convAll.recordCount).toBe(2);
+    const parsedOutFa = parseMultipleConstructs(new Uint8Array(fs.readFileSync(outFa)), "cli_multi_out.fasta");
+    expect(parsedOutFa.map((r) => r.name)).toEqual(["MultiZero", "MultiOne"]);
+
+    // Converting multi-record into single-record .dna refuses silent truncation
+    const convTrunc = runCliJson<{ ok: boolean; error: string }>(
+      ["convert", multiGb, "-o", path.join(tmpDir, "bad_multi.dna"), "--json"],
+      1,
+    );
+    expect(convTrunc.ok).toBe(false);
+    expect(convTrunc.error).toMatch(/single-record format/i);
+
+    // 2. domesticate record #0 in-place into multi.gb preserves untouched record #1
+    const dom = runCliJson<{ ok: boolean; sitesRemoved: number }>([
+      "domesticate",
+      `${multiGb}#0`,
+      "-e",
+      "BsaI",
+      "-o",
+      multiGb,
+      "--json",
+    ]);
+    expect(dom.ok).toBe(true);
+    expect(dom.sitesRemoved).toBeGreaterThanOrEqual(1);
+    const afterDom = parseMultipleConstructs(new Uint8Array(fs.readFileSync(multiGb)), "cli_multi.gb");
+    expect(afterDom.length).toBe(2);
+    expect(afterDom[1].name).toBe("MultiOne");
+    expect(afterDom[1].sequence).toBe(rec1.sequence);
+
+    // 3. codon-opt record #1 in-place into multi.gb preserves record #0
+    const opt = runCliJson<{ ok: boolean; proteinIdentityVerified: boolean }>([
+      "codon-opt",
+      `${multiGb}#1`,
+      "--organism",
+      "ecoli",
+      "--feature",
+      "OneCds",
+      "-o",
+      multiGb,
+      "--json",
+    ]);
+    expect(opt.ok).toBe(true);
+    expect(opt.proteinIdentityVerified).toBe(true);
+    const afterOpt = parseMultipleConstructs(new Uint8Array(fs.readFileSync(multiGb)), "cli_multi.gb");
+    expect(afterOpt.length).toBe(2);
+    expect(afterOpt[0].sequence).toBe(afterDom[0].sequence);
+    expect(afterOpt[1].name).toBe("MultiOne");
+
+    // 4. pstash annotate foo.fa --save writes foo.pstash.json and leaves foo.fa untouched
+    const rawFa = path.join(tmpDir, "annotate_me.fa");
+    const rawFaContent = `>annotate_me\n${PUC19_CONSTRUCT.sequence}\n`;
+    fs.writeFileSync(rawFa, rawFaContent, "utf8");
+    const annSave = runCliJson<{
+      ok: boolean;
+      totalFeatureCount: number;
+      savedPath: string;
+      warning?: string;
+    }>(["annotate", rawFa, "--save", "--json"]);
+    expect(annSave.ok).toBe(true);
+    expect(annSave.totalFeatureCount).toBeGreaterThan(0);
+    expect(annSave.savedPath).toBe(path.join(tmpDir, "annotate_me.pstash.json"));
+    expect(annSave.warning).toMatch(/FASTA/i);
+    expect(fs.readFileSync(rawFa, "utf8")).toBe(rawFaContent);
+    const savedAnn = JSON.parse(fs.readFileSync(annSave.savedPath, "utf8")) as Construct;
+    expect(savedAnn.features.length).toBe(annSave.totalFeatureCount);
+  });
+
+  it("handles reverse-strand codon-opt, batch filename dedup, RNA->.dna rejection, ladder validation, primers --start, parsePartSpec :rc:range, verify --mode, and strict --port", () => {
+    // 1. Reverse-strand CDS codon-opt preserves 100% protein identity
+    const codingSeq =
+      "ATGAGAAGGCTAATACCCGGACTAAGAAGGCTAATACCCGGACTAAGAAGGCTAATACCCGGACTATAA";
+    const flank = "GGATCCATCGATCG";
+    const revCds = createBaseConstruct({
+      name: "CliRevCds",
+      sequence: flank + reverseComplement(codingSeq) + flank,
+      topology: "linear",
+      moleculeType: "dsDNA",
+    });
+    revCds.features = [
+      {
+        id: "rev-1",
+        name: "RevORF",
+        type: "CDS",
+        strand: -1,
+        segments: [{ start: flank.length, end: flank.length + codingSeq.length }],
+        color: "#22c55e",
+      },
+    ];
+    const revIn = path.join(tmpDir, "cli_rev.pstash.json");
+    const revOut = path.join(tmpDir, "cli_rev_opt.pstash.json");
+    fs.writeFileSync(revIn, writePstash(revCds), "utf8");
+    const expectedAa = translateFeature(revCds, revCds.features[0]);
+
+    const revOpt = runCliJson<{ ok: boolean; proteinIdentityVerified: boolean; codonsChanged: number }>([
+      "codon-opt",
+      revIn,
+      "--feature",
+      "RevORF",
+      "--organism",
+      "ecoli",
+      "-o",
+      revOut,
+      "--json",
+    ]);
+    expect(revOpt.ok).toBe(true);
+    expect(revOpt.proteinIdentityVerified).toBe(true);
+    expect(revOpt.codonsChanged).toBeGreaterThan(0);
+    const revAfter = JSON.parse(fs.readFileSync(revOut, "utf8")) as Construct;
+    expect(translateFeature(revAfter, revAfter.features[0])).toBe(expectedAa);
+
+    // 2. CLI clone batch deduplicates colliding filenames
+    const p1 = path.join(tmpDir, "dup_p1.pstash.json");
+    const p2 = path.join(tmpDir, "dup_p2.pstash.json");
+    fs.writeFileSync(
+      p1,
+      writePstash(
+        createBaseConstruct({
+          name: "SamePart",
+          sequence: "GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTA",
+          topology: "linear",
+          moleculeType: "dsDNA",
+        }),
+      ),
+      "utf8",
+    );
+    fs.writeFileSync(
+      p2,
+      writePstash(
+        createBaseConstruct({
+          name: "SamePart",
+          sequence: "CGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGAT",
+          topology: "linear",
+          moleculeType: "dsDNA",
+        }),
+      ),
+      "utf8",
+    );
+    const batchDir = path.join(tmpDir, "cli_batch_dedup");
+    const batch = runCliJson<{ ok: boolean; totalCombinations: number; writtenFiles: string[] }>([
+      "clone",
+      "batch",
+      `${puc19Path}:400-1800`,
+      "--method",
+      "gibson",
+      "--slot",
+      `gene=${p1},${p2}`,
+      "-o",
+      batchDir,
+      "--json",
+    ]);
+    expect(batch.ok).toBe(true);
+    expect(batch.totalCombinations).toBe(2);
+    expect(new Set(batch.writtenFiles).size).toBe(2);
+    for (const f of batch.writtenFiles) {
+      expect(fs.existsSync(f)).toBe(true);
+    }
+
+    // 3. Reject exporting RNA as SnapGene .dna (suggest .rna)
+    const rnaPath = path.join(tmpDir, "test_guide.pstash.json");
+    fs.writeFileSync(
+      rnaPath,
+      writePstash(
+        createBaseConstruct({
+          name: "TestGuideRNA",
+          sequence: "GGGCGAUUCGAAGCUUAGCCGAUCGUAGCUAGCUAGCUAGCUA",
+          topology: "linear",
+          moleculeType: "RNA",
+        }),
+      ),
+      "utf8",
+    );
+    const rnaToDna = runCliJson<{ ok: boolean; error: string }>(
+      ["convert", rnaPath, "-o", path.join(tmpDir, "bad_rna.dna"), "--json"],
+      1,
+    );
+    expect(rnaToDna.ok).toBe(false);
+    expect(rnaToDna.error).toMatch(/\.rna/i);
+
+    // 4. Reject unknown --ladder in digest
+    const badLadder = runCliJson<{ ok: boolean; error: string }>(
+      ["digest", "pUC19", "-e", "EcoRI", "--gel", "--ladder", "bogus_ladder", "--json"],
+      1,
+    );
+    expect(badLadder.ok).toBe(false);
+    expect(badLadder.error).toMatch(/--ladder/i);
+
+    // 5. primers design --start <n> without --end keeps start and defaults end = min(len, start + 500)
+    const startOnly = runCliJson<{ ok: boolean; targetStart: number; targetEnd: number }>([
+      "primers",
+      "design",
+      puc19Path,
+      "--start",
+      "600",
+      "--json",
+    ]);
+    expect(startOnly.ok).toBe(true);
+    expect(startOnly.targetStart).toBe(600);
+    expect(startOnly.targetEnd).toBe(1100);
+
+    // 6. parsePartSpec accepts both file:start-end:rc AND file:rc:start-end
+    const gib1 = runCliJson<{ ok: boolean; length: number }>([
+      "clone",
+      "gibson",
+      `${puc19Path}:0-1500`,
+      `${insertBsaIPath}:0-180:rc`,
+      "--json",
+    ]);
+    const gib2 = runCliJson<{ ok: boolean; length: number }>([
+      "clone",
+      "gibson",
+      `${puc19Path}:0-1500`,
+      `${insertBsaIPath}:rc:0-180`,
+      "--json",
+    ]);
+    expect(gib1.ok).toBe(true);
+    expect(gib2.ok).toBe(true);
+    expect(gib1.length).toBe(1680);
+    expect(gib2.length).toBe(1680);
+
+    // 7. verify supports --mode consensus|read_pile|auto and rejects invalid --mode
+    const consensusFa = path.join(tmpDir, "mode_consensus.fasta");
+    fs.writeFileSync(consensusFa, `>consensus\n${PUC19_CONSTRUCT.sequence}\n`, "utf8");
+    const verMode = runCliJson<{ ok: boolean; passed: boolean }>([
+      "verify",
+      puc19Path,
+      consensusFa,
+      "--mode",
+      "consensus",
+      "--json",
+    ]);
+    expect(verMode.ok).toBe(true);
+    expect(verMode.passed).toBe(true);
+
+    const badMode = runCliJson<{ ok: boolean; error: string }>(
+      ["verify", puc19Path, consensusFa, "--mode", "invalid_mode", "--json"],
+      1,
+    );
+    expect(badMode.ok).toBe(false);
+    expect(badMode.error).toMatch(/--mode/i);
+
+    // 8. pstash mcp --http --port 0abc rejected strictly
+    const badMcpPort = runCliCmd(["mcp", "--http", "--port", "0abc"]);
+    expect(badMcpPort.status).not.toBe(0);
+    expect(badMcpPort.stderr).toMatch(/Invalid --port/i);
   });
 });

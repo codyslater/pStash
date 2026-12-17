@@ -11,17 +11,16 @@ import {
   createBaseConstruct,
   detectMoleculeType,
   fileStem,
+  normalizeFeatureType,
   resolveColor,
   toText,
 } from "./utils";
 
-/** Parse an EMBL / ENA or UniProt flat-file into a `Construct`. */
-export function parseEmbl(
-  input: Uint8Array | ArrayBuffer | string,
+function parseSingleEmblRecord(
+  recordText: string,
   filename?: string
 ): Construct {
-  const text = toText(input);
-  const lines = text.split(/\r?\n/);
+  const lines = recordText.split(/\r?\n/);
 
   let name = fileStem(filename) || "Untitled";
   let topology: Topology = "linear";
@@ -34,9 +33,13 @@ export function parseEmbl(
   let isUniprot = false;
 
   for (const line of lines) {
-    if (line.startsWith("//")) break;
+    if (/^\s*\/\/\s*$/.test(line)) break;
 
     if (inSeq) {
+      if (line.trim() === "") {
+        // Ignore blank lines inside SQ block
+        continue;
+      }
       if (line.startsWith("     ") || /^\s+[A-Za-z]/.test(line)) {
         seqParts.push(line.replace(/[\d\s]/g, ""));
         continue;
@@ -45,47 +48,67 @@ export function parseEmbl(
       }
     }
 
-    if (line.startsWith("ID   ")) {
-      const rest = line.slice(5).trim();
+    if (/^ID {2,3}/.test(line)) {
+      const rest = line.replace(/^ID {2,3}/, "").trim();
       const semiParts = rest.split(";").map((p) => p.trim());
       if (semiParts[0]) {
         name = semiParts[0].split(/\s+/)[0] || name;
       }
-      const lower = rest.toLowerCase();
+      // Strip construct name (semiParts[0]) before inspecting topology / molecule type
+      // so entry names like `circular_rna_test` never trigger false classification.
+      // For UniProt ID lines like `ID   GFP_AEQVI   Reviewed;   238 AA.`, strip only the entry name token.
+      const idMeta =
+        semiParts.length >= 2 &&
+        !/\b(?:reviewed|unreviewed|standard)\b/i.test(semiParts[0])
+          ? semiParts.slice(1).join("; ")
+          : rest.replace(/^\S+\s*;?\s*/, "");
+      const lower = idMeta.toLowerCase();
+
       if (lower.includes("circular")) topology = "circular";
       else if (lower.includes("linear")) topology = "linear";
 
-      if (lower.includes(" aa.") || lower.includes("reviewed;") || lower.includes("unreviewed;")) {
+      if (
+        /\baa\./i.test(lower) ||
+        /\b\d+\s+aa\b/i.test(lower) ||
+        lower.includes("reviewed;") ||
+        lower.includes("unreviewed;") ||
+        /\bprotein\b/i.test(lower)
+      ) {
         moleculeType = "protein";
-        isUniprot = true;
-      } else if (lower.includes("rna")) {
+        if (lower.includes("reviewed;") || lower.includes("unreviewed;")) {
+          isUniprot = true;
+        }
+      } else if (/\bss-?dna\b/i.test(lower)) {
+        moleculeType = "ssDNA";
+      } else if (/\b(?:[a-z]{1,4}-?)?rna\b/i.test(lower)) {
         moleculeType = "RNA";
-      } else if (lower.includes("dna") || lower.includes("bp")) {
+      } else if (/\b(?:ds-?)?dna\b|\bbp\b/i.test(lower)) {
         moleculeType = "dsDNA";
       }
       continue;
     }
 
-    if (line.startsWith("AC   ")) {
-      const acc = line.slice(5).trim().split(/[;\s]+/)[0];
+    if (/^AC {2,3}/.test(line)) {
+      const acc = line.replace(/^AC {2,3}/, "").trim().split(/[;\s]+/)[0];
       if (acc && !accession) accession = acc;
       continue;
     }
 
-    if (line.startsWith("DE   ")) {
-      const de = line.slice(5).trim();
+    if (/^DE {2,3}/.test(line)) {
+      const de = line.replace(/^DE {2,3}/, "").trim();
       if (de.startsWith("RecName:")) isUniprot = true;
       descParts.push(de);
       continue;
     }
 
-    if (line.startsWith("FT   ")) {
-      // Convert EMBL `FT   key          loc` to GenBank-style 5-space feature line
-      featureLines.push("     " + line.slice(5));
+    if (/^FT {2,3}/.test(line)) {
+      // Convert EMBL `FT   key          loc` (2- or 3-space) to GenBank-style 5-space feature line
+      const body = line.startsWith("FT   ") ? line.slice(5) : line.slice(4);
+      featureLines.push("     " + body);
       continue;
     }
 
-    if (line.startsWith("SQ   ")) {
+    if (/^SQ(?: {2,3}|$)/.test(line)) {
       if (/\bAA\b/.test(line)) {
         moleculeType = "protein";
         isUniprot = true;
@@ -101,7 +124,7 @@ export function parseEmbl(
   }
 
   const resolvedMol = moleculeType ?? detectMoleculeType(sequence);
-  const description = descParts.join(" ").trim() || undefined;
+  const description = descParts.join("\n").trim() || undefined;
 
   const construct = createBaseConstruct({
     name,
@@ -124,6 +147,63 @@ export function parseEmbl(
   return construct;
 }
 
+/** Parse a single- or multi-record EMBL / ENA or UniProt flat-file into `Construct[]`. */
+export function parseEmblMulti(
+  input: Uint8Array | ArrayBuffer | string,
+  filename?: string
+): Construct[] {
+  const text = toText(input);
+  const rawRecords = text
+    .split(/^\s*\/\/\s*$/m)
+    .map((r) => r.trim())
+    .filter(
+      (r) =>
+        r.length > 0 &&
+        (/^ID {2,3}/m.test(r) || /^SQ(?: {2,3}|$)/m.test(r) || /^FT {2,3}/m.test(r))
+    );
+
+  if (rawRecords.length === 0) {
+    return [parseSingleEmblRecord(text, filename)];
+  }
+  return rawRecords.map((rec) => parseSingleEmblRecord(rec, filename));
+}
+
+/** Parse an EMBL / ENA or UniProt flat-file into a single `Construct`. */
+export function parseEmbl(
+  input: Uint8Array | ArrayBuffer | string,
+  filename?: string
+): Construct {
+  const constructs = parseEmblMulti(input, filename);
+  if (constructs.length === 0) {
+    throw new Error("No valid EMBL/UniProt record found");
+  }
+  return constructs[0];
+}
+
+function formatEmblQualifier(
+  key: string,
+  value: string,
+  unquoted = false
+): string[] {
+  const prefix = "FT                   ";
+  const normalized = value.replace(/\r\n?/g, "\n");
+  if (unquoted) {
+    return [`${prefix}/${key}=${normalized.replace(/\n+/g, " ").trim()}`];
+  }
+  const escaped = normalized.replace(/"/g, '""');
+  const parts = escaped.split("\n");
+  if (parts.length === 1) {
+    return [`${prefix}/${key}="${parts[0]}"`];
+  }
+  const out: string[] = [];
+  out.push(`${prefix}/${key}="${parts[0]}`);
+  for (let i = 1; i < parts.length - 1; i++) {
+    out.push(`${prefix}${parts[i]}`);
+  }
+  out.push(`${prefix}${parts[parts.length - 1]}"`);
+  return out;
+}
+
 /** Serialize a canonical `Construct` into an EMBL / ENA flat file. */
 export function writeEmbl(construct: Construct): string {
   const lines: string[] = [];
@@ -134,7 +214,9 @@ export function writeEmbl(construct: Construct): string {
       ? "protein"
       : construct.moleculeType === "RNA"
         ? "other RNA"
-        : "other DNA";
+        : construct.moleculeType === "ssDNA"
+          ? "ss-DNA"
+          : "other DNA";
   const unit = construct.moleculeType === "protein" ? "AA" : "BP";
   const accession = construct.metadata.inventory?.ncbiAccession ?? idName;
 
@@ -144,13 +226,19 @@ export function writeEmbl(construct: Construct): string {
   lines.push("XX");
   lines.push(`AC   ${accession};`);
   lines.push("XX");
-  lines.push(`DE   ${construct.description ?? construct.name}`);
+  const descText = (construct.description ?? construct.name).replace(/\r\n?/g, "\n");
+  for (const deLine of descText.split("\n")) {
+    lines.push(`DE   ${deLine}`);
+  }
   lines.push("XX");
   lines.push("FH   Key             Location/Qualifiers");
   lines.push("FH");
 
   for (const f of construct.features) {
-    const key = f.type.slice(0, 15).padEnd(16);
+    const origKey = f.qualifiers?._gb_key?.[0];
+    const keyStr =
+      origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
+    const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
     const loc = formatGenBankLocation(
       f.segments,
       f.strand,
@@ -158,24 +246,31 @@ export function writeEmbl(construct: Construct): string {
       construct.topology
     );
     lines.push(`FT   ${key}${loc}`);
-    const label = (f.label || f.name).replace(/"/g, '""');
-    lines.push(`FT                   /label="${label}"`);
+    lines.push(...formatEmblQualifier("label", f.label || f.name));
     if (f.notes) {
-      lines.push(`FT                   /note="${f.notes.replace(/"/g, '""')}"`);
+      lines.push(...formatEmblQualifier("note", f.notes));
     }
     if (f.color) {
-      lines.push(`FT                   /color="${resolveColor(f.color, f.type)}"`);
+      lines.push(...formatEmblQualifier("color", resolveColor(f.color, f.type)));
     }
     if (f.translationTable) {
-      lines.push(`FT                   /transl_table=${f.translationTable}`);
+      lines.push(
+        ...formatEmblQualifier("transl_table", String(f.translationTable), true)
+      );
     }
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
-        if (k === "label" || k === "note" || k === "color" || k === "transl_table") {
+        if (
+          k === "_gb_key" ||
+          k === "label" ||
+          k === "note" ||
+          k === "color" ||
+          k === "transl_table"
+        ) {
           continue;
         }
         for (const v of vals) {
-          lines.push(`FT                   /${k}="${v.replace(/"/g, '""')}"`);
+          lines.push(...formatEmblQualifier(k, v));
         }
       }
     }
@@ -213,4 +308,9 @@ export function writeEmbl(construct: Construct): string {
   lines.push("//");
 
   return lines.join("\n") + "\n";
+}
+
+/** Serialize multiple canonical `Construct` objects into a multi-record EMBL / ENA flat file. */
+export function writeEmblMulti(constructs: Construct[]): string {
+  return constructs.map((c) => writeEmbl(c)).join("");
 }

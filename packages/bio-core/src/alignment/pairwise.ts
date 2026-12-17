@@ -172,10 +172,16 @@ export function findSeedClusters(
   const scoredBins: Array<{ bin: number; score: number }> = [];
 
   for (const [bin, count] of binCounts.entries()) {
-    const prevBin = circular && bin === 0 ? numBins - 1 : bin - 1;
-    const nextBin = circular && bin === numBins - 1 ? 0 : bin + 1;
-    const neighborScore =
-      count + (binCounts.get(prevBin) ?? 0) + (binCounts.get(nextBin) ?? 0);
+    let neighborScore = count;
+    if (!circular) {
+      neighborScore += (binCounts.get(bin - 1) ?? 0) + (binCounts.get(bin + 1) ?? 0);
+    } else if (numBins === 2) {
+      neighborScore += binCounts.get(1 - bin) ?? 0;
+    } else if (numBins >= 3) {
+      const prevBin = bin === 0 ? numBins - 1 : bin - 1;
+      const nextBin = bin === numBins - 1 ? 0 : bin + 1;
+      neighborScore += (binCounts.get(prevBin) ?? 0) + (binCounts.get(nextBin) ?? 0);
+    }
     scoredBins.push({ bin, score: neighborScore });
   }
 
@@ -183,37 +189,47 @@ export function findSeedClusters(
 
   const clusters: SeedCluster[] = [];
   const usedBins = new Set<number>();
+  const usedDiags = new Set<number>();
 
   for (const entry of scoredBins) {
     if (clusters.length >= maxClusters) break;
     if (usedBins.has(entry.bin)) continue;
 
-    // Mark adjacent bins as consumed so we don't emit duplicate clusters for the same hit
-    usedBins.add(entry.bin);
-    usedBins.add(entry.bin - 1);
-    usedBins.add(entry.bin + 1);
-    if (circular && numBins > 0) {
-      usedBins.add(mod(entry.bin - 1, numBins));
-      usedBins.add(mod(entry.bin + 1, numBins));
-    }
+    // Pick modal exact diagonal within non-consumed [bin - 1, bin, bin + 1]
+    const candidateBins =
+      circular && numBins > 0
+        ? Array.from(
+            new Set([mod(entry.bin - 1, numBins), entry.bin, mod(entry.bin + 1, numBins)]),
+          )
+        : [entry.bin - 1, entry.bin, entry.bin + 1];
 
-    // Pick modal exact diagonal within [bin - 1, bin, bin + 1]
     let bestDiag = 0;
     let bestDiagCount = -1;
-    const candidateBins = circular && numBins > 0
-      ? [mod(entry.bin - 1, numBins), entry.bin, mod(entry.bin + 1, numBins)]
-      : [entry.bin - 1, entry.bin, entry.bin + 1];
-
     for (const b of candidateBins) {
+      if (usedBins.has(b)) continue;
       const dMap = binDiagCounts.get(b);
       if (!dMap) continue;
       for (const [d, c] of dMap.entries()) {
+        if (usedDiags.has(d)) continue;
         if (c > bestDiagCount) {
           bestDiagCount = c;
           bestDiag = d;
         }
       }
     }
+
+    if (bestDiagCount < 0) continue;
+
+    // Mark adjacent bins as consumed so we don't emit duplicate clusters for the same hit
+    usedBins.add(entry.bin);
+    if (circular && numBins > 0) {
+      usedBins.add(mod(entry.bin - 1, numBins));
+      usedBins.add(mod(entry.bin + 1, numBins));
+    } else {
+      usedBins.add(entry.bin - 1);
+      usedBins.add(entry.bin + 1);
+    }
+    usedDiags.add(bestDiag);
 
     const anchor = diagAnchor.get(bestDiag) ?? { refPos: Math.max(0, bestDiag), queryPos: 0 };
     clusters.push({
@@ -239,8 +255,8 @@ interface RawDpOutput {
 }
 
 function baseScore(a: string, b: string, matchScore: number, mismatchScore: number): number {
+  if (a === "N" || b === "N") return Math.min(0, Math.floor(mismatchScore / 3));
   if (a === b) return matchScore;
-  if (a === "N" || b === "N") return Math.floor(mismatchScore / 3);
   if (iupacMatchesBase(a, b) || iupacMatchesBase(b, a)) return Math.max(0, Math.floor(matchScore / 2));
   return mismatchScore;
 }
@@ -269,28 +285,60 @@ function tryUngappedFastPath(
 
   // Track sliding 8-bp window of mismatches to ensure no hidden micro-indel cluster
   const recentMm = new Uint8Array(qLen);
+  const posScores = mode === "local" ? new Int32Array(qLen) : null;
 
   for (let i = 0; i < qLen; i++) {
     const rCh = refWin[refWinOffset + i];
     const qCh = query[i];
-    if (rCh === qCh) {
-      score += matchScore;
+    let stepScore: number;
+    if (rCh === qCh && rCh !== "N") {
+      stepScore = matchScore;
     } else {
       mismatches++;
       if (mismatches > maxMismatches) return null;
       recentMm[i] = 1;
       windowMismatches++;
-      score += baseScore(rCh, qCh, matchScore, mismatchScore);
+      stepScore = baseScore(rCh, qCh, matchScore, mismatchScore);
     }
+    score += stepScore;
+    if (posScores) posScores[i] = stepScore;
     if (i >= 8) {
       windowMismatches -= recentMm[i - 8];
     }
     if (windowMismatches >= 3) return null;
   }
 
-  // Ensure terminal ends have no edge mismatch in local mode (otherwise local SW might trim them)
-  if (mode === "local" && (recentMm[0] === 1 || recentMm[qLen - 1] === 1)) {
-    return null;
+  // In local mode, run Kadane max-subarray scan to trim any negative-scoring prefix or suffix
+  if (mode === "local" && posScores) {
+    let bestSum = 0;
+    let bestStart = 0;
+    let bestEnd = 0;
+    let curSum = 0;
+    let curStart = 0;
+    for (let i = 0; i < qLen; i++) {
+      curSum += posScores[i];
+      if (curSum <= 0) {
+        curSum = 0;
+        curStart = i + 1;
+      } else if (curSum > bestSum) {
+        bestSum = curSum;
+        bestStart = curStart;
+        bestEnd = i + 1;
+      }
+    }
+    if (bestSum <= 0 || bestEnd <= bestStart) {
+      return null;
+    }
+    return {
+      score: bestSum,
+      refStart: refWinOffset + bestStart,
+      refEnd: refWinOffset + bestEnd,
+      readStart: bestStart,
+      readEnd: bestEnd,
+      alignedRef: refWin.slice(refWinOffset + bestStart, refWinOffset + bestEnd),
+      alignedRead: query.slice(bestStart, bestEnd),
+      hitBandBoundary: false,
+    };
   }
 
   return {
@@ -802,9 +850,15 @@ function alignSingleStrand(
   if (mode === "global") {
     const targetRef = refIndex.ref;
     const lenDiff = Math.abs(targetRef.length - qLen);
+    const minRequiredBand = Math.ceil(lenDiff / 2) + 8;
     const defaultBand =
-      options.bandWidth ??
-      Math.max(48, lenDiff + Math.min(256, Math.ceil(Math.max(targetRef.length, qLen) * 0.05)));
+      options.bandWidth !== undefined
+        ? Math.max(options.bandWidth, minRequiredBand)
+        : Math.max(
+            48,
+            minRequiredBand,
+            lenDiff + Math.min(256, Math.ceil(Math.max(targetRef.length, qLen) * 0.05)),
+          );
 
     // Try ungapped fast path first when lengths are identical
     let raw =
@@ -813,7 +867,9 @@ function alignSingleStrand(
         : null;
 
     if (!raw) {
-      let band = isSmall ? Math.max(targetRef.length, qLen) : defaultBand;
+      const maxLen = Math.max(targetRef.length, qLen);
+      let band = isSmall ? maxLen : Math.min(maxLen, defaultBand);
+      band = Math.max(band, minRequiredBand);
       const diagCenter = Math.floor((targetRef.length - qLen) / 2);
       raw = runBandedGotoh(
         targetRef,
@@ -826,8 +882,8 @@ function alignSingleStrand(
         gapExtend,
         "global",
       );
-      if (raw.hitBandBoundary && band < Math.max(targetRef.length, qLen)) {
-        band = Math.min(Math.max(targetRef.length, qLen), band * 4);
+      if (raw.hitBandBoundary && band < maxLen) {
+        band = Math.min(maxLen, Math.max(band * 4, lenDiff + 128));
         raw = runBandedGotoh(
           targetRef,
           query,
@@ -928,6 +984,8 @@ function alignSingleStrand(
       mode,
     );
 
+    let cand: AlignmentResult;
+
     if (!raw) {
       raw = runBandedGotoh(
         refWin,
@@ -940,49 +998,92 @@ function alignSingleStrand(
         gapExtend,
         mode,
       );
+      cand = buildAlignmentResult(raw, winStart, refLen, circularReference, strand, readName);
 
-      if (raw.hitBandBoundary) {
-        const widerBand = Math.min(Math.max(refWin.length, qLen), baseBand * 4);
-        const widerMargin = Math.max(widerBand * 2, 128);
-        let wDiag = diag;
-        if (circularReference && wDiag < widerMargin) {
-          wDiag += refLen;
+      const lenDiff = Math.abs(refLen - qLen);
+      const lenDiffHint =
+        lenDiff <= Math.min(1024, Math.max(refLen, qLen) * 0.25) ? lenDiff : 0;
+      const isWeakSecondaryCluster =
+        bestResult !== null &&
+        bestResult.identityPercent >= 95 &&
+        cand.identityPercent < 75 &&
+        cluster.hits < clusters[0].hits * 0.4;
+      const shouldWiden =
+        !isWeakSecondaryCluster &&
+        (raw.hitBandBoundary ||
+          cand.identityPercent < 90 ||
+          (lenDiffHint > baseBand && cand.variants.length > 0 && cand.identityPercent < 99.5));
+
+      if (shouldWiden) {
+        const maxAllowedBand = Math.min(1024, Math.max(refLen, qLen));
+        let widerBand = Math.min(
+          maxAllowedBand,
+          Math.max(baseBand * 8, lenDiffHint + 128),
+        );
+
+        const runWide = (bandToUse: number) => {
+          const widerMargin = Math.max(bandToUse * 2, 128);
+          let wDiag = diag;
+          if (circularReference && wDiag < widerMargin) {
+            wDiag += refLen;
+          }
+          let wideRefSearch = activeRefSearch;
+          if (circularReference && wDiag + qLen + widerMargin > wideRefSearch.length) {
+            while (wideRefSearch.length < wDiag + qLen + widerMargin) {
+              wideRefSearch += refIndex.ref;
+            }
+          }
+          const wStart = Math.max(0, wDiag - widerMargin);
+          const wEnd = Math.min(wideRefSearch.length, wDiag + qLen + widerMargin);
+          const wRef = wideRefSearch.slice(wStart, wEnd);
+          const wRaw = runBandedGotoh(
+            wRef,
+            query,
+            wDiag - wStart,
+            bandToUse,
+            matchScore,
+            mismatchScore,
+            gapOpen,
+            gapExtend,
+            mode,
+          );
+          return {
+            wRaw,
+            wCand: buildAlignmentResult(wRaw, wStart, refLen, circularReference, strand, readName),
+          };
+        };
+
+        const baseIdentity = cand.identityPercent;
+        const { wRaw, wCand } = runWide(widerBand);
+        if (wCand.score > cand.score) {
+          cand = wCand;
         }
-        let wideRefSearch = activeRefSearch;
-        if (circularReference && wDiag + qLen + widerMargin > wideRefSearch.length) {
-          while (wideRefSearch.length < wDiag + qLen + widerMargin) {
-            wideRefSearch += refIndex.ref;
+        if (
+          wRaw.hitBandBoundary &&
+          widerBand < maxAllowedBand &&
+          (wCand.identityPercent > baseIdentity + 2 || wCand.score > cand.score)
+        ) {
+          widerBand = Math.min(maxAllowedBand, widerBand * 3);
+          const second = runWide(widerBand);
+          if (second.wCand.score > cand.score) {
+            cand = second.wCand;
           }
         }
-        const wStart = Math.max(0, wDiag - widerMargin);
-        const wEnd = Math.min(wideRefSearch.length, wDiag + qLen + widerMargin);
-        const wRef = wideRefSearch.slice(wStart, wEnd);
-        raw = runBandedGotoh(
-          wRef,
-          query,
-          wDiag - wStart,
-          widerBand,
-          matchScore,
-          mismatchScore,
-          gapOpen,
-          gapExtend,
-          mode,
-        );
-        const cand = buildAlignmentResult(raw, wStart, refLen, circularReference, strand, readName);
-        if (!bestResult || cand.score > bestResult.score) {
-          bestResult = cand;
-        }
-        continue;
       }
+    } else {
+      cand = buildAlignmentResult(raw, winStart, refLen, circularReference, strand, readName);
     }
 
-    const cand = buildAlignmentResult(raw, winStart, refLen, circularReference, strand, readName);
     if (!bestResult || cand.score > bestResult.score) {
       bestResult = cand;
     }
 
-    // If we already achieved a near-perfect alignment (>97% identity), skip secondary clusters
-    if (cand.identityPercent >= 97 && cand.alignedRef.length >= qLen * 0.9) {
+    // Only early-break on an exact, variant-free full-length match so competing repeat copies are compared
+    if (
+      cand.identityPercent === 100 &&
+      cand.variants.length === 0 &&
+      cand.alignedRef.length >= qLen
+    ) {
       break;
     }
   }
@@ -1019,7 +1120,7 @@ function buildAlignmentResult(
     } else if (refSpan >= refLen) {
       refStart = normStart;
       refEnd = mod(absRefEnd, refLen);
-      wrapsOrigin = refStart !== 0;
+      wrapsOrigin = true;
     } else {
       refStart = normStart;
       refEnd = mod(absRefEnd, refLen);
@@ -1118,7 +1219,11 @@ export function alignPairwise(
     options.referenceIndex ??
     createReferenceKmerIndex(cleanRef, circularReference, cleanRead.length >= 25 ? 11 : 7);
 
-  const refSearch = circularReference ? cleanRef + cleanRef : cleanRef;
+  const circularCopies =
+    circularReference && cleanRef.length > 0
+      ? Math.max(2, Math.ceil(cleanRead.length / cleanRef.length) + 1)
+      : 1;
+  const refSearch = circularReference ? cleanRef.repeat(circularCopies) : cleanRef;
   const normOpts = {
     mode,
     circularReference,
@@ -1135,7 +1240,7 @@ export function alignPairwise(
 
   const rcRead = reverseComplement(cleanRead, false);
 
-  // Quick seed-based orientation pre-screen for large sequences
+  // Quick seed-based orientation pre-screen for large sequences, with low-identity fallback
   if (mode !== "global" && refSearch.length * cleanRead.length > 160_000) {
     const fwdSeeds = findSeedClusters(refIndex, cleanRead, 1);
     const revSeeds = findSeedClusters(refIndex, rcRead, 1);
@@ -1143,10 +1248,16 @@ export function alignPairwise(
     const revHits = revSeeds[0]?.hits ?? 0;
 
     if (fwdHits >= 4 && fwdHits >= revHits * 2) {
-      return alignSingleStrand(refIndex, refSearch, cleanRead, 1, readName, normOpts);
+      const fwd = alignSingleStrand(refIndex, refSearch, cleanRead, 1, readName, normOpts);
+      if (fwd.identityPercent >= 80) return fwd;
+      const rev = alignSingleStrand(refIndex, refSearch, rcRead, -1, readName, normOpts);
+      return rev.score > fwd.score ? rev : fwd;
     }
     if (revHits >= 4 && revHits >= fwdHits * 2) {
-      return alignSingleStrand(refIndex, refSearch, rcRead, -1, readName, normOpts);
+      const rev = alignSingleStrand(refIndex, refSearch, rcRead, -1, readName, normOpts);
+      if (rev.identityPercent >= 80) return rev;
+      const fwd = alignSingleStrand(refIndex, refSearch, cleanRead, 1, readName, normOpts);
+      return rev.score > fwd.score ? rev : fwd;
     }
   }
 

@@ -5,6 +5,7 @@
 
 import type {
   AlignmentRecord,
+  AlignmentVariant,
   CloningHistoryNode,
   Construct,
   CrisprGuide,
@@ -154,7 +155,7 @@ export function insertSequence(
     const segs = f.segments;
     for (let i = 0; i < segs.length; i++) {
       const s = segs[i];
-      if (construct.topology === "circular" && len > 0 && s.start > s.end) {
+      if (construct.topology === "circular" && len > 0 && s.start > s.end && s.end > 0) {
         // Preserve single origin-wrapping segment so insertions at pos === 0 or pos === len
         // stay inside the wrapping feature rather than splitting it into disjoint exons.
         const newStart = s.start >= pos ? s.start + insLen : s.start;
@@ -192,15 +193,76 @@ export function insertSequence(
     };
   });
 
-  const primers: Primer[] = construct.primers.map((p) => {
-    if (p.start <= p.end) {
-      const updated = shiftSeg({ start: p.start, end: p.end });
-      return { ...p, start: updated.start, end: updated.end };
+  const shiftSpan = (
+    start: number,
+    end: number,
+    wasWrapping = false,
+  ): { start: number; end: number; wraps: boolean } => {
+    if (start === end) {
+      if (wasWrapping && construct.topology === "circular" && len > 0) {
+        const newStart = start >= pos ? start + insLen : start;
+        const newEnd = end > pos ? end + insLen : end;
+        return { start: newStart, end: newEnd, wraps: true };
+      }
+      const shifted = start >= pos ? start + insLen : start;
+      return { start: shifted, end: shifted, wraps: false };
     }
-    // Wrapping primer
-    const newStart = p.start >= pos ? p.start + insLen : p.start;
-    const newEnd = p.end > pos ? p.end + insLen : p.end;
-    return { ...p, start: newStart, end: newEnd };
+    if (start < end) {
+      const updated = shiftSeg({ start, end });
+      return { start: updated.start, end: updated.end, wraps: false };
+    }
+    if (construct.topology === "circular" && len > 0 && end === 0) {
+      // Tail segment ending at origin (equivalent to [start, len)); do not absorb DNA inserted at pos === len
+      const updated = shiftSeg({ start, end: len });
+      return { start: updated.start, end: updated.end, wraps: false };
+    }
+    const newStart = start >= pos ? start + insLen : start;
+    const newEnd = end > pos ? end + insLen : end;
+    return { start: newStart, end: newEnd, wraps: true };
+  };
+
+  const primers: Primer[] = construct.primers.map((p) => {
+    const updated = shiftSpan(p.start, p.end);
+    return { ...p, start: updated.start, end: updated.end };
+  });
+
+  const alignments: AlignmentRecord[] = construct.alignments.map((a) => {
+    const span = shiftSpan(a.refStart, a.refEnd, Boolean(a.wrapsOrigin));
+    return {
+      ...a,
+      refStart: span.start,
+      refEnd: span.end,
+      ...(a.wrapsOrigin !== undefined || span.wraps ? { wrapsOrigin: span.wraps } : {}),
+      variants: a.variants.map((v) => {
+        const vSpan = shiftSpan(v.refPos, v.refEnd);
+        return {
+          ...v,
+          refPos: vSpan.start,
+          refEnd: vSpan.end,
+        };
+      }),
+    };
+  });
+
+  const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides?.map((g) => {
+    const span = shiftSpan(g.start, g.end);
+    return {
+      ...g,
+      start: span.start,
+      end: span.end,
+      cutPosition: g.cutPosition >= pos ? g.cutPosition + insLen : g.cutPosition,
+      ...(g.baseEditingHits
+        ? {
+            baseEditingHits: g.baseEditingHits.map((hit) => ({
+              ...hit,
+              constructPosition:
+                hit.constructPosition >= pos
+                  ? hit.constructPosition + insLen
+                  : hit.constructPosition,
+            })),
+          }
+        : {}),
+    };
   });
 
   return {
@@ -208,6 +270,8 @@ export function insertSequence(
     sequence: newSeq,
     features,
     primers,
+    alignments,
+    ...(crisprGuides !== undefined ? { crisprGuides } : {}),
     metadata: {
       ...construct.metadata,
       updatedAt: nowIso(),
@@ -252,6 +316,9 @@ function adjustSegmentForLinearDelete(
 export function deleteRange(construct: Construct, start: number, end: number): Construct {
   if (!Number.isFinite(start) || !Number.isFinite(end)) {
     throw new RangeError(`Invalid delete range: [${String(start)}, ${String(end)})`);
+  }
+  if (construct.topology === "linear" && start > end) {
+    throw new RangeError(`Invalid linear delete range: start (${start}) > end (${end})`);
   }
   const len = construct.sequence.length;
   if (len === 0 || start === end) return { ...construct };
@@ -298,32 +365,114 @@ export function deleteRange(construct: Construct, start: number, end: number): C
     }
   }
 
+  const delLen = delEnd - delStart;
+
+  const deleteSpan = (
+    spanStart: number,
+    spanEnd: number,
+    wasWrapping = false,
+  ): { start: number; end: number; wraps: boolean } | null => {
+    const isWrapping = spanStart > spanEnd || (wasWrapping && spanStart === spanEnd && len > 0);
+    if (!isWrapping) {
+      const updated = adjustSegmentForLinearDelete({ start: spanStart, end: spanEnd }, delStart, delEnd);
+      if (!updated || updated.end <= updated.start) return null;
+      return { start: updated.start, end: updated.end, wraps: false };
+    }
+    const p1 = adjustSegmentForLinearDelete({ start: spanStart, end: len }, delStart, delEnd);
+    const p2 =
+      spanEnd > 0
+        ? adjustSegmentForLinearDelete({ start: 0, end: spanEnd }, delStart, delEnd)
+        : null;
+    if (p1 && p2) {
+      if (p1.start <= p2.end) {
+        return newSeq.length > 0 ? { start: 0, end: newSeq.length, wraps: false } : null;
+      }
+      return { start: p1.start, end: p2.end, wraps: true };
+    }
+    if (p1) return { start: p1.start, end: p1.end, wraps: false };
+    if (p2) return { start: p2.start, end: p2.end, wraps: false };
+    return null;
+  };
+
   const primers: Primer[] = [];
   for (const p of construct.primers) {
-    if (p.start <= p.end) {
-      const updated = adjustSegmentForLinearDelete({ start: p.start, end: p.end }, delStart, delEnd);
-      if (updated && updated.end > updated.start) {
-        primers.push({ ...p, start: updated.start, end: updated.end });
-      }
-    } else {
-      // Wrapping primer: adjust both pieces
-      const p1 = adjustSegmentForLinearDelete({ start: p.start, end: len }, delStart, delEnd);
-      const p2 = adjustSegmentForLinearDelete({ start: 0, end: p.end }, delStart, delEnd);
-      if (p1 && p2) {
-        primers.push({ ...p, start: p1.start, end: p2.end });
-      } else if (p1) {
-        primers.push({ ...p, start: p1.start, end: p1.end });
-      } else if (p2) {
-        primers.push({ ...p, start: p2.start, end: p2.end });
-      }
+    const updated = deleteSpan(p.start, p.end);
+    if (updated) {
+      primers.push({ ...p, start: updated.start, end: updated.end });
     }
   }
+
+  const alignments: AlignmentRecord[] = [];
+  for (const a of construct.alignments) {
+    const span = deleteSpan(a.refStart, a.refEnd, Boolean(a.wrapsOrigin));
+    if (!span) continue;
+    const variants: AlignmentVariant[] = [];
+    for (const v of a.variants) {
+      if (v.refPos === v.refEnd) {
+        if (v.refPos > delStart && v.refPos < delEnd) continue;
+        const newPos = v.refPos >= delEnd ? v.refPos - delLen : v.refPos;
+        variants.push({ ...v, refPos: newPos, refEnd: newPos });
+      } else {
+        const vSpan = deleteSpan(v.refPos, v.refEnd);
+        if (!vSpan) continue;
+        variants.push({ ...v, refPos: vSpan.start, refEnd: vSpan.end });
+      }
+    }
+    alignments.push({
+      ...a,
+      refStart: span.start,
+      refEnd: span.end,
+      ...(a.wrapsOrigin !== undefined || span.wraps ? { wrapsOrigin: span.wraps } : {}),
+      variants,
+    });
+  }
+
+  const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides
+    ? construct.crisprGuides.flatMap((g) => {
+        const span = deleteSpan(g.start, g.end);
+        if (!span) return [];
+        const newCut =
+          g.cutPosition < delStart
+            ? g.cutPosition
+            : g.cutPosition >= delEnd
+              ? g.cutPosition - delLen
+              : Math.min(delStart, newSeq.length);
+        return [
+          {
+            ...g,
+            start: span.start,
+            end: span.end,
+            cutPosition: newCut,
+            ...(g.baseEditingHits
+              ? {
+                  baseEditingHits: g.baseEditingHits.flatMap((hit) => {
+                    if (hit.constructPosition >= delStart && hit.constructPosition < delEnd) {
+                      return [];
+                    }
+                    return [
+                      {
+                        ...hit,
+                        constructPosition:
+                          hit.constructPosition >= delEnd
+                            ? hit.constructPosition - delLen
+                            : hit.constructPosition,
+                      },
+                    ];
+                  }),
+                }
+              : {}),
+          },
+        ];
+      })
+    : undefined;
 
   return {
     ...construct,
     sequence: newSeq,
     features,
     primers,
+    alignments,
+    ...(crisprGuides !== undefined ? { crisprGuides } : {}),
     metadata: {
       ...construct.metadata,
       updatedAt: nowIso(),
@@ -343,6 +492,9 @@ export function replaceRange(
 ): Construct {
   if (!Number.isFinite(start) || !Number.isFinite(end)) {
     throw new RangeError(`Invalid replace range: [${String(start)}, ${String(end)})`);
+  }
+  if (construct.topology === "linear" && start > end) {
+    throw new RangeError(`Invalid linear replace range: start (${start}) > end (${end})`);
   }
   const len = construct.sequence.length;
   const cleanRep = normalizeSequence(replacementSeq, construct.moleculeType);
@@ -396,6 +548,10 @@ export function replaceRange(
             if (seg.start <= s && seg.end >= e) {
               // Encompasses the entire replaced range across origin -> retain replacement DNA
               if (seg.start === s && seg.end === e && insLen === 0) return null;
+              if (seg.start === s && seg.end > e && insLen === 0) {
+                const ne = Math.min(seg.end, s) - e;
+                return ne > 0 ? { start: 0, end: ne } : null;
+              }
               if (seg.end > e) {
                 return { start: seg.start - e, end: seg.end - e };
               }
@@ -405,10 +561,12 @@ export function replaceRange(
               return null;
             }
             if (seg.start < s && seg.end < e) {
-              return seg.start < s ? { start: seg.start - e, end: midLen } : null;
+              const ns = Math.max(seg.start, e) - e;
+              return ns < midLen ? { start: ns, end: midLen } : null;
             }
             // seg.start > s && seg.end > e
-            return seg.end > e ? { start: 0, end: seg.end - e } : null;
+            const ne = Math.min(seg.end, s) - e;
+            return ne > 0 ? { start: 0, end: ne } : null;
           }
           // Full-plasmid linear segment [0, len) encompasses any wrap replacement
           if (seg.start === 0 && seg.end === len) {
@@ -418,6 +576,25 @@ export function replaceRange(
           const ns = Math.max(seg.start, e) - e;
           const ne = Math.min(seg.end, s) - e;
           return ne > ns ? { start: ns, end: ne } : null;
+        };
+
+        const adjustWrapSpan = (
+          spanStart: number,
+          spanEnd: number,
+          wasWrapping = false,
+        ): { start: number; end: number; wraps: boolean } | null => {
+          if (wasWrapping && spanStart === spanEnd && len > 0) {
+            return midLen + insLen > 0
+              ? { start: 0, end: midLen + insLen, wraps: false }
+              : null;
+          }
+          const updated = adjustWrapSeg({ start: spanStart, end: spanEnd });
+          if (!updated) return null;
+          return {
+            start: updated.start,
+            end: updated.end,
+            wraps: updated.start > updated.end,
+          };
         };
 
         const features: Feature[] = [];
@@ -441,11 +618,74 @@ export function replaceRange(
           }
         }
 
+        const alignments: AlignmentRecord[] = [];
+        for (const a of construct.alignments) {
+          const span = adjustWrapSpan(a.refStart, a.refEnd, Boolean(a.wrapsOrigin));
+          if (!span) continue;
+          const variants: AlignmentVariant[] = [];
+          for (const v of a.variants) {
+            if (v.refPos === v.refEnd) {
+              if (v.refPos >= e && v.refPos <= s) {
+                const newPos = v.refPos - e;
+                variants.push({ ...v, refPos: newPos, refEnd: newPos });
+              }
+            } else {
+              const vSpan = adjustWrapSeg({ start: v.refPos, end: v.refEnd });
+              if (vSpan) {
+                variants.push({ ...v, refPos: vSpan.start, refEnd: vSpan.end });
+              }
+            }
+          }
+          alignments.push({
+            ...a,
+            refStart: span.start,
+            refEnd: span.end,
+            ...(a.wrapsOrigin !== undefined || span.wraps ? { wrapsOrigin: span.wraps } : {}),
+            variants,
+          });
+        }
+
+        const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides
+          ? construct.crisprGuides.flatMap((g) => {
+              const span = adjustWrapSpan(g.start, g.end);
+              if (!span) return [];
+              const newCut =
+                g.cutPosition >= e && g.cutPosition < s
+                  ? g.cutPosition - e
+                  : Math.min(midLen, newSeq.length);
+              return [
+                {
+                  ...g,
+                  start: span.start,
+                  end: span.end,
+                  cutPosition: newCut,
+                  ...(g.baseEditingHits
+                    ? {
+                        baseEditingHits: g.baseEditingHits.flatMap((hit) => {
+                          if (hit.constructPosition < e || hit.constructPosition >= s) {
+                            return [];
+                          }
+                          return [
+                            {
+                              ...hit,
+                              constructPosition: hit.constructPosition - e,
+                            },
+                          ];
+                        }),
+                      }
+                    : {}),
+                },
+              ];
+            })
+          : undefined;
+
         return {
           ...construct,
           sequence: newSeq,
           features,
           primers,
+          alignments,
+          ...(crisprGuides !== undefined ? { crisprGuides } : {}),
           metadata: {
             ...construct.metadata,
             updatedAt: nowIso(),
@@ -498,31 +738,109 @@ export function replaceRange(
     }
   }
 
+  const replaceSpan = (
+    spanStart: number,
+    spanEnd: number,
+    wasWrapping = false,
+  ): { start: number; end: number; wraps: boolean } | null => {
+    const isWrapping = spanStart > spanEnd || (wasWrapping && spanStart === spanEnd && len > 0);
+    if (!isWrapping) {
+      const updated = adjustSeg({ start: spanStart, end: spanEnd });
+      if (!updated || updated.end <= updated.start) return null;
+      return { start: updated.start, end: updated.end, wraps: false };
+    }
+    const p1 = adjustSeg({ start: spanStart, end: len });
+    const p2 = spanEnd > 0 ? adjustSeg({ start: 0, end: spanEnd }) : null;
+    if (p1 && p2) {
+      if (p1.start <= p2.end) {
+        return newSeq.length > 0 ? { start: 0, end: newSeq.length, wraps: false } : null;
+      }
+      return { start: p1.start, end: p2.end, wraps: true };
+    }
+    if (p1) return { start: p1.start, end: p1.end, wraps: false };
+    if (p2) return { start: p2.start, end: p2.end, wraps: false };
+    return null;
+  };
+
   const primers: Primer[] = [];
   for (const p of construct.primers) {
-    if (p.start <= p.end) {
-      const updated = adjustSeg({ start: p.start, end: p.end });
-      if (updated && updated.end > updated.start) {
-        primers.push({ ...p, start: updated.start, end: updated.end });
-      }
-    } else {
-      const p1 = adjustSeg({ start: p.start, end: len });
-      const p2 = adjustSeg({ start: 0, end: p.end });
-      if (p1 && p2) {
-        primers.push({ ...p, start: p1.start, end: p2.end });
-      } else if (p1) {
-        primers.push({ ...p, start: p1.start, end: p1.end });
-      } else if (p2) {
-        primers.push({ ...p, start: p2.start, end: p2.end });
-      }
+    const updated = replaceSpan(p.start, p.end);
+    if (updated) {
+      primers.push({ ...p, start: updated.start, end: updated.end });
     }
   }
+
+  const alignments: AlignmentRecord[] = [];
+  for (const a of construct.alignments) {
+    const span = replaceSpan(a.refStart, a.refEnd, Boolean(a.wrapsOrigin));
+    if (!span) continue;
+    const variants: AlignmentVariant[] = [];
+    for (const v of a.variants) {
+      if (v.refPos === v.refEnd) {
+        if (v.refPos > repStart && v.refPos < repEnd) continue;
+        const newPos = v.refPos >= repEnd ? v.refPos + delta : v.refPos;
+        variants.push({ ...v, refPos: newPos, refEnd: newPos });
+      } else {
+        const vSpan = replaceSpan(v.refPos, v.refEnd);
+        if (!vSpan) continue;
+        variants.push({ ...v, refPos: vSpan.start, refEnd: vSpan.end });
+      }
+    }
+    alignments.push({
+      ...a,
+      refStart: span.start,
+      refEnd: span.end,
+      ...(a.wrapsOrigin !== undefined || span.wraps ? { wrapsOrigin: span.wraps } : {}),
+      variants,
+    });
+  }
+
+  const crisprGuides: CrisprGuide[] | undefined = construct.crisprGuides
+    ? construct.crisprGuides.flatMap((g) => {
+        const span = replaceSpan(g.start, g.end);
+        if (!span) return [];
+        const newCut =
+          g.cutPosition < repStart
+            ? g.cutPosition
+            : g.cutPosition >= repEnd
+              ? g.cutPosition + delta
+              : Math.min(newSeq.length, repStart + Math.min(g.cutPosition - repStart, insLen));
+        return [
+          {
+            ...g,
+            start: span.start,
+            end: span.end,
+            cutPosition: newCut,
+            ...(g.baseEditingHits
+              ? {
+                  baseEditingHits: g.baseEditingHits.flatMap((hit) => {
+                    if (hit.constructPosition >= repStart && hit.constructPosition < repEnd) {
+                      return [];
+                    }
+                    return [
+                      {
+                        ...hit,
+                        constructPosition:
+                          hit.constructPosition >= repEnd
+                            ? hit.constructPosition + delta
+                            : hit.constructPosition,
+                      },
+                    ];
+                  }),
+                }
+              : {}),
+          },
+        ];
+      })
+    : undefined;
 
   return {
     ...construct,
     sequence: newSeq,
     features,
     primers,
+    alignments,
+    ...(crisprGuides !== undefined ? { crisprGuides } : {}),
     metadata: {
       ...construct.metadata,
       updatedAt: nowIso(),

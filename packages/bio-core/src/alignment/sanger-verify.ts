@@ -54,6 +54,10 @@ export function trimByMottQuality(
   if (n === 0) {
     return { trimStart: 0, trimEnd: 0, trimmedLength: 0, meanQuality: 0 };
   }
+  // Quality-less AB1 traces (all-zero PCON tag): retain full sequence instead of discarding everything.
+  if (qualities.every((q) => q === 0)) {
+    return { trimStart: 0, trimEnd: n, trimmedLength: n, meanQuality: 0 };
+  }
 
   let runningSum = 0;
   let currentStart = 0;
@@ -157,16 +161,20 @@ export function detectMixedPeaks(
 
   const rawTrimStart = options.trimStart ?? trace.trimStart;
   const rawTrimEnd = options.trimEnd ?? trace.trimEnd;
-  const evalStart = Math.max(0, Math.min(baseCount, rawTrimStart));
-  let evalEnd: number;
-  if (options.trimEnd !== undefined) {
-    evalEnd = Math.max(evalStart, Math.min(baseCount, rawTrimEnd));
-  } else {
-    evalEnd =
-      rawTrimEnd > evalStart
-        ? Math.max(evalStart, Math.min(baseCount, rawTrimEnd))
-        : baseCount;
+  if (rawTrimStart !== undefined && rawTrimEnd !== undefined && rawTrimEnd <= rawTrimStart) {
+    return {
+      peaks: [],
+      indelOnsetPosition: null,
+      indelOnsetReadPos: null,
+      mixedPeakRate: 0,
+      evaluatedBases: 0,
+    };
   }
+  const evalStart = Math.max(0, Math.min(baseCount, rawTrimStart ?? 0));
+  const evalEnd =
+    rawTrimEnd !== undefined
+      ? Math.max(evalStart, Math.min(baseCount, rawTrimEnd))
+      : baseCount;
   if (evalEnd <= evalStart) {
     return {
       peaks: [],
@@ -333,9 +341,17 @@ function resolveTraceTrim(
     };
   }
 
-  const start = Math.max(0, Math.min(seqLen, trace.trimStart));
+  if (
+    trace.trimStart !== undefined &&
+    trace.trimEnd !== undefined &&
+    trace.trimEnd <= trace.trimStart
+  ) {
+    return { trimStart: 0, trimEnd: 0, trimmedLength: 0, meanQuality: 0 };
+  }
+
+  const start = Math.max(0, Math.min(seqLen, trace.trimStart ?? 0));
   const end =
-    trace.trimEnd > start
+    trace.trimEnd !== undefined
       ? Math.max(start, Math.min(seqLen, trace.trimEnd))
       : seqLen;
 
@@ -357,21 +373,22 @@ function resolveTraceTrim(
 
 function variantQuality(
   trimmedQuals: number[],
+  trimmedSeqLen: number,
   readPos: number,
   strand: 1 | -1,
   type: VariantCall["type"],
   len: number,
 ): number | undefined {
-  const n = trimmedQuals.length;
-  if (n === 0) return undefined;
+  const qLen = trimmedQuals.length;
+  if (qLen === 0 || trimmedSeqLen === 0) return undefined;
 
   if (type === "deletion") {
     // Average quality of flanking bases around deletion site
-    const leftIdx = strand === 1 ? readPos - 1 : n - readPos;
-    const rightIdx = strand === 1 ? readPos : n - 1 - readPos;
+    const leftIdx = strand === 1 ? readPos - 1 : trimmedSeqLen - readPos;
+    const rightIdx = strand === 1 ? readPos : trimmedSeqLen - 1 - readPos;
     const vals: number[] = [];
-    if (leftIdx >= 0 && leftIdx < n) vals.push(trimmedQuals[leftIdx]);
-    if (rightIdx >= 0 && rightIdx < n) vals.push(trimmedQuals[rightIdx]);
+    if (leftIdx >= 0 && leftIdx < qLen) vals.push(trimmedQuals[leftIdx]);
+    if (rightIdx >= 0 && rightIdx < qLen) vals.push(trimmedQuals[rightIdx]);
     if (vals.length === 0) return undefined;
     return Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
   }
@@ -380,8 +397,8 @@ function variantQuality(
   let sum = 0;
   let valid = 0;
   for (let k = 0; k < count; k++) {
-    const qIdx = strand === 1 ? readPos + k : n - 1 - (readPos + k);
-    if (qIdx >= 0 && qIdx < n) {
+    const qIdx = strand === 1 ? readPos + k : trimmedSeqLen - 1 - (readPos + k);
+    if (qIdx >= 0 && qIdx < qLen) {
       sum += trimmedQuals[qIdx];
       valid++;
     }
@@ -395,8 +412,16 @@ function markCoverageSpan(
   refEnd: number,
   wrapsOrigin: boolean,
   refLen: number,
+  alignedRefBases?: number,
 ): void {
   if (refLen === 0) return;
+  if (
+    (alignedRefBases !== undefined && alignedRefBases >= refLen) ||
+    (wrapsOrigin && refStart === refEnd)
+  ) {
+    for (let p = 0; p < refLen; p++) coverageByBase[p]++;
+    return;
+  }
   if (!wrapsOrigin) {
     const s = Math.max(0, Math.min(refLen, refStart));
     const e = Math.max(0, Math.min(refLen, refEnd));
@@ -441,6 +466,7 @@ export function verifySangerTraces(
   const consolidatedMap = new Map<string, VariantCall>();
   const computedTrims: MottTrimResult[] = new Array(traces.length);
   const traceIds: string[] = new Array(traces.length);
+  const alignedTraceIndices = new Set<number>();
 
   let acceptedReads = 0;
 
@@ -505,21 +531,37 @@ export function verifySangerTraces(
     }
 
     acceptedReads++;
-    markCoverageSpan(coverageByBase, aln.refStart, aln.refEnd, aln.wrapsOrigin, refLen);
+    alignedTraceIndices.add(tIdx);
+    const alignedRefBases = aln.matches + aln.mismatches + aln.deletions;
+    markCoverageSpan(
+      coverageByBase,
+      aln.refStart,
+      aln.refEnd,
+      aln.wrapsOrigin,
+      refLen,
+      alignedRefBases,
+    );
 
     // Annotate variant quality and map readPos back to raw trace coordinates
+    const trimmedSeqLen = trimmedSeq.length;
     const enrichedVariants: VariantCall[] = aln.variants.map((v) => {
+      const varLen = v.type === "insertion" ? v.readBase.length : v.refBase.length;
       const qual = variantQuality(
         trimmedQuals,
+        trimmedSeqLen,
         v.readPos,
         aln.strand,
         v.type,
-        v.type === "insertion" ? v.readBase.length : v.refBase.length,
+        varLen,
       );
-      const rawReadPos =
-        aln.strand === 1
-          ? trim.trimStart + v.readPos
-          : Math.max(trim.trimStart, trim.trimEnd - 1 - v.readPos);
+      let rawReadPos: number;
+      if (aln.strand === 1) {
+        rawReadPos = trim.trimStart + v.readPos;
+      } else if (v.type === "insertion") {
+        rawReadPos = Math.max(0, trim.trimEnd - (v.readPos + v.readBase.length));
+      } else {
+        rawReadPos = Math.max(trim.trimStart, trim.trimEnd - 1 - v.readPos);
+      }
       return {
         ...v,
         readPos: rawReadPos,
@@ -596,31 +638,6 @@ export function verifySangerTraces(
   const verifiedPercent =
     refLen > 0 ? Math.round((verifiedBases / refLen) * 10000) / 100 : 0;
 
-  let status: VerificationReport["status"];
-  let verificationStatus: VerificationStatus;
-  let passed: boolean;
-
-  if (acceptedReads === 0 || coveredBases === 0 || coveragePercent < minCoveragePercent) {
-    status = "insufficient_coverage";
-    verificationStatus = "unverified";
-    passed = false;
-  } else if (variants.length > 0) {
-    status = "mismatches";
-    verificationStatus = "mismatches";
-    passed = false;
-  } else {
-    status = "verified";
-    verificationStatus = "verified";
-    passed = true;
-  }
-
-  const summary =
-    status === "verified"
-      ? `100% identity across ${coveredBases.toLocaleString()} bp (${coveragePercent}% of ${refLen.toLocaleString()} bp; ${acceptedReads}/${traces.length} traces passed)`
-      : status === "mismatches"
-        ? `${variants.length} variant${variants.length === 1 ? "" : "s"} detected across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`
-        : `Insufficient coverage (${coveragePercent}%, ${acceptedReads}/${traces.length} traces aligned)`;
-
   const mixedPeaksByTrace = traces.map((trace, tIdx) => {
     const trim = computedTrims[tIdx];
     const traceId = traceIds[tIdx] || trace.sampleName || trace.fileName || `sanger-${tIdx + 1}`;
@@ -645,8 +662,12 @@ export function verifySangerTraces(
   const combinedPeaks: TraceMixedPeakCall[] = [];
   let earliestIndelOnset: number | null = null;
   let totalEvaluatedBases = 0;
+  let hasSevereMixedPeaks = false;
+  let alignedIndelOnset: number | null = null;
+  let maxAlignedMixedRate = 0;
 
-  for (const entry of mixedPeaksByTrace) {
+  for (let tIdx = 0; tIdx < mixedPeaksByTrace.length; tIdx++) {
+    const entry = mixedPeaksByTrace[tIdx];
     totalEvaluatedBases += entry.summary.evaluatedBases;
     for (const p of entry.summary.peaks) {
       combinedPeaks.push(p);
@@ -656,6 +677,25 @@ export function verifySangerTraces(
       (earliestIndelOnset === null || entry.summary.indelOnsetPosition < earliestIndelOnset)
     ) {
       earliestIndelOnset = entry.summary.indelOnsetPosition;
+    }
+    if (alignedTraceIndices.has(tIdx)) {
+      const traceHasSevereMixed =
+        entry.summary.indelOnsetPosition !== null || entry.summary.mixedPeakRate >= 0.15;
+      if (traceHasSevereMixed) {
+        hasSevereMixedPeaks = true;
+        if (alignments[tIdx]) {
+          alignments[tIdx].passed = false;
+        }
+      }
+      if (
+        entry.summary.indelOnsetPosition !== null &&
+        (alignedIndelOnset === null || entry.summary.indelOnsetPosition < alignedIndelOnset)
+      ) {
+        alignedIndelOnset = entry.summary.indelOnsetPosition;
+      }
+      if (entry.summary.mixedPeakRate > maxAlignedMixedRate) {
+        maxAlignedMixedRate = entry.summary.mixedPeakRate;
+      }
     }
   }
 
@@ -672,6 +712,44 @@ export function verifySangerTraces(
               : 0,
           evaluatedBases: totalEvaluatedBases,
         };
+
+  let status: VerificationReport["status"];
+  let verificationStatus: VerificationStatus;
+  let passed: boolean;
+
+  if (acceptedReads === 0 || coveredBases === 0 || coveragePercent < minCoveragePercent) {
+    status = "insufficient_coverage";
+    verificationStatus = "unverified";
+    passed = false;
+  } else if (variants.length > 0 || hasSevereMixedPeaks) {
+    status = "mismatches";
+    verificationStatus = "mismatches";
+    passed = false;
+  } else {
+    status = "verified";
+    verificationStatus = "verified";
+    passed = true;
+  }
+
+  let summary: string;
+  if (status === "verified") {
+    summary = `100% identity across ${coveredBases.toLocaleString()} bp (${coveragePercent}% of ${refLen.toLocaleString()} bp; ${acceptedReads}/${traces.length} traces passed)`;
+  } else if (status === "mismatches") {
+    if (hasSevereMixedPeaks) {
+      const mixedNote =
+        alignedIndelOnset !== null
+          ? `heterozygous indel decomposition detected (indel onset at pos ${alignedIndelOnset}, ${(maxAlignedMixedRate * 100).toFixed(1)}% mixed peaks)`
+          : `elevated mixed peaks detected (${(maxAlignedMixedRate * 100).toFixed(1)}% mixed peak rate)`;
+      summary =
+        variants.length > 0
+          ? `${variants.length} variant${variants.length === 1 ? "" : "s"} detected and ${mixedNote} across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`
+          : `Mixed peaks / ${mixedNote} across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`;
+    } else {
+      summary = `${variants.length} variant${variants.length === 1 ? "" : "s"} detected across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`;
+    }
+  } else {
+    summary = `Insufficient coverage (${coveragePercent}%, ${acceptedReads}/${traces.length} traces aligned)`;
+  }
 
   return {
     constructId: reference.id,

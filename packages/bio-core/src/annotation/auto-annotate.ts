@@ -599,8 +599,10 @@ export function autoAnnotateConstruct(
       for (let f = 0; f < 3; f++) {
         const sliced = targetStr.slice(f);
         const aa = translateDna(sliced, { frame: 0 });
-        const maxAaStart = isCircular ? Math.ceil(len / 3) + 2 : aa.length;
-        const aaIdx = buildKmerIndex(aa, kProt, maxAaStart);
+        const maxAaStart = isCircular ? Math.ceil((len - f) / 3) : aa.length;
+        // On circular plasmids, index all 5-mers across the doubled translation so CDSs
+        // starting near the end of copy 1 (within ~15 bp of index 0) still get full seed votes.
+        const aaIdx = buildKmerIndex(aa, kProt, aa.length);
         frameTranslations.push({
           strand: strandVal,
           frameOffset: f,

@@ -189,7 +189,11 @@ export function parseAb1(
     const entry = entries.get(`DATA${baseDataNum + ch}`);
     const base = channelOrder[ch];
     if (entry) {
-      traces[base] = readInt16ArrayBE(getAbifEntryBytes(bytes, entry));
+      const rawBytes = getAbifEntryBytes(bytes, entry);
+      traces[base] =
+        entry.elemType === 5
+          ? readUint16ArrayBE(rawBytes)
+          : readInt16ArrayBE(rawBytes);
     }
   }
 
@@ -708,12 +712,18 @@ export function parseZtr(
         peakLocations[i] = dv.getUint32(i * 4, false);
       }
     } else if (chunkType === "CNF4") {
-      // Byte 0 is padding; next N bytes are called base confidence scores (followed by 3*N uncalled)
+      // Byte 0 is padding; next N bytes are signed int8 called-base confidence scores (followed by 3*N uncalled)
       const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
       const numBases = sequence.length || Math.floor((decoded.length - start) / 4);
       qualities = new Array<number>(numBases);
       for (let i = 0; i < numBases; i++) {
-        qualities[i] = decoded[start + i] ?? 0;
+        const rawByte = decoded[start + i];
+        if (rawByte === undefined) {
+          qualities[i] = 0;
+        } else {
+          const signed = (rawByte << 24) >> 24;
+          qualities[i] = Math.max(0, signed);
+        }
       }
     } else if (chunkType === "SMP4") {
       // ZTR v1.2 spec: [0x00 raw opcode][1B pad][4 sequential u16be channels A, C, G, T] -> 1 leading pad byte after opcode removal

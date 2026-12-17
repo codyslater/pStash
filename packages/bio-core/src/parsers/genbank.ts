@@ -97,16 +97,19 @@ export function parseGenBankLocation(
     if (rangeMatch) {
       const s1 = parseInt(rangeMatch[1], 10);
       const e1 = parseInt(rangeMatch[2], 10);
-      const start = Math.max(0, s1 - 1);
-      const end = seqLen > 0 ? Math.min(e1, seqLen) : e1;
-      segments.push({ start, end });
+      const rawStart = Math.max(0, s1 - 1);
+      const rawEnd = Math.max(0, e1);
+      const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
+      const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
+      segments.push({ start: Math.min(start, end), end });
       return;
     }
 
     // Between bases: 42^43
     const caretMatch = /^(\d+)\^(\d+)$/.exec(clean);
     if (caretMatch) {
-      const pos = Math.max(0, parseInt(caretMatch[1], 10));
+      const rawPos = Math.max(0, parseInt(caretMatch[1], 10));
+      const pos = seqLen > 0 ? Math.min(rawPos, seqLen) : rawPos;
       segments.push({ start: pos, end: pos });
       return;
     }
@@ -115,7 +118,11 @@ export function parseGenBankLocation(
     const singleMatch = /^[<>]?(\d+)$/.exec(clean);
     if (singleMatch) {
       const p1 = parseInt(singleMatch[1], 10);
-      segments.push({ start: Math.max(0, p1 - 1), end: p1 });
+      const rawStart = Math.max(0, p1 - 1);
+      const rawEnd = Math.max(0, p1);
+      const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
+      const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
+      segments.push({ start: Math.min(start, end), end });
     }
   }
 
@@ -276,19 +283,36 @@ export function parseFeatureTableLines(
     flushQual();
 
     const parsedLoc = parseGenBankLocation(currentLoc, seqLen);
-    const type = normalizeFeatureType(currentKey);
+    let type = normalizeFeatureType(currentKey);
+    if (currentKey.toLowerCase() === "repeat_region") {
+      const hintText = [
+        qualifiers.label?.[0],
+        qualifiers.note?.join(" "),
+        qualifiers.rpt_type?.join(" "),
+        qualifiers.standard_name?.[0],
+      ]
+        .filter(Boolean)
+        .join(" ");
+      if (/\bltr\b|long[\s_-]+terminal[\s_-]+repeat/i.test(hintText)) {
+        type = "LTR";
+      } else {
+        qualifiers._gb_key = [currentKey];
+      }
+    }
 
+    const cleanLabel = qualifiers.label?.[0]?.trim() || undefined;
+    const cleanApeLabel = qualifiers.ApEinfo_label?.[0]?.trim() || undefined;
     const name =
-      qualifiers.label?.[0] ||
-      qualifiers.ApEinfo_label?.[0] ||
-      qualifiers.gene?.[0] ||
-      qualifiers.product?.[0] ||
-      qualifiers.standard_name?.[0] ||
-      qualifiers.note?.[0]?.slice(0, 48) ||
+      cleanLabel ||
+      cleanApeLabel ||
+      qualifiers.gene?.[0]?.trim() ||
+      qualifiers.product?.[0]?.trim() ||
+      qualifiers.standard_name?.[0]?.trim() ||
+      qualifiers.note?.[0]?.trim().slice(0, 48) ||
       currentKey;
 
-    const label = qualifiers.label?.[0] || qualifiers.ApEinfo_label?.[0];
-    const nonEmptyNotes = qualifiers.note?.filter((n) => n.length > 0);
+    const label = cleanLabel || cleanApeLabel;
+    const nonEmptyNotes = qualifiers.note?.filter((n) => n.trim().length > 0);
     const notes = nonEmptyNotes && nonEmptyNotes.length > 0 ? nonEmptyNotes.join("\n") : undefined;
     const translTable = qualifiers.transl_table?.[0]
       ? parseInt(qualifiers.transl_table[0], 10)
@@ -365,16 +389,44 @@ function parseSingleGenBankRecord(
   let moleculeType: MoleculeType | undefined;
   let description = "";
   let accession = "";
+  let version = "";
+  const keywordsLines: string[] = [];
+  const sourceLines: string[] = [];
+  const organismLines: string[] = [];
+  const referenceLines: string[] = [];
   const comments: string[] = [];
   const featureLines: string[] = [];
   const seqParts: string[] = [];
   const tags: string[] = [];
 
-  let section: "header" | "definition" | "comment" | "features" | "origin" =
-    "header";
+  let section:
+    | "header"
+    | "definition"
+    | "keywords"
+    | "source"
+    | "organism"
+    | "reference"
+    | "comment"
+    | "features"
+    | "origin" = "header";
 
   for (const line of lines) {
-    if (line.startsWith("//")) break;
+    // Once inside ORIGIN, ONLY exit on `//` (including indented `   //`);
+    // never let unindented uppercase sequence lines switch sections.
+    if (section === "origin") {
+      if (/^\s*\/\/\s*$/.test(line)) break;
+      seqParts.push(line.replace(/[\d\s]/g, ""));
+      continue;
+    }
+
+    // Outside ORIGIN: column-0 `//` or lightly-indented `   //` ends the record
+    // (never matching 21-space indented qualifier continuation lines inside FEATURES).
+    if (
+      /^\s*\/\/\s*$/.test(line) &&
+      (section !== "features" || /^ {0,4}\/\/\s*$/.test(line))
+    ) {
+      break;
+    }
 
     if (line.startsWith("LOCUS")) {
       section = "header";
@@ -393,11 +445,11 @@ function parseSingleGenBankRecord(
       }
       if (/\b\d+\s+aa\b/i.test(locusRest) || /\bprotein\b|\bprt\b/i.test(lowerRest)) {
         moleculeType = "protein";
-      } else if (/\bss-dna\b/i.test(lowerRest)) {
+      } else if (/\bss-?dna\b/i.test(lowerRest)) {
         moleculeType = "ssDNA";
-      } else if (/\brna\b|\bmrna\b/i.test(lowerRest)) {
+      } else if (/\b(?:[a-z]{1,4}-?)?rna\b/i.test(lowerRest)) {
         moleculeType = "RNA";
-      } else if (/\bds-dna\b|\bdna\b/i.test(lowerRest)) {
+      } else if (/\b(?:ds-?)?dna\b/i.test(lowerRest)) {
         moleculeType = "dsDNA";
       }
       continue;
@@ -412,6 +464,36 @@ function parseSingleGenBankRecord(
     if (line.startsWith("ACCESSION")) {
       section = "header";
       accession = line.slice(9).trim().split(/\s+/)[0] ?? "";
+      continue;
+    }
+
+    if (line.startsWith("VERSION")) {
+      section = "header";
+      version = line.slice(7).trim();
+      continue;
+    }
+
+    if (line.startsWith("KEYWORDS")) {
+      section = "keywords";
+      keywordsLines.push(line.slice(8).trim());
+      continue;
+    }
+
+    if (line.startsWith("SOURCE")) {
+      section = "source";
+      sourceLines.push(line.slice(6).trim());
+      continue;
+    }
+
+    if (/^\s{2}ORGANISM\b/.test(line)) {
+      section = "organism";
+      organismLines.push(line.replace(/^\s*ORGANISM\s*/, "").trim());
+      continue;
+    }
+
+    if (line.startsWith("REFERENCE")) {
+      section = "reference";
+      referenceLines.push(line);
       continue;
     }
 
@@ -431,22 +513,25 @@ function parseSingleGenBankRecord(
       continue;
     }
 
-    if (
-      /^[A-Z]{2,}\s/.test(line) &&
-      !line.startsWith(" ")
-    ) {
+    if (/^[A-Z]{2,}\s/.test(line) && !line.startsWith(" ")) {
       section = "header";
       continue;
     }
 
     if (section === "definition" && line.startsWith(" ")) {
       description += " " + line.trim();
+    } else if (section === "keywords" && line.startsWith(" ")) {
+      keywordsLines.push(line.trim());
+    } else if (section === "source" && line.startsWith(" ")) {
+      sourceLines.push(line.trim());
+    } else if (section === "organism" && line.startsWith(" ")) {
+      organismLines.push(line.trim());
+    } else if (section === "reference" && line.startsWith(" ")) {
+      referenceLines.push(line);
     } else if (section === "comment" && line.startsWith(" ")) {
       comments.push(line.trim());
     } else if (section === "features") {
       featureLines.push(line);
-    } else if (section === "origin") {
-      seqParts.push(line.replace(/[\d\s]/g, ""));
     }
   }
 
@@ -487,8 +572,89 @@ function parseSingleGenBankRecord(
     };
   }
 
+  // Preserve GenBank header metadata for lossless roundtrip
+  const customFields: Record<string, string> = {};
+  if (version && version !== ".") {
+    customFields.gb_version = version;
+  }
+  const keywordsStr = keywordsLines.join("\n").trim();
+  if (keywordsStr && keywordsStr !== ".") {
+    customFields.gb_keywords = keywordsStr;
+  }
+  const sourceStr = sourceLines.join("\n").trim();
+  if (sourceStr) {
+    customFields.gb_source = sourceStr;
+  }
+  const organismStr = organismLines.join("\n").trim();
+  if (organismStr) {
+    customFields.gb_organism = organismStr;
+  }
+  if (referenceLines.length > 0) {
+    customFields.gb_references = referenceLines.join("\n");
+  }
+  if (comments.length > 0) {
+    customFields.gb_comments = commentBlock;
+  }
+  if (Object.keys(customFields).length > 0) {
+    construct.metadata.customFields = customFields;
+  }
+
   construct.features = parseFeatureTableLines(featureLines, sequence.length);
   return construct;
+}
+
+function splitGenBankRecords(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const records: string[] = [];
+  let current: string[] = [];
+  let inFeatures = false;
+  let inOrigin = false;
+
+  for (const line of lines) {
+    if (inOrigin) {
+      if (/^\s*\/\/\s*$/.test(line)) {
+        records.push(current.join("\n"));
+        current = [];
+        inFeatures = false;
+        inOrigin = false;
+        continue;
+      }
+      current.push(line);
+      continue;
+    }
+
+    if (
+      /^\s*\/\/\s*$/.test(line) &&
+      (!inFeatures || /^ {0,4}\/\/\s*$/.test(line))
+    ) {
+      if (current.length > 0) {
+        records.push(current.join("\n"));
+        current = [];
+      }
+      inFeatures = false;
+      inOrigin = false;
+      continue;
+    }
+
+    if (line.startsWith("FEATURES")) {
+      inFeatures = true;
+    } else if (line.startsWith("ORIGIN")) {
+      inFeatures = false;
+      inOrigin = true;
+    } else if (/^[A-Z]{2,}\s/.test(line) && !line.startsWith(" ")) {
+      inFeatures = false;
+    }
+
+    current.push(line);
+  }
+
+  if (current.length > 0) {
+    records.push(current.join("\n"));
+  }
+
+  return records
+    .map((r) => r.trim())
+    .filter((r) => r.length > 0 && /^LOCUS\s+/m.test(r));
 }
 
 /** Parse a GenBank or ApE text/buffer into a single `Construct`. */
@@ -509,10 +675,7 @@ export function parseGenBankMulti(
   filename?: string
 ): Construct[] {
   const text = toText(input);
-  const rawRecords = text
-    .split(/^\/\/\s*$/m)
-    .map((r) => r.trim())
-    .filter((r) => r.length > 0 && /^LOCUS\s+/m.test(r));
+  const rawRecords = splitGenBankRecords(text);
 
   if (rawRecords.length === 0 && /^LOCUS\s+/m.test(text)) {
     return [parseSingleGenBankRecord(text, filename)];
@@ -538,18 +701,19 @@ function formatGenBankDate(iso?: string): string {
 }
 
 function wrapGenBankQualifier(key: string, value: string): string[] {
-  const escaped = value.replace(/"/g, '""');
-  const full =
-    key === "transl_table" && /^\d+$/.test(value)
-      ? `/${key}=${value}`
-      : `/${key}="${escaped}"`;
+  const normalized = value.replace(/\r\n?/g, "\n");
   const maxWidth = 58; // 80 - 21 spaces indent
   const out: string[] = [];
   const indent = " ".repeat(21);
 
+  if (key === "transl_table" && /^\d+$/.test(normalized.trim())) {
+    return [`${indent}/${key}=${normalized.trim()}`];
+  }
+
   if (key === "translation") {
     // Translation qualifiers are rejoined without spaces on parse, so fixed-width wrapping is lossless
-    let remaining = full;
+    const escaped = normalized.replace(/\s+/g, "").replace(/"/g, '""');
+    let remaining = `/${key}="${escaped}"`;
     while (remaining.length > maxWidth) {
       out.push(indent + remaining.slice(0, maxWidth));
       remaining = remaining.slice(maxWidth);
@@ -560,30 +724,59 @@ function wrapGenBankQualifier(key: string, value: string): string[] {
     return out;
   }
 
-  // Wrap text qualifiers cleanly on word (space) boundaries so re-parsing (which rejoins
-  // continuation lines with a single space) never injects spaces inside words or tokens.
-  let remaining = full;
-  let isFirstLine = true;
-  const minPrefixSplit = key.length + 3; // after `/key="`
-  while (remaining.length > maxWidth) {
-    const searchStart = isFirstLine ? minPrefixSplit : 1;
-    let splitIdx = remaining.lastIndexOf(" ", maxWidth);
-    if (splitIdx < searchStart) {
-      // No space within maxWidth: look for the next space after maxWidth so unbreakable tokens stay intact
-      const nextSpace = remaining.indexOf(" ", Math.max(maxWidth, searchStart));
-      if (nextSpace === -1) {
-        break;
-      }
-      splitIdx = nextSpace;
+  // Split embedded newlines first and indent EVERY continuation line with 21 spaces
+  // so re-parsing never triggers header switches or `//` record breaks.
+  const escaped = normalized.replace(/"/g, '""');
+  const rawLines = escaped.split("\n");
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const isFirstLogical = lineIdx === 0;
+    const isLastLogical = lineIdx === rawLines.length - 1;
+    let remaining =
+      (isFirstLogical ? `/${key}="` : "") +
+      rawLines[lineIdx] +
+      (isLastLogical ? '"' : "");
+
+    if (remaining.length === 0) {
+      out.push(indent);
+      continue;
     }
-    out.push(indent + remaining.slice(0, splitIdx));
-    remaining = remaining.slice(splitIdx + 1);
-    isFirstLine = false;
-  }
-  if (remaining.length > 0) {
-    out.push(indent + remaining);
+
+    let isFirstWrap = true;
+    const minPrefixSplit = isFirstLogical ? key.length + 3 : 1; // after `/key="`
+    while (remaining.length > maxWidth) {
+      const searchStart = isFirstLogical && isFirstWrap ? minPrefixSplit : 1;
+      let splitIdx = remaining.lastIndexOf(" ", maxWidth);
+      if (splitIdx < searchStart) {
+        // No space within maxWidth: look for the next space after maxWidth so unbreakable tokens stay intact
+        const nextSpace = remaining.indexOf(" ", Math.max(maxWidth, searchStart));
+        if (nextSpace === -1) {
+          break;
+        }
+        splitIdx = nextSpace;
+      }
+      out.push(indent + remaining.slice(0, splitIdx));
+      remaining = remaining.slice(splitIdx + 1);
+      isFirstWrap = false;
+    }
+    if (remaining.length > 0) {
+      out.push(indent + remaining);
+    }
   }
   return out;
+}
+
+function emitIndentedHeaderField(
+  lines: string[],
+  prefix: string,
+  value: string,
+  contIndent = "            "
+): void {
+  const parts = value.replace(/\r\n?/g, "\n").split("\n");
+  lines.push(`${prefix}${parts[0]}`);
+  for (let i = 1; i < parts.length; i++) {
+    lines.push(`${contIndent}${parts[i]}`);
+  }
 }
 
 /**
@@ -595,6 +788,7 @@ export function writeGenBank(
 ): string {
   const includeApeColors = options.apeColors ?? true;
   const lines: string[] = [];
+  const cf = construct.metadata.customFields;
 
   const locusName = construct.name
     .replace(/\s+/g, "_")
@@ -615,23 +809,60 @@ export function writeGenBank(
   lines.push(
     `LOCUS       ${locusName.padEnd(16)} ${String(construct.sequence.length).padStart(11)} ${unit}    ${molStr.padEnd(7)} ${topoStr.padEnd(8)} SYN ${dateStr}`
   );
-  lines.push(
-    `DEFINITION  ${construct.description ? `${construct.description}.` : "."}`
-  );
+  const defText = construct.description
+    ? construct.description.endsWith(".")
+      ? construct.description
+      : `${construct.description}.`
+    : ".";
+  emitIndentedHeaderField(lines, "DEFINITION  ", defText);
   lines.push(
     `ACCESSION   ${construct.metadata.inventory?.ncbiAccession ?? locusName}`
   );
   lines.push(
-    `VERSION     ${construct.metadata.inventory?.ncbiAccession ?? locusName}`
+    `VERSION     ${cf?.gb_version || construct.metadata.inventory?.ncbiAccession || locusName}`
   );
-  lines.push("KEYWORDS    .");
-  lines.push("SOURCE      synthetic construct");
-  lines.push("  ORGANISM  synthetic construct");
-  lines.push("            .");
+  emitIndentedHeaderField(lines, "KEYWORDS    ", cf?.gb_keywords || ".");
+  emitIndentedHeaderField(lines, "SOURCE      ", cf?.gb_source || "synthetic construct");
+  if (cf?.gb_organism) {
+    emitIndentedHeaderField(lines, "  ORGANISM  ", cf.gb_organism);
+  } else {
+    lines.push("  ORGANISM  synthetic construct");
+    lines.push("            .");
+  }
+
+  if (cf?.gb_references) {
+    const refLines = cf.gb_references.replace(/\r\n?/g, "\n").split("\n");
+    for (const rl of refLines) {
+      if (rl.startsWith("REFERENCE") || rl.startsWith(" ")) {
+        lines.push(rl);
+      } else {
+        lines.push(`            ${rl}`);
+      }
+    }
+  }
+
+  if (cf?.gb_comments) {
+    const commentLines = cf.gb_comments.replace(/\r\n?/g, "\n").split("\n");
+    for (let i = 0; i < commentLines.length; i++) {
+      const cl = commentLines[i];
+      if (cl.startsWith("COMMENT")) {
+        lines.push(cl);
+      } else if (i === 0) {
+        lines.push(`COMMENT     ${cl}`);
+      } else {
+        lines.push(`            ${cl}`);
+      }
+    }
+  }
+
   lines.push("FEATURES             Location/Qualifiers");
 
   for (const f of construct.features) {
-    const key = f.type.slice(0, 15).padEnd(16);
+    const origKey = f.qualifiers?._gb_key?.[0];
+    const keyStr =
+      origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
+    // Never truncate 16-18 char keys like `recombination_site`; widen separator when >= 16 chars.
+    const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
     const loc = formatGenBankLocation(
       f.segments,
       f.strand,
@@ -640,14 +871,16 @@ export function writeGenBank(
     );
     lines.push(`     ${key}${loc}`);
 
-    const emitted = new Set<string>();
+    const emitted = new Set<string>(["_gb_key"]);
     const labelValue = f.label || f.name;
     lines.push(...wrapGenBankQualifier("label", labelValue));
     emitted.add("label");
 
-    if (f.notes) {
-      lines.push(...wrapGenBankQualifier("note", f.notes));
+    if (f.notes !== undefined) {
       emitted.add("note");
+      if (f.notes.length > 0) {
+        lines.push(...wrapGenBankQualifier("note", f.notes));
+      }
     }
     if (f.translationTable) {
       lines.push(
@@ -662,6 +895,18 @@ export function writeGenBank(
       lines.push(...wrapGenBankQualifier("ApEinfo_revcolor", hex));
       emitted.add("ApEinfo_fwdcolor");
       emitted.add("ApEinfo_revcolor");
+    } else if (!includeApeColors) {
+      // Suppress stale ApEinfo color qualifiers when apeColors is explicitly disabled
+      emitted.add("ApEinfo_fwdcolor");
+      emitted.add("ApEinfo_revcolor");
+    }
+
+    if (f.color && f.qualifiers?.color?.[0]) {
+      const currentHex = resolveColor(f.color, f.type);
+      const qualHex = resolveColor(f.qualifiers.color[0], f.type);
+      if (currentHex !== qualHex) {
+        emitted.add("color");
+      }
     }
 
     if (f.qualifiers) {
@@ -671,6 +916,44 @@ export function writeGenBank(
           lines.push(...wrapGenBankQualifier(k, v));
         }
       }
+    }
+  }
+
+  // Emit construct.primers as `primer_bind` features when not already represented
+  for (const p of construct.primers) {
+    const alreadyPresent = construct.features.some((f) => {
+      if (f.type !== "primer_bind") return false;
+      const sameCoords =
+        f.strand === p.strand &&
+        f.segments.length === 1 &&
+        f.segments[0].start === p.start &&
+        f.segments[0].end === p.end;
+      const sameName =
+        f.strand === p.strand &&
+        (f.name.toLowerCase() === p.name.toLowerCase() ||
+          f.label?.toLowerCase() === p.name.toLowerCase());
+      return sameCoords || sameName;
+    });
+    if (alreadyPresent) continue;
+
+    const loc = formatGenBankLocation(
+      [{ start: p.start, end: p.end }],
+      p.strand,
+      construct.sequence.length,
+      construct.topology
+    );
+    lines.push(`     ${"primer_bind".padEnd(16)}${loc}`);
+    lines.push(...wrapGenBankQualifier("label", p.name));
+    if (p.notes) {
+      lines.push(...wrapGenBankQualifier("note", p.notes));
+    }
+    if (p.sequence) {
+      lines.push(...wrapGenBankQualifier("primer_seq", p.sequence));
+    }
+    if (includeApeColors && p.color) {
+      const hex = resolveColor(p.color, "primer_bind");
+      lines.push(...wrapGenBankQualifier("ApEinfo_fwdcolor", hex));
+      lines.push(...wrapGenBankQualifier("ApEinfo_revcolor", hex));
     }
   }
 
@@ -687,4 +970,14 @@ export function writeGenBank(
   lines.push("//");
 
   return lines.join("\n") + "\n";
+}
+
+/**
+ * Serialize multiple canonical `Construct` objects to a multi-record GenBank / ApE flat file.
+ */
+export function writeGenBankMulti(
+  constructs: Construct[],
+  options: GenBankWriteOptions = {}
+): string {
+  return constructs.map((c) => writeGenBank(c, options)).join("");
 }

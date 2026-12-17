@@ -64,7 +64,7 @@ export interface SimulatePcrOptions {
   productName?: string;
   /** Minimum 3' annealing length required to call a binding site (default: 12). */
   minAnnealingLength?: number;
-  /** Maximum mismatches allowed outside the 3'-terminal 6 bases (default: 2). */
+  /** Maximum mismatches allowed outside the 3'-terminal 6 bases (default: 3). */
   maxMismatches?: number;
 }
 
@@ -109,7 +109,7 @@ function findPrimerBindingSite(
   strand: 1 | -1,
   thermo: ThermoParams,
   minAnnealLen = 12,
-  maxMismatches = 2,
+  maxMismatches = 3,
 ): PrimerBindingSite | undefined {
   const seq = template.sequence.toUpperCase();
   const n = seq.length;
@@ -124,7 +124,8 @@ function findPrimerBindingSite(
       : seq;
   const maxStart = template.topology === "circular" ? n : n;
 
-  // Stage 1: Exact 3' suffix match (longest annealing suffix wins)
+  // Stage 1: Exact 3' suffix match (longest exact annealing suffix)
+  let exactHit: PrimerBindingSite | undefined;
   for (let len = Math.min(pLen, n); len >= effectiveMin; len--) {
     const suffix = cleanPrimer.slice(pLen - len);
     const targetPattern = strand === 1 ? suffix : reverseComplement(suffix, false);
@@ -136,7 +137,7 @@ function findPrimerBindingSite(
       const tail = cleanPrimer.slice(0, pLen - len);
       const tmRes = calculateTm(suffix, thermo);
       const tmFullRes = tail ? calculateTm(cleanPrimer, thermo) : tmRes;
-      return {
+      exactHit = {
         strand,
         start: idx,
         end,
@@ -147,34 +148,46 @@ function findPrimerBindingSite(
         tm: tmRes.tm,
         tmFull: tmFullRes.tm,
       };
+      break;
     }
   }
 
-  // Stage 2: Allow up to maxMismatches away from the critical 3'-terminal 6 bp
+  // Fast path: full-length exact match or mismatch search disabled
+  if (exactHit && (exactHit.annealingSequence.length === pLen || maxMismatches <= 0)) {
+    return exactHit;
+  }
+
+  // Stage 2: Allow up to maxMismatches away from the critical 3'-terminal 6 bp and
+  // compare against Stage 1 exact suffix so a primer with internal mismatch(es) is not
+  // truncated into a short exact suffix + fake 5' tail.
   if (maxMismatches > 0) {
     const strict3Len = Math.min(6, effectiveMin);
+    const minStage2Len = exactHit
+      ? Math.max(effectiveMin, exactHit.annealingSequence.length + 4)
+      : effectiveMin;
     let best: PrimerBindingSite | undefined;
 
-    for (let len = Math.min(pLen, n); len >= effectiveMin; len--) {
+    for (let len = Math.min(pLen, n); len >= minStage2Len; len--) {
       const suffix = cleanPrimer.slice(pLen - len);
       const targetPattern = strand === 1 ? suffix : reverseComplement(suffix, false);
       const limit = template.topology === "circular" ? maxStart : n - len + 1;
 
       for (let i = 0; i < limit; i++) {
         let mm = 0;
-        let blocked3Prime = false;
+        let blocked = false;
         for (let k = 0; k < len; k++) {
           if (searchSeq[i + k] !== targetPattern[k]) {
             const inStrict3 = strand === 1 ? k >= len - strict3Len : k < strict3Len;
-            if (inStrict3) {
-              blocked3Prime = true;
+            const atFivePrimeEdge = strand === 1 ? k === 0 : k === len - 1;
+            if (inStrict3 || atFivePrimeEdge) {
+              blocked = true;
               break;
             }
             mm++;
             if (mm > maxMismatches) break;
           }
         }
-        if (!blocked3Prime && mm <= maxMismatches) {
+        if (!blocked && mm > 0 && mm <= maxMismatches) {
           const wrapsOrigin = template.topology === "circular" && i + len > n;
           const end = wrapsOrigin ? mod(i + len, n) : i + len;
           const tail = cleanPrimer.slice(0, pLen - len);
@@ -194,7 +207,10 @@ function findPrimerBindingSite(
           if (
             !best ||
             cand.annealingSequence.length - cand.mismatches * 4 >
-              best.annealingSequence.length - best.mismatches * 4
+              best.annealingSequence.length - best.mismatches * 4 ||
+            (cand.annealingSequence.length - cand.mismatches * 4 ===
+              best.annealingSequence.length - best.mismatches * 4 &&
+              cand.mismatches < best.mismatches)
           ) {
             best = cand;
           }
@@ -202,10 +218,26 @@ function findPrimerBindingSite(
       }
       if (best) break;
     }
-    return best;
+
+    if (best) {
+      if (!exactHit) return best;
+      const extraBases = best.annealingSequence.length - exactHit.annealingSequence.length;
+      const extraMatches = extraBases - best.mismatches;
+      const identity =
+        (best.annealingSequence.length - best.mismatches) / best.annealingSequence.length;
+      const minRequiredExtraMatches =
+        best.tailSequence.length === 0 ? best.mismatches * 3 : best.mismatches * 4;
+      if (
+        extraBases >= Math.max(4, best.mismatches * 4) &&
+        extraMatches >= minRequiredExtraMatches &&
+        identity >= 0.85
+      ) {
+        return best;
+      }
+    }
   }
 
-  return undefined;
+  return exactHit;
 }
 
 /**
@@ -278,71 +310,137 @@ export function simulatePcr(
   const cleanFwd = normalizeOligoSequence(fwdSeq);
   const cleanRev = normalizeOligoSequence(revSeq);
 
-  const fwdBind = findPrimerBindingSite(
+  const minAnnealLen = opts.minAnnealingLength ?? 12;
+  const maxMismatches = opts.maxMismatches ?? 3;
+
+  const directFwdBind = findPrimerBindingSite(
     template,
     cleanFwd,
     1,
     thermo,
-    opts.minAnnealingLength ?? 12,
-    opts.maxMismatches ?? 2,
+    minAnnealLen,
+    maxMismatches,
   );
-  if (!fwdBind) {
-    throw new Error(`Forward primer "${cleanFwd}" does not bind on template "${template.name}".`);
-  }
-
-  const revBind = findPrimerBindingSite(
+  const directRevBind = findPrimerBindingSite(
     template,
     cleanRev,
     -1,
     thermo,
-    opts.minAnnealingLength ?? 12,
-    opts.maxMismatches ?? 2,
+    minAnnealLen,
+    maxMismatches,
   );
-  if (!revBind) {
-    throw new Error(`Reverse primer "${cleanRev}" does not bind on template "${template.name}".`);
+
+  let invertedPair = false;
+  let plusBind: PrimerBindingSite;
+  let minusBind: PrimerBindingSite;
+  let plusSeq: string;
+  let minusSeq: string;
+
+  if (directFwdBind && directRevBind) {
+    plusBind = directFwdBind;
+    minusBind = directRevBind;
+    plusSeq = cleanFwd;
+    minusSeq = cleanRev;
+  } else {
+    // Auto-pair reverseComplement: true cloning primers (fwd binds -1, rev binds +1)
+    const swappedFwdOnMinus = findPrimerBindingSite(
+      template,
+      cleanFwd,
+      -1,
+      thermo,
+      minAnnealLen,
+      maxMismatches,
+    );
+    const swappedRevOnPlus = findPrimerBindingSite(
+      template,
+      cleanRev,
+      1,
+      thermo,
+      minAnnealLen,
+      maxMismatches,
+    );
+    if (swappedFwdOnMinus && swappedRevOnPlus) {
+      invertedPair = true;
+      plusBind = swappedRevOnPlus;
+      minusBind = swappedFwdOnMinus;
+      plusSeq = cleanRev;
+      minusSeq = cleanFwd;
+    } else if (!directFwdBind) {
+      throw new Error(`Forward primer "${cleanFwd}" does not bind on template "${template.name}".`);
+    } else {
+      throw new Error(`Reverse primer "${cleanRev}" does not bind on template "${template.name}".`);
+    }
   }
 
   const tplLen = template.sequence.length;
-  const spanStart = fwdBind.start;
-  const spanEnd = revBind.end;
+  const spanStart = plusBind.start;
+  const spanEnd = minusBind.end;
+  const plusAnnealLen = plusBind.annealingSequence.length;
+  const minusAnnealLen = minusBind.annealingSequence.length;
 
-  if (template.topology === "linear" && spanEnd <= spanStart) {
+  if (
+    template.topology === "linear" &&
+    (spanEnd <= spanStart ||
+      plusBind.start > minusBind.start ||
+      plusBind.end > minusBind.end)
+  ) {
     throw new Error(
-      `Forward primer (${spanStart}) and reverse primer (${spanEnd}) are diverging on linear template "${template.name}".`,
+      `Forward primer (${plusBind.start}..${plusBind.end}) and reverse primer (${minusBind.start}..${minusBind.end}) are diverging on linear template "${template.name}".`,
     );
   }
 
-  const wrapsOrigin = template.topology === "circular" && spanEnd <= spanStart;
-  const templateCore =
-    spanStart === spanEnd && template.topology === "circular"
-      ? template.sequence.slice(spanStart) + template.sequence.slice(0, spanStart)
-      : sliceCircular(template.sequence, spanStart, spanEnd, template.topology);
+  let wrapsOrigin = false;
+  let templateCore: string;
+  if (template.topology === "circular") {
+    const rawClockwiseSpan = mod(spanEnd - spanStart, tplLen);
+    if (spanStart === spanEnd) {
+      wrapsOrigin = true;
+      templateCore =
+        template.sequence.slice(spanStart) + template.sequence.slice(0, spanStart);
+    } else if (rawClockwiseSpan < Math.max(plusAnnealLen, minusAnnealLen)) {
+      // Overlapping diverging inverse PCR (e.g. fwd [105..125), rev [100..120)):
+      // amplifies the full circular plasmid plus the overlapping region (~tplLen + overlap).
+      wrapsOrigin = true;
+      templateCore =
+        spanStart < spanEnd
+          ? template.sequence.slice(spanStart) + template.sequence.slice(0, spanEnd)
+          : template.sequence.slice(spanStart) +
+            template.sequence +
+            template.sequence.slice(0, spanEnd);
+    } else if (spanEnd < spanStart) {
+      wrapsOrigin = true;
+      templateCore = sliceCircular(template.sequence, spanStart, spanEnd, "circular");
+    } else {
+      wrapsOrigin = false;
+      templateCore = template.sequence.slice(spanStart, spanEnd);
+    }
+  } else {
+    templateCore = template.sequence.slice(spanStart, spanEnd);
+  }
 
   // Replace primer-covered ends with the exact primer sequences (propagating any 5' tails or point mutations,
   // including overlapping forward/reverse primer pairs such as short amplicons or QuikChange mutagenesis!)
-  const fwdAnnealLen = fwdBind.annealingSequence.length;
-  const revAnnealLen = revBind.annealingSequence.length;
-  const revEndTopStrand = reverseComplement(cleanRev, false);
-  let ampliconSeq: string;
+  const minusEndTopStrand = reverseComplement(minusSeq, false);
+  let templateAmpliconSeq: string;
 
-  if (templateCore.length >= fwdAnnealLen + revAnnealLen) {
-    const innerStart = fwdAnnealLen;
-    const innerEnd = templateCore.length - revAnnealLen;
+  if (templateCore.length >= plusAnnealLen + minusAnnealLen) {
+    const innerStart = plusAnnealLen;
+    const innerEnd = templateCore.length - minusAnnealLen;
     const middle = templateCore.slice(innerStart, innerEnd);
-    ampliconSeq = cleanFwd + middle + revEndTopStrand;
+    templateAmpliconSeq = plusSeq + middle + minusEndTopStrand;
   } else {
     // Overlapping annealing regions: construct core base-by-base so mutations encoded in either or both primers are preserved
     const coreLen = templateCore.length;
-    const fwdAnneal = fwdBind.annealingSequence;
-    const revAnnealTop = reverseComplement(revBind.annealingSequence, false);
-    const revStartInCore = coreLen - revAnnealLen;
+    const plusAnneal = plusBind.annealingSequence;
+    const minusAnnealTop = reverseComplement(minusBind.annealingSequence, false);
+    const minusStartInCore = coreLen - minusAnnealLen;
     const mergedChars = templateCore.split("");
     let conflictingOverlap = false;
 
     for (let i = 0; i < coreLen; i++) {
-      const fBase = i < fwdAnnealLen ? fwdAnneal[i] : undefined;
-      const rIdx = i - revStartInCore;
-      const rBase = rIdx >= 0 && rIdx < revAnnealLen ? revAnnealTop[rIdx] : undefined;
+      const fBase = i < plusAnnealLen ? plusAnneal[i] : undefined;
+      const rIdx = i - minusStartInCore;
+      const rBase = rIdx >= 0 && rIdx < minusAnnealLen ? minusAnnealTop[rIdx] : undefined;
 
       if (fBase !== undefined && rBase !== undefined) {
         if (fBase === rBase) {
@@ -367,11 +465,17 @@ export function simulatePcr(
         "Forward and reverse primers carry conflicting mismatches in their overlapping region; forward primer base retained.",
       );
     }
-    ampliconSeq =
-      fwdBind.tailSequence +
+    templateAmpliconSeq =
+      plusBind.tailSequence +
       mergedChars.join("") +
-      reverseComplement(revBind.tailSequence, false);
+      reverseComplement(minusBind.tailSequence, false);
   }
+
+  const ampliconSeq = invertedPair
+    ? reverseComplement(templateAmpliconSeq, false)
+    : templateAmpliconSeq;
+  const fwdBind = invertedPair ? minusBind : plusBind;
+  const revBind = invertedPair ? plusBind : minusBind;
 
   const pairTa = calculatePairTa(
     fwdBind.annealingSequence,
@@ -394,7 +498,7 @@ export function simulatePcr(
     spanEnd,
     templateCore.length,
     wrapsOrigin,
-    false,
+    invertedPair,
     tailOffset,
     "pcr",
   );
@@ -441,6 +545,7 @@ export function simulatePcr(
       parentEnd: spanEnd,
       childStart: tailOffset,
       childEnd: tailOffset + templateCore.length,
+      ...(invertedPair ? { inverted: true } : {}),
       color: pickProvenanceColor(0),
     },
   ];
@@ -569,20 +674,36 @@ function chooseOptimalMutantCodon(
   return sorted[0];
 }
 
+const MUTAGENESIS_CODING_TYPES = new Set<Feature["type"]>([
+  "CDS",
+  "reporter",
+  "resistance",
+]);
+
 function findFeatureByName(construct: Construct, name?: string): Feature {
   if (name) {
     const lower = name.trim().toLowerCase();
-    const exact = construct.features.find(
+    const exactMatches = construct.features.filter(
       (f) => f.name.toLowerCase() === lower || f.label?.toLowerCase() === lower,
     );
-    if (exact) return exact;
-    const partial = construct.features.find((f) => f.name.toLowerCase().includes(lower));
-    if (partial) return partial;
+    if (exactMatches.length > 0) {
+      return (
+        exactMatches.find((f) => MUTAGENESIS_CODING_TYPES.has(f.type)) ??
+        exactMatches[0]
+      );
+    }
+    const partialMatches = construct.features.filter(
+      (f) => f.name.toLowerCase().includes(lower) || f.label?.toLowerCase().includes(lower),
+    );
+    if (partialMatches.length > 0) {
+      return (
+        partialMatches.find((f) => MUTAGENESIS_CODING_TYPES.has(f.type)) ??
+        partialMatches[0]
+      );
+    }
     throw new Error(`Feature "${name}" not found on construct "${construct.name}".`);
   }
-  const fallback = construct.features.find(
-    (f) => f.type === "CDS" || f.type === "reporter",
-  );
+  const fallback = construct.features.find((f) => MUTAGENESIS_CODING_TYPES.has(f.type));
   if (!fallback) {
     throw new Error(`No CDS or reporter feature found on construct "${construct.name}".`);
   }

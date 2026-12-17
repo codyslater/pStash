@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.2] - 2026-12-17
+
+### Fixed & Hardened
+
+- **Sequence Verification & Alignment Hardening:** Fixed Nanopore/Plasmidsaurus read-pile consensus verification so low-depth mutated piles (e.g., 4x depth with 100% SNV across all reads) and low-coverage dips can never false-verify as `VERIFIED · 100% identity`; added adaptive callable depth and coverage guards, homopolymer/all-`N` deletion calling, honest mean-read-identity reporting, Sanger severe mixed-peak and indel-onset rejection, `>1x` circular read wrap and large linear indel alignment, cross-codon `3n` chimeric variant classification, and IUPAC/RNA MSA normalization.
+- **Multi-Record File Safety & Codec Roundtrip Fidelity:** Added full multi-record preservation and in-place record splicing across `.gb`, `.fasta`, `.gff3`, and `.embl` in both CLI and MCP (`VaultManager`) so editing record #1 never deletes untouched records #2..N; fixed GenBank/EMBL metadata preservation (`REFERENCE`, `COMMENT`, `KEYWORDS`, `SOURCE`, `ORGANISM`, `VERSION`, `primer_bind`, and multiline `/note` indentation), GFF3 qualifiers and `-1` strand exon order, FASTQ Phred+33 Q31–Q93 detection, ABIF/ZTR binary decoding, and SnapGene `.dna` feature edit precedence, comments, and HistoryTree fidelity.
+- **Sequence Math, Enzymes, Annotation & Diff:** Fixed `cds-impact` clean in-frame deletion false-nonsense calls, linear inverted-range safety (`RangeError`), circular wrap coordinate clamping, `alignments`/`crisprGuides` coordinate remapping, circular wrapping ORFs and origin-crossing auto-annotation, asymmetric enzyme palindrome detection and `-1` strand ligation scars, and circular/reverse-complement construct diffing.
+- **Cloning, Primers, Codon Optimization & CRISPR:** Fixed TOPO-TA overhang polarity (`T[insert]A`), Gateway inverted entry clones and frame-0 `attB` checks, uncut circular insert rejection in restriction-ligation, inverse PCR circular overlap and diverging linear primer rejection, tandem Type IIS Golden Gate domestication and non-standard genetic code codon optimization, Gibson/In-Fusion/CPEC overlap $T_m$ enforcement, and Cas12a/SaCas9/Cas13 vector and circular-wrap fixes.
+- **MCP & CLI Validation & Hardening:** Added `#RecordName`/`#index` multi-record addressing, FASTA annotation/verification `.pstash.json` sidecar redirection with warning, `-1` strand edit and codon-optimization fixes, overwrite guards, strict coordinate/sequence/enzyme/port validation, and +123 new regression tests (508 total Vitest + 30 Rust tests).
+
+---
+
 ## [0.1.1] - 2026-12-16
 
 ### Added

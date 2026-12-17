@@ -549,9 +549,19 @@ export function registerCloneCommand(program: Command): void {
           if (opts.output) {
             const outDir = path.resolve(opts.output);
             fs.mkdirSync(outDir, { recursive: true });
+            const usedFilenames = new Set<string>();
             for (const c of result.constructs) {
-              const safe = c.name.replace(/[^a-zA-Z0-9._-]+/g, "_");
-              const written = writeConstructToFile(c, path.join(outDir, `${safe}.pstash.json`));
+              const base =
+                c.name
+                  .replace(/[^a-zA-Z0-9._-]+/g, "_")
+                  .replace(/^[._]+|[._]+$/g, "") || "construct";
+              let candidate = `${base}.pstash.json`;
+              let suffix = 2;
+              while (usedFilenames.has(candidate.toLowerCase())) {
+                candidate = `${base}_${suffix++}.pstash.json`;
+              }
+              usedFilenames.add(candidate.toLowerCase());
+              const written = writeConstructToFile(c, path.join(outDir, candidate));
               writtenFiles.push(written.absolutePath);
             }
           }

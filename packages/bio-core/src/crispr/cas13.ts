@@ -15,6 +15,7 @@ import { CAS_ENZYMES, CRISPR_CLONING_VECTORS } from "@pstash/bio-data";
 import type { Construct, CrisprGuide, Feature } from "../types/construct";
 import type { CasEnzymeType, CrisprOptions, CrisprResult } from "../types/crispr";
 import { gcContent, iupacMatches, reverseComplement } from "../sequence/iupac";
+import { sliceCircular } from "../sequence/operations";
 import { foldRnaMfe } from "../rna/folding";
 
 export type Cas13EnzymeType = "RfxCas13d" | "LwaCas13a" | "PspCas13b";
@@ -61,7 +62,8 @@ function toDna(seq: string): string {
 
 function resolveSenseTarget(
   construct: Construct,
-  options: CrisprOptions,
+  options: Omit<CrisprOptions, "cloningVector"> & { cloningVector?: string },
+  warnings: string[],
 ): {
   senseDna: string;
   offsetStart: number;
@@ -69,40 +71,114 @@ function resolveSenseTarget(
   senseCoords: number[];
   strand: 1 | -1;
   targetName: string;
+  found: boolean;
 } {
   const fullDna = toDna(construct.sequence);
   const n = fullDna.length;
-  if (construct.moleculeType === "RNA") {
-    const start = Math.max(0, options.targetStart ?? 0);
-    const end = Math.min(n, options.targetEnd ?? n);
-    const senseCoords: number[] = [];
-    for (let i = start; i < end; i++) senseCoords.push(i);
+  const circular = construct.topology === "circular";
+
+  const sliceRange = (
+    rawStart: number | undefined,
+    rawEnd: number | undefined,
+  ): {
+    senseDna: string;
+    offsetStart: number;
+    targetEnd: number;
+    senseCoords: number[];
+    found: boolean;
+  } => {
+    if (n === 0) {
+      return { senseDna: "", offsetStart: 0, targetEnd: 0, senseCoords: [], found: false };
+    }
+    const start = rawStart ?? 0;
+    const end = rawEnd ?? n;
+
+    if (start <= end) {
+      const s = Math.max(0, Math.min(n, start));
+      const e = Math.max(0, Math.min(n, end));
+      const senseCoords: number[] = [];
+      for (let i = s; i < e; i++) senseCoords.push(i);
+      return {
+        senseDna: fullDna.slice(s, e),
+        offsetStart: s,
+        targetEnd: e,
+        senseCoords,
+        found: e > s,
+      };
+    }
+
+    if (circular) {
+      const s0 = ((start % n) + n) % n;
+      const e0 = ((end % n) + n) % n;
+      const senseCoords: number[] = [];
+      for (let i = s0; i < n; i++) senseCoords.push(i);
+      for (let i = 0; i < e0; i++) senseCoords.push(i);
+      return {
+        senseDna: sliceCircular(fullDna, s0, e0, "circular"),
+        offsetStart: s0,
+        targetEnd: e0,
+        senseCoords,
+        found: senseCoords.length > 0,
+      };
+    }
+
+    warnings.push(`Invalid linear target range [${start}, ${end}).`);
+    return { senseDna: "", offsetStart: 0, targetEnd: 0, senseCoords: [], found: false };
+  };
+
+  if (construct.moleculeType === "RNA" && !options.targetFeatureName) {
+    const sliced = sliceRange(options.targetStart, options.targetEnd);
     return {
-      senseDna: fullDna.slice(start, end),
-      offsetStart: start,
-      targetEnd: end,
-      senseCoords,
+      ...sliced,
       strand: 1,
       targetName: construct.name,
     };
   }
 
-  // On DNA constructs, resolve target CDS feature (strand-aware, spliced multi-exon & circular-wrap safe) or explicit range
+  // On DNA constructs (or when targetFeatureName is explicitly provided), resolve target CDS feature
+  // (strand-aware, spliced multi-exon & circular-wrap safe) or explicit range
   let targetFeat: Feature | undefined;
   if (options.targetFeatureName) {
-    targetFeat = construct.features.find(
-      (f) => f.name.toLowerCase() === options.targetFeatureName!.toLowerCase(),
-    );
+    const query = options.targetFeatureName.trim().toLowerCase();
+    targetFeat =
+      construct.features.find(
+        (f) =>
+          f.name.toLowerCase() === query ||
+          (f.label && f.label.toLowerCase() === query),
+      ) ??
+      construct.features.find(
+        (f) =>
+          f.name.toLowerCase().includes(query) ||
+          (f.label && f.label.toLowerCase().includes(query)),
+      );
+    if (!targetFeat || targetFeat.segments.length === 0) {
+      warnings.push(
+        `Target feature "${options.targetFeatureName}" was not found on construct "${construct.name}".`,
+      );
+      return {
+        senseDna: "",
+        offsetStart: 0,
+        targetEnd: 0,
+        senseCoords: [],
+        strand: 1,
+        targetName: options.targetFeatureName,
+        found: false,
+      };
+    }
   } else if (options.targetStart !== undefined && options.targetEnd !== undefined) {
-    targetFeat = construct.features.find(
-      (f) =>
-        (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
-        f.segments.some((s) =>
-          s.start <= s.end
-            ? s.start <= options.targetStart! && s.end >= options.targetEnd!
-            : options.targetStart! >= s.start || options.targetEnd! <= s.end,
-        ),
-    );
+    const reqStart = options.targetStart;
+    const reqEnd = options.targetEnd;
+    if (reqStart <= reqEnd) {
+      targetFeat = construct.features.find(
+        (f) =>
+          (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
+          f.segments.some((s) =>
+            s.start <= s.end
+              ? s.start <= reqStart && s.end >= reqEnd
+              : reqStart >= s.start || reqEnd <= s.end,
+          ),
+      );
+    }
   } else {
     targetFeat = construct.features.find(
       (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
@@ -113,7 +189,7 @@ function resolveSenseTarget(
     // Concatenate all exon segments without slicing across introns, handling circular origin wrap-around (seg.start > seg.end)
     let coordMap: number[] = [];
     for (const seg of targetFeat.segments) {
-      if (construct.topology === "circular" && seg.start > seg.end) {
+      if (circular && seg.start > seg.end) {
         const s0 = ((seg.start % n) + n) % n;
         const e0 = ((seg.end % n) + n) % n;
         for (let i = s0; i < n; i++) coordMap.push(i);
@@ -128,7 +204,24 @@ function resolveSenseTarget(
     if (options.targetStart !== undefined || options.targetEnd !== undefined) {
       const lo = options.targetStart ?? 0;
       const hi = options.targetEnd ?? n;
-      coordMap = coordMap.filter((idx) => idx >= lo && idx < hi);
+      if (lo <= hi) {
+        coordMap = coordMap.filter((idx) => idx >= lo && idx < hi);
+      } else if (circular) {
+        const s0 = ((lo % n) + n) % n;
+        const e0 = ((hi % n) + n) % n;
+        coordMap = coordMap.filter((idx) => idx >= s0 || idx < e0);
+      } else {
+        warnings.push(`Invalid linear target range [${lo}, ${hi}).`);
+        return {
+          senseDna: "",
+          offsetStart: 0,
+          targetEnd: 0,
+          senseCoords: [],
+          strand: 1,
+          targetName: targetFeat.name,
+          found: false,
+        };
+      }
     }
 
     const rawChars: string[] = new Array(coordMap.length);
@@ -148,18 +241,13 @@ function resolveSenseTarget(
       senseCoords,
       strand,
       targetName: targetFeat.name,
+      found: coordMap.length > 0,
     };
   }
 
-  const start = Math.max(0, options.targetStart ?? 0);
-  const end = Math.min(n, options.targetEnd ?? n);
-  const senseCoords: number[] = [];
-  for (let i = start; i < end; i++) senseCoords.push(i);
+  const sliced = sliceRange(options.targetStart, options.targetEnd);
   return {
-    senseDna: fullDna.slice(start, end),
-    offsetStart: start,
-    targetEnd: end,
-    senseCoords,
+    ...sliced,
     strand: 1,
     targetName: construct.name,
   };
@@ -307,7 +395,10 @@ function scoreCas13Guide(
  */
 export function designCas13Guides(
   construct: Construct,
-  options: CrisprOptions & { casEnzyme?: Cas13EnzymeType } = {},
+  options: (Omit<CrisprOptions, "cloningVector"> & {
+    cloningVector?: string;
+    casEnzyme?: Cas13EnzymeType;
+  }) = {},
 ): Cas13Result {
   const enzyme: Cas13EnzymeType =
     options.casEnzyme && isCas13Enzyme(options.casEnzyme)
@@ -320,8 +411,21 @@ export function designCas13Guides(
   const excludePolyT = options.excludePolyT ?? true;
   const maxGuides = options.maxGuides ?? 25;
 
-  const { senseDna, offsetStart, targetEnd, senseCoords, strand, targetName } = resolveSenseTarget(construct, options);
   const warnings: string[] = [];
+  const { senseDna, offsetStart, targetEnd, senseCoords, strand, targetName, found } =
+    resolveSenseTarget(construct, options, warnings);
+
+  if (!found) {
+    return {
+      constructId: construct.id,
+      casEnzyme: enzyme,
+      targetStart: offsetStart,
+      targetEnd,
+      totalCandidatesScanned: 0,
+      guides: [],
+      warnings,
+    };
+  }
 
   if (senseDna.length < spacerLen + 4) {
     return {
@@ -331,7 +435,10 @@ export function designCas13Guides(
       targetEnd,
       totalCandidatesScanned: 0,
       guides: [],
-      warnings: [`Target sequence (${senseDna.length} nt) is shorter than ${enzyme} spacer length (${spacerLen} nt).`],
+      warnings: [
+        ...warnings,
+        `Target sequence (${senseDna.length} nt) is shorter than ${enzyme} spacer length (${spacerLen} nt).`,
+      ],
     };
   }
 

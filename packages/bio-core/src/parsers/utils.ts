@@ -13,6 +13,13 @@ import type {
   Topology,
 } from "../types/construct";
 
+declare module "../types/construct" {
+  interface ConstructMetadata {
+    /** Format-specific preserved metadata fields (e.g., GenBank headers, SnapGene comments). */
+    customFields?: Record<string, string>;
+  }
+}
+
 const _textEncoder =
   typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 const _textDecoder =
@@ -553,7 +560,7 @@ const FEATURE_TYPE_ALIASES: Record<string, FeatureType> = {
   mcs: "MCS",
   multiple_cloning_site: "MCS",
   ltr: "LTR",
-  repeat_region: "LTR",
+  long_terminal_repeat: "LTR",
   intron: "intron",
   exon: "exon",
   ncrna: "ncRNA",
@@ -563,6 +570,7 @@ const FEATURE_TYPE_ALIASES: Record<string, FeatureType> = {
   regulatory: "regulatory",
   orit: "oriT",
   recombination_site: "recombination_site",
+  misc_recomb: "recombination_site",
   att_site: "recombination_site",
   loxp: "recombination_site",
   source: "source",
@@ -609,14 +617,25 @@ export function unescapeXml(value: string): string {
     .replace(/&amp;/g, "&");
 }
 
-/** Strip simple HTML tags (SnapGene often wraps feature notes in `<html><body>...</body></html>`). */
+const REAL_HTML_TAG_RE =
+  /<\/?(?:html|head|body|div|span|p|br|b|i|u|em|strong|a|font|ul|ol|li|sup|sub|table|tr|td|th)\b[^>]*>/gi;
+
+/**
+ * Strip simple HTML tags (SnapGene often wraps feature notes in `<html><body>...</body></html>`).
+ * Strips ONLY real HTML tags before unescaping HTML entities so literal `< B && C >` or `<EcoRI>`
+ * is preserved and already-unescaped plain text is never double-unescaped.
+ */
 export function stripHtmlTags(raw: string): string {
-  return unescapeXml(
-    raw
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<\/p>/gi, "\n")
-      .replace(/<[^>]+>/g, "")
-  ).trim();
+  const hadHtml = REAL_HTML_TAG_RE.test(raw);
+  REAL_HTML_TAG_RE.lastIndex = 0;
+  if (!hadHtml) {
+    return raw.trim();
+  }
+  const stripped = raw
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(REAL_HTML_TAG_RE, "");
+  return unescapeXml(stripped).trim();
 }
 
 /** Generate a clean deterministic ID slug from a prefix and label. */

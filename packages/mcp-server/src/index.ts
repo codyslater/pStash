@@ -2,7 +2,7 @@
 /**
  * @pstash/mcp-server
  * Deterministic MCP server for AI agents (Claude, Codex, Antigravity, Cursor).
- * Exposes 27 Zod-validated bioinformatics & vault tools, resources, and prompts.
+ * Exposes 50 Zod-validated bioinformatics & vault tools, resources, and prompts.
  */
 
 import fs from "node:fs";
@@ -89,8 +89,12 @@ interface McpCliFlags {
 }
 
 function parsePortValue(raw: string): number {
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --port value "${raw}". Expected an integer between 0 and 65535.`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
     throw new Error(`Invalid --port value "${raw}". Expected an integer between 0 and 65535.`);
   }
   return parsed;
@@ -122,8 +126,12 @@ function parseCliFlags(argv: string[]): McpCliFlags {
       allowedOrigins.push(argv[++i]);
     } else if (arg.startsWith("--allowed-origin=")) {
       allowedOrigins.push(arg.slice("--allowed-origin=".length));
-    } else if (arg === "--port" && argv[i + 1]) {
-      port = parsePortValue(argv[++i]);
+    } else if (arg === "--port") {
+      const next = argv[++i];
+      if (next === undefined) {
+        throw new Error("Missing value for --port. Expected an integer between 0 and 65535.");
+      }
+      port = parsePortValue(next);
     } else if (arg.startsWith("--port=")) {
       port = parsePortValue(arg.slice("--port=".length));
     } else if (arg === "--host" && argv[i + 1]) {

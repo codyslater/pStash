@@ -357,11 +357,20 @@ export function registerWorkspaceCommands(program: Command): void {
       }) => {
         try {
           if (opts.http) {
-            const port = opts.port ? Number.parseInt(opts.port, 10) : DEFAULT_HTTP_MCP_PORT;
-            if (!Number.isFinite(port) || port < 0 || port > 65535) {
-              throw new Error(
-                `Invalid --port "${opts.port}". Expected an integer between 0 and 65535.`,
-              );
+            let port = DEFAULT_HTTP_MCP_PORT;
+            if (opts.port !== undefined) {
+              const trimmedPort = opts.port.trim();
+              if (!/^\d+$/.test(trimmedPort)) {
+                throw new Error(
+                  `Invalid --port "${opts.port}". Expected an integer between 0 and 65535.`,
+                );
+              }
+              port = Number.parseInt(trimmedPort, 10);
+              if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+                throw new Error(
+                  `Invalid --port "${opts.port}". Expected an integer between 0 and 65535.`,
+                );
+              }
             }
             const host = opts.host ?? DEFAULT_HTTP_MCP_HOST;
             const instance = await startPStashHttpMcpServer({

@@ -457,7 +457,7 @@ export async function createGenomeApiServer(
         {
           ok: true,
           service: "pstash-genome-api",
-          version: "0.1.0",
+          version: "0.1.2",
           backend: binaryPath ? "binary" : "fasta_fallback",
           genomesCount: genomes.length,
         },

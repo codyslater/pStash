@@ -7,6 +7,7 @@ import type { Construct } from "../types/construct";
 import {
   createBaseConstruct,
   detectMoleculeType,
+  fileExtension,
   fileStem,
   toText,
 } from "./utils";
@@ -24,11 +25,13 @@ export function parseFasta(
   let currentDesc: string | undefined;
   let seqParts: string[] = [];
 
+  const ext = fileExtension(filename);
+
   const flush = () => {
     const sequence = seqParts.join("").replace(/[^A-Za-z*]/g, "").toUpperCase();
     if (!currentName && !sequence) return;
     const name = currentName || fileStem(filename) || `Sequence_${constructs.length + 1}`;
-    const mol = detectMoleculeType(sequence);
+    const mol = ext === ".faa" ? "protein" : detectMoleculeType(sequence);
     constructs.push(
       createBaseConstruct({
         name,
@@ -81,7 +84,9 @@ export function writeFasta(
   const blocks: string[] = [];
 
   for (const c of list) {
-    const header = c.description ? `>${c.name} ${c.description}` : `>${c.name}`;
+    const safeName = c.name.replace(/[\r\n]+/g, " ").trim() || "Construct";
+    const safeDesc = c.description?.replace(/[\r\n]+/g, " ").trim();
+    const header = safeDesc ? `>${safeName} ${safeDesc}` : `>${safeName}`;
     const lines = [header];
     const seq = c.sequence.toUpperCase();
     for (let i = 0; i < seq.length; i += lineWidth) {

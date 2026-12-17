@@ -8,8 +8,10 @@ import {
 } from "@pstash/bio-core";
 import { ansi, printError, printJson, renderAsciiGel, renderTable } from "../formatters";
 import {
+  VALID_DNA_LADDERS,
   assertDnaConstruct,
   assertKnownEnzymes,
+  assertOneOf,
   loadConstructFromArg,
   parseEnzymeList,
   parseStrictFloat,
@@ -47,6 +49,7 @@ export function registerDigestCommand(program: Command): void {
           assertKnownEnzymes(enzymes);
 
           const agarosePercent = parseStrictFloat(opts.agarose, "--agarose", { min: 0.3, max: 5.0 });
+          const ladderId = assertOneOf(opts.ladder, VALID_DNA_LADDERS, "--ladder", false);
           const fragments = simulateDigest(construct, enzymes);
 
           const gelSim =
@@ -68,7 +71,7 @@ export function registerDigestCommand(program: Command): void {
                   ],
                   {
                     agarosePercent,
-                    ladderId: opts.ladder,
+                    ladderId,
                     includeLadder: true,
                   },
                 )

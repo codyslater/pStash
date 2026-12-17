@@ -9,6 +9,7 @@ import {
 import { printError, printJson, renderVerificationReport } from "../formatters";
 import {
   assertDnaConstruct,
+  assertOneOf,
   loadConstructFromArg,
   loadReadsFromFile,
   loadTraceFile,
@@ -27,9 +28,10 @@ export function registerVerifyCommand(program: Command): void {
     )
     .option("--ab1", "Force Sanger chromatogram trace mode (.ab1/.scf/.ztr)")
     .option("--fastq", "Force whole-plasmid Nanopore/FASTA mode (.fastq/.fasta)")
+    .option("--mode <mode>", "Whole-plasmid verification mode: auto|consensus|read_pile", "auto")
     .option("--min-coverage <pct>", "Minimum coverage percent to pass (0-100; default 95 for whole-plasmid)")
     .option("--min-allele-fraction <f>", "Minimum allele fraction for read-pile variant calling", "0.35")
-    .option("--min-depth <n>", "Minimum read depth for read-pile variant calling", "5")
+    .option("--min-depth <n>", "Minimum read depth for read-pile variant calling (default: adaptive up to 5)")
     .option("--sync", "Broadcast verification report to live pStash Desktop app")
     .option("--json", "Output strict JSON")
     .addHelpText(
@@ -49,9 +51,10 @@ export function registerVerifyCommand(program: Command): void {
         opts: {
           ab1?: boolean;
           fastq?: boolean;
+          mode: string;
           minCoverage?: string;
           minAlleleFraction: string;
-          minDepth: string;
+          minDepth?: string;
           sync?: boolean;
           json?: boolean;
         },
@@ -60,6 +63,11 @@ export function registerVerifyCommand(program: Command): void {
           if (opts.ab1 && opts.fastq) {
             throw new Error("Cannot pass both --ab1 and --fastq simultaneously. Choose one mode.");
           }
+          const verificationMode = assertOneOf(
+            opts.mode,
+            ["auto", "consensus", "read_pile"] as const,
+            "--mode",
+          );
 
           const { construct } = loadConstructFromArg(refArg);
           assertDnaConstruct(construct, "verify");
@@ -101,7 +109,10 @@ export function registerVerifyCommand(program: Command): void {
               "--min-allele-fraction",
               { min: 0, max: 1 },
             );
-            const minDepth = parseStrictInt(opts.minDepth, "--min-depth", { min: 1 });
+            const minDepth =
+              opts.minDepth !== undefined
+                ? parseStrictInt(opts.minDepth, "--min-depth", { min: 1 })
+                : undefined;
             const reads: NanoporeReadInput[] = [];
             for (const f of readArgs) {
               reads.push(...loadReadsFromFile(f));
@@ -110,6 +121,7 @@ export function registerVerifyCommand(program: Command): void {
               minCoveragePercent: parsedMinCoverage ?? 95,
               minAlleleFraction,
               minDepth,
+              verificationMode,
             });
             report = {
               constructId: fullReport.constructId,

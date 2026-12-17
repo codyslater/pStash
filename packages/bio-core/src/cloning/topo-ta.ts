@@ -102,9 +102,10 @@ function buildOrientedSequence(
   let leadPad = 0;
 
   if (mode === "topo_ta" || mode === "ta_ligation") {
-    leftJunctionSeq = "A";
-    rightJunctionSeq = "T";
-    oriented = `A${oriented}T`;
+    // Top strand (5'->3'): vector 3'-T overhang ligates to insert 5' end, and insert 3'-A overhang ligates to vector 5' end -> vecLeft + T + insert + A + vecRight
+    leftJunctionSeq = "T";
+    rightJunctionSeq = "A";
+    oriented = `T${oriented}A`;
     leadPad = 1;
   } else if (mode === "directional_topo") {
     const hasCacc = oriented.startsWith("CACC");
@@ -188,7 +189,7 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
 
   const isRev = orientation === "reverse";
   const features: Feature[] = [
-    ...remapFeaturesFromSpan(vector, 0, insSite, insSite, false, false, 0),
+    ...remapFeaturesFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1"),
     ...remapFeaturesFromSpan(
       insert,
       start,
@@ -197,6 +198,7 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
       false,
       isRev,
       built.insertOffset,
+      "ins",
     ),
     ...remapFeaturesFromSpan(
       vector,
@@ -206,11 +208,12 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
       false,
       false,
       afterOffset,
+      "vec2",
     ),
   ];
 
   const primers: Primer[] = [
-    ...remapPrimersFromSpan(vector, 0, insSite, insSite, false, false, 0),
+    ...remapPrimersFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1"),
     ...remapPrimersFromSpan(
       vector,
       insSite,
@@ -219,6 +222,7 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
       false,
       false,
       afterOffset,
+      "vec2",
     ),
   ];
 

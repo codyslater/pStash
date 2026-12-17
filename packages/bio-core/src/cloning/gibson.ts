@@ -176,7 +176,7 @@ export function cloneGibsonAssembly(options: ExtendedGibsonOptions): CloningResu
     polymerase: "q5",
     ...options.thermo,
   };
-  const targetOverlapTm = Math.max(48, Math.min(60, options.targetOverlapTm ?? 52));
+  const targetOverlapTm = Math.max(48, Math.min(68, options.targetOverlapTm ?? 52));
   const warnings: string[] = [];
 
   // 1. Extract ordered part sequences

@@ -23,11 +23,15 @@ import {
   type MigrationFileEntry,
   type NanoporeReadInput,
   type UserPreferencesMigration,
-  parseConstruct,
   parseFasta,
   parseFastq,
+  parseMultipleConstructs,
   parseTrace,
   serializeConstruct,
+  writeEmbl,
+  writeFasta,
+  writeGenBank,
+  writeGff3,
   writePstash,
 } from "@pstash/bio-core";
 
@@ -45,6 +49,8 @@ export interface VaultConstructSummary {
   verificationStatus: string;
   tags: string[];
   updatedAt: string;
+  recordIndex: number;
+  recordCount: number;
 }
 
 export interface VaultNoteSummary {
@@ -62,18 +68,75 @@ const CONSTRUCT_EXTENSIONS = new Set([
   ".gb",
   ".gbk",
   ".genbank",
+  ".gp",
   ".ape",
   ".fa",
   ".fasta",
+  ".fas",
   ".fna",
   ".faa",
   ".embl",
+  ".emb",
   ".gff3",
   ".gff",
   ".xdna",
   ".geneious",
   ".sbol",
 ]);
+
+const MULTI_RECORD_FORMATS = new Set<ExportFormat>([
+  "genbank",
+  "ape",
+  "fasta",
+  "embl",
+  "gff3",
+]);
+
+export function serializeMultipleConstructsLocal(
+  constructs: readonly Construct[],
+  format: ExportFormat,
+): string | Uint8Array {
+  if (constructs.length === 0) {
+    throw new Error("Cannot serialize an empty construct list.");
+  }
+  if (constructs.length === 1) {
+    return format === "pstash"
+      ? writePstash(constructs[0], true)
+      : serializeConstruct(constructs[0], format);
+  }
+  switch (format) {
+    case "fasta":
+      return writeFasta([...constructs]);
+    case "genbank":
+      return `${constructs.map((c) => writeGenBank(c, { apeColors: false }).trimEnd()).join("\n")}\n`;
+    case "ape":
+      return `${constructs.map((c) => writeGenBank(c, { apeColors: true }).trimEnd()).join("\n")}\n`;
+    case "embl":
+      return `${constructs.map((c) => writeEmbl(c).trimEnd()).join("\n")}\n`;
+    case "gff3": {
+      const featureLines: string[] = ["##gff-version 3"];
+      const fastaConstructs: Construct[] = [];
+      for (const c of constructs) {
+        const body = writeGff3(c, { includeFasta: false }).trimEnd();
+        const lines = body.split(/\r?\n/).filter((line) => line !== "##gff-version 3");
+        featureLines.push(...lines);
+        if (c.sequence.length > 0) {
+          const seqId = c.name.replace(/\s+/g, "_") || "construct";
+          fastaConstructs.push({ ...c, name: seqId });
+        }
+      }
+      if (fastaConstructs.length > 0) {
+        featureLines.push("##FASTA");
+        featureLines.push(writeFasta(fastaConstructs).trimEnd());
+      }
+      return `${featureLines.join("\n")}\n`;
+    }
+    default:
+      throw new Error(
+        `Format "${format}" does not support storing multiple constructs (${constructs.length} records) in a single file.`,
+      );
+  }
+}
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -139,11 +202,13 @@ export function formatFromFilename(filename: string): ExportFormat | "svg" {
     case ".gb":
     case ".gbk":
     case ".genbank":
+    case ".gp":
       return "genbank";
     case ".ape":
       return "ape";
     case ".fa":
     case ".fasta":
+    case ".fas":
     case ".fna":
     case ".faa":
       return "fasta";
@@ -172,6 +237,8 @@ interface LoadedVaultConstruct {
   construct: Construct;
   relativePath: string;
   absolutePath: string;
+  sourceRecordIndex: number;
+  sourceRecordCount: number;
 }
 
 function canonicalizePath(targetPath: string): string {
@@ -272,98 +339,206 @@ export class VaultManager {
     for (const absPath of files) {
       try {
         const bytes = fs.readFileSync(absPath);
-        const construct = parseConstruct(new Uint8Array(bytes), path.basename(absPath));
+        const records = parseMultipleConstructs(new Uint8Array(bytes), path.basename(absPath));
         const relPath = path.relative(this.rootDir, absPath).split(path.sep).join("/");
 
-        if (options?.tag) {
-          const wanted = options.tag.toLowerCase();
-          if (!construct.metadata.tags.some((t) => t.toLowerCase() === wanted)) {
-            continue;
+        for (let recordIndex = 0; recordIndex < records.length; recordIndex++) {
+          const construct = records[recordIndex];
+          if (options?.tag) {
+            const wanted = options.tag.toLowerCase();
+            if (!construct.metadata.tags.some((t) => t.toLowerCase() === wanted)) {
+              continue;
+            }
           }
-        }
-        if (options?.query) {
-          const q = options.query.toLowerCase();
-          const match =
-            construct.name.toLowerCase().includes(q) ||
-            construct.id.toLowerCase().includes(q) ||
-            relPath.toLowerCase().includes(q) ||
-            (construct.description?.toLowerCase().includes(q) ?? false);
-          if (!match) continue;
-        }
+          if (options?.query) {
+            const q = options.query.toLowerCase();
+            const match =
+              construct.name.toLowerCase().includes(q) ||
+              construct.id.toLowerCase().includes(q) ||
+              relPath.toLowerCase().includes(q) ||
+              (construct.description?.toLowerCase().includes(q) ?? false);
+            if (!match) continue;
+          }
 
-        summaries.push({
-          id: construct.id,
-          name: construct.name,
-          relativePath: relPath,
-          absolutePath: absPath,
-          format: formatFromFilename(absPath),
-          length: construct.sequence.length,
-          topology: construct.topology,
-          moleculeType: construct.moleculeType,
-          featureCount: construct.features.length,
-          primerCount: construct.primers.length,
-          verificationStatus: construct.metadata.inventory?.sequenceVerified ?? "unverified",
-          tags: construct.metadata.tags,
-          updatedAt: construct.metadata.updatedAt,
-        });
+          summaries.push({
+            id: construct.id,
+            name: construct.name,
+            relativePath: relPath,
+            absolutePath: absPath,
+            format: formatFromFilename(absPath),
+            length: construct.sequence.length,
+            topology: construct.topology,
+            moleculeType: construct.moleculeType,
+            featureCount: construct.features.length,
+            primerCount: construct.primers.length,
+            verificationStatus: construct.metadata.inventory?.sequenceVerified ?? "unverified",
+            tags: construct.metadata.tags,
+            updatedAt: construct.metadata.updatedAt,
+            recordIndex,
+            recordCount: records.length,
+          });
+        }
       } catch {
         // Ignore non-construct files gracefully
       }
     }
 
-    summaries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    summaries.sort(
+      (a, b) => a.relativePath.localeCompare(b.relativePath) || a.recordIndex - b.recordIndex,
+    );
     return summaries;
   }
 
-  /**
-   * Load a construct by exact path (relative to vault, or absolute if `allowExternalPaths`),
-   * construct ID, construct name, or filename stem.
-   */
-  loadConstruct(ref: string): { construct: Construct; absolutePath: string; relativePath: string } {
-    const trimmed = ref.trim();
-    if (!trimmed) {
-      throw new Error("Construct reference must be a non-empty name, ID, or file path.");
-    }
-
-    // 1. Direct file path (enforcing vault containment unless allowExternalPaths is enabled)
+  private resolveDirectFileCandidates(rawPath: string): string[] {
     const directCandidates: string[] = [];
-    if (path.isAbsolute(trimmed)) {
-      directCandidates.push(this.resolvePath(trimmed));
+    if (path.isAbsolute(rawPath)) {
+      directCandidates.push(this.resolvePath(rawPath));
     } else {
-      const hasPathTraversal = /(^|[\\/])\.\.([\\/]|$)/.test(trimmed);
+      const hasPathTraversal = /(^|[\\/])\.\.([\\/]|$)/.test(rawPath);
       if (hasPathTraversal) {
-        directCandidates.push(this.resolvePath(trimmed));
+        directCandidates.push(this.resolvePath(rawPath));
       } else {
         try {
-          directCandidates.push(this.resolvePath(trimmed));
+          directCandidates.push(this.resolvePath(rawPath));
         } catch {
           // ignore invalid relative path
         }
-        if (!trimmed.endsWith(".pstash.json")) {
+        if (!rawPath.endsWith(".pstash.json")) {
           try {
-            directCandidates.push(this.resolvePath(`${trimmed}.pstash.json`));
+            directCandidates.push(this.resolvePath(`${rawPath}.pstash.json`));
           } catch {
             // ignore
           }
         }
       }
     }
+    return directCandidates;
+  }
 
-    for (const candidate of directCandidates) {
+  private selectRecordFromFile(
+    candidate: string,
+    rawRef: string,
+    selector?: string,
+  ): {
+    construct: Construct;
+    absolutePath: string;
+    relativePath: string;
+    sourceRecordIndex: number;
+    sourceRecordCount: number;
+  } {
+    if (!this.allowExternalPaths && !this.isInsideVault(candidate)) {
+      throw new Error(`Path "${rawRef}" escapes the configured vault "${this.rootDir}" via symlink.`);
+    }
+    const bytes = fs.readFileSync(candidate);
+    const records = parseMultipleConstructs(new Uint8Array(bytes), path.basename(candidate));
+    if (records.length === 0) {
+      throw new Error(`No construct records found in "${rawRef}".`);
+    }
+    const rel = this.isInsideVault(candidate)
+      ? path.relative(this.rootDir, candidate).split(path.sep).join("/")
+      : candidate;
+
+    if (selector === undefined) {
+      return {
+        construct: records[0],
+        absolutePath: candidate,
+        relativePath: rel,
+        sourceRecordIndex: 0,
+        sourceRecordCount: records.length,
+      };
+    }
+
+    const trimmedSelector = selector.trim();
+    if (/^\d+$/.test(trimmedSelector)) {
+      const idx = Number.parseInt(trimmedSelector, 10);
+      if (idx < 0 || idx >= records.length) {
+        throw new Error(
+          `Record index #${idx} out of range for "${rel}" (contains ${records.length} record(s): 0..${records.length - 1}).`,
+        );
+      }
+      return {
+        construct: records[idx],
+        absolutePath: candidate,
+        relativePath: rel,
+        sourceRecordIndex: idx,
+        sourceRecordCount: records.length,
+      };
+    }
+
+    const lowerSel = trimmedSelector.toLowerCase();
+    const idMatches = records
+      .map((construct, index) => ({ construct, index }))
+      .filter((item) => item.construct.id.toLowerCase() === lowerSel);
+    if (idMatches.length === 1) {
+      return {
+        construct: idMatches[0].construct,
+        absolutePath: candidate,
+        relativePath: rel,
+        sourceRecordIndex: idMatches[0].index,
+        sourceRecordCount: records.length,
+      };
+    }
+
+    const nameMatches = records
+      .map((construct, index) => ({ construct, index }))
+      .filter((item) => item.construct.name.toLowerCase() === lowerSel);
+    if (nameMatches.length === 1) {
+      return {
+        construct: nameMatches[0].construct,
+        absolutePath: candidate,
+        relativePath: rel,
+        sourceRecordIndex: nameMatches[0].index,
+        sourceRecordCount: records.length,
+      };
+    }
+    if (nameMatches.length > 1) {
+      throw new Error(
+        `Ambiguous record selector "#${trimmedSelector}" in "${rel}" matches ${nameMatches.length} records. Use a 0-based index (e.g. "${rel}#${nameMatches[0].index}").`,
+      );
+    }
+
+    throw new Error(
+      `Record "${trimmedSelector}" not found in "${rel}". Available records: ${records.map((r, i) => `#${i}:${r.name}`).join(", ")}.`,
+    );
+  }
+
+  /**
+   * Load a construct by exact path (relative to vault, or absolute if `allowExternalPaths`),
+   * multi-record selector (`file.gb#RecordName` or `file.gb#1`), construct ID, construct name,
+   * or filename stem.
+   */
+  loadConstruct(ref: string): {
+    construct: Construct;
+    absolutePath: string;
+    relativePath: string;
+    sourceRecordIndex?: number;
+    sourceRecordCount?: number;
+  } {
+    const trimmed = ref.trim();
+    if (!trimmed) {
+      throw new Error("Construct reference must be a non-empty name, ID, or file path.");
+    }
+
+    // 1. Direct file path (enforcing vault containment unless allowExternalPaths is enabled)
+    for (const candidate of this.resolveDirectFileCandidates(trimmed)) {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        if (!this.allowExternalPaths && !this.isInsideVault(candidate)) {
-          throw new Error(`Path "${ref}" escapes the configured vault "${this.rootDir}" via symlink.`);
-        }
-        const bytes = fs.readFileSync(candidate);
-        const construct = parseConstruct(new Uint8Array(bytes), path.basename(candidate));
-        const rel = this.isInsideVault(candidate)
-          ? path.relative(this.rootDir, candidate).split(path.sep).join("/")
-          : candidate;
-        return { construct, absolutePath: candidate, relativePath: rel };
+        return this.selectRecordFromFile(candidate, ref);
       }
     }
 
-    // 2. Search vault constructs by ID, exact name, or filename stem (surface ambiguity explicitly)
+    // 1b. Direct file path with `#RecordName` or `#<index>` multi-record selector
+    const hashIdx = trimmed.lastIndexOf("#");
+    if (hashIdx > 0 && hashIdx < trimmed.length - 1) {
+      const filePart = trimmed.slice(0, hashIdx);
+      const selectorPart = trimmed.slice(hashIdx + 1);
+      for (const candidate of this.resolveDirectFileCandidates(filePart)) {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return this.selectRecordFromFile(candidate, ref, selectorPart);
+        }
+      }
+    }
+
+    // 2. Search all vault construct records (#0..N) by ID, exact name, or filename stem
     const lowerRef = trimmed.toLowerCase();
     const loadedAll = this.loadAllVaultConstructs();
 
@@ -373,60 +548,142 @@ export class VaultManager {
     }
     if (idMatches.length > 1) {
       throw new Error(
-        `Ambiguous construct ID "${ref}" matches multiple vault files: ${idMatches.map((m) => m.relativePath).join(", ")}. Specify a relative file path.`,
+        `Ambiguous construct ID "${ref}" matches multiple vault records: ${idMatches.map((m) => `${m.relativePath}#${m.sourceRecordIndex}`).join(", ")}. Specify a relative file path (with #index for multi-record files).`,
       );
     }
 
-    const nameOrFileMatches = loadedAll.filter((entry) => {
+    const exactNameMatches = loadedAll.filter(
+      (entry) => entry.construct.name.toLowerCase() === lowerRef,
+    );
+    if (exactNameMatches.length === 1) {
+      return exactNameMatches[0];
+    }
+    if (exactNameMatches.length > 1) {
+      throw new Error(
+        `Ambiguous construct reference "${ref}" matches ${exactNameMatches.length} vault records: ${exactNameMatches.map((m) => (m.sourceRecordCount > 1 ? `${m.relativePath}#${m.sourceRecordIndex}` : m.relativePath)).join(", ")}. Specify a relative file path or construct ID.`,
+      );
+    }
+
+    const fileMatches = loadedAll.filter((entry) => {
       const base = path.basename(entry.absolutePath).toLowerCase();
       const stem = base.replace(/\.pstash\.json$/i, "").replace(/\.[^.]+$/, "");
-      return (
-        entry.construct.name.toLowerCase() === lowerRef ||
-        base === lowerRef ||
-        stem === lowerRef
-      );
+      return base === lowerRef || stem === lowerRef;
     });
 
-    if (nameOrFileMatches.length === 1) {
-      return nameOrFileMatches[0];
+    if (fileMatches.length === 1) {
+      return fileMatches[0];
     }
-    if (nameOrFileMatches.length > 1) {
+    if (fileMatches.length > 1) {
+      const uniqueFiles = new Set(fileMatches.map((m) => m.absolutePath));
+      if (uniqueFiles.size === 1) {
+        return fileMatches[0];
+      }
       throw new Error(
-        `Ambiguous construct reference "${ref}" matches ${nameOrFileMatches.length} vault files: ${nameOrFileMatches.map((m) => m.relativePath).join(", ")}. Specify a relative file path or construct ID.`,
+        `Ambiguous construct reference "${ref}" matches ${uniqueFiles.size} vault files: ${Array.from(new Set(fileMatches.map((m) => m.relativePath))).join(", ")}. Specify a relative file path or construct ID.`,
       );
     }
 
     throw new Error(`Construct "${ref}" not found in vault "${this.rootDir}".`);
   }
 
-  /**
-   * Save a construct inside the vault (defaults to `<sanitized-name>.pstash.json`).
-   */
-  saveConstruct(
-    construct: Construct,
+  /** Compute the resolved save target path and format without writing to disk. */
+  resolveSaveTargetPath(
+    constructName: string,
     options?: { relativePath?: string; folder?: string; format?: ExportFormat },
-  ): { absolutePath: string; relativePath: string } {
-    this.ensureVaultDir();
+  ): { absolutePath: string; relativePath: string; format: ExportFormat } {
     const format: ExportFormat =
       options?.format ??
       (options?.relativePath
-        ? (formatFromFilename(options.relativePath) === "svg"
-            ? "pstash"
-            : (formatFromFilename(options.relativePath) as ExportFormat))
+        ? formatFromFilename(options.relativePath) === "svg"
+          ? "pstash"
+          : (formatFromFilename(options.relativePath) as ExportFormat)
         : "pstash");
 
     let relPath = options?.relativePath;
     if (!relPath) {
       const ext = extensionForFormat(format);
-      const fileName = `${sanitizeFilename(construct.name)}${ext}`;
+      const fileName = `${sanitizeFilename(constructName)}${ext}`;
       relPath = options?.folder ? path.join(options.folder, fileName) : fileName;
     }
 
-    const absPath = this.resolvePath(relPath, false);
+    const absPath = options?.relativePath
+      ? this.resolvePath(relPath)
+      : this.resolvePath(relPath, false);
+
+    const normalizedRel = this.isInsideVault(absPath)
+      ? path.relative(this.rootDir, absPath).split(path.sep).join("/")
+      : absPath;
+
+    return { absolutePath: absPath, relativePath: normalizedRel, format };
+  }
+
+  /**
+   * Save a construct inside the vault (defaults to `<sanitized-name>.pstash.json`).
+   * When overwriting an existing multi-record file (GenBank/ApE/FASTA/EMBL/GFF3),
+   * replaces ONLY the matching record so untouched records #2..N are NEVER deleted.
+   */
+  saveConstruct(
+    construct: Construct,
+    options?: {
+      relativePath?: string;
+      folder?: string;
+      format?: ExportFormat;
+      sourceRecordIndex?: number;
+    },
+  ): { absolutePath: string; relativePath: string } {
+    this.ensureVaultDir();
+    const { absolutePath: absPath, relativePath, format } = this.resolveSaveTargetPath(
+      construct.name,
+      options,
+    );
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
 
-    const serialized =
-      format === "pstash" ? writePstash(construct, true) : serializeConstruct(construct, format);
+    let serialized: string | Uint8Array | undefined;
+    if (
+      MULTI_RECORD_FORMATS.has(format) &&
+      fs.existsSync(absPath) &&
+      fs.statSync(absPath).isFile()
+    ) {
+      try {
+        const existingBytes = fs.readFileSync(absPath);
+        const existingRecords = parseMultipleConstructs(
+          new Uint8Array(existingBytes),
+          path.basename(absPath),
+        );
+        if (existingRecords.length > 1) {
+          let targetIdx = -1;
+          if (
+            options?.sourceRecordIndex !== undefined &&
+            options.sourceRecordIndex >= 0 &&
+            options.sourceRecordIndex < existingRecords.length
+          ) {
+            targetIdx = options.sourceRecordIndex;
+          }
+          if (targetIdx === -1) {
+            targetIdx = existingRecords.findIndex((r) => r.id === construct.id);
+          }
+          if (targetIdx === -1) {
+            const lowerName = construct.name.toLowerCase();
+            targetIdx = existingRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
+          }
+          const nextRecords = [...existingRecords];
+          if (targetIdx >= 0) {
+            nextRecords[targetIdx] = construct;
+          } else {
+            nextRecords.push(construct);
+          }
+          serialized = serializeMultipleConstructsLocal(nextRecords, format);
+        }
+      } catch {
+        // Existing file is unreadable/unparseable; fall back to normal single-record write
+      }
+    }
+
+    if (serialized === undefined) {
+      serialized =
+        format === "pstash" ? writePstash(construct, true) : serializeConstruct(construct, format);
+    }
+
     if (typeof serialized === "string") {
       fs.writeFileSync(absPath, serialized, "utf8");
     } else {
@@ -435,7 +692,7 @@ export class VaultManager {
 
     return {
       absolutePath: absPath,
-      relativePath: path.relative(this.rootDir, absPath).split(path.sep).join("/"),
+      relativePath,
     };
   }
 
@@ -697,15 +954,72 @@ export class VaultManager {
       if (!this.isInsideVault(absPath)) continue;
       try {
         const bytes = fs.readFileSync(absPath);
-        const construct = parseConstruct(new Uint8Array(bytes), path.basename(absPath));
+        const records = parseMultipleConstructs(new Uint8Array(bytes), path.basename(absPath));
         const relativePath = path.relative(this.rootDir, absPath).split(path.sep).join("/");
-        loaded.push({ construct, relativePath, absolutePath: absPath });
+        for (let idx = 0; idx < records.length; idx++) {
+          loaded.push({
+            construct: records[idx],
+            relativePath,
+            absolutePath: absPath,
+            sourceRecordIndex: idx,
+            sourceRecordCount: records.length,
+          });
+        }
       } catch {
         // skip unreadable files
       }
     }
-    loaded.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+    loaded.sort(
+      (a, b) =>
+        a.relativePath.localeCompare(b.relativePath) || a.sourceRecordIndex - b.sourceRecordIndex,
+    );
     return loaded;
+  }
+
+  private removeRecordFromFileOrDelete(replaced: LoadedVaultConstruct): void {
+    const absPath = replaced.absolutePath;
+    if (!fs.existsSync(absPath) || !this.isInsideVault(absPath)) return;
+
+    const detectedFmt = formatFromFilename(absPath);
+    if (detectedFmt !== "svg" && MULTI_RECORD_FORMATS.has(detectedFmt)) {
+      try {
+        const diskBytes = fs.readFileSync(absPath);
+        const diskRecords = parseMultipleConstructs(
+          new Uint8Array(diskBytes),
+          path.basename(absPath),
+        );
+        if (diskRecords.length > 1) {
+          let removeIdx = diskRecords.findIndex((r) => r.id === replaced.construct.id);
+          if (removeIdx === -1) {
+            const lowerName = replaced.construct.name.toLowerCase();
+            removeIdx = diskRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
+          }
+          if (
+            removeIdx === -1 &&
+            replaced.sourceRecordIndex >= 0 &&
+            replaced.sourceRecordIndex < diskRecords.length
+          ) {
+            removeIdx = replaced.sourceRecordIndex;
+          }
+          if (removeIdx >= 0) {
+            const remaining = diskRecords.filter((_, idx) => idx !== removeIdx);
+            if (remaining.length > 0) {
+              const serialized = serializeMultipleConstructsLocal(remaining, detectedFmt);
+              if (typeof serialized === "string") {
+                fs.writeFileSync(absPath, serialized, "utf8");
+              } else {
+                fs.writeFileSync(absPath, serialized);
+              }
+              return;
+            }
+          }
+        }
+      } catch {
+        // Fall through to rmSync if file is unreadable
+      }
+    }
+
+    fs.rmSync(absPath, { force: true });
   }
 
   /** Load full vault state into `ExistingVaultState` for deterministic migration merging (parses files once). */
@@ -788,12 +1102,8 @@ export class VaultManager {
           folder: targetFolder || undefined,
           format: "pstash",
         });
-        if (
-          replacedExisting.relativePath !== saved.relativePath &&
-          fs.existsSync(replacedExisting.absolutePath) &&
-          this.isInsideVault(replacedExisting.absolutePath)
-        ) {
-          fs.rmSync(replacedExisting.absolutePath, { force: true });
+        if (replacedExisting.relativePath !== saved.relativePath) {
+          this.removeRecordFromFileOrDelete(replacedExisting);
         }
         writtenConstructs.push(saved.relativePath);
         continue;
@@ -804,6 +1114,9 @@ export class VaultManager {
         folder: folder || undefined,
         format: "pstash",
       });
+      if (exactExisting && exactExisting.relativePath !== saved.relativePath) {
+        this.removeRecordFromFileOrDelete(exactExisting);
+      }
       writtenConstructs.push(saved.relativePath);
     }
 
