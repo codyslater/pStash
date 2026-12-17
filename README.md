@@ -8,7 +8,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6D28D9?style=flat-square" alt="MIT License" /></a>
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-0D9488?style=flat-square" alt="macOS and Windows Desktop" /></a>
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-0D9488?style=flat-square" alt="macOS, Windows, and Linux Desktop" /></a>
   <a href="docs/FORMAT_SPEC.md"><img src="https://img.shields.io/badge/Formats-25%2B-4F46E5?style=flat-square" alt="25+ Bio Formats" /></a>
   <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-51%20Tools-059669?style=flat-square" alt="51-Tool MCP Server" /></a>
 </p>
@@ -22,6 +22,10 @@
   &nbsp;
   <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_x64-setup.exe">
     <img src="docs/assets/btn-windows.svg" alt="Download for Windows" height="54" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest">
+    <img src="docs/assets/btn-linux.svg" alt="Download for Linux (.AppImage / .deb)" height="54" />
   </a>
 </p>
 <p>
@@ -41,6 +45,8 @@
 > ```bash
 > xattr -cr /Applications/pStash.app
 > ```
+>
+> **Linux Installers (`.AppImage` / `.deb`, starting with the next release):** Download the x64 `.AppImage` (`chmod +x pStash_*.AppImage && ./pStash_*.AppImage`) or `.deb` (`sudo apt install ./pStash_*.deb`) from [GitHub Releases](https://github.com/jameshyojaelee/pStash/releases/latest).
 
 <div align="center">
 
@@ -117,3 +123,5 @@ npm run typecheck && npm test
 ---
 
 **Docs:** [Changelog](CHANGELOG.md) · [File Formats](docs/FORMAT_SPEC.md) · [AI Agents & MCP](docs/AGENT_INTEGRATION.md) · [Migrating from SnapGene / Benchling](docs/MIGRATION_GUIDE.md) · **License:** [MIT](LICENSE)
+
+*All third-party product names, file formats, and trademarks (including SnapGene, Benchling, Geneious, NEB, Thermo Fisher, IDT, and Twist) are the property of their respective owners. pStash is an independent open-source project and is not affiliated with or endorsed by them.*

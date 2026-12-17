@@ -64,6 +64,17 @@ import {
   type NotionIntegrationConfig,
 } from "../lib/ai-client";
 import {
+  APP_VERSION,
+  checkForAppUpdates,
+  formatPlatformLabel,
+  isNewerVersion,
+  loadStoredUpdateState,
+  openReleaseDownload,
+  saveStoredUpdateState,
+  shouldAutoCheckForUpdates,
+  type UpdateCheckResult,
+} from "../lib/update-checker";
+import {
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
   PX330_CAS9_CONSTRUCT,
@@ -1108,6 +1119,14 @@ export interface WorkbenchState {
   undoStack: UndoEntry[];
   redoStack: UndoEntry[];
 
+  // In-app release update state (Option A)
+  updateAutoCheck: boolean;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateLastCheckedAt: number | null;
+  updateSkippedVersion: string | null;
+  updateInfo: UpdateCheckResult | null;
+
   // Actions
   selectConstruct: (id: string) => void;
   openConstructByName: (name: string) => void;
@@ -1154,6 +1173,12 @@ export interface WorkbenchState {
   setShortcutsOpen: (open: boolean) => void;
   openWizard: (tab?: WizardTab, subMode?: WizardSubMode) => void;
   closeWizard: () => void;
+  checkForUpdates: (options?: {
+    silent?: boolean;
+    force?: boolean;
+  }) => Promise<UpdateCheckResult | null>;
+  setUpdateAutoCheck: (enabled: boolean) => void;
+  skipUpdateVersion: (version: string | null) => void;
 
   updateConstruct: (updated: Construct, summary?: string) => void;
   updateConstructIfRevision: (
@@ -1325,6 +1350,14 @@ applyThemeClass(initialTheme);
 applyFontPreset(initialFontPreset);
 applyUiScale(initialUiScale);
 
+const initialUpdateState = loadStoredUpdateState();
+const initialUpdateInfo: UpdateCheckResult | null =
+  initialUpdateState.cachedResult &&
+  initialUpdateState.cachedResult.currentVersion === APP_VERSION &&
+  isNewerVersion(APP_VERSION, initialUpdateState.cachedResult.latestVersion)
+    ? initialUpdateState.cachedResult
+    : null;
+
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   constructs: initialConstructs,
   constructRevisions: buildRevisionsMap(initialConstructs),
@@ -1417,6 +1450,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   quickStartDismissed: initialQuickStartDismissed,
   shortcutsOpen: false,
   wizardState: { isOpen: false, tab: "golden_gate" },
+
+  updateAutoCheck: initialUpdateState.autoCheck,
+  updateChecking: false,
+  updateError: null,
+  updateLastCheckedAt: initialUpdateState.lastCheckedAt,
+  updateSkippedVersion: initialUpdateState.skippedVersion,
+  updateInfo: initialUpdateInfo,
 
   bioProposals: [],
   activeProposalId: null,
@@ -1736,6 +1776,106 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({
       wizardState: { ...state.wizardState, isOpen: false, initialSubMode: undefined },
     })),
+
+  checkForUpdates: async (options) => {
+    const silent = Boolean(options?.silent);
+    const force = Boolean(options?.force);
+    const state = get();
+    if (state.updateChecking) return state.updateInfo;
+    if (!force) {
+      if (
+        !shouldAutoCheckForUpdates(
+          {
+            autoCheck: state.updateAutoCheck,
+            lastCheckedAt: state.updateLastCheckedAt,
+          },
+          Date.now(),
+        )
+      ) {
+        return state.updateInfo;
+      }
+    }
+
+    set({ updateChecking: true, ...(silent ? {} : { updateError: null }) });
+    try {
+      const result = await checkForAppUpdates({ currentVersion: APP_VERSION });
+      const now = Date.now();
+      const currentState = get();
+      saveStoredUpdateState({
+        autoCheck: currentState.updateAutoCheck,
+        lastCheckedAt: now,
+        skippedVersion: currentState.updateSkippedVersion,
+        cachedResult: result,
+      });
+      set({
+        updateChecking: false,
+        updateError: null,
+        updateLastCheckedAt: now,
+        updateInfo: result,
+      });
+      if (!silent) {
+        if (result.updateAvailable) {
+          get().addToast({
+            kind: "info",
+            title: `pStash v${result.latestVersion} is available`,
+            description: result.downloadAssetName
+              ? `Ready for ${formatPlatformLabel(result.platform)} (${result.downloadAssetName}).`
+              : `You are currently running v${result.currentVersion}.`,
+            action: {
+              label: "Download",
+              onClick: () => {
+                void openReleaseDownload(result.downloadUrl);
+              },
+            },
+            durationMs: 10000,
+          });
+        } else {
+          get().addToast({
+            kind: "success",
+            title: "pStash is up to date",
+            description: `Running latest v${result.currentVersion}.`,
+          });
+        }
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set((prev) => ({
+        updateChecking: false,
+        updateError: silent ? prev.updateError : msg,
+      }));
+      if (!silent) {
+        get().addToast({
+          kind: "warning",
+          title: "Update check failed",
+          description: msg,
+        });
+      }
+      return null;
+    }
+  },
+
+  setUpdateAutoCheck: (enabled) => {
+    set({ updateAutoCheck: enabled });
+    const st = get();
+    saveStoredUpdateState({
+      autoCheck: enabled,
+      lastCheckedAt: st.updateLastCheckedAt,
+      skippedVersion: st.updateSkippedVersion,
+      cachedResult: st.updateInfo,
+    });
+  },
+
+  skipUpdateVersion: (version) => {
+    set({ updateSkippedVersion: version });
+    const st = get();
+    saveStoredUpdateState({
+      autoCheck: st.updateAutoCheck,
+      lastCheckedAt: st.updateLastCheckedAt,
+      skippedVersion: version,
+      cachedResult: st.updateInfo,
+    });
+  },
 
   updateConstruct: (updated, summary = "Edit construct") => {
     const clean = sanitizeConstruct(updated);

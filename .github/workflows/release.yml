@@ -83,6 +83,8 @@ jobs:
           npm test
 
       - name: Build Tauri desktop bundles
+        env:
+          NO_STRIP: "true"
         run: npx --workspace=@pstash/desktop tauri build ${{ matrix.tauri_args }}
 
       - name: Collect release assets

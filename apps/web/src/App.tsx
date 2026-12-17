@@ -801,6 +801,15 @@ export function App() {
     };
   }, []);
 
+  // Silent daily GitHub Release update check on Tauri desktop launch
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    const timer = setTimeout(() => {
+      void useWorkbenchStore.getState().checkForUpdates({ silent: true });
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, []);
+
   // Broadcast live UI context snapshot to Tauri WS hub whenever active construct / selection changes
   useEffect(() => {
     const invoke = getTauriInvoke();

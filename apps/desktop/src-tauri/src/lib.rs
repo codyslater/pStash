@@ -6,6 +6,7 @@ pub mod mcp_bridge;
 pub mod migration_probe;
 pub mod oauth;
 pub mod pty_terminal;
+pub mod updater;
 
 use agent_setup::HttpMcpManager;
 use fs_vault::ApprovedVaultScope;
@@ -280,6 +281,8 @@ pub fn run() {
             integrations::write_local_drive_files,
             oauth::oauth_pkce_login,
             oauth::oauth_pkce_cancel,
+            updater::check_for_updates,
+            updater::open_release_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pStash desktop application");
