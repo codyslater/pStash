@@ -157,6 +157,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   const payload = JSON.stringify(body);
   res.statusCode = statusCode;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(payload, "utf8")));
   res.end(payload);
 }
 
@@ -179,6 +180,27 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+function drainBoundedOversizedBody(req: IncomingMessage): void {
+  let discarded = 0;
+  const maxDiscardBytes = 512 * 1024;
+  const cleanup = () => {
+    req.off("data", onDiscard);
+    req.off("end", cleanup);
+    req.off("error", cleanup);
+  };
+  const onDiscard = (chunk: Buffer | string) => {
+    discarded += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
+    if (discarded >= maxDiscardBytes) {
+      cleanup();
+      req.pause();
+    }
+  };
+  req.on("data", onDiscard);
+  req.once("end", cleanup);
+  req.once("error", cleanup);
+  req.resume();
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const rawContentLength = req.headers["content-length"];
   const contentLength =
@@ -188,7 +210,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
         ? Number(rawContentLength[0])
         : Number.NaN;
   if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
-    req.pause();
+    drainBoundedOversizedBody(req);
     throw new PayloadTooLargeError();
   }
 
@@ -209,8 +231,9 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
       totalBytes += buf.length;
       if (totalBytes > MAX_JSON_BODY_BYTES) {
         settled = true;
+        chunks.length = 0;
         cleanup();
-        req.pause();
+        drainBoundedOversizedBody(req);
         reject(new PayloadTooLargeError());
         return;
       }

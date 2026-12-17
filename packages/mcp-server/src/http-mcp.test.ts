@@ -388,7 +388,9 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     const httpMod = await import("node:http");
 
     // 1. Oversized Content-Length rejected upfront with HTTP 413
-    const clStatus = await new Promise<number>((resolve, reject) => {
+    const clResult = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      let settled = false;
+      let responseStarted = false;
       const req = httpMod.request(
         {
           host: "127.0.0.1",
@@ -401,21 +403,47 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
           },
         },
         (res) => {
-          res.resume();
-          resolve(res.statusCode ?? 0);
+          responseStarted = true;
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(Buffer.from(c)));
+          res.on("end", () => {
+            if (!settled) {
+              settled = true;
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            }
+            req.destroy();
+          });
         },
       );
-      req.on("error", reject);
-      // Wait for server response without sending 16 MiB
+      req.on("error", (err) => {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (responseStarted && (code === "EPIPE" || code === "ECONNRESET")) {
+          return;
+        }
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+      // Send a single chunk without sending 16 MiB
       req.write("{");
     });
-    expect(clStatus).toBe(413);
+    expect(clResult.status).toBe(413);
+    expect(JSON.parse(clResult.body)).toMatchObject({
+      jsonrpc: "2.0",
+      error: { message: expect.stringMatching(/16 MiB/i) },
+    });
 
     // 2. Streamed chunked payload > 16 MiB (no Content-Length) receives HTTP 413 cleanly
     const streamedResult = await new Promise<{ status: number; body: string }>(
       (resolve, reject) => {
         let settled = false;
         let responseStarted = false;
+        let receivedStatus = 0;
+        const bodyChunks: Buffer[] = [];
         const req = httpMod.request(
           {
             host: "127.0.0.1",
@@ -429,14 +457,35 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
           },
           (res) => {
             responseStarted = true;
-            const chunks: Buffer[] = [];
-            res.on("data", (c) => chunks.push(Buffer.from(c)));
+            receivedStatus = res.statusCode ?? 0;
+            res.on("data", (c) => bodyChunks.push(Buffer.from(c)));
+            res.on("error", (err) => {
+              const code = (err as NodeJS.ErrnoException).code;
+              if (
+                receivedStatus === 413 &&
+                bodyChunks.length > 0 &&
+                (code === "ECONNRESET" || code === "EPIPE")
+              ) {
+                if (!settled) {
+                  settled = true;
+                  resolve({
+                    status: receivedStatus,
+                    body: Buffer.concat(bodyChunks).toString("utf8"),
+                  });
+                }
+                return;
+              }
+              if (!settled) {
+                settled = true;
+                reject(err);
+              }
+            });
             res.on("end", () => {
               if (!settled) {
                 settled = true;
                 resolve({
-                  status: res.statusCode ?? 0,
-                  body: Buffer.concat(chunks).toString("utf8"),
+                  status: receivedStatus,
+                  body: Buffer.concat(bodyChunks).toString("utf8"),
                 });
               }
             });

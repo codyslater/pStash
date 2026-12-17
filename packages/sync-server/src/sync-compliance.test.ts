@@ -3,6 +3,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
@@ -1236,7 +1237,7 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
 
     // M2.7: docker-compose.yml requires PSTASH_TSA_SECRET and defaults container host to 0.0.0.0 while binding 127.0.0.1 port
     const composePath = path.resolve(
-      path.dirname(new URL(import.meta.url).pathname),
+      path.dirname(fileURLToPath(import.meta.url)),
       "../docker-compose.yml",
     );
     const composeYaml = fsSync.readFileSync(composePath, "utf8");

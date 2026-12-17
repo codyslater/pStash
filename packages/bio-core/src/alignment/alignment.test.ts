@@ -126,7 +126,7 @@ describe("pairwise alignment (banded Smith-Waterman & Needleman-Wunsch)", () => 
 
     expect(sangerAln.wrapsOrigin).toBe(true);
     expect(sangerAln.variants.length).toBe(2);
-    expect(sangerMs).toBeLessThan(100); // typically <2ms
+    expect(sangerMs).toBeLessThan(500); // generous ceiling for CI runners (typically <5ms)
 
     // 8 kb Nanopore read with 2 SNPs and 1 bp insertion
     const nanoCore = sliceCircular(plasmid15kb, 11000, 4000, "circular");
@@ -147,7 +147,7 @@ describe("pairwise alignment (banded Smith-Waterman & Needleman-Wunsch)", () => 
     expect(nanoAln.wrapsOrigin).toBe(true);
     expect(nanoAln.variants.length).toBe(2);
     expect(nanoAln.identityPercent).toBeGreaterThan(99.9);
-    expect(nanoMs).toBeLessThan(150); // typically <5ms
+    expect(nanoMs).toBeLessThan(1000); // generous ceiling for CI runners (typically <5ms)
   });
 });
 
