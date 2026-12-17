@@ -92,6 +92,7 @@ export function App() {
   const quickStartOpen = useWorkbenchStore((s) => s.quickStartOpen);
   const shortcutsOpen = useWorkbenchStore((s) => s.shortcutsOpen);
   const limsOpen = useWorkbenchStore((s) => s.limsOpen);
+  const limsSelectedEntityId = useWorkbenchStore((s) => s.limsSelectedEntityId);
   const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
   const persistenceError = useWorkbenchStore((s) => s.persistenceError);
   const corruptedStorageRecovered = useWorkbenchStore((s) => s.corruptedStorageRecovered);
@@ -134,6 +135,7 @@ export function App() {
   const dismissQuickStart = useWorkbenchStore((s) => s.dismissQuickStart);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
+  const openLimsEntity = useWorkbenchStore((s) => s.openLimsEntity);
   const wave1ToolsOpen = useWorkbenchStore((s) => s.wave1ToolsOpen);
   const wave1ToolsTab = useWorkbenchStore((s) => s.wave1ToolsTab);
   const closeWave1Tools = useWorkbenchStore((s) => s.closeWave1Tools);
@@ -1032,6 +1034,7 @@ export function App() {
                   onUpdateNote={updateNote}
                   onDeleteNote={deleteNote}
                   onOpenConstructByName={openConstructByName}
+                  onOpenRegistryEntity={openLimsEntity}
                 />
               </ErrorBoundary>
             </div>
@@ -1304,6 +1307,7 @@ export function App() {
         theme={theme}
         constructs={constructs}
         activeConstruct={activeConstruct}
+        initialEntityId={limsSelectedEntityId}
         onSelectConstruct={(id) => {
           selectConstruct(id);
           setLimsOpen(false);

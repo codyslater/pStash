@@ -1,5 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Construct, VerificationStatus } from "@pstash/bio-core";
+import type { RegistryEntity } from "@pstash/lims-core";
+import {
+  LIMS_STORAGE_KEY,
+  LIMS_UPDATED_EVENT,
+  loadOrCreateLimsDb,
+} from "../lims/LimsWorkspaceModal";
 import {
   AtSign,
   BookOpen,
@@ -67,6 +73,103 @@ function findConstructByName(
   return constructs.find((c) => normalizeConstructKey(c.name) === normTarget);
 }
 
+function findRegistryEntity(
+  entities: RegistryEntity[],
+  targetName: string,
+): RegistryEntity | undefined {
+  const exactLower = targetName.trim().toLowerCase();
+  if (!exactLower) return undefined;
+  return (
+    entities.find((e) => e.registryId.trim().toLowerCase() === exactLower) ??
+    entities.find((e) => e.name.trim().toLowerCase() === exactLower) ??
+    entities.find((e) => e.aliases.some((a) => a.trim().toLowerCase() === exactLower))
+  );
+}
+
+function loadRegistryEntitiesFromStorage(constructs: Construct[]): RegistryEntity[] {
+  try {
+    return loadOrCreateLimsDb(constructs)
+      .listEntities()
+      .filter((e) => e.status !== "archived");
+  } catch {
+    return [];
+  }
+}
+
+function getRegistryPillTone(
+  prefix: string,
+  isDark: boolean,
+): { container: string; badge: string } {
+  const upper = prefix.toUpperCase();
+  if (upper === "STR") {
+    return isDark
+      ? {
+          container:
+            "border-emerald-400/35 bg-emerald-500/15 text-emerald-100 hover:border-emerald-300/60 hover:bg-emerald-500/25",
+          badge: "bg-emerald-500/25 text-emerald-200",
+        }
+      : {
+          container:
+            "border-emerald-300 bg-emerald-50 text-emerald-900 hover:border-emerald-400 hover:bg-emerald-100",
+          badge: "bg-emerald-100 text-emerald-800",
+        };
+  }
+  if (upper === "OLG") {
+    return isDark
+      ? {
+          container:
+            "border-cyan-400/35 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300/60 hover:bg-cyan-500/25",
+          badge: "bg-cyan-500/25 text-cyan-200",
+        }
+      : {
+          container:
+            "border-cyan-300 bg-cyan-50 text-cyan-900 hover:border-cyan-400 hover:bg-cyan-100",
+          badge: "bg-cyan-100 text-cyan-800",
+        };
+  }
+  if (upper === "PLM") {
+    return isDark
+      ? {
+          container:
+            "border-indigo-400/35 bg-indigo-500/15 text-indigo-100 hover:border-indigo-300/60 hover:bg-indigo-500/25",
+          badge: "bg-indigo-500/25 text-indigo-200",
+        }
+      : {
+          container:
+            "border-indigo-300 bg-indigo-50 text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100",
+          badge: "bg-indigo-100 text-indigo-800",
+        };
+  }
+  if (upper === "CLN" || upper === "PRT") {
+    return isDark
+      ? {
+          container:
+            "border-purple-400/35 bg-purple-500/15 text-purple-100 hover:border-purple-300/60 hover:bg-purple-500/25",
+          badge: "bg-purple-500/25 text-purple-200",
+        }
+      : {
+          container:
+            "border-purple-300 bg-purple-50 text-purple-900 hover:border-purple-400 hover:bg-purple-100",
+          badge: "bg-purple-100 text-purple-800",
+        };
+  }
+  return isDark
+    ? {
+        container:
+          "border-amber-400/35 bg-amber-500/15 text-amber-100 hover:border-amber-300/60 hover:bg-amber-500/25",
+        badge: "bg-amber-500/25 text-amber-200",
+      }
+    : {
+        container:
+          "border-amber-300 bg-amber-50 text-amber-900 hover:border-amber-400 hover:bg-amber-100",
+        badge: "bg-amber-100 text-amber-800",
+      };
+}
+
+type WikilinkSuggestion =
+  | { kind: "construct"; key: string; insertValue: string; construct: Construct }
+  | { kind: "registry"; key: string; insertValue: string; entity: RegistryEntity };
+
 function formatNoteTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
@@ -92,26 +195,53 @@ function VerificationDot({
 }
 
 /**
- * Clickable jewel-toned plasmid pill rendered for every `[[@ConstructName]]`
- * reference in Markdown ELN notes.
+ * Clickable jewel-toned pill rendered for every `[[@ConstructName]]` or
+ * `[[@STR-0001]]` LIMS Registry wikilink in Markdown ELN notes.
  */
 function PlasmidWikilinkPill({
   name,
   construct,
+  registryEntity,
   isDark,
   onClick,
+  onOpenRegistryEntity,
 }: {
   name: string;
   construct: Construct | undefined;
+  registryEntity?: RegistryEntity;
   isDark: boolean;
   onClick: (targetName: string) => void;
+  onOpenRegistryEntity?: (entityId: string) => void;
 }) {
+  if (!construct && registryEntity) {
+    const tone = getRegistryPillTone(registryEntity.prefix, isDark);
+    return (
+      <button
+        type="button"
+        onClick={() =>
+          onOpenRegistryEntity
+            ? onOpenRegistryEntity(registryEntity.id)
+            : onClick(registryEntity.name)
+        }
+        title={`Open ${registryEntity.registryId} · ${registryEntity.name} in LIMS Registry`}
+        className={`mx-0.5 inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 align-baseline text-[11px] font-medium transition-all cursor-pointer ${tone.container}`}
+      >
+        <span
+          className={`rounded px-1 py-0.2 font-mono text-[9.5px] font-semibold uppercase tracking-wide ${tone.badge}`}
+        >
+          {registryEntity.registryId}
+        </span>
+        <span className="max-w-[140px] truncate">{registryEntity.name}</span>
+      </button>
+    );
+  }
+
   if (!construct) {
     return (
       <button
         type="button"
         onClick={() => onClick(name)}
-        title={`Construct "${name}" not currently in Vault`}
+        title={`Construct or Registry entity "${name}" not currently found`}
         className={`mx-0.5 inline-flex items-center gap-1 rounded-full border border-dashed px-2 py-0.5 align-baseline text-[11px] font-medium transition-colors cursor-pointer ${
           isDark
             ? "border-amber-400/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
@@ -182,7 +312,7 @@ function sanitizeMarkdownUrl(rawUrl: string): string | null {
 }
 
 /**
- * Pure React inline Markdown + `[[@ConstructName]]` parser (zero dangerouslySetInnerHTML).
+ * Pure React inline Markdown + `[[@ConstructName]]` / `[[@STR-0001]]` parser (zero dangerouslySetInnerHTML).
  */
 function renderInlineMarkdown(
   text: string,
@@ -190,6 +320,8 @@ function renderInlineMarkdown(
   isDark: boolean,
   onOpenConstructByName: (name: string) => void,
   keyPrefix: string,
+  registryEntities: RegistryEntity[] = [],
+  onOpenRegistryEntity?: (entityId: string) => void,
 ): React.ReactNode[] {
   const tokenRegex =
     /(\[\[@[^\]]+\]\]|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[[^\]]+\]\([^)]+\))/g;
@@ -209,13 +341,18 @@ function renderInlineMarkdown(
     if (token.startsWith("[[@") && token.endsWith("]]")) {
       const refName = token.slice(3, -2).trim();
       const matched = findConstructByName(constructs, refName);
+      const matchedEntity = matched
+        ? undefined
+        : findRegistryEntity(registryEntities, refName);
       nodes.push(
         <PlasmidWikilinkPill
           key={key}
           name={refName}
           construct={matched}
+          registryEntity={matchedEntity}
           isDark={isDark}
           onClick={onOpenConstructByName}
+          onOpenRegistryEntity={onOpenRegistryEntity}
         />,
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
@@ -240,6 +377,8 @@ function renderInlineMarkdown(
             isDark,
             onOpenConstructByName,
             key,
+            registryEntities,
+            onOpenRegistryEntity,
           )}
         </strong>,
       );
@@ -258,6 +397,8 @@ function renderInlineMarkdown(
             isDark,
             onOpenConstructByName,
             key,
+            registryEntities,
+            onOpenRegistryEntity,
           )}
         </em>,
       );
@@ -298,14 +439,18 @@ function renderInlineMarkdown(
 function MarkdownPreview({
   content,
   constructs,
+  registryEntities = [],
   isDark,
   onOpenConstructByName,
+  onOpenRegistryEntity,
   onToggleTaskLine,
 }: {
   content: string;
   constructs: Construct[];
+  registryEntities?: RegistryEntity[];
   isDark: boolean;
   onOpenConstructByName: (name: string) => void;
+  onOpenRegistryEntity?: (entityId: string) => void;
   onToggleTaskLine?: (lineIdx: number) => void;
 }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
@@ -370,6 +515,8 @@ function MarkdownPreview({
         isDark,
         onOpenConstructByName,
         `h-${i}`,
+        registryEntities,
+        onOpenRegistryEntity,
       );
       const headingClasses =
         level === 1
@@ -415,6 +562,8 @@ function MarkdownPreview({
             isDark,
             onOpenConstructByName,
             `bq-${startLine}`,
+            registryEntities,
+            onOpenRegistryEntity,
           )}
         </blockquote>,
       );
@@ -473,6 +622,8 @@ function MarkdownPreview({
                   isDark,
                   onOpenConstructByName,
                   `li-${item.lineIdx}`,
+                  registryEntities,
+                  onOpenRegistryEntity,
                 )}
               </span>
             </li>
@@ -506,6 +657,8 @@ function MarkdownPreview({
                 isDark,
                 onOpenConstructByName,
                 `oli-${item.lineIdx}`,
+                registryEntities,
+                onOpenRegistryEntity,
               )}
             </li>
           ))}
@@ -539,6 +692,8 @@ function MarkdownPreview({
           isDark,
           onOpenConstructByName,
           `p-${startLine}`,
+          registryEntities,
+          onOpenRegistryEntity,
         )}
       </p>,
     );
@@ -548,7 +703,7 @@ function MarkdownPreview({
     return (
       <p className={`text-[11px] italic ${isDark ? "text-slate-500" : "text-slate-400"}`}>
         Empty note — switch to Edit and type <code className="font-mono">[[@</code> to link a
-        plasmid.
+        plasmid or Registry entity.
       </p>
     );
   }
@@ -566,6 +721,8 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
   onUpdateNote,
   onDeleteNote,
   onOpenConstructByName,
+  registryEntities: registryEntitiesProp,
+  onOpenRegistryEntity,
 }) => {
   const t = getRailTheme(theme);
   const [query, setQuery] = useState("");
@@ -574,6 +731,31 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
   const [tagDraft, setTagDraft] = useState("");
   const [showTagInput, setShowTagInput] = useState(false);
   const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<string | null>(null);
+
+  const [storedRegistryEntities, setStoredRegistryEntities] = useState<RegistryEntity[]>(() =>
+    registryEntitiesProp ? [] : loadRegistryEntitiesFromStorage(constructs),
+  );
+
+  useEffect(() => {
+    if (registryEntitiesProp) return;
+    setStoredRegistryEntities(loadRegistryEntitiesFromStorage(constructs));
+    if (typeof window === "undefined") return;
+    const refresh = () => {
+      setStoredRegistryEntities(loadRegistryEntitiesFromStorage(constructs));
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key && e.key !== LIMS_STORAGE_KEY) return;
+      refresh();
+    };
+    window.addEventListener(LIMS_UPDATED_EVENT, refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(LIMS_UPDATED_EVENT, refresh);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [registryEntitiesProp, constructs]);
+
+  const effectiveRegistryEntities = registryEntitiesProp ?? storedRegistryEntities;
 
   // `@Insert Plasmid Link` popover & inline `[[@` autocomplete state
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -627,15 +809,53 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
     return activeNote.linkedConstructNames ?? [];
   }, [activeNote]);
 
-  const filteredConstructSuggestions = useMemo(() => {
+  const filteredSuggestions = useMemo<WikilinkSuggestion[]>(() => {
     const q = pickerFilter.trim().toLowerCase();
-    if (!q) return constructs;
-    return constructs.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.metadata.tags.some((tag) => tag.toLowerCase().includes(q)),
-    );
-  }, [constructs, pickerFilter]);
+    const matchingConstructs = (
+      q
+        ? constructs.filter(
+            (c) =>
+              c.name.toLowerCase().includes(q) ||
+              c.metadata.tags.some((tag) => tag.toLowerCase().includes(q)),
+          )
+        : constructs
+    ).map<WikilinkSuggestion>((construct) => ({
+      kind: "construct",
+      key: `c-${construct.id}`,
+      insertValue: construct.name,
+      construct,
+    }));
+
+    const listedConstructIds = new Set(constructs.map((c) => c.id));
+    const matchingEntities = effectiveRegistryEntities
+      .filter((entity) => {
+        if (entity.status === "archived") return false;
+        const isDuplicatePlm =
+          entity.prefix === "PLM" &&
+          Boolean(entity.constructId) &&
+          listedConstructIds.has(entity.constructId!);
+        if (!q) return !isDuplicatePlm;
+
+        const matchesRegistryId = entity.registryId.toLowerCase().includes(q);
+        if (isDuplicatePlm && !matchesRegistryId) return false;
+
+        return (
+          matchesRegistryId ||
+          entity.name.toLowerCase().includes(q) ||
+          entity.prefix.toLowerCase().includes(q) ||
+          entity.aliases.some((alias) => alias.toLowerCase().includes(q)) ||
+          entity.tags.some((tag) => tag.toLowerCase().includes(q))
+        );
+      })
+      .map<WikilinkSuggestion>((entity) => ({
+        kind: "registry",
+        key: `r-${entity.id}`,
+        insertValue: entity.registryId,
+        entity,
+      }));
+
+    return [...matchingConstructs, ...matchingEntities];
+  }, [constructs, effectiveRegistryEntities, pickerFilter]);
 
   useEffect(() => {
     setSelectedSuggestionIdx(0);
@@ -708,22 +928,21 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!pickerOpen || filteredConstructSuggestions.length === 0) return;
+    if (!pickerOpen || filteredSuggestions.length === 0) return;
 
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelectedSuggestionIdx((prev) => (prev + 1) % filteredConstructSuggestions.length);
+      setSelectedSuggestionIdx((prev) => (prev + 1) % filteredSuggestions.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setSelectedSuggestionIdx(
         (prev) =>
-          (prev - 1 + filteredConstructSuggestions.length) %
-          filteredConstructSuggestions.length,
+          (prev - 1 + filteredSuggestions.length) % filteredSuggestions.length,
       );
     } else if (e.key === "Enter" || e.key === "Tab") {
       e.preventDefault();
-      const target = filteredConstructSuggestions[selectedSuggestionIdx];
-      if (target) insertPlasmidWikilink(target.name);
+      const target = filteredSuggestions[selectedSuggestionIdx];
+      if (target) insertPlasmidWikilink(target.insertValue);
     } else if (e.key === "Escape") {
       e.preventDefault();
       setPickerOpen(false);
@@ -971,7 +1190,9 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
           <p className={`text-xs font-medium ${t.textPrimary}`}>Mini-ELN Lab Notebook</p>
           <p className={`mt-1 text-[11px] leading-relaxed ${t.textMuted}`}>
             Document cloning runs, troubleshooting, and Benchling ELN notes. Reference any
-            plasmid with <code className="font-mono">[[@PlasmidName]]</code> for live links.
+            plasmid or Registry entity with{" "}
+            <code className="font-mono">[[@PlasmidName]]</code> or{" "}
+            <code className="font-mono">[[@STR-0001]]</code> for live links.
           </p>
           <button
             type="button"
@@ -1097,7 +1318,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                       setPickerFilter("");
                       setPickerOpen((prev) => !prev);
                     }}
-                    title="Insert [[@ConstructName]] plasmid wikilink"
+                    title="Insert [[@Construct]] or [[@STR-0001]] Registry entity wikilink"
                     className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                       t.isDark
                         ? "border-cyan-400/30 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20"
@@ -1111,31 +1332,62 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                 {pickerOpen && (
                   <div
                     role="listbox"
-                    aria-label="Insert plasmid wikilink"
-                    className={`absolute top-full right-0 z-30 mt-1 w-60 rounded-lg p-1.5 ${t.popoverBg}`}
+                    aria-label="Insert plasmid or Registry wikilink"
+                    className={`absolute top-full right-0 z-30 mt-1 w-64 rounded-lg p-1.5 ${t.popoverBg}`}
                   >
                     <input
                       type="text"
                       value={pickerFilter}
                       onChange={(e) => setPickerFilter(e.target.value)}
-                      placeholder="Filter plasmids to link..."
+                      placeholder="Filter plasmids or Registry IDs (STR, OLG, PLM)..."
                       autoFocus={inlineTriggerStart === null}
                       className={`mb-1.5 w-full rounded border px-2 py-1 text-[11px] outline-none ${t.inputBg}`}
                     />
-                    <div className="max-h-44 overflow-y-auto space-y-0.5">
-                      {filteredConstructSuggestions.length === 0 ? (
+                    <div className="max-h-48 overflow-y-auto space-y-0.5">
+                      {filteredSuggestions.length === 0 ? (
                         <p className={`px-2 py-2 text-center text-[11px] ${t.textMuted}`}>
-                          No matching constructs
+                          No matching constructs or Registry items
                         </p>
                       ) : (
-                        filteredConstructSuggestions.map((c, idx) => {
-                          const status = resolveVerificationStatus(c);
+                        filteredSuggestions.map((item, idx) => {
                           const isHighlighted = idx === selectedSuggestionIdx;
+                          if (item.kind === "construct") {
+                            const c = item.construct;
+                            const status = resolveVerificationStatus(c);
+                            return (
+                              <button
+                                key={item.key}
+                                type="button"
+                                onClick={() => insertPlasmidWikilink(item.insertValue)}
+                                className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                                  isHighlighted
+                                    ? t.isDark
+                                      ? "bg-indigo-500/25 text-white"
+                                      : "bg-indigo-50 text-indigo-800"
+                                    : t.isDark
+                                      ? "text-slate-200 hover:bg-white/[0.06]"
+                                      : "text-slate-700 hover:bg-slate-100"
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <VerificationDot status={status} isDark={t.isDark} />
+                                  <span className="truncate">{c.name}</span>
+                                </span>
+                                <span
+                                  className={`shrink-0 font-mono text-[10px] tabular-nums ${t.textMuted}`}
+                                >
+                                  {formatBpLength(c)}
+                                </span>
+                              </button>
+                            );
+                          }
+                          const entity = item.entity;
+                          const tone = getRegistryPillTone(entity.prefix, t.isDark);
                           return (
                             <button
-                              key={c.id}
+                              key={item.key}
                               type="button"
-                              onClick={() => insertPlasmidWikilink(c.name)}
+                              onClick={() => insertPlasmidWikilink(item.insertValue)}
                               className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
                                 isHighlighted
                                   ? t.isDark
@@ -1147,13 +1399,17 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                               }`}
                             >
                               <span className="flex min-w-0 items-center gap-1.5">
-                                <VerificationDot status={status} isDark={t.isDark} />
-                                <span className="truncate">{c.name}</span>
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.2 font-mono text-[9.5px] font-semibold uppercase ${tone.badge}`}
+                                >
+                                  {entity.registryId}
+                                </span>
+                                <span className="truncate">{entity.name}</span>
                               </span>
                               <span
-                                className={`shrink-0 font-mono text-[10px] tabular-nums ${t.textMuted}`}
+                                className={`shrink-0 font-mono text-[10px] uppercase ${t.textMuted}`}
                               >
-                                {formatBpLength(c)}
+                                {entity.prefix}
                               </span>
                             </button>
                           );
@@ -1183,7 +1439,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                   onChange={handleContentChange}
                   onKeyDown={handleEditorKeyDown}
                   placeholder={
-                    "Write lab notes in Markdown...\n\nTip: Type [[@ to link any plasmid, e.g. [[@pUC19]]"
+                    "Write lab notes in Markdown...\n\nTip: Type [[@ to link any plasmid or Registry entity, e.g. [[@pUC19]] or [[@STR-0001]]"
                   }
                   aria-label="Lab note markdown content"
                   spellCheck={false}
@@ -1201,15 +1457,17 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                 <MarkdownPreview
                   content={activeNote.content}
                   constructs={constructs}
+                  registryEntities={effectiveRegistryEntities}
                   isDark={t.isDark}
                   onOpenConstructByName={onOpenConstructByName}
+                  onOpenRegistryEntity={onOpenRegistryEntity}
                   onToggleTaskLine={handleToggleTaskLine}
                 />
               </div>
             )}
           </div>
 
-          {/* Persistent Linked Constructs Quick-Jump Footer */}
+          {/* Persistent Linked Constructs & Registry Quick-Jump Footer */}
           {activeLinkedNames.length > 0 && (
             <div
               className={`shrink-0 border-t px-3 py-2 ${t.borderSubtle} ${
@@ -1219,18 +1477,32 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
               <div
                 className={`mb-1 text-[11px] font-semibold uppercase tracking-wider ${t.textMuted}`}
               >
-                Linked Constructs ({activeLinkedNames.length})
+                {activeLinkedNames.some(
+                  (name) =>
+                    !findConstructByName(constructs, name) &&
+                    Boolean(findRegistryEntity(effectiveRegistryEntities, name)),
+                )
+                  ? `Linked Constructs & Registry (${activeLinkedNames.length})`
+                  : `Linked Constructs (${activeLinkedNames.length})`}
               </div>
               <div className="flex flex-wrap gap-1">
-                {activeLinkedNames.map((name) => (
-                  <PlasmidWikilinkPill
-                    key={name}
-                    name={name}
-                    construct={findConstructByName(constructs, name)}
-                    isDark={t.isDark}
-                    onClick={onOpenConstructByName}
-                  />
-                ))}
+                {activeLinkedNames.map((name) => {
+                  const matchedConstruct = findConstructByName(constructs, name);
+                  const matchedEntity = matchedConstruct
+                    ? undefined
+                    : findRegistryEntity(effectiveRegistryEntities, name);
+                  return (
+                    <PlasmidWikilinkPill
+                      key={name}
+                      name={name}
+                      construct={matchedConstruct}
+                      registryEntity={matchedEntity}
+                      isDark={t.isDark}
+                      onClick={onOpenConstructByName}
+                      onOpenRegistryEntity={onOpenRegistryEntity}
+                    />
+                  );
+                })}
               </div>
             </div>
           )}

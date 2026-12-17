@@ -22,10 +22,13 @@ import {
   defaultFeatureColor,
   detectMoleculeType,
   fileStem,
+  isValidInsdcFeatureKey,
   makeSlugId,
   normalizeFeatureType,
   normalizeOneBasedRange,
   resolveColor,
+  sanitizeInsdcQualifierKey,
+  sanitizeSingleLineHeader,
   toText,
 } from "./utils";
 
@@ -830,26 +833,28 @@ export const VALUELESS_GENBANK_QUALIFIERS = new Set([
 ]);
 
 function wrapGenBankQualifier(key: string, value: string): string[] {
+  const safeKey = sanitizeInsdcQualifierKey(key);
+  if (!safeKey || !/[A-Za-z0-9]/.test(safeKey)) return [];
   const normalized = value.replace(/\r\n?/g, "\n");
   const maxWidth = 58; // 80 - 21 spaces indent
   const out: string[] = [];
   const indent = " ".repeat(21);
 
   if (
-    VALUELESS_GENBANK_QUALIFIERS.has(key) &&
+    VALUELESS_GENBANK_QUALIFIERS.has(safeKey) &&
     (normalized.trim() === "true" || normalized.trim() === "")
   ) {
-    return [`${indent}/${key}`];
+    return [`${indent}/${safeKey}`];
   }
 
-  if (key === "transl_table" && /^\d+$/.test(normalized.trim())) {
-    return [`${indent}/${key}=${normalized.trim()}`];
+  if (safeKey === "transl_table" && /^\d+$/.test(normalized.trim())) {
+    return [`${indent}/${safeKey}=${normalized.trim()}`];
   }
 
-  if (key === "translation") {
+  if (safeKey === "translation") {
     // Translation qualifiers are rejoined without spaces on parse, so fixed-width wrapping is lossless
     const escaped = normalized.replace(/\s+/g, "").replace(/"/g, '""');
-    let remaining = `/${key}="${escaped}"`;
+    let remaining = `/${safeKey}="${escaped}"`;
     while (remaining.length > maxWidth) {
       out.push(indent + remaining.slice(0, maxWidth));
       remaining = remaining.slice(maxWidth);
@@ -869,7 +874,7 @@ function wrapGenBankQualifier(key: string, value: string): string[] {
     const isFirstLogical = lineIdx === 0;
     const isLastLogical = lineIdx === rawLines.length - 1;
     let remaining =
-      (isFirstLogical ? `/${key}="` : "") +
+      (isFirstLogical ? `/${safeKey}="` : "") +
       rawLines[lineIdx] +
       (isLastLogical ? '"' : "");
 
@@ -951,12 +956,14 @@ export function writeGenBank(
       : `${construct.description}.`
     : ".";
   emitIndentedHeaderField(lines, "DEFINITION  ", defText);
-  lines.push(
-    `ACCESSION   ${construct.metadata.inventory?.ncbiAccession ?? locusName}`
-  );
-  lines.push(
-    `VERSION     ${cf?.gb_version || construct.metadata.inventory?.ncbiAccession || locusName}`
-  );
+  const accessionHeader = sanitizeSingleLineHeader(
+    construct.metadata.inventory?.ncbiAccession ?? locusName
+  ) || locusName;
+  const versionHeader = sanitizeSingleLineHeader(
+    cf?.gb_version || accessionHeader
+  ) || accessionHeader;
+  lines.push(`ACCESSION   ${accessionHeader}`);
+  lines.push(`VERSION     ${versionHeader}`);
   emitIndentedHeaderField(lines, "KEYWORDS    ", cf?.gb_keywords || ".");
   emitIndentedHeaderField(lines, "SOURCE      ", cf?.gb_source || "synthetic construct");
   if (cf?.gb_organism) {
@@ -996,12 +1003,16 @@ export function writeGenBank(
   for (const f of construct.features) {
     const origKey = f.qualifiers?._gb_key?.[0];
     const keyStr =
-      origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
+      origKey && isValidInsdcFeatureKey(origKey) && normalizeFeatureType(origKey) === f.type
+        ? origKey
+        : f.type;
     // Never truncate 16-18 char keys like `recombination_site`; widen separator when >= 16 chars.
     const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
     const rawSegStrands = f.qualifiers?._gb_segment_strands;
     const segStrands =
-      rawSegStrands && rawSegStrands.length === f.segments.length
+      rawSegStrands &&
+      rawSegStrands.length === f.segments.length &&
+      rawSegStrands.every((s) => s === "1" || s === "-1")
         ? rawSegStrands.map((s) => (s === "-1" ? -1 : 1) as 1 | -1)
         : undefined;
     const loc = formatGenBankLocation(

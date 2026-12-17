@@ -6,6 +6,7 @@ import {
   type Construct,
   type Primer,
 } from "@pstash/bio-core";
+import { createDefaultLimsDatabase } from "@pstash/lims-core";
 import {
   LeftSidebarRail,
   SUPPORTED_IMPORT_EXTENSIONS,
@@ -267,5 +268,61 @@ describe("vault helpers & LeftSidebarRail rendering", () => {
     expect(html).toContain('href="mailto:pi@lab.org"');
     expect(html).not.toContain("href=\"javascript:");
     expect(html).not.toContain("href=\"data:");
+  });
+
+  it("renders LIMS Registry strain and primer pills alongside construct wikilinks in LabNotesPanel (Issue #1)", () => {
+    const constructs = makeFixtureConstructs();
+    const limsDb = createDefaultLimsDatabase(constructs);
+    const registryEntities = limsDb.listEntities();
+    const strain = registryEntities.find((e) => e.prefix === "STR");
+    const oligo = registryEntities.find((e) => e.prefix === "OLG");
+    expect(strain?.registryId).toBe("STR-0001");
+    expect(oligo?.registryId).toBe("OLG-0001");
+
+    const notes: LabNote[] = [
+      {
+        id: "n-lims",
+        title: "Transformation & Colony PCR",
+        content: `Transformed [[@${constructs[0].name}]] into [[@STR-0001]] and screened with [[@OLG-0001]].`,
+        tags: ["transformation", "lims"],
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      <LeftSidebarRail
+        activeTab="notes"
+        onTabChange={noop}
+        constructs={constructs}
+        activeConstructId={constructs[0].id}
+        oligos={[]}
+        notes={notes}
+        activeNoteId="n-lims"
+        theme="dark"
+        onSelectConstruct={noop}
+        onImportFiles={noop}
+        onCreateConstruct={noop}
+        onDeleteConstruct={noop}
+        onExportConstruct={noop}
+        onOpenMigrationWizard={noop}
+        onAddOligo={noop}
+        onDeleteOligo={noop}
+        onSelectNote={noop}
+        onCreateNote={noop}
+        onUpdateNote={noop}
+        onDeleteNote={noop}
+        onOpenConstructByName={noop}
+        registryEntities={registryEntities}
+        onOpenRegistryEntity={noop}
+      />,
+    );
+
+    expect(html).toContain(constructs[0].name);
+    expect(html).toContain("STR-0001");
+    expect(html).toContain("NEB 5-alpha Competent E. coli");
+    expect(html).toContain("OLG-0001");
+    expect(html).toContain("M13-F (-20)");
+    expect(html).toContain("in LIMS Registry");
+    expect(html).toContain("Linked Constructs &amp; Registry");
   });
 });

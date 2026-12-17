@@ -12,8 +12,11 @@ import {
   createBaseConstruct,
   detectMoleculeType,
   fileStem,
+  isValidInsdcFeatureKey,
   normalizeFeatureType,
   resolveColor,
+  sanitizeInsdcQualifierKey,
+  sanitizeSingleLineHeader,
   toText,
 } from "./utils";
 
@@ -259,18 +262,20 @@ function formatEmblQualifier(
   value: string,
   unquoted = false
 ): string[] {
+  const safeKey = sanitizeInsdcQualifierKey(key);
+  if (!safeKey || !/[A-Za-z0-9]/.test(safeKey)) return [];
   const prefix = "FT                   ";
   const normalized = value.replace(/\r\n?/g, "\n");
   if (unquoted) {
-    return [`${prefix}/${key}=${normalized.replace(/\n+/g, " ").trim()}`];
+    return [`${prefix}/${safeKey}=${normalized.replace(/\n+/g, " ").trim()}`];
   }
   const escaped = normalized.replace(/"/g, '""');
   const parts = escaped.split("\n");
   if (parts.length === 1) {
-    return [`${prefix}/${key}="${parts[0]}"`];
+    return [`${prefix}/${safeKey}="${parts[0]}"`];
   }
   const out: string[] = [];
-  out.push(`${prefix}/${key}="${parts[0]}`);
+  out.push(`${prefix}/${safeKey}="${parts[0]}`);
   for (let i = 1; i < parts.length - 1; i++) {
     out.push(`${prefix}${parts[i]}`);
   }
@@ -292,7 +297,11 @@ export function writeEmbl(construct: Construct): string {
           ? "ss-DNA"
           : "other DNA";
   const unit = construct.moleculeType === "protein" ? "AA" : "BP";
-  const accession = construct.metadata.inventory?.ncbiAccession ?? idName;
+  const accession =
+    sanitizeSingleLineHeader(construct.metadata.inventory?.ncbiAccession ?? idName).replace(
+      /;/g,
+      ""
+    ) || idName;
 
   lines.push(
     `ID   ${idName}; SV 1; ${topo}; ${molClass}; SYN; UNC; ${construct.sequence.length} ${unit}.`
@@ -311,11 +320,15 @@ export function writeEmbl(construct: Construct): string {
   for (const f of construct.features) {
     const origKey = f.qualifiers?._gb_key?.[0];
     const keyStr =
-      origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
+      origKey && isValidInsdcFeatureKey(origKey) && normalizeFeatureType(origKey) === f.type
+        ? origKey
+        : f.type;
     const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
     const rawSegStrands = f.qualifiers?._gb_segment_strands;
     const segStrands =
-      rawSegStrands && rawSegStrands.length === f.segments.length
+      rawSegStrands &&
+      rawSegStrands.length === f.segments.length &&
+      rawSegStrands.every((s) => s === "1" || s === "-1")
         ? rawSegStrands.map((s) => (s === "-1" ? -1 : 1) as 1 | -1)
         : undefined;
     const loc = formatGenBankLocation(
@@ -350,11 +363,13 @@ export function writeEmbl(construct: Construct): string {
           continue;
         }
         for (const v of vals) {
+          const safeK = sanitizeInsdcQualifierKey(k);
           if (
-            VALUELESS_GENBANK_QUALIFIERS.has(k) &&
+            safeK &&
+            VALUELESS_GENBANK_QUALIFIERS.has(safeK) &&
             (v.trim() === "true" || v.trim() === "")
           ) {
-            lines.push(`FT                   /${k}`);
+            lines.push(`FT                   /${safeK}`);
           } else {
             lines.push(...formatEmblQualifier(k, v));
           }

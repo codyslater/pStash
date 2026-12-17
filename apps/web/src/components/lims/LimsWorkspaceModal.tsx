@@ -27,6 +27,7 @@ import { StructuredElnTab } from "./StructuredElnTab";
 import { SchemaBuilderTab } from "./SchemaBuilderTab";
 
 export const LIMS_STORAGE_KEY = "pstash.lims.v1";
+export const LIMS_UPDATED_EVENT = "pstash:lims-updated";
 
 export interface LimsWorkspaceModalProps {
   isOpen: boolean;
@@ -35,6 +36,7 @@ export interface LimsWorkspaceModalProps {
   constructs?: Construct[];
   activeConstruct?: Construct | null;
   initialTab?: LimsWorkspaceTab;
+  initialEntityId?: string | null;
   onSelectConstruct?: (constructId: string) => void;
   onNotify?: (toast: {
     kind: "info" | "success" | "warning" | "error";
@@ -43,7 +45,7 @@ export interface LimsWorkspaceModalProps {
   }) => void;
 }
 
-function loadOrCreateLimsDb(constructs: Construct[] = []): LimsDatabase {
+export function loadOrCreateLimsDb(constructs: Construct[] = []): LimsDatabase {
   if (typeof window !== "undefined") {
     try {
       const raw = window.localStorage.getItem(LIMS_STORAGE_KEY);
@@ -53,6 +55,13 @@ function loadOrCreateLimsDb(constructs: Construct[] = []): LimsDatabase {
     } catch {
       // Fall back to default seeded database if stored JSON is invalid
     }
+    const seeded = createDefaultLimsDatabase(constructs);
+    try {
+      window.localStorage.setItem(LIMS_STORAGE_KEY, seeded.toJSON());
+    } catch {
+      // Ignore storage write errors (e.g., quota or restricted storage)
+    }
+    return seeded;
   }
   return createDefaultLimsDatabase(constructs);
 }
@@ -64,6 +73,7 @@ export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
   constructs = [],
   activeConstruct,
   initialTab = "registry",
+  initialEntityId = null,
   onSelectConstruct,
   onNotify,
 }) => {
@@ -82,14 +92,30 @@ export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setActiveTab(initialTab);
+      const latestDb = loadOrCreateLimsDb(constructs);
+      setDb(latestDb);
+      if (initialEntityId) {
+        const matched =
+          latestDb.getEntity(initialEntityId) ??
+          latestDb
+            .listEntities()
+            .find(
+              (e) =>
+                e.registryId.toLowerCase() === initialEntityId.toLowerCase(),
+            );
+        setActiveTab("registry");
+        setSelectedEntityId(matched?.id ?? initialEntityId);
+      } else {
+        setActiveTab(initialTab);
+      }
     }
-  }, [isOpen, initialTab]);
+  }, [isOpen, initialTab, initialEntityId, constructs]);
 
   const persistDb = (targetDb: LimsDatabase = db) => {
     if (typeof window !== "undefined") {
       try {
         window.localStorage.setItem(LIMS_STORAGE_KEY, targetDb.toJSON());
+        window.dispatchEvent(new Event(LIMS_UPDATED_EVENT));
       } catch {
         // Ignore storage quota errors gracefully
       }

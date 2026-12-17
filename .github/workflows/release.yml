@@ -16,19 +16,22 @@ permissions:
 
 jobs:
   publish-tauri:
-    name: Build & Release (${{ matrix.platform }})
+    name: Build Desktop Bundles (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
+            artifact_name: bundle-macos
             rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin"
             tauri_args: "--target universal-apple-darwin --bundles app,dmg"
           - platform: windows-latest
+            artifact_name: bundle-windows
             rust_targets: ""
             tauri_args: "--bundles msi,nsis"
           - platform: ubuntu-latest
+            artifact_name: bundle-linux
             rust_targets: ""
             tauri_args: "--bundles deb,appimage"
 
@@ -79,24 +82,66 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Build Tauri bundles & upload to GitHub Release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Tauri desktop bundles
+        run: npx --workspace=@pstash/desktop tauri build ${{ matrix.tauri_args }}
+
+      - name: Collect release assets
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cp apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg release-assets/
+            tar -czf release-assets/pStash_universal.app.tar.gz -C apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos pStash.app
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-assets/
+            cp apps/desktop/src-tauri/target/release/bundle/msi/*.msi release-assets/
+          else
+            cp apps/desktop/src-tauri/target/release/bundle/deb/*.deb release-assets/
+            cp apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage release-assets/
+          fi
+          ls -lh release-assets
+
+      - name: Upload platform bundle artifact
+        uses: actions/upload-artifact@v4
         with:
-          projectPath: apps/desktop
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          releaseName: "pStash ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}"
-          releaseBody: |
-            Native desktop installers for **pStash** (macOS Universal Apple Silicon + Intel `.dmg`, Windows `.msi` & `.exe`, Linux x64 `.deb` & `.AppImage`).
+          name: ${{ matrix.artifact_name }}
+          path: release-assets/*
+          if-no-files-found: error
 
-            ### macOS First-Launch Note (Unsigned Open-Source Build)
-            After dragging `pStash.app` into `/Applications`, if macOS Gatekeeper reports *"pStash is damaged and can't be opened"*, clear the quarantine attribute once in Terminal:
-            ```bash
-            xattr -cr /Applications/pStash.app
-            ```
+  publish-release:
+    name: Publish Atomic GitHub Release
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-            See [`CHANGELOG.md`](https://github.com/jameshyojaelee/pStash/blob/main/CHANGELOG.md) for the full list of changes.
-          releaseDraft: false
-          prerelease: false
-          args: ${{ matrix.tauri_args }}
+      - name: Download all platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: all-release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          ls -lh all-release-assets
+          cat > /tmp/release-body.md <<'EOF'
+          Native desktop installers for **pStash** (macOS Universal Apple Silicon + Intel `.dmg`, Windows `.msi` & `.exe`, Linux x64 `.deb` & `.AppImage`).
+
+          ### macOS First-Launch Note (Unsigned Open-Source Build)
+          After dragging `pStash.app` into `/Applications`, if macOS Gatekeeper reports *"pStash is damaged and can't be opened"*, clear the quarantine attribute once in Terminal:
+          ```bash
+          xattr -cr /Applications/pStash.app
+          ```
+
+          See [`CHANGELOG.md`](https://github.com/jameshyojaelee/pStash/blob/main/CHANGELOG.md) for the full list of changes.
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" all-release-assets/* --clobber
+            gh release edit "$TAG_NAME" --title "pStash $TAG_NAME" --notes-file /tmp/release-body.md --draft=false --prerelease=false
+          else
+            gh release create "$TAG_NAME" all-release-assets/* --title "pStash $TAG_NAME" --notes-file /tmp/release-body.md
+          fi

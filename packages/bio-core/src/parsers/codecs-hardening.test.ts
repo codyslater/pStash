@@ -907,3 +907,115 @@ describe("Hardening 4: SnapGene roundtrip fidelity (qualifiers, HTML/XML scanner
     expect(rt2.history[3].parentIds).toEqual(["sg-node-step-3"]);
   });
 });
+
+describe("Issue #5: INSDC feature-key, qualifier-key, and internal-metadata sanitization", () => {
+  it("prevents decoded GFF3 newlines/quotes in attribute keys from corrupting GenBank or EMBL exports", () => {
+    const gff =
+      [
+        "##gff-version 3",
+        "##sequence-region pTest 1 60",
+        "pTest\tTest\tCDS\t1\t30\t.\t+\t0\tID=c1;Name=eGFP;Target%20site=EcoRI;note_x%3D%22ok%22%0AORIGIN%0A%20%20%20%20%20%20%20%201%20aaaaaaaaaa%0A%2F%2F%0A%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20%20extra=val",
+        "##FASTA",
+        ">pTest",
+        "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGAC",
+      ].join("\n") + "\n";
+
+    const parsed = parseGff3(gff, "test.gff3").constructs[0];
+    expect(parsed.sequence.length).toBe(60);
+
+    const gb = writeGenBank(parsed);
+    expect(gb).not.toMatch(/\nORIGIN\s*\n\s+1\s+aaaaaaaaaa/i);
+    const rtGb = parseGenBank(gb);
+    expect(rtGb.sequence).toBe(
+      "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGAC"
+    );
+    expect(rtGb.features[0].qualifiers?.Target_site).toEqual(["EcoRI"]);
+
+    const embl = writeEmbl(parsed);
+    const rtEmbl = parseEmbl(embl);
+    expect(rtEmbl.sequence).toBe(
+      "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGAC"
+    );
+  });
+
+  it("ignores unsafe _gb_key values with spaces, newlines, or SO-term framing smuggling and strips untrusted _ keys from GFF3/.pstash.json", () => {
+    const seq = "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTGGTGCCCATCCTGGTCGAGCTGGAC";
+    const malicious = createBaseConstruct({
+      name: "SanitizeTest",
+      sequence: seq,
+      topology: "circular",
+    });
+    malicious.metadata.inventory = {
+      ncbiAccession: "ACC123\nORIGIN\n        1 aaaaaaaaaa\n//",
+    };
+    malicious.metadata.customFields = {
+      gb_version: "ACC123.1\n//",
+    };
+    malicious.features = [
+      {
+        id: "f1",
+        name: "BadKey",
+        type: "misc_feature",
+        segments: [{ start: 0, end: 30 }],
+        strand: 1,
+        color: "#6366F1",
+        qualifiers: {
+          _gb_key: ["misc_feature\nORIGIN\n        1 aaaaaaaaaa\n//"],
+          _gb_segment_strands: ["-1", "1"], // length mismatch (ignored)
+          "bad key\n//": ["val"],
+        },
+      },
+      {
+        id: "f2",
+        name: "SoSmuggle",
+        type: "promoter",
+        segments: [{ start: 0, end: 30 }],
+        strand: 1,
+        color: "#6366F1",
+        qualifiers: {
+          _gb_key: ["bad SO:0000167 key\nORIGIN"],
+        },
+      },
+    ];
+
+    const gb = writeGenBank(malicious);
+    const rtGb = parseGenBank(gb);
+    expect(rtGb.sequence).toBe(seq);
+    expect(rtGb.features[0].type).toBe("misc_feature");
+    expect(rtGb.features[1].type).toBe("promoter");
+    expect(gb).not.toContain("/bad key");
+    expect(gb).not.toContain("        1 aaaaaaaaaa");
+
+    const embl = writeEmbl(malicious);
+    const rtEmbl = parseEmbl(embl);
+    expect(rtEmbl.sequence).toBe(seq);
+    expect(rtEmbl.features[0].type).toBe("misc_feature");
+    expect(rtEmbl.features[1].type).toBe("promoter");
+
+    // External GFF3 cannot smuggle `_gb_key` or `_gb_segment_strands`
+    const gffSmuggle =
+      [
+        "##gff-version 3",
+        "##sequence-region pSmug 1 60",
+        "pSmug\tTest\tCDS\t1\t30\t.\t+\t0\tID=c1;Name=CDS1;_gb_key=CDS%20SO:0000167%0A;_gb_segment_strands=-1,1;%5Fgb_key=bogus",
+        "pSmug\tTest\tCDS\t31\t60\t.\t+\t0\tID=c1;Name=CDS1",
+        "##FASTA",
+        `>pSmug\n${seq}`,
+      ].join("\n") + "\n";
+    const parsedSmuggle = parseGff3(gffSmuggle).constructs[0];
+    expect(parsedSmuggle.features[0].qualifiers?._gb_key).toBeUndefined();
+    expect(parsedSmuggle.features[0].qualifiers?._gb_segment_strands).toBeUndefined();
+    const gbSmuggle = writeGenBank(parsedSmuggle);
+    expect(gbSmuggle).toContain("join(1..30,31..60)");
+    expect(gbSmuggle).not.toContain("complement(1..30)");
+
+    // `.pstash.json` drops invalid `_gb_key` / `_gb_segment_strands` while preserving valid GenBank roundtrip
+    const pstashPayload = JSON.parse(writePstash(malicious)) as Construct;
+    const validated = parsePstash(JSON.stringify(pstashPayload));
+    expect(validated.features[0].qualifiers?._gb_key).toBeUndefined();
+    expect(validated.features[0].qualifiers?._gb_segment_strands).toBeUndefined();
+    expect(validated.features[1].qualifiers?._gb_key).toBeUndefined();
+    expect(writeGenBank(validated)).toContain("LOCUS       SanitizeTest");
+    expect(parseGenBank(writeGenBank(validated)).sequence).toBe(seq);
+  });
+});

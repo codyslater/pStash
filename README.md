@@ -26,7 +26,7 @@
 </p>
 <p>
   <a href="#cli--ai-agents">
-    <img src="docs/assets/btn-cli.svg" alt="CLI & 50-Tool MCP Server" height="48" />
+    <img src="docs/assets/btn-cli.svg" alt="CLI & 51-Tool MCP Server" height="48" />
   </a>
   &nbsp;
   <a href="#run-locally">

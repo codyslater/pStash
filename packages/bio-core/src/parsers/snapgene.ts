@@ -376,8 +376,10 @@ function decodeFeaturesXml(
     const qualifiers: Record<string, string[]> = {};
     const qEls = extractTopLevelElements(el.body, "Q");
     for (const qEl of qEls) {
-      const qName = qEl.attrs.name;
-      if (!qName) continue;
+      const rawQName = qEl.attrs.name;
+      if (!rawQName) continue;
+      const qName = rawQName.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+      if (!qName || qName.startsWith("_")) continue;
       const vEls = extractTopLevelElements(qEl.body, "V");
       const values: string[] = [];
       for (const vEl of vEls) {

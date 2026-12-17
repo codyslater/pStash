@@ -96,9 +96,20 @@ export function parseGff3(
       if (!trimmed) continue;
       const eq = trimmed.indexOf("=");
       if (eq === -1) continue;
-      const k = decodeGffAttr(trimmed.slice(0, eq).trim());
+      const decodedKey = decodeGffAttr(trimmed.slice(0, eq).trim())
+        .replace(/[\x00-\x1f\x7f]+/g, " ")
+        .trim();
+      // Drop `_`-prefixed internal metadata keys so external GFF3 cannot spoof `_gb_key` / `_gb_segment_strands` / `_gff_phases`.
+      if (!decodedKey || decodedKey.startsWith("_")) continue;
+      // Normalize any whitespace, quotes, `=`, or `/` inside external attribute keys
+      const safeKey = /[\s="'/]/.test(decodedKey)
+        ? decodedKey.replace(/[\s="'/]+/g, "_").replace(/^_+|_+$/g, "")
+        : decodedKey;
+      if (!safeKey) continue;
       const rawVals = trimmed.slice(eq + 1).split(",");
-      attrs[k] = rawVals.map((v) => decodeGffAttr(v.trim()));
+      const decodedVals = rawVals.map((v) => decodeGffAttr(v.trim()));
+      if (!attrs[safeKey]) attrs[safeKey] = [];
+      attrs[safeKey].push(...decodedVals);
     }
 
     const hasNonCircularQualifiers = Object.keys(attrs).some(

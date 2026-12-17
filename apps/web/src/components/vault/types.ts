@@ -4,6 +4,7 @@ import type {
   Primer,
   VerificationStatus,
 } from "@pstash/bio-core";
+import type { RegistryEntity } from "@pstash/lims-core";
 
 export type SidebarTab = "vault" | "oligos" | "notes";
 
@@ -62,6 +63,8 @@ export interface LeftSidebarRailProps {
   onUpdateNote: (note: LabNote) => void;
   onDeleteNote: (id: string) => void;
   onOpenConstructByName: (name: string) => void;
+  registryEntities?: RegistryEntity[];
+  onOpenRegistryEntity?: (entityId: string) => void;
 }
 
 export interface VaultExplorerProps {
@@ -109,6 +112,8 @@ export interface LabNotesPanelProps {
   onUpdateNote: (note: LabNote) => void;
   onDeleteNote: (id: string) => void;
   onOpenConstructByName: (name: string) => void;
+  registryEntities?: RegistryEntity[];
+  onOpenRegistryEntity?: (entityId: string) => void;
 }
 
 /**

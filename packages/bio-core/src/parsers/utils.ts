@@ -822,6 +822,35 @@ export function normalizeOneBasedRange(
   ];
 }
 
+/** Return true iff `key` is a valid single-token INSDC feature key (no spaces/newlines/control chars). */
+export const INSDC_FEATURE_KEY_RE = /^[A-Za-z0-9_'-]{1,20}$/;
+
+export function isValidInsdcFeatureKey(key: string): boolean {
+  return INSDC_FEATURE_KEY_RE.test(key);
+}
+
+/**
+ * Sanitize an INSDC qualifier key so control chars, newlines, quotes, `=`, `/`,
+ * and spaces can never break GenBank/EMBL line framing or inject column-0 tokens.
+ * Strips leading underscores so external keys cannot spoof internal `_`-prefixed keys.
+ */
+export function sanitizeInsdcQualifierKey(rawKey: string): string {
+  return rawKey
+    .replace(/[\x00-\x1f\x7f]+/g, "_")
+    .trim()
+    .replace(/\s+/g, "_")
+    .replace(/[^A-Za-z0-9_.-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/** Collapse newlines and control characters inside single-line header fields (ACCESSION, VERSION, ID, AC). */
+export function sanitizeSingleLineHeader(value: string): string {
+  return value
+    .replace(/[\r\n\x00-\x1f\x7f]+[ \t]*/g, " ")
+    .trim();
+}
+
 /** Map a SnapGene directionality value to pStash Strand. */
 export function snapGeneDirToStrand(dir: number | string | undefined): Strand {
   const n = typeof dir === "string" ? parseInt(dir, 10) : dir;

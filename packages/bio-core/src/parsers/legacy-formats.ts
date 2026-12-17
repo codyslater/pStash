@@ -576,12 +576,13 @@ function parseGeneiousXmlDocument(
     const qualifiers: Record<string, string[]> = {};
     const qualBlocks = xmlAllBlocks(block, "qualifier");
     for (const qb of qualBlocks) {
-      const qName = xmlTagValue(qb, "name");
+      const rawQName = xmlTagValue(qb, "name");
       const qVal = xmlTagValue(qb, "value");
-      if (qName && qVal !== undefined) {
-        if (!qualifiers[qName]) qualifiers[qName] = [];
-        qualifiers[qName].push(qVal);
-      }
+      if (!rawQName || qVal === undefined) continue;
+      const qName = rawQName.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+      if (!qName || qName.startsWith("_")) continue;
+      if (!qualifiers[qName]) qualifiers[qName] = [];
+      qualifiers[qName].push(qVal);
     }
 
     const rawColor =

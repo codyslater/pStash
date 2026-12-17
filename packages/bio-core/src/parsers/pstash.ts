@@ -16,7 +16,9 @@ import type {
 } from "../types/construct";
 import {
   defaultFeatureColor,
+  isValidInsdcFeatureKey,
   normalizeFeatureType,
+  sanitizeInsdcQualifierKey,
   toText,
 } from "./utils";
 
@@ -114,13 +116,54 @@ function validateFeature(
     }
     const cleanQ: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(rawFeat.qualifiers)) {
-      if (Array.isArray(v)) {
-        cleanQ[k] = v.filter((x): x is string => typeof x === "string");
-      } else if (typeof v === "string") {
-        cleanQ[k] = [v];
+      const arr = Array.isArray(v)
+        ? v.filter((x): x is string => typeof x === "string")
+        : typeof v === "string"
+          ? [v]
+          : [];
+      if (arr.length === 0) continue;
+
+      if (k === "_gb_key") {
+        if (isValidInsdcFeatureKey(arr[0]) && normalizeFeatureType(arr[0]) === type) {
+          cleanQ._gb_key = [arr[0]];
+        }
+        continue;
       }
+      if (k === "_gb_segment_strands") {
+        if (arr.length === segments.length && arr.every((s) => s === "1" || s === "-1")) {
+          cleanQ._gb_segment_strands = arr;
+        }
+        continue;
+      }
+      if (k === "_gff_phases") {
+        if (
+          arr.length === segments.length &&
+          arr.every((p) => p === "0" || p === "1" || p === "2" || p === ".")
+        ) {
+          cleanQ._gff_phases = arr;
+        }
+        continue;
+      }
+      if (k.startsWith("_")) {
+        continue;
+      }
+
+      // Preserve safe printable Geneious/GFF3 keys (e.g. `5' extension`, `.color`) while blocking newlines/control chars/=/\"//
+      const cleanedKey = k
+        .replace(/[\x00-\x1f\x7f="/]+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .trim();
+      const safeKey =
+        cleanedKey && !cleanedKey.startsWith("_")
+          ? cleanedKey
+          : sanitizeInsdcQualifierKey(k);
+      if (!safeKey || safeKey.startsWith("_")) continue;
+      if (!cleanQ[safeKey]) cleanQ[safeKey] = [];
+      cleanQ[safeKey].push(...arr);
     }
-    qualifiers = cleanQ;
+    if (Object.keys(cleanQ).length > 0) {
+      qualifiers = cleanQ;
+    }
   }
 
   const translationTable =

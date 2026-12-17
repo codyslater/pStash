@@ -37,6 +37,8 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
   onUpdateNote,
   onDeleteNote,
   onOpenConstructByName,
+  registryEntities,
+  onOpenRegistryEntity,
 }) => {
   const t = getRailTheme(theme);
   const idPrefix = useId();
@@ -175,6 +177,8 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
             onUpdateNote={onUpdateNote}
             onDeleteNote={onDeleteNote}
             onOpenConstructByName={onOpenConstructByName}
+            registryEntities={registryEntities}
+            onOpenRegistryEntity={onOpenRegistryEntity}
           />
         )}
       </div>

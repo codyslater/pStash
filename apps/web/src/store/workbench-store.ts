@@ -1070,6 +1070,7 @@ export interface WorkbenchState {
   settingsOpen: boolean;
   migrationWizardOpen: boolean;
   limsOpen: boolean;
+  limsSelectedEntityId: string | null;
   findBarOpen: boolean;
   newConstructOpen: boolean;
   quickStartOpen: boolean;
@@ -1145,6 +1146,7 @@ export interface WorkbenchState {
   setSettingsOpen: (open: boolean) => void;
   setMigrationWizardOpen: (open: boolean) => void;
   setLimsOpen: (open: boolean) => void;
+  openLimsEntity: (entityId: string) => void;
   setFindBarOpen: (open: boolean) => void;
   setNewConstructOpen: (open: boolean) => void;
   setQuickStartOpen: (open: boolean) => void;
@@ -1408,6 +1410,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   settingsOpen: false,
   migrationWizardOpen: false,
   limsOpen: false,
+  limsSelectedEntityId: null,
   findBarOpen: false,
   newConstructOpen: false,
   quickStartOpen: !initialQuickStartDismissed && persistedDocs === null,
@@ -1706,7 +1709,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setMigrationWizardOpen: (migrationWizardOpen) => set({ migrationWizardOpen }),
-  setLimsOpen: (limsOpen) => set({ limsOpen }),
+  setLimsOpen: (limsOpen) =>
+    set((state) => ({
+      limsOpen,
+      limsSelectedEntityId: limsOpen ? state.limsSelectedEntityId : null,
+    })),
+  openLimsEntity: (entityId) =>
+    set({ limsOpen: true, limsSelectedEntityId: entityId }),
   setFindBarOpen: (findBarOpen) => set({ findBarOpen }),
   setNewConstructOpen: (newConstructOpen) => set({ newConstructOpen }),
   setQuickStartOpen: (quickStartOpen) => set({ quickStartOpen }),
