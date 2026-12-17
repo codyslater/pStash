@@ -44,6 +44,8 @@ Use \`pstash ... --json\` for fast, zero-bloat deterministic bioinformatics in s
 - \`pstash primers check <seq> [pairSeq] --polymerase q5 --json\` — SantaLucia + Owczarzy Tm/Ta, hairpins & dimers.
 - \`pstash primers order <file> --format idt_bulk_tsv --json\` — IDT/Twist/GenScript order export.
 - \`pstash verify <ref> <reads...> [--ab1|--fastq] [--contig] --json\` — Sanger \`.ab1\` & Plasmidsaurus Nanopore verification (with \`--contig\` de novo Sanger contig pre-assembly; exits \`0\` verified / \`1\` mismatches!).
+- \`pstash order plan <constructs.tsv|manifest.json> --out <dir> [--vault <dir>] [--inventory <sheet> ...] [--save-constructs] [--sync] --json\` — Plan a mixed batch of cloning, PCR and synthesis constructs into deduplicated, reuse-checked IDT/Twist upload files, PCR/cloning tables, expected gel and a ledger (offline).
+- \`pstash order export <items> --format <idt_bulk_csv|idt_plate|idt_gblocks_csv|idt_eblocks_plate|idt_opools_csv|twist_gene_fragments_csv|twist_clonal_genes_csv> [--inventory <sheet>] --json\` — One fail-closed vendor upload sheet; \`pstash order check-twist|check-idt <file> [--kind ...]\` — offline published-limit screens; \`pstash order import <sheet> --vault <dir>\` — add a past order sheet to the vault inventory.
 - \`pstash contig <traces...> [--mode auto|reference_guided|de_novo] [--reference <ref>] [--transfer-features] [-o <out>] --json\` — Assemble Sanger \`.ab1\`/\`.scf\`/\`.ztr\` traces into circular or linear contigs.
 - \`pstash crispr <file> --cas SpCas9 [--feature <name>] --top 10 --json\` — Doench Rule Set 2 ranked gRNAs + cloning oligos.
 - \`pstash codon-opt <file> --organism human --avoid BsaI,BsmBI [-o <out>] --json\` — Host codon optimization with 100% protein identity.

@@ -22,6 +22,7 @@ import { registerDomesticateCommand } from "./commands/domesticate";
 import { registerInspectCommand } from "./commands/inspect";
 import { registerInstallAgentCommand } from "./commands/install-agent";
 import { registerMigrateCommand } from "./commands/migrate";
+import { registerOrderCommand } from "./commands/order";
 import { registerPrimersCommand } from "./commands/primers";
 import { registerVerifyCommand } from "./commands/verify";
 import { registerWorkspaceCommands } from "./commands/workspace";
@@ -89,6 +90,7 @@ export function createProgram(): Command {
   registerAnnotateCommand(program);
   registerDigestCommand(program);
   registerCloneCommand(program);
+  registerOrderCommand(program);
   registerDomesticateCommand(program);
   registerPrimersCommand(program);
   registerVerifyCommand(program);
