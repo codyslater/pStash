@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.6] - 2026-12-17
+
+### Fixed & Hardened
+
+- **Desktop Installers, Vault Containment & Loopback Bridge:** Blocked `vault_write_file` and Drive exports from displacing or overwriting the vault root, subdirectories, or symlinks (`fs_vault.rs`, `integrations.rs`); packaged standalone `.mjs` CLI and MCP Server bundles inside Desktop release installers and resolved them cleanly across macOS, Windows, and Linux (`agent_setup.rs`, `tauri.conf.json`, `build:desktop-resources`); added `~/.pstash/ws-bridge.json` (`0600`) runtime discovery so CLI/MCP `SyncBridge` authenticate unconditionally with `mcp_bridge.rs`; fixed `plugins.shell.open` URL regex in `tauri.conf.json`.
+- **Sync Server/Client, Compliance, Genome API, MCP & CLI:** Added unhandled WebSocket `'error'` handlers to prevent `sync-server` crashes on oversized/malformed frames; serialized e-signature transitions behind per-document mutexes and enforced read-only immutability once records enter `in_review` or `witnessed`; fixed `presenceDocs` cleanup and tuple keys across `sync-server`; preserved 3-way merged DNA sequences and RGA block order in `PstashSyncClient` plus subprotocol/reconnect hygiene; fixed `VaultManager` dangling-symlink escapes; enforced `HTTP 413` body limits in HTTP MCP; fixed `cloning_compose_plan` >40 construct lookup, `genome-api` integer/Cas-enzyme/IPv6 checks, `docker-compose.yml` secrets, and CLI/SDK validation edge cases.
+- **Cloning, CRISPR/Cas13, Codon Optimization & Verification Accuracy:** Preserved biological 5'->3' order when remapping origin-wrapping features in cloning (`utils.ts`); upgraded `makeSynthesizable` for multi-exon CDS extraction/splicing, preserved `T/U` in RNA constructs, and fixed `-1` strand unannotated frame anchoring; added 5'-PAM bulge support for `Cas12a`, fixed repetitive HDR flank truncation & `winStart` insertions in `amplicon-ngs`, enabled circular origin-wrapping `-1` targets in `designCas13Guides`, swapped genomic Cas13 PFS strand slicing, and restored positive Turner loop penalties in `foldRnaMfe`; fixed `pairwise` `>25%` deletion escalation and `contigToConstruct` indel/100%-wrap deduplication.
+- **LIMS, Migration, Exporters & Canvases:** Made `transferVolume` atomic with finite positive volume checks and `"discarded"` guards; enforced signed/archived ELN locks before table mutations; hardened SnapGene `.plist` null-prototype formatting & dotted-key prototype pollution guards; added formula-injection escaping in liquid-handler & primer CSV/TSV exporters; rendered caret (`start === end`) features as radial ticks in `exportCircularMapSvg`; fixed origin-wrapping feature/primer clipping in `CircularMapCanvas`, `-1` wrapping codon frames in `SequenceCanvas`, Google OAuth auto-refresh across Copilot/Proposal/Campaign views, and `undo()`/`redo()` verification state restoration.
+
+---
+
 ## [0.1.5] - 2026-12-17
 
 ### Security & Hardening
