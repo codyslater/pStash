@@ -32,7 +32,7 @@ import {
 import { REBASE_ENZYMES } from "@pstash/bio-data";
 import { FONT_PRESET_LIST, UI_SCALE_LIST } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
-import { ConfirmModal, formatShortcut, getTauriInvoke, useModalFocusTrap } from "../common";
+import { ConfirmModal, detectPlatform, formatShortcut, getTauriInvoke, useModalFocusTrap } from "../common";
 import { IntegrationsSettingsTab } from "./IntegrationsSettingsTab";
 
 type SettingsTab = "general" | "libraries" | "agents" | "integrations";
@@ -123,6 +123,17 @@ interface AgentCardMeta {
   fallbackConfig: string;
 }
 
+function claudeDesktopDefaultPath(): string {
+  switch (detectPlatform()) {
+    case "win32":
+      return "%APPDATA%\\Claude\\claude_desktop_config.json";
+    case "linux":
+      return "~/.config/Claude/claude_desktop_config.json";
+    default:
+      return "~/Library/Application Support/Claude/claude_desktop_config.json";
+  }
+}
+
 const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
   {
     id: "claude_code",
@@ -141,8 +152,7 @@ const LOCAL_AGENT_CARDS: AgentCardMeta[] = [
     subtitle: "Claude Desktop & Cowork · Auto OS config path",
     badge: "JSON MCP",
     cliTarget: "claude-desktop",
-    defaultDisplayPath:
-      "~/Library/Application Support/Claude/claude_desktop_config.json",
+    defaultDisplayPath: claudeDesktopDefaultPath(),
     fallbackConfig: `{\n  "mcpServers": {\n    "pstash": {\n      "command": "pstash",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {
@@ -186,7 +196,7 @@ const AI_AGENT_SNIPPETS: Array<{
     name: "Claude Desktop / Cowork",
     badge: "MCP JSON",
     fileHint:
-      "~/Library/Application Support/Claude/claude_desktop_config.json (macOS) · %APPDATA%\\Claude\\claude_desktop_config.json (Win)",
+      "~/Library/Application Support/Claude/claude_desktop_config.json (macOS) · %APPDATA%\\Claude\\claude_desktop_config.json (Win) · ~/.config/Claude/claude_desktop_config.json (Linux)",
     code: `# Auto-merge with timestamped .bak backup:\npstash install-agent claude-desktop\n\n{\n  "mcpServers": {\n    "pstash": {\n      "command": "pstash",\n      "args": ["mcp"]\n    }\n  }\n}`,
   },
   {

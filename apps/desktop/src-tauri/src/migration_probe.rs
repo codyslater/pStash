@@ -633,6 +633,7 @@ fn read_single_migration_file(
         return None;
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut bytes = fs::read(path).ok()?;
 
     // On macOS, convert binary plists (`bplist00`) to XML1 via `plutil` so the pure-TS parser reads them cleanly.

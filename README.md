@@ -94,6 +94,7 @@ pstash install-agent all --vault .
 npm run build:web
 npm run build:mac --workspace=@pstash/desktop   # macOS .app + .dmg
 npm run build:win --workspace=@pstash/desktop   # Windows .msi + .exe
+npm run build:linux --workspace=@pstash/desktop # Linux .deb + .AppImage (Debian/Ubuntu: apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf libxdo-dev; needs Rust 1.94+)
 
 # Verify
 npm run typecheck && npm test
