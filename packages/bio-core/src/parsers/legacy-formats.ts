@@ -24,7 +24,6 @@ import { parseGenBankMulti } from "./genbank";
 import {
   createBaseConstruct,
   decodeLatin1,
-  decodeUtf8,
   defaultFeatureColor,
   detectMoleculeType,
   fileStem,
@@ -85,62 +84,134 @@ export function parseXdna(
   let pos = 112 + seqLen;
   let description: string | undefined;
   if (commentLen > 0 && pos + commentLen <= bytes.length) {
-    const rawComment = decodeUtf8(bytes.subarray(pos, pos + commentLen)).trim();
+    const rawComment = toText(bytes.subarray(pos, pos + commentLen)).trim();
     if (rawComment) description = rawComment;
     pos += commentLen;
   }
 
   const features: Feature[] = [];
-  // SerialCloner feature extension starts with 0xFF marker byte
-  if (pos < bytes.length && bytes[pos] === 0xff) {
-    pos++; // skip 0xFF marker
-    // SerialCloner stores a Pascal-like feature table:
-    // [headerFlag/extra: u8][featureCount: u8 or u32be] followed by features
-    // Support standard SerialCloner layout:
-    //   [extraByte: u8][numFeatures: u8] (or if bytes remaining start with pascal strings)
-    if (pos + 2 <= bytes.length) {
-      const readPascalStr = (): string => {
-        if (pos >= bytes.length) return "";
-        const len = bytes[pos++];
-        if (pos + len > bytes.length) return "";
-        const s = decodeUtf8(bytes.subarray(pos, pos + len));
-        pos += len;
-        return s;
+  if (pos < bytes.length) {
+    const readPascalStr = (): string => {
+      if (pos >= bytes.length) return "";
+      const len = bytes[pos++];
+      if (pos + len > bytes.length) {
+        pos = bytes.length;
+        return "";
+      }
+      const s = toText(bytes.subarray(pos, pos + len));
+      pos += len;
+      return s;
+    };
+
+    const looksLikeOverhangAt = (off: number): boolean => {
+      if (off >= bytes.length) return false;
+      const len1 = bytes[off];
+      if (len1 === 0 || len1 > 8 || off + 1 + len1 >= bytes.length) return false;
+      const s1 = decodeLatin1(bytes, off + 1, off + 1 + len1);
+      if (!/^-?\d+$/.test(s1)) return false;
+      const ohBytes1 = Math.abs(parseInt(s1, 10));
+      const off2 = off + 1 + len1 + ohBytes1;
+      if (off2 >= bytes.length) return false;
+      const len2 = bytes[off2];
+      if (len2 === 0 || len2 > 8 || off2 + 1 + len2 >= bytes.length) return false;
+      const s2 = decodeLatin1(bytes, off2 + 1, off2 + 1 + len2);
+      return /^-?\d+$/.test(s2);
+    };
+
+    const isLegacySyntheticMarker =
+      bytes[pos] === 0xff && bytes[111] !== 0xff && !looksLikeOverhangAt(pos + 1);
+
+    if (isLegacySyntheticMarker) {
+      // Legacy synthetic SerialCloner marker: [0xff][version: u8][count: u8]... (1-byte strand)
+      pos++; // skip 0xFF
+      if (pos + 2 <= bytes.length) {
+        pos++; // skip version byte
+        const count = bytes[pos++];
+        for (let i = 0; i < count && pos < bytes.length; i++) {
+          const name = readPascalStr();
+          const desc = readPascalStr();
+          const rawType = readPascalStr();
+          const startStr = readPascalStr();
+          const endStr = readPascalStr();
+          const strandByte = pos < bytes.length ? bytes[pos++] : 1;
+          const colorStr = readPascalStr();
+
+          const s1 = parseInt(startStr, 10);
+          const e1 = parseInt(endStr, 10);
+          if (Number.isNaN(s1) || Number.isNaN(e1)) break;
+
+          const type = normalizeFeatureType(rawType);
+          const strand: Strand = strandByte === 0 || strandByte === 2 ? -1 : 1;
+          const segments = normalizeOneBasedRange(
+            s1,
+            e1,
+            sequence.length,
+            topology === "circular"
+          );
+          features.push({
+            id: makeSlugId("xdna-feat", name || `feat-${i}`, i),
+            name: name || `Feature_${i + 1}`,
+            type,
+            segments,
+            strand,
+            color: colorStr ? resolveColor(colorStr, type) : defaultFeatureColor(type),
+            ...(desc ? { notes: desc.replace(/\r\n?/g, "\n") } : {}),
+          });
+        }
+      }
+    } else {
+      // Standard XDNA / SerialCloner binary overhang + feature table:
+      // [overhangFlag: u8][pStr 5'-oh (+ ohBytes)][pStr 3'-oh (+ ohBytes)][numFeatures: u8]
+      pos++; // skip overhangFlag byte
+      const skipOverhang = () => {
+        const lenStr = readPascalStr();
+        const ohLen = parseInt(lenStr, 10);
+        if (!Number.isNaN(ohLen) && ohLen !== 0) {
+          pos = Math.min(bytes.length, pos + Math.abs(ohLen));
+        }
       };
+      skipOverhang();
+      skipOverhang();
 
-      // Skip 1 version/format byte, then read feature count (u8)
-      pos++;
-      const count = bytes[pos++];
-      for (let i = 0; i < count && pos < bytes.length; i++) {
-        const name = readPascalStr();
-        const desc = readPascalStr();
-        const rawType = readPascalStr();
-        const startStr = readPascalStr();
-        const endStr = readPascalStr();
-        const strandByte = pos < bytes.length ? bytes[pos++] : 1;
-        const colorStr = readPascalStr();
+      if (pos < bytes.length) {
+        const count = bytes[pos++];
+        for (let i = 0; i < count && pos < bytes.length; i++) {
+          const name = readPascalStr();
+          const desc = readPascalStr();
+          const rawType = readPascalStr();
+          const startStr = readPascalStr();
+          const endStr = readPascalStr();
+          if (pos + 4 > bytes.length) break;
+          const strandByte = bytes[pos];
+          pos += 4; // consume all 4 per-feature flag bytes (strand, display, unk, arrow)
+          const colorStr = readPascalStr();
 
-        const s1 = parseInt(startStr, 10);
-        const e1 = parseInt(endStr, 10);
-        if (Number.isNaN(s1) || Number.isNaN(e1)) break;
+          let s1 = parseInt(startStr, 10);
+          let e1 = parseInt(endStr, 10);
+          if (Number.isNaN(s1) || Number.isNaN(e1)) break;
 
-        const type = normalizeFeatureType(rawType);
-        const strand: Strand = strandByte === 0 || strandByte === 2 ? -1 : 1;
-        const segments = normalizeOneBasedRange(
-          s1,
-          e1,
-          sequence.length,
-          topology === "circular"
-        );
-        features.push({
-          id: makeSlugId("xdna-feat", name || `feat-${i}`, i),
-          name: name || `Feature_${i + 1}`,
-          type,
-          segments,
-          strand,
-          color: colorStr ? resolveColor(colorStr, type) : defaultFeatureColor(type),
-          ...(desc ? { notes: desc } : {}),
-        });
+          const type = normalizeFeatureType(rawType);
+          const strand: Strand = strandByte === 0 || strandByte === 2 ? -1 : 1;
+          if (strand === -1) {
+            [s1, e1] = [e1, s1];
+          }
+          const segments = normalizeOneBasedRange(
+            s1,
+            e1,
+            sequence.length,
+            topology === "circular"
+          );
+          const cleanDesc = desc ? desc.replace(/\r\n?/g, "\n").trim() : undefined;
+          features.push({
+            id: makeSlugId("xdna-feat", name || `feat-${i}`, i),
+            name: name || `Feature_${i + 1}`,
+            type,
+            segments,
+            strand,
+            color: colorStr ? resolveColor(colorStr, type) : defaultFeatureColor(type),
+            ...(cleanDesc ? { notes: cleanDesc } : {}),
+          });
+        }
       }
     }
   }
@@ -210,7 +281,7 @@ export function parseVectorNtiMulti(
   const rawSeq = seqMatch
     ? seqMatch[1].replace(/[^A-Za-z*]/g, "").toUpperCase()
     : text
-        .split(/\r?\n/)
+        .split(/\r\n|\n|\r/)
         .filter((l) => !l.includes("|"))
         .join("")
         .replace(/[^A-Za-z*]/g, "")
@@ -297,17 +368,153 @@ function xmlAllBlocks(xml: string, tag: string): string[] {
   return results;
 }
 
+function findXmlTagEnd(xml: string, startIdx: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let i = startIdx; i < xml.length; i++) {
+    const ch = xml[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function extractRootElementBody(xml: string): string {
+  let pos = 0;
+  while (pos < xml.length) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) return xml;
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml[lt + 1] === "?" || xml[lt + 1] === "!") {
+      const end = xml.indexOf(">", lt + 2);
+      pos = end === -1 ? xml.length : end + 1;
+      continue;
+    }
+    const nameMatch = /^<([A-Za-z_][\w:.-]*)/.exec(xml.slice(lt));
+    if (!nameMatch) {
+      pos = lt + 1;
+      continue;
+    }
+    const rootTag = nameMatch[1];
+    const openEnd = findXmlTagEnd(xml, lt + 1 + rootTag.length);
+    if (openEnd === -1) return xml;
+    if (xml.slice(lt, openEnd).trimEnd().endsWith("/")) return "";
+    const closeIdx = xml.lastIndexOf(`</${rootTag}>`);
+    return closeIdx > openEnd ? xml.slice(openEnd + 1, closeIdx) : xml.slice(openEnd + 1);
+  }
+  return xml;
+}
+
+function extractDirectChildTagValue(rootBody: string, targetTag: string): string | undefined {
+  const targetLower = targetTag.toLowerCase();
+  let pos = 0;
+  while (pos < rootBody.length) {
+    const lt = rootBody.indexOf("<", pos);
+    if (lt === -1) return undefined;
+    if (rootBody.startsWith("<!--", lt)) {
+      const end = rootBody.indexOf("-->", lt + 4);
+      pos = end === -1 ? rootBody.length : end + 3;
+      continue;
+    }
+    if (rootBody.startsWith("<![CDATA[", lt)) {
+      const end = rootBody.indexOf("]]>", lt + 9);
+      pos = end === -1 ? rootBody.length : end + 3;
+      continue;
+    }
+    if (rootBody[lt + 1] === "?" || rootBody[lt + 1] === "/") {
+      const end = findXmlTagEnd(rootBody, lt + 2);
+      pos = end === -1 ? rootBody.length : end + 1;
+      continue;
+    }
+    const nameMatch = /^<([A-Za-z_][\w:.-]*)/.exec(rootBody.slice(lt));
+    if (!nameMatch) {
+      pos = lt + 1;
+      continue;
+    }
+    const tag = nameMatch[1];
+    const openEnd = findXmlTagEnd(rootBody, lt + 1 + tag.length);
+    if (openEnd === -1) return undefined;
+    const header = rootBody.slice(lt + 1 + tag.length, openEnd);
+    const selfClosing = header.trimEnd().endsWith("/");
+    if (selfClosing) {
+      if (tag.toLowerCase() === targetLower) return "";
+      pos = openEnd + 1;
+      continue;
+    }
+    // Skip to matching closing tag for `tag`
+    let depth = 1;
+    let scan = openEnd + 1;
+    let closeStart = rootBody.length;
+    let afterClose = rootBody.length;
+    const tagLower = tag.toLowerCase();
+    while (scan < rootBody.length) {
+      const innerLt = rootBody.indexOf("<", scan);
+      if (innerLt === -1) break;
+      if (rootBody.startsWith("<!--", innerLt)) {
+        const end = rootBody.indexOf("-->", innerLt + 4);
+        scan = end === -1 ? rootBody.length : end + 3;
+        continue;
+      }
+      if (rootBody.startsWith("<![CDATA[", innerLt)) {
+        const end = rootBody.indexOf("]]>", innerLt + 9);
+        scan = end === -1 ? rootBody.length : end + 3;
+        continue;
+      }
+      const isClose = rootBody[innerLt + 1] === "/";
+      const m = /^<\/?([A-Za-z_][\w:.-]*)/.exec(rootBody.slice(innerLt));
+      if (!m) {
+        scan = innerLt + 1;
+        continue;
+      }
+      const tokEnd = findXmlTagEnd(rootBody, innerLt + (isClose ? 2 : 1) + m[1].length);
+      if (tokEnd === -1) break;
+      if (m[1].toLowerCase() === tagLower) {
+        const tokSelfClose =
+          !isClose && rootBody.slice(innerLt + 1 + m[1].length, tokEnd).trimEnd().endsWith("/");
+        if (isClose) {
+          depth--;
+          if (depth === 0) {
+            closeStart = innerLt;
+            afterClose = tokEnd + 1;
+            break;
+          }
+        } else if (!tokSelfClose) {
+          depth++;
+        }
+      }
+      scan = tokEnd + 1;
+    }
+    if (tagLower === targetLower) {
+      return unescapeXml(rootBody.slice(openEnd + 1, closeStart)).trim();
+    }
+    pos = afterClose;
+  }
+  return undefined;
+}
+
 function parseGeneiousXmlDocument(
   xml: string,
   entryPath: string
 ): GeneiousParsedDocument | null {
-  const seqRaw = xmlTagValue(xml, "charSequence");
+  const rootBody = extractRootElementBody(xml);
+  const seqRaw = extractDirectChildTagValue(rootBody, "charSequence") ?? xmlTagValue(xml, "charSequence");
   if (!seqRaw) return null;
 
   const sequence = seqRaw.replace(/\s+/g, "").toUpperCase();
-  const name = xmlTagValue(xml, "name") || fileStem(entryPath) || "Geneious Construct";
-  const description = xmlTagValue(xml, "description");
-  const isCircularStr = xmlTagValue(xml, "isCircular");
+  const name =
+    extractDirectChildTagValue(rootBody, "name") ||
+    fileStem(entryPath) ||
+    "Geneious Construct";
+  const description = extractDirectChildTagValue(rootBody, "description");
+  const isCircularStr = extractDirectChildTagValue(rootBody, "isCircular");
   const topology: Topology = isCircularStr?.toLowerCase() === "true" ? "circular" : "linear";
 
   const isOligoDocument =
@@ -446,7 +653,7 @@ export function parseGeneiousDetailed(
       if (entry.isDirectory) continue;
       const lower = entry.path.toLowerCase();
       if (!lower.endsWith(".geneious") && !lower.endsWith(".xml")) continue;
-      const xml = decodeUtf8(entry.data);
+      const xml = toText(entry.data);
       const parsed = parseGeneiousXmlDocument(xml, entry.path);
       if (parsed) docs.push(parsed);
     }
@@ -619,7 +826,7 @@ export function parseGcg(
   filename?: string
 ): Construct {
   const text = toText(input);
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\n|\r/);
 
   let dividerIdx = -1;
   let name = fileStem(filename) || "GCG Construct";
@@ -672,7 +879,7 @@ export function parseClustal(
   _filename?: string
 ): ClustalParseResult {
   const text = toText(input);
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\n|\r/);
 
   const order: string[] = [];
   const alignedMap = new Map<string, string>();

@@ -62,8 +62,14 @@ function expandZipEntries(
           if (zf.isDirectory) continue;
           const safePath = sanitizeZipEntryPath(zf.path);
           if (!safePath) continue;
-          // Skip macOS AppleDouble junk entries
-          if (safePath.startsWith("__MACOSX/") || safePath.includes("/._")) continue;
+          // Skip macOS AppleDouble junk entries (root or nested)
+          if (
+            safePath.startsWith("__MACOSX/") ||
+            safePath.startsWith("._") ||
+            safePath.includes("/._")
+          ) {
+            continue;
+          }
           expanded.push({
             relativePath: safePath,
             bytes: zf.data,
@@ -79,9 +85,17 @@ function expandZipEntries(
         });
       }
     } else {
+      const safePath = sanitizeZipEntryPath(entry.relativePath) || entry.relativePath;
+      if (
+        safePath.startsWith("__MACOSX/") ||
+        safePath.startsWith("._") ||
+        safePath.includes("/._")
+      ) {
+        continue;
+      }
       expanded.push({
         ...entry,
-        relativePath: sanitizeZipEntryPath(entry.relativePath) || entry.relativePath,
+        relativePath: safePath,
       });
     }
   }

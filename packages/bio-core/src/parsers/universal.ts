@@ -22,6 +22,7 @@ import {
 } from "./legacy-formats";
 import { parseSnapGene, writeSnapGene } from "./snapgene";
 import { createBaseConstruct, toUint8Array } from "./utils";
+import { gunzip } from "./zip";
 
 export type ExportFormat =
   | "pstash"
@@ -57,52 +58,68 @@ export function parseMultipleConstructs(
   filename?: string
 ): Construct[] {
   const detected = detectFormat(input, filename);
+  let payload: Uint8Array | ArrayBuffer | string = input;
+  let effectiveFilename = filename;
+
+  if (
+    typeof input !== "string" &&
+    detected.format !== "unsupported-proprietary" &&
+    detected.format !== "unknown"
+  ) {
+    const rawBytes = toUint8Array(input);
+    if (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
+      payload = gunzip(rawBytes);
+      effectiveFilename = filename
+        ? filename.replace(/\.(?:gz|bgz|bgzf)$/i, "")
+        : undefined;
+    }
+  }
 
   switch (detected.format) {
     case "pstash":
-      return [parsePstash(input)];
+      return [parsePstash(payload)];
 
     case "snapgene-dna":
     case "snapgene-rna":
     case "snapgene-prot":
     case "snapgene-ftrs":
-      return [parseSnapGene(toUint8Array(input), filename)];
+      return [parseSnapGene(toUint8Array(payload), effectiveFilename)];
 
     case "genbank":
     case "ape":
-      return parseGenBankMulti(input, filename);
+      return parseGenBankMulti(payload, effectiveFilename);
 
     case "vector-nti":
-      return parseVectorNtiMulti(input, filename);
+      return parseVectorNtiMulti(payload, effectiveFilename);
 
     case "fasta":
-      return parseFasta(input, filename);
+      return parseFasta(payload, effectiveFilename);
 
     case "embl":
     case "uniprot":
-      return parseEmblMulti(input, filename);
+      return parseEmblMulti(payload, effectiveFilename);
 
     case "gff3":
-      return parseGff3(input, filename).constructs;
+      return parseGff3(payload, effectiveFilename).constructs;
 
     case "xdna":
-      return [parseXdna(toUint8Array(input), filename)];
+      return [parseXdna(toUint8Array(payload), effectiveFilename)];
 
     case "geneious":
-      return parseGeneious(input, filename);
+      return parseGeneious(payload, effectiveFilename);
 
     case "sbol":
-      return parseSbol(input, filename);
+      return parseSbol(payload, effectiveFilename);
 
     case "gcg":
-      return [parseGcg(input, filename)];
+      return [parseGcg(payload, effectiveFilename)];
 
     case "clustal":
-      return parseClustal(input, filename).constructs;
+      return parseClustal(payload, effectiveFilename).constructs;
 
     case "fastq":
     case "fastq-gz":
-      return parseFastq(input).map((read) =>
+      return parseFastq(payload).map((read) =>
         createBaseConstruct({
           name: read.id,
           description: read.description,
@@ -114,7 +131,7 @@ export function parseMultipleConstructs(
       );
 
     case "csv-collection": {
-      const rows = parseCollectionTable(input);
+      const rows = parseCollectionTable(payload);
       const constructs = collectionRowsToConstructs(rows);
       if (constructs.length === 0) {
         throw new Error("CSV collection contains no sequence column");
@@ -123,7 +140,7 @@ export function parseMultipleConstructs(
     }
 
     case "raw-text":
-      return [parseRawSequence(input, filename)];
+      return [parseRawSequence(payload, effectiveFilename)];
 
     case "ab1":
     case "scf":

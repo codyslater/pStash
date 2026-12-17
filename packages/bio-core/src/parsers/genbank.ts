@@ -24,6 +24,7 @@ import {
   fileStem,
   makeSlugId,
   normalizeFeatureType,
+  normalizeOneBasedRange,
   resolveColor,
   toText,
 } from "./utils";
@@ -40,6 +41,23 @@ export interface GenBankWriteOptions {
 export interface ParsedLocation {
   segments: FeatureSegment[];
   strand: Strand;
+  /** Present only when `join(complement(...),...)` mixes `+1` and `-1` segment strands. */
+  segmentStrands?: (1 | -1)[];
+}
+
+function resolveOneOfBound(token: string, pick: "min" | "max"): string {
+  const m = /^([<>]?)one-of\(([^)]+)\)$/i.exec(token);
+  if (!m) return token;
+  const nums = m[2]
+    .split(",")
+    .map((part) => {
+      const cleanPart = part.includes(":") ? part.slice(part.lastIndexOf(":") + 1) : part;
+      return parseInt(cleanPart.replace(/^[<>]/, ""), 10);
+    })
+    .filter((n) => !Number.isNaN(n));
+  if (nums.length === 0) return token;
+  const chosen = pick === "min" ? Math.min(...nums) : Math.max(...nums);
+  return `${m[1]}${chosen}`;
 }
 
 /**
@@ -48,16 +66,33 @@ export interface ParsedLocation {
  */
 export function parseGenBankLocation(
   locationRaw: string,
-  seqLen = 0
+  seqLen = 0,
+  circular = false
 ): ParsedLocation {
   const loc = locationRaw.replace(/\s+/g, "");
-  let strand: Strand = 1;
   const segments: FeatureSegment[] = [];
+  const segmentStrands: (1 | -1)[] = [];
+
+  const pushRange = (s1Raw: number, e1Raw: number, currentStrand: 1 | -1) => {
+    if (s1Raw <= 0 && e1Raw <= 0) {
+      segments.push({ start: 0, end: 0 });
+      segmentStrands.push(currentStrand);
+      return;
+    }
+    let s1 = s1Raw;
+    let e1 = e1Raw;
+    if (s1 <= 0) s1 = 1;
+    if (e1 <= 0) e1 = 1;
+    const pushed = normalizeOneBasedRange(s1, e1, seqLen, circular);
+    for (const seg of pushed) {
+      segments.push(seg);
+      segmentStrands.push(currentStrand);
+    }
+  };
 
   function parseExpr(expr: string, currentStrand: 1 | -1): void {
     if (expr.startsWith("complement(") && expr.endsWith(")")) {
       const inner = expr.slice("complement(".length, -1);
-      strand = currentStrand === 1 ? -1 : 1;
       parseExpr(inner, currentStrand === 1 ? -1 : 1);
       return;
     }
@@ -85,52 +120,102 @@ export function parseGenBankLocation(
       if (allPartsIndividuallyComplemented && segments.length - beforeLen > 1) {
         const reversed = segments.slice(beforeLen).reverse();
         segments.splice(beforeLen, reversed.length, ...reversed);
+        const reversedStrands = segmentStrands.slice(beforeLen).reverse();
+        segmentStrands.splice(beforeLen, reversedStrands.length, ...reversedStrands);
       }
       return;
     }
 
-    // Strip accession prefix if remote location (e.g. J00194.1:100..202)
-    const clean = expr.includes(":") ? expr.slice(expr.lastIndexOf(":") + 1) : expr;
-
-    // Range: <100..>200 or 100..200
-    const rangeMatch = /^[<>]?(\d+)\.\.[<>]?(\d+)$/.exec(clean);
-    if (rangeMatch) {
-      const s1 = parseInt(rangeMatch[1], 10);
-      const e1 = parseInt(rangeMatch[2], 10);
-      const rawStart = Math.max(0, s1 - 1);
-      const rawEnd = Math.max(0, e1);
-      const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
-      const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
-      segments.push({ start: Math.min(start, end), end });
-      return;
+    // Range: <100..>200, one-of(1888,1901)..2200, -2..492, or remote U18269.1:82..>128
+    const dotIdx = expr.indexOf("..");
+    if (dotIdx !== -1) {
+      const rawLeft = expr.slice(0, dotIdx);
+      const rawRight = expr.slice(dotIdx + 2);
+      const leftClean = rawLeft.includes(":")
+        ? rawLeft.slice(rawLeft.lastIndexOf(":") + 1)
+        : rawLeft;
+      const rightClean = rawRight.includes(":")
+        ? rawRight.slice(rawRight.lastIndexOf(":") + 1)
+        : rawRight;
+      const leftResolved = resolveOneOfBound(leftClean, "min");
+      const rightResolved = resolveOneOfBound(rightClean, "max");
+      const leftMatch = /^[<>]?(-?\d+)$/.exec(leftResolved);
+      const rightMatch = /^[<>]?(-?\d+)$/.exec(rightResolved);
+      if (leftMatch && rightMatch) {
+        const s1 = parseInt(leftMatch[1], 10);
+        const e1 = parseInt(rightMatch[1], 10);
+        pushRange(s1, e1, currentStrand);
+        return;
+      }
     }
 
+    // Strip accession prefix if remote non-range location (e.g. J00194.1:100)
+    const clean = expr.includes(":") ? expr.slice(expr.lastIndexOf(":") + 1) : expr;
+
     // Between bases: 42^43
-    const caretMatch = /^(\d+)\^(\d+)$/.exec(clean);
+    const caretMatch = /^(-?\d+)\^(-?\d+)$/.exec(clean);
     if (caretMatch) {
       const rawPos = Math.max(0, parseInt(caretMatch[1], 10));
       const pos = seqLen > 0 ? Math.min(rawPos, seqLen) : rawPos;
       segments.push({ start: pos, end: pos });
+      segmentStrands.push(currentStrand);
       return;
     }
 
-    // Single base: 42
-    const singleMatch = /^[<>]?(\d+)$/.exec(clean);
+    // Single base or standalone one-of(a,b): 42 or <1 or -2
+    const singleResolved = resolveOneOfBound(clean, "min");
+    const singleMatch = /^[<>]?(-?\d+)$/.exec(singleResolved);
     if (singleMatch) {
       const p1 = parseInt(singleMatch[1], 10);
-      const rawStart = Math.max(0, p1 - 1);
-      const rawEnd = Math.max(0, p1);
-      const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
-      const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
-      segments.push({ start: Math.min(start, end), end });
+      if (p1 <= 0) {
+        segments.push({ start: 0, end: 0 });
+      } else {
+        const rawStart = Math.max(0, p1 - 1);
+        const rawEnd = Math.max(0, p1);
+        const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
+        const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
+        segments.push({ start: Math.min(start, end), end });
+      }
+      segmentStrands.push(currentStrand);
     }
   }
 
   parseExpr(loc, 1);
 
+  if (segments.length === 0) {
+    return {
+      segments: [{ start: 0, end: 0 }],
+      strand: 1,
+    };
+  }
+
+  const hasPlus = segmentStrands.includes(1);
+  const hasMinus = segmentStrands.includes(-1);
+  let strand: Strand = 1;
+  let mixedStrands: (1 | -1)[] | undefined;
+
+  if (!hasPlus && hasMinus) {
+    strand = -1;
+  } else if (hasPlus && hasMinus) {
+    let plusBp = 0;
+    let minusBp = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const bp =
+        circular && seqLen > 0 && seg.start > seg.end && seg.end > 0
+          ? seqLen - seg.start + seg.end
+          : Math.max(0, seg.end - seg.start);
+      if (segmentStrands[i] === -1) minusBp += bp;
+      else plusBp += bp;
+    }
+    strand = minusBp > plusBp ? -1 : plusBp > minusBp ? 1 : segmentStrands[0];
+    mixedStrands = segmentStrands;
+  }
+
   return {
-    segments: segments.length > 0 ? segments : [{ start: 0, end: 0 }],
+    segments,
     strand,
+    ...(mixedStrands ? { segmentStrands: mixedStrands } : {}),
   };
 }
 
@@ -156,24 +241,38 @@ export function formatGenBankLocation(
   segments: FeatureSegment[],
   strand: Strand,
   seqLen = 0,
-  topology: Topology = "linear"
+  topology: Topology = "linear",
+  segmentStrands?: (1 | -1)[]
 ): string {
   const validSegs = segments.length > 0 ? segments : [{ start: 0, end: 0 }];
+  const useMixedStrands =
+    segmentStrands &&
+    segmentStrands.length === validSegs.length &&
+    segmentStrands.includes(1) &&
+    segmentStrands.includes(-1);
   const formattedSegs: string[] = [];
 
-  for (const seg of validSegs) {
+  for (let idx = 0; idx < validSegs.length; idx++) {
+    const seg = validSegs[idx];
+    const wrapPart = (locText: string): string =>
+      useMixedStrands && segmentStrands![idx] === -1
+        ? `complement(${locText})`
+        : locText;
+
     if (seg.start > seg.end) {
       // Explicit circular origin-wrapping segment (e.g. { start: 25, end: 5 } on circular seqLen=30)
       if (topology === "circular" && seqLen > 0) {
         const start1 = seg.start + 1;
         if (start1 <= seqLen) {
-          formattedSegs.push(start1 === seqLen ? `${seqLen}` : `${start1}..${seqLen}`);
+          formattedSegs.push(
+            wrapPart(start1 === seqLen ? `${seqLen}` : `${start1}..${seqLen}`)
+          );
         }
         if (seg.end > 0) {
-          formattedSegs.push(seg.end === 1 ? "1" : `1..${seg.end}`);
+          formattedSegs.push(wrapPart(seg.end === 1 ? "1" : `1..${seg.end}`));
         }
       } else {
-        formattedSegs.push(`${seg.start + 1}..${seg.end}`);
+        formattedSegs.push(wrapPart(`${seg.start + 1}..${seg.end}`));
       }
       continue;
     }
@@ -183,14 +282,14 @@ export function formatGenBankLocation(
       const p = seg.start;
       if (p > 0) {
         if (topology === "circular" && seqLen > 0 && p >= seqLen) {
-          formattedSegs.push(`${seqLen}^1`);
+          formattedSegs.push(wrapPart(`${seqLen}^1`));
         } else {
-          formattedSegs.push(`${p}^${p + 1}`);
+          formattedSegs.push(wrapPart(`${p}^${p + 1}`));
         }
       } else if (topology === "circular" && seqLen > 0) {
-        formattedSegs.push(`${seqLen}^1`);
+        formattedSegs.push(wrapPart(`${seqLen}^1`));
       } else {
-        formattedSegs.push("1^2");
+        formattedSegs.push(wrapPart("1^2"));
       }
       continue;
     }
@@ -198,9 +297,9 @@ export function formatGenBankLocation(
     const start1 = seg.start + 1;
     const end1 = seg.end;
     if (start1 === end1) {
-      formattedSegs.push(`${start1}`);
+      formattedSegs.push(wrapPart(`${start1}`));
     } else {
-      formattedSegs.push(`${start1}..${end1}`);
+      formattedSegs.push(wrapPart(`${start1}..${end1}`));
     }
   }
 
@@ -209,6 +308,9 @@ export function formatGenBankLocation(
       ? formattedSegs[0]
       : `join(${formattedSegs.join(",")})`;
 
+  if (useMixedStrands) {
+    return base;
+  }
   return strand === -1 ? `complement(${base})` : base;
 }
 
@@ -218,7 +320,8 @@ export function formatGenBankLocation(
 
 export function parseFeatureTableLines(
   featureLines: string[],
-  seqLen: number
+  seqLen: number,
+  circular = false
 ): Feature[] {
   const features: Feature[] = [];
   let currentKey = "";
@@ -269,20 +372,27 @@ export function parseFeatureTableLines(
           }
         }
       } else if (qKey) {
-        // Continuation line: join with space for text, or no space for translation
-        const sep = qKey === "translation" ? "" : " ";
+        // Continuation line: preserve split `""` pairs across wrapped lines; join with space for text or no space for translation
+        const isSplitQuotePair =
+          qKey !== "translation" &&
+          qVal.startsWith('"') &&
+          qVal.length > 1 &&
+          qVal.endsWith('"') &&
+          trimmed.startsWith('"');
+        const sep = qKey === "translation" || isSplitQuotePair ? "" : " ";
         qVal += sep + trimmed;
-        if (inQuotes) {
-          const withoutEscaped = trimmed.replace(/""/g, "");
-          if (withoutEscaped.includes('"')) {
-            inQuotes = false;
-          }
+        if (qVal.startsWith('"')) {
+          const withoutEscaped = qVal.slice(1).replace(/""/g, "");
+          inQuotes = !withoutEscaped.includes('"');
         }
       }
     }
     flushQual();
 
-    const parsedLoc = parseGenBankLocation(currentLoc, seqLen);
+    const parsedLoc = parseGenBankLocation(currentLoc, seqLen, circular);
+    if (parsedLoc.segmentStrands) {
+      qualifiers._gb_segment_strands = parsedLoc.segmentStrands.map(String);
+    }
     let type = normalizeFeatureType(currentKey);
     if (currentKey.toLowerCase() === "repeat_region") {
       const hintText = [
@@ -383,7 +493,7 @@ function parseSingleGenBankRecord(
   recordText: string,
   filename?: string
 ): Construct {
-  const lines = recordText.split(/\r?\n/);
+  const lines = recordText.split(/\r\n|\n|\r/);
   let name = fileStem(filename) || "Untitled";
   let topology: Topology = "linear";
   let moleculeType: MoleculeType | undefined;
@@ -599,12 +709,16 @@ function parseSingleGenBankRecord(
     construct.metadata.customFields = customFields;
   }
 
-  construct.features = parseFeatureTableLines(featureLines, sequence.length);
+  construct.features = parseFeatureTableLines(
+    featureLines,
+    sequence.length,
+    topology === "circular"
+  );
   return construct;
 }
 
 function splitGenBankRecords(text: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\n|\r/);
   const records: string[] = [];
   let current: string[] = [];
   let inFeatures = false;
@@ -674,7 +788,7 @@ export function parseGenBankMulti(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): Construct[] {
-  const text = toText(input);
+  const text = toText(input).replace(/\r\n|\r/g, "\n");
   const rawRecords = splitGenBankRecords(text);
 
   if (rawRecords.length === 0 && /^LOCUS\s+/m.test(text)) {
@@ -700,11 +814,33 @@ function formatGenBankDate(iso?: string): string {
   return `${day}-${mon}-${yr}`;
 }
 
+export const VALUELESS_GENBANK_QUALIFIERS = new Set([
+  "pseudo",
+  "partial",
+  "ribosomal_slippage",
+  "trans_splicing",
+  "focus",
+  "proviral",
+  "macronuclear",
+  "rearranged",
+  "transgenic",
+  "environmental_sample",
+  "germline",
+  "virion",
+]);
+
 function wrapGenBankQualifier(key: string, value: string): string[] {
   const normalized = value.replace(/\r\n?/g, "\n");
   const maxWidth = 58; // 80 - 21 spaces indent
   const out: string[] = [];
   const indent = " ".repeat(21);
+
+  if (
+    VALUELESS_GENBANK_QUALIFIERS.has(key) &&
+    (normalized.trim() === "true" || normalized.trim() === "")
+  ) {
+    return [`${indent}/${key}`];
+  }
 
   if (key === "transl_table" && /^\d+$/.test(normalized.trim())) {
     return [`${indent}/${key}=${normalized.trim()}`];
@@ -863,11 +999,17 @@ export function writeGenBank(
       origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
     // Never truncate 16-18 char keys like `recombination_site`; widen separator when >= 16 chars.
     const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
+    const rawSegStrands = f.qualifiers?._gb_segment_strands;
+    const segStrands =
+      rawSegStrands && rawSegStrands.length === f.segments.length
+        ? rawSegStrands.map((s) => (s === "-1" ? -1 : 1) as 1 | -1)
+        : undefined;
     const loc = formatGenBankLocation(
       f.segments,
       f.strand,
       construct.sequence.length,
-      construct.topology
+      construct.topology,
+      segStrands
     );
     lines.push(`     ${key}${loc}`);
 
@@ -911,7 +1053,7 @@ export function writeGenBank(
 
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
-        if (emitted.has(k)) continue;
+        if (k.startsWith("_") || emitted.has(k)) continue;
         for (const v of vals) {
           lines.push(...wrapGenBankQualifier(k, v));
         }

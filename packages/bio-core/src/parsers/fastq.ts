@@ -4,7 +4,7 @@
  */
 
 import type { FastqRead } from "../types/alignment";
-import { decodeUtf8, toUint8Array } from "./utils";
+import { toText, toUint8Array } from "./utils";
 import { gunzip } from "./zip";
 
 export interface FastqParseOptions {
@@ -53,13 +53,13 @@ export function parseFastq(
   } else {
     const bytes = toUint8Array(input);
     if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-      text = decodeUtf8(gunzip(bytes));
+      text = toText(gunzip(bytes));
     } else {
-      text = decodeUtf8(bytes);
+      text = toText(bytes);
     }
   }
 
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\n|\r/);
   const rawRecords: Array<{
     id: string;
     description?: string;
@@ -89,7 +89,13 @@ export function parseFastq(
     // Read sequence lines until '+' separator
     let seq = "";
     while (i < lines.length && !lines[i].startsWith("+")) {
-      seq += lines[i].trim();
+      const seqLine = lines[i];
+      if (/\s/.test(seqLine)) {
+        throw new Error(
+          `Invalid FASTQ record "${id}": whitespace inside sequence line ${i + 1}`
+        );
+      }
+      seq += seqLine;
       i++;
     }
     if (i >= lines.length || !lines[i].startsWith("+")) {
@@ -97,11 +103,13 @@ export function parseFastq(
     }
     i++; // skip '+' line
 
-    // Read quality lines matching sequence length
+    // Read quality lines matching sequence length (preserve spaces/tabs to reject invalid Phred chars)
     let qual = "";
     while (i < lines.length && qual.length < seq.length) {
-      qual += lines[i].trim();
+      const qLine = lines[i];
       i++;
+      if (qLine === "") continue;
+      qual += qLine;
     }
 
     const sequence = seq.toUpperCase();
@@ -110,6 +118,14 @@ export function parseFastq(
       throw new Error(
         `FASTQ record "${id}" sequence length (${sequence.length}) != quality length (${qualityString.length})`
       );
+    }
+    for (let k = 0; k < qualityString.length; k++) {
+      const code = qualityString.charCodeAt(k);
+      if (code < 33 || code > 126) {
+        throw new Error(
+          `Invalid FASTQ quality character (ASCII ${code}) in record "${id}"`
+        );
+      }
     }
 
     rawRecords.push({

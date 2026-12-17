@@ -67,7 +67,7 @@ export interface CrisprTableRow {
 
 /** Auto-detect whether a delimited text table uses tab or comma separators. */
 export function detectDelimiter(text: string): "," | "\t" {
-  const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
+  const firstLine = text.split(/\r\n|\n|\r/, 1)[0] ?? "";
   let tabs = 0;
   let commas = 0;
   let inQuotes = false;

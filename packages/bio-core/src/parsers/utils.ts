@@ -24,6 +24,18 @@ const _textEncoder =
   typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 const _textDecoder =
   typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: false }) : null;
+const _utf8FatalDecoder =
+  typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8", { fatal: true }) : null;
+const _win1252Decoder =
+  typeof TextDecoder !== "undefined"
+    ? (() => {
+        try {
+          return new TextDecoder("windows-1252");
+        } catch {
+          return null;
+        }
+      })()
+    : null;
 
 /** Encode a JS string into UTF-8 bytes without Node dependencies. */
 export function encodeUtf8(str: string): Uint8Array {
@@ -118,9 +130,68 @@ export function toUint8Array(input: Uint8Array | ArrayBuffer | string): Uint8Arr
   return new Uint8Array(input);
 }
 
-/** Convert Uint8Array | ArrayBuffer | string to UTF-8 text (stripping UTF-8 BOM if present). */
+/** Strict UTF-8 check/decode for environments without TextDecoder. */
+function decodeUtf8StrictFallback(bytes: Uint8Array): string | null {
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0) {
+      if (i >= bytes.length) return null;
+      const b1 = bytes[i++];
+      if ((b1 & 0xc0) !== 0x80) return null;
+      const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      if (cp < 0x80) return null;
+      out += String.fromCharCode(cp);
+    } else if ((b0 & 0xf0) === 0xe0) {
+      if (i + 1 >= bytes.length) return null;
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) return null;
+      const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+      if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+      out += String.fromCharCode(cp);
+    } else if ((b0 & 0xf8) === 0xf0) {
+      if (i + 2 >= bytes.length) return null;
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) return null;
+      const cp =
+        ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      if (cp < 0x10000 || cp > 0x10ffff) return null;
+      const adj = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+/**
+ * Convert Uint8Array | ArrayBuffer | string to text.
+ * Tries fatal UTF-8 first and falls back to Windows-1252 / Latin-1 on invalid UTF-8 bytes,
+ * stripping any leading UTF-8 BOM.
+ */
 export function toText(input: Uint8Array | ArrayBuffer | string): string {
-  const str = typeof input === "string" ? input : decodeUtf8(toUint8Array(input));
+  let str: string;
+  if (typeof input === "string") {
+    str = input;
+  } else {
+    const bytes = toUint8Array(input);
+    if (_utf8FatalDecoder) {
+      try {
+        str = _utf8FatalDecoder.decode(bytes);
+      } catch {
+        str = _win1252Decoder ? _win1252Decoder.decode(bytes) : decodeLatin1(bytes);
+      }
+    } else {
+      str = decodeUtf8StrictFallback(bytes) ?? decodeLatin1(bytes);
+    }
+  }
   return str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
 }
 
@@ -497,12 +568,20 @@ export function resolveColor(
   if (hex3) {
     return `#${hex3[1]}${hex3[1]}${hex3[2]}${hex3[2]}${hex3[3]}${hex3[3]}`.toUpperCase();
   }
-  // rgb(r, g, b)
+  // rgb(r, g, b) or rgba(r, g, b, a)
   const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(trimmed);
   if (rgb) {
     const r = Math.min(255, Math.max(0, Number(rgb[1]))).toString(16).padStart(2, "0");
     const g = Math.min(255, Math.max(0, Number(rgb[2]))).toString(16).padStart(2, "0");
     const b = Math.min(255, Math.max(0, Number(rgb[3]))).toString(16).padStart(2, "0");
+    return `#${r}${g}${b}`.toUpperCase();
+  }
+  // Bare CSV RGB triplet from XDNA / legacy formats: "R,G,B" or "R,G,B,"
+  const csvRgb = /^(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,?$/.exec(trimmed);
+  if (csvRgb) {
+    const r = Math.min(255, Math.max(0, Number(csvRgb[1]))).toString(16).padStart(2, "0");
+    const g = Math.min(255, Math.max(0, Number(csvRgb[2]))).toString(16).padStart(2, "0");
+    const b = Math.min(255, Math.max(0, Number(csvRgb[3]))).toString(16).padStart(2, "0");
     return `#${r}${g}${b}`.toUpperCase();
   }
   // Named X11/Tk color (ignore spaces/underscores)
@@ -617,21 +696,26 @@ export function unescapeXml(value: string): string {
     .replace(/&amp;/g, "&");
 }
 
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 const REAL_HTML_TAG_RE =
   /<\/?(?:html|head|body|div|span|p|br|b|i|u|em|strong|a|font|ul|ol|li|sup|sub|table|tr|td|th)\b[^>]*>/gi;
 
 /**
- * Strip simple HTML tags (SnapGene often wraps feature notes in `<html><body>...</body></html>`).
- * Strips ONLY real HTML tags before unescaping HTML entities so literal `< B && C >` or `<EcoRI>`
+ * Strip simple HTML comments and HTML tags (SnapGene often wraps feature notes in `<html><body>...</body></html>`).
+ * Strips ONLY HTML comments and real HTML tags before unescaping HTML entities so literal `< B && C >` or `<EcoRI>`
  * is preserved and already-unescaped plain text is never double-unescaped.
  */
 export function stripHtmlTags(raw: string): string {
-  const hadHtml = REAL_HTML_TAG_RE.test(raw);
+  HTML_COMMENT_RE.lastIndex = 0;
+  REAL_HTML_TAG_RE.lastIndex = 0;
+  const hadHtml = HTML_COMMENT_RE.test(raw) || REAL_HTML_TAG_RE.test(raw);
+  HTML_COMMENT_RE.lastIndex = 0;
   REAL_HTML_TAG_RE.lastIndex = 0;
   if (!hadHtml) {
     return raw.trim();
   }
   const stripped = raw
+    .replace(HTML_COMMENT_RE, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/p>/gi, "\n")
     .replace(REAL_HTML_TAG_RE, "");
@@ -652,10 +736,10 @@ export function makeSlugId(prefix: string, label: string, index?: number): strin
 export function fileStem(filename?: string): string {
   if (!filename) return "Untitled";
   const base = filename.split(/[\\/]/).pop() ?? filename;
-  // Handle compound .pstash.json, .fastq.gz
+  // Handle compound .pstash.json and compressed .*.gz / .*.bgz / .*.bgzf
   const stem = base
     .replace(/\.pstash\.json$/i, "")
-    .replace(/\.(fastq|fq)\.gz$/i, "")
+    .replace(/\.(?:gz|bgz|bgzf)$/i, "")
     .replace(/\.[^.]+$/, "");
   return stem || "Untitled";
 }

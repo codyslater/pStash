@@ -6,6 +6,7 @@ import type { Construct, MoleculeType, Topology } from "../types/construct";
 import {
   formatGenBankLocation,
   parseFeatureTableLines,
+  VALUELESS_GENBANK_QUALIFIERS,
 } from "./genbank";
 import {
   createBaseConstruct,
@@ -20,7 +21,7 @@ function parseSingleEmblRecord(
   recordText: string,
   filename?: string
 ): Construct {
-  const lines = recordText.split(/\r?\n/);
+  const lines = recordText.split(/\r\n|\n|\r/);
 
   let name = fileStem(filename) || "Untitled";
   let topology: Topology = "linear";
@@ -31,9 +32,31 @@ function parseSingleEmblRecord(
   const seqParts: string[] = [];
   let inSeq = false;
   let isUniprot = false;
+  let inOldUniprotFt = false;
+  let oldUniprotDesc: string[] = [];
+  let oldUniprotFtId: string | undefined;
+
+  const flushOldUniprotFt = () => {
+    if (!inOldUniprotFt) return;
+    const descText = oldUniprotDesc.join(" ").trim();
+    if (descText) {
+      const escaped = descText.replace(/"/g, '""');
+      featureLines.push(`                     /note="${escaped}"`);
+    }
+    if (oldUniprotFtId) {
+      const escapedId = oldUniprotFtId.replace(/"/g, '""');
+      featureLines.push(`                     /FTId="${escapedId}"`);
+    }
+    inOldUniprotFt = false;
+    oldUniprotDesc = [];
+    oldUniprotFtId = undefined;
+  };
 
   for (const line of lines) {
-    if (/^\s*\/\/\s*$/.test(line)) break;
+    if (/^\s*\/\/\s*$/.test(line)) {
+      flushOldUniprotFt();
+      break;
+    }
 
     if (inSeq) {
       if (line.trim() === "") {
@@ -48,8 +71,9 @@ function parseSingleEmblRecord(
       }
     }
 
-    if (/^ID {2,3}/.test(line)) {
-      const rest = line.replace(/^ID {2,3}/, "").trim();
+    if (/^ID\s{2,}/.test(line)) {
+      flushOldUniprotFt();
+      const rest = line.replace(/^ID\s{2,}/, "").trim();
       const semiParts = rest.split(";").map((p) => p.trim());
       if (semiParts[0]) {
         name = semiParts[0].split(/\s+/)[0] || name;
@@ -88,27 +112,71 @@ function parseSingleEmblRecord(
       continue;
     }
 
-    if (/^AC {2,3}/.test(line)) {
-      const acc = line.replace(/^AC {2,3}/, "").trim().split(/[;\s]+/)[0];
+    if (/^AC\s{2,}/.test(line)) {
+      flushOldUniprotFt();
+      const acc = line.replace(/^AC\s{2,}/, "").trim().split(/[;\s]+/)[0];
       if (acc && !accession) accession = acc;
       continue;
     }
 
-    if (/^DE {2,3}/.test(line)) {
-      const de = line.replace(/^DE {2,3}/, "").trim();
+    if (/^DE\s{2,}/.test(line)) {
+      flushOldUniprotFt();
+      const de = line.replace(/^DE\s{2,}/, "").trim();
       if (de.startsWith("RecName:")) isUniprot = true;
       descParts.push(de);
       continue;
     }
 
-    if (/^FT {2,3}/.test(line)) {
-      // Convert EMBL `FT   key          loc` (2- or 3-space) to GenBank-style 5-space feature line
-      const body = line.startsWith("FT   ") ? line.slice(5) : line.slice(4);
-      featureLines.push("     " + body);
+    if (/^FT\s{2,}/.test(line)) {
+      const headerMatch = /^FT {2,4}([^\s/].*)$/.exec(line);
+      if (headerMatch) {
+        flushOldUniprotFt();
+        const body = headerMatch[1];
+        // Detect pre-2019 UniProt FT coordinate columns: e.g. `CHAIN         1    380       Desc.`
+        const oldUniprot = /^(\S+)\s+([<>?]?\d+|\?)\s+([<>?]?\d+|\?)(?:\s+(.*))?$/.exec(
+          body
+        );
+        if (oldUniprot) {
+          isUniprot = true;
+          const ftKey = oldUniprot[1];
+          const sTok = oldUniprot[2];
+          const eTok = oldUniprot[3];
+          const desc = oldUniprot[4]?.trim();
+          let loc: string;
+          if (sTok === "?" && eTok === "?") {
+            loc = "1..1";
+          } else if (sTok === "?") {
+            loc = `${eTok}..${eTok}`;
+          } else if (eTok === "?") {
+            loc = `${sTok}..${sTok}`;
+          } else {
+            loc = sTok === eTok ? sTok : `${sTok}..${eTok}`;
+          }
+          const keyPad = ftKey.length >= 16 ? `${ftKey} ` : ftKey.padEnd(16);
+          featureLines.push(`     ${keyPad}${loc}`);
+          inOldUniprotFt = true;
+          if (desc) oldUniprotDesc.push(desc);
+        } else {
+          featureLines.push("     " + body);
+        }
+      } else {
+        const trimmedBody = line.slice(2).trim();
+        if (inOldUniprotFt && trimmedBody && !trimmedBody.startsWith("/")) {
+          oldUniprotDesc.push(trimmedBody);
+        } else if (inOldUniprotFt && trimmedBody.startsWith("/FTId=")) {
+          oldUniprotFtId = trimmedBody.slice(6).replace(/\.$/, "").trim();
+        } else {
+          flushOldUniprotFt();
+          if (trimmedBody) {
+            featureLines.push("                     " + trimmedBody);
+          }
+        }
+      }
       continue;
     }
 
-    if (/^SQ(?: {2,3}|$)/.test(line)) {
+    if (/^SQ(?:\s{2,}|\s*$)/.test(line)) {
+      flushOldUniprotFt();
       if (/\bAA\b/.test(line)) {
         moleculeType = "protein";
         isUniprot = true;
@@ -116,7 +184,9 @@ function parseSingleEmblRecord(
       inSeq = true;
       continue;
     }
+    flushOldUniprotFt();
   }
+  flushOldUniprotFt();
 
   const sequence = seqParts.join("").toUpperCase();
   if (!sequence && featureLines.length === 0) {
@@ -143,7 +213,11 @@ function parseSingleEmblRecord(
     };
   }
 
-  construct.features = parseFeatureTableLines(featureLines, sequence.length);
+  construct.features = parseFeatureTableLines(
+    featureLines,
+    sequence.length,
+    topology === "circular"
+  );
   return construct;
 }
 
@@ -152,14 +226,14 @@ export function parseEmblMulti(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): Construct[] {
-  const text = toText(input);
+  const text = toText(input).replace(/\r\n|\r/g, "\n");
   const rawRecords = text
     .split(/^\s*\/\/\s*$/m)
     .map((r) => r.trim())
     .filter(
       (r) =>
         r.length > 0 &&
-        (/^ID {2,3}/m.test(r) || /^SQ(?: {2,3}|$)/m.test(r) || /^FT {2,3}/m.test(r))
+        (/^ID\s{2,}/m.test(r) || /^SQ(?:\s{2,}|\s*$)/m.test(r) || /^FT\s{2,}/m.test(r))
     );
 
   if (rawRecords.length === 0) {
@@ -239,11 +313,17 @@ export function writeEmbl(construct: Construct): string {
     const keyStr =
       origKey && normalizeFeatureType(origKey) === f.type ? origKey : f.type;
     const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
+    const rawSegStrands = f.qualifiers?._gb_segment_strands;
+    const segStrands =
+      rawSegStrands && rawSegStrands.length === f.segments.length
+        ? rawSegStrands.map((s) => (s === "-1" ? -1 : 1) as 1 | -1)
+        : undefined;
     const loc = formatGenBankLocation(
       f.segments,
       f.strand,
       construct.sequence.length,
-      construct.topology
+      construct.topology,
+      segStrands
     );
     lines.push(`FT   ${key}${loc}`);
     lines.push(...formatEmblQualifier("label", f.label || f.name));
@@ -261,7 +341,7 @@ export function writeEmbl(construct: Construct): string {
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
         if (
-          k === "_gb_key" ||
+          k.startsWith("_") ||
           k === "label" ||
           k === "note" ||
           k === "color" ||
@@ -270,7 +350,14 @@ export function writeEmbl(construct: Construct): string {
           continue;
         }
         for (const v of vals) {
-          lines.push(...formatEmblQualifier(k, v));
+          if (
+            VALUELESS_GENBANK_QUALIFIERS.has(k) &&
+            (v.trim() === "true" || v.trim() === "")
+          ) {
+            lines.push(`FT                   /${k}`);
+          } else {
+            lines.push(...formatEmblQualifier(k, v));
+          }
         }
       }
     }

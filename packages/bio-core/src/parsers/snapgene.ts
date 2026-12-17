@@ -175,16 +175,21 @@ function findNextTag(
       continue;
     }
 
+    // Only match opening/closing XML tags whose boundaries are outside quotes.
+    const nextChar = xml[lt + 1];
+    const isTagLike =
+      (nextChar !== undefined && /[A-Za-z_:]/.test(nextChar)) ||
+      (nextChar === "/" && xml[lt + 2] !== undefined && /[A-Za-z_:]/.test(xml[lt + 2]));
+
     let cursor = lt + 1;
-    const isClose = xml[cursor] === "/";
+    const isClose = nextChar === "/";
     if (isClose) cursor++;
 
     const nameEnd = cursor + tagName.length;
-    if (nameEnd > xml.length) return null;
-    const candidate = xml.slice(cursor, nameEnd);
-    const matchesName = caseInsensitive
-      ? candidate.toLowerCase() === target
-      : candidate === target;
+    const candidate = nameEnd <= xml.length ? xml.slice(cursor, nameEnd) : "";
+    const matchesName =
+      nameEnd <= xml.length &&
+      (caseInsensitive ? candidate.toLowerCase() === target : candidate === target);
 
     if (matchesName) {
       const nextCh = xml[nameEnd];
@@ -207,6 +212,14 @@ function findNextTag(
           selfClosing,
           rawHeader,
         };
+      }
+    }
+
+    if (isTagLike) {
+      const skipEnd = findTagEnd(xml, cursor);
+      if (skipEnd !== -1) {
+        pos = skipEnd + 1;
+        continue;
       }
     }
 
@@ -369,11 +382,16 @@ function decodeFeaturesXml(
       const values: string[] = [];
       for (const vEl of vEls) {
         if (vEl.attrs.text !== undefined) {
-          values.push(vEl.attrs.text);
+          const cleaned = stripHtmlTags(vEl.attrs.text);
+          if (cleaned) values.push(cleaned);
+        } else if (vEl.attrs.predef !== undefined) {
+          const cleaned = stripHtmlTags(vEl.attrs.predef);
+          if (cleaned) values.push(cleaned);
         } else if (vEl.attrs.int !== undefined) {
           values.push(vEl.attrs.int);
         } else if (vEl.body.trim()) {
-          values.push(unescapeXml(vEl.body.trim()));
+          const cleaned = stripHtmlTags(unescapeXml(vEl.body.trim()));
+          if (cleaned) values.push(cleaned);
         }
       }
       if (values.length > 0) {
@@ -411,6 +429,14 @@ function decodeFeaturesXml(
 
 function decodePrimersXml(xml: string, seqLen: number): Primer[] {
   const primers: Primer[] = [];
+  const hybParams = extractTopLevelElements(xml, "HybridizationParams")[0];
+  const minMatchLen = hybParams?.attrs.minContinuousMatchLen
+    ? parseInt(hybParams.attrs.minContinuousMatchLen, 10)
+    : 0;
+  const minMeltTemp = hybParams?.attrs.minMeltingTemperature
+    ? parseFloat(hybParams.attrs.minMeltingTemperature)
+    : 0;
+
   const primerEls = extractTopLevelElements(xml, "Primer");
 
   for (let idx = 0; idx < primerEls.length; idx++) {
@@ -421,16 +447,41 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
 
     const description = el.attrs.description ? stripHtmlTags(el.attrs.description) : undefined;
     const color = el.attrs.color ? resolveColor(el.attrs.color, "primer_bind") : "#14B8A6";
-    const tmAttr = el.attrs.meltingTemperature ? parseFloat(el.attrs.meltingTemperature) : undefined;
 
-    const sites = extractTopLevelElements(el.body, "BindingSite");
+    const allSites = extractTopLevelElements(el.body, "BindingSite");
+    const nonSimplifiedSites = allSites.filter((s) => s.attrs.simplified !== "1");
+    const sites = nonSimplifiedSites.length > 0 ? nonSimplifiedSites : allSites;
+
     let start = 0;
     let end = Math.min(sequence.length, seqLen);
     let strand: 1 | -1 = 1;
     let tailLength: number | undefined;
+    let tmAttr = el.attrs.meltingTemperature
+      ? parseFloat(el.attrs.meltingTemperature)
+      : undefined;
 
     if (sites.length > 0) {
-      const site = sites[0];
+      const meetsHybParams = (s: XmlElementNode): boolean => {
+        const annealedLen = (s.attrs.annealedBases ?? "").length;
+        const tmVal = s.attrs.meltingTemperature
+          ? parseFloat(s.attrs.meltingTemperature)
+          : undefined;
+        if (minMatchLen > 0 && s.attrs.annealedBases !== undefined && annealedLen < minMatchLen) {
+          return false;
+        }
+        if (
+          minMeltTemp > 0 &&
+          tmVal !== undefined &&
+          !Number.isNaN(tmVal) &&
+          tmVal < minMeltTemp
+        ) {
+          return false;
+        }
+        return true;
+      };
+
+      const siteIdx = Math.max(0, sites.findIndex(meetsHybParams));
+      const site = sites[siteIdx];
       const loc = site.attrs.location;
       if (loc) {
         const m = /^(\d+)-(\d+)$/.exec(loc.trim());
@@ -439,14 +490,22 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
           end = Math.min(seqLen || parseInt(m[2], 10), parseInt(m[2], 10));
         }
       }
-      // If an origin-wrapping primer was encoded as two contiguous BindingSite elements
+      // If an origin-wrapping primer was encoded as two contiguous same-strand BindingSite elements
       // (`s1-seqLen` followed by `1-e2`), merge them back into a wrapping [start, end) pair.
-      if (sites.length >= 2 && seqLen > 0) {
-        const loc2 = sites[1].attrs.location;
+      // Never merge off-target BindingSites on a different strand.
+      const nextSite = sites[siteIdx + 1];
+      if (nextSite && seqLen > 0) {
+        const sameStrand =
+          (nextSite.attrs.boundStrand ?? "0") === (site.attrs.boundStrand ?? "0");
+        const loc2 = nextSite.attrs.location;
         const m2 = loc2 ? /^(\d+)-(\d+)$/.exec(loc2.trim()) : null;
-        if (m2 && end === seqLen && parseInt(m2[1], 10) === 1) {
+        if (sameStrand && m2 && end === seqLen && parseInt(m2[1], 10) === 1) {
           end = Math.min(seqLen, parseInt(m2[2], 10));
         }
+      }
+      if (site.attrs.meltingTemperature !== undefined) {
+        const siteTm = parseFloat(site.attrs.meltingTemperature);
+        if (!Number.isNaN(siteTm)) tmAttr = siteTm;
       }
       const bs = site.attrs.boundStrand;
       if (bs === "1" || bs === "-1" || bs === "bottom") {
@@ -507,11 +566,12 @@ function decodeNotesXml(xml: string): {
 
   const descClean = rawDesc ? stripHtmlTags(rawDesc) : undefined;
   const commentsClean = rawComments ? stripHtmlTags(rawComments) : undefined;
+  const labelClean = customMapLabel ? stripHtmlTags(customMapLabel) : undefined;
 
   return {
     ...(uuid ? { uuid } : {}),
     ...(descClean ? { description: descClean } : commentsClean ? { description: commentsClean } : {}),
-    ...(customMapLabel ? { customMapLabel } : {}),
+    ...(labelClean ? { customMapLabel: labelClean } : {}),
     ...(createdAt ? { createdAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     confirmedExperimentally: confirmed === "1" || confirmed === "true",
@@ -1066,7 +1126,7 @@ function encodeFeaturesXml(construct: Construct): string {
     }
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
-        if (emittedKeys.has(k) || !vals || vals.length === 0) continue;
+        if (k.startsWith("_") || emittedKeys.has(k) || !vals || vals.length === 0) continue;
         emittedKeys.add(k);
         const vTags = vals
           .map((v) => `<V text="${escapeXml(v)}"/>`)

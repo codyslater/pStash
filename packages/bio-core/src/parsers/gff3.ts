@@ -51,7 +51,7 @@ export function parseGff3(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): Gff3ParseResult {
-  const text = toText(input);
+  const text = toText(input).replace(/\r\n|\r/g, "\n");
   const fastaMarker = /^##FASTA\s*$/m.exec(text);
   const gffBody = fastaMarker ? text.slice(0, fastaMarker.index) : text;
   const fastaBody = fastaMarker
@@ -60,8 +60,9 @@ export function parseGff3(
 
   const annotationsBySeqId: Record<string, Feature[]> = {};
   const regionMeta: Record<string, { start: number; end: number; circular?: boolean }> = {};
+  const featureSegPhases = new WeakMap<Feature, string[]>();
 
-  const lines = gffBody.split(/\r?\n/);
+  const lines = gffBody.split(/\r\n|\n|\r/);
   let featureCounter = 0;
 
   for (const rawLine of lines) {
@@ -84,7 +85,7 @@ export function parseGff3(
     const cols = line.split("\t");
     if (cols.length < 8) continue;
 
-    const [seqId, , rawType, startStr, endStr, , strandStr, , attrStr = ""] = cols;
+    const [seqId, , rawType, startStr, endStr, , strandStr, phaseStr = ".", attrStr = ""] = cols;
     const start1 = parseInt(startStr, 10);
     const end1 = parseInt(endStr, 10);
     if (Number.isNaN(start1) || Number.isNaN(end1)) continue;
@@ -95,17 +96,20 @@ export function parseGff3(
       if (!trimmed) continue;
       const eq = trimmed.indexOf("=");
       if (eq === -1) continue;
-      const k = trimmed.slice(0, eq).trim();
+      const k = decodeGffAttr(trimmed.slice(0, eq).trim());
       const rawVals = trimmed.slice(eq + 1).split(",");
       attrs[k] = rawVals.map((v) => decodeGffAttr(v.trim()));
     }
 
+    const hasNonCircularQualifiers = Object.keys(attrs).some(
+      (k) => !["id", "name", "is_circular"].includes(k.toLowerCase())
+    );
     if (attrs.Is_circular?.[0]?.toLowerCase() === "true") {
       regionMeta[seqId] = {
         ...(regionMeta[seqId] ?? { start: 1, end: end1 }),
         circular: true,
       };
-      if (rawType.toLowerCase() === "region") continue;
+      if (rawType.toLowerCase() === "region" && !hasNonCircularQualifiers) continue;
     }
 
     const type = normalizeFeatureType(rawType);
@@ -115,17 +119,32 @@ export function parseGff3(
       ? resolveColor(attrs.color[0], type)
       : defaultFeatureColor(type);
     const notes = attrs.Note?.join("\n");
+    const phaseClean =
+      phaseStr.trim() === "0" || phaseStr.trim() === "1" || phaseStr.trim() === "2"
+        ? phaseStr.trim()
+        : ".";
 
     const start0 = Math.max(0, start1 - 1);
     const end0 = Math.max(start1, end1);
     const declaredLen = regionMeta[seqId]?.end ?? 0;
-    const segments =
-      declaredLen > 0 && end0 > declaredLen && regionMeta[seqId]?.circular
-        ? [
-            { start: Math.min(start0, declaredLen), end: declaredLen },
-            { start: 0, end: Math.min(end0 - declaredLen, declaredLen) },
-          ]
-        : [{ start: start0, end: end0 }];
+    let segments: Array<{ start: number; end: number }>;
+    let segPhases: string[];
+    if (declaredLen > 0 && end0 > declaredLen && regionMeta[seqId]?.circular) {
+      const seg1 = { start: Math.min(start0, declaredLen), end: declaredLen };
+      const seg2 = { start: 0, end: Math.min(end0 - declaredLen, declaredLen) };
+      segments = [seg1, seg2];
+      if (phaseClean !== ".") {
+        const len1 = Math.max(0, seg1.end - seg1.start);
+        const rem = Math.max(0, len1 - Number(phaseClean));
+        const nextPhase = String((3 - (rem % 3)) % 3);
+        segPhases = [phaseClean, nextPhase];
+      } else {
+        segPhases = [".", "."];
+      }
+    } else {
+      segments = [{ start: start0, end: end0 }];
+      segPhases = [phaseClean];
+    }
 
     const feature: Feature = {
       id: attrs.ID?.[0] ?? makeSlugId("gff", name, featureCounter++),
@@ -147,45 +166,77 @@ export function parseGff3(
       : undefined;
     if (existing) {
       existing.segments.push(...feature.segments);
+      const existingPhases = featureSegPhases.get(existing) ?? [];
+      existingPhases.push(...segPhases);
+      featureSegPhases.set(existing, existingPhases);
     } else {
+      featureSegPhases.set(feature, segPhases);
       annotationsBySeqId[seqId].push(feature);
     }
   }
 
-  // Post-normalize circular wrapping segments (`end > seqLen`) AND sort `-1` strand
-  // multi-segment features in ascending genomic order so `extractFeatureSequence`
-  // (`RC(concat)`) splices 5'->3' accurately (preserving circular origin-wrapping order).
+  // Post-normalize circular wrapping segments (`end > seqLen`) AND sort multi-segment
+  // features (`+`, `-1`, `0`) in ascending genomic order (preserving circular origin-wrapping order)
+  // while keeping preserved per-segment GFF3 CDS phases aligned.
   const normalizeFeatures = (
     feats: Feature[],
     seqLen: number,
     isCircular: boolean
   ): Feature[] => {
     return feats.map((f) => {
-      let segs = f.segments;
+      const origPhases = featureSegPhases.get(f) ?? f.segments.map(() => ".");
+      let pairs = f.segments.map((seg, idx) => ({
+        seg,
+        phase: origPhases[idx] ?? ".",
+      }));
+
       if (isCircular && seqLen > 0) {
-        segs = segs.flatMap((seg) => {
+        pairs = pairs.flatMap(({ seg, phase }) => {
           if (seg.end > seqLen) {
             const wrapEnd = Math.min(seg.end - seqLen, seqLen);
-            const parts = [{ start: Math.min(seg.start, seqLen), end: seqLen }];
+            const seg1 = { start: Math.min(seg.start, seqLen), end: seqLen };
+            const out = [{ seg: seg1, phase }];
             if (wrapEnd > 0) {
-              parts.push({ start: 0, end: wrapEnd });
+              let nextPhase = ".";
+              if (phase === "0" || phase === "1" || phase === "2") {
+                const len1 = Math.max(0, seg1.end - seg1.start);
+                const rem = Math.max(0, len1 - Number(phase));
+                nextPhase = String((3 - (rem % 3)) % 3);
+              }
+              out.push({ seg: { start: 0, end: wrapEnd }, phase: nextPhase });
             }
-            return parts;
+            return out;
           }
-          return [seg];
+          return [{ seg, phase }];
         });
       }
-      if (f.strand === -1 && segs.length > 1) {
+
+      if (pairs.length > 1) {
         const isOriginWrapping =
           isCircular &&
           seqLen > 0 &&
-          segs.some((s) => s.end === seqLen) &&
-          segs.some((s) => s.start === 0);
+          pairs.some((p) => p.seg.end === seqLen) &&
+          pairs.some((p) => p.seg.start === 0);
         if (!isOriginWrapping) {
-          segs = [...segs].sort((a, b) => a.start - b.start || a.end - b.end);
+          pairs = [...pairs].sort(
+            (a, b) => a.seg.start - b.seg.start || a.seg.end - b.seg.end
+          );
         }
       }
-      return { ...f, segments: segs };
+
+      const segs = pairs.map((p) => p.seg);
+      const phases = pairs.map((p) => p.phase);
+      const hasNumericPhase = phases.some((p) => p === "0" || p === "1" || p === "2");
+      const qualifiers = f.qualifiers ? { ...f.qualifiers } : {};
+      if (hasNumericPhase) {
+        qualifiers._gff_phases = phases;
+      }
+
+      return {
+        ...f,
+        segments: segs,
+        ...(Object.keys(qualifiers).length > 0 ? { qualifiers } : {}),
+      };
     });
   };
 
@@ -235,8 +286,10 @@ export function parseGff3(
       constructs.push(c);
     }
   } else {
-    // Annotation-only GFF3: emit constructs per seqId with empty sequence
-    const seqIds = Object.keys(annotationsBySeqId);
+    // Annotation-only GFF3: emit constructs per seqId (including empty circular regions) with empty sequence
+    const seqIds = [
+      ...new Set([...Object.keys(annotationsBySeqId), ...Object.keys(regionMeta)]),
+    ];
     if (seqIds.length === 0) {
       const fallback = createBaseConstruct({
         name: fileStem(filename),
@@ -250,7 +303,7 @@ export function parseGff3(
         const isCircular = Boolean(meta?.circular);
         const seqLen = meta?.end ?? 0;
         const feats = normalizeFeatures(
-          annotationsBySeqId[seqId],
+          annotationsBySeqId[seqId] ?? [],
           seqLen,
           isCircular
         );
@@ -277,18 +330,17 @@ function appendConstructGff3Body(
   construct: Construct,
   seqId: string
 ): void {
-  lines.push(
-    `##sequence-region ${seqId} 1 ${Math.max(1, construct.sequence.length)}`
-  );
+  const regionLen = Math.max(1, construct.sequence.length);
+  lines.push(`##sequence-region ${seqId} 1 ${regionLen}`);
 
-  if (construct.topology === "circular" && construct.sequence.length > 0) {
+  if (construct.topology === "circular") {
     lines.push(
       [
         seqId,
         "pStash",
         "region",
         "1",
-        String(construct.sequence.length),
+        String(regionLen),
         ".",
         "+",
         ".",
@@ -312,7 +364,13 @@ function appendConstructGff3Body(
     }
     if (f.qualifiers) {
       for (const [k, vals] of Object.entries(f.qualifiers)) {
-        if (!k || GFF3_CORE_ATTR_KEYS.has(k.toLowerCase()) || !vals || vals.length === 0) {
+        if (
+          !k ||
+          k.startsWith("_") ||
+          GFF3_CORE_ATTR_KEYS.has(k.toLowerCase()) ||
+          !vals ||
+          vals.length === 0
+        ) {
           continue;
         }
         const encodedVals = vals.map((v) => encodeGffAttr(v)).join(",");
@@ -321,17 +379,29 @@ function appendConstructGff3Body(
     }
     const attrJoined = attrs.join(";");
 
-    // Compute authentic GFF3 cumulative CDS phase in 5'->3' transcriptional order:
+    // Preserve explicit GFF3 phases when segment count matches; otherwise compute
+    // authentic GFF3 cumulative CDS phase in 5'->3' transcriptional order:
     // phase = (3 - (cumulativeLen % 3)) % 3
-    const phases: string[] = new Array(f.segments.length).fill(".");
-    if (f.type === "CDS") {
+    const preservedPhases = f.qualifiers?._gff_phases;
+    const hasPreservedPhases =
+      preservedPhases !== undefined &&
+      preservedPhases.length === f.segments.length &&
+      preservedPhases.every((p) => p === "0" || p === "1" || p === "2" || p === ".");
+
+    const phases: string[] = hasPreservedPhases
+      ? preservedPhases.slice()
+      : new Array(f.segments.length).fill(".");
+    if (!hasPreservedPhases && f.type === "CDS") {
       const segLength = (seg: { start: number; end: number }): number => {
         if (isCircular && seqLen > 0 && seg.start > seg.end && seg.end > 0) {
           return Math.max(0, seqLen - seg.start) + seg.end;
         }
         return Math.max(0, seg.end - seg.start);
       };
-      let cumulativeLen = 0;
+      const codonStart = parseInt(f.qualifiers?.codon_start?.[0] ?? "1", 10);
+      const initialPhase =
+        codonStart === 2 ? 1 : codonStart === 3 ? 2 : 0;
+      let cumulativeLen = initialPhase === 0 ? 0 : 3 - initialPhase;
       if (f.strand === -1) {
         for (let i = f.segments.length - 1; i >= 0; i--) {
           phases[i] = String((3 - (cumulativeLen % 3)) % 3);

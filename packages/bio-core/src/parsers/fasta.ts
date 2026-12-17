@@ -18,7 +18,7 @@ export function parseFasta(
   filename?: string
 ): Construct[] {
   const text = toText(input);
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(/\r\n|\n|\r/);
   const constructs: Construct[] = [];
 
   let currentName = "";

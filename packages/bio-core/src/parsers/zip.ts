@@ -71,6 +71,23 @@ export function crc32(data: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+/** Compute RFC 1950 Adler-32 checksum over uncompressed bytes. */
+export function adler32(data: Uint8Array): number {
+  let s1 = 1;
+  let s2 = 0;
+  let i = 0;
+  while (i < data.length) {
+    const blockEnd = Math.min(i + 5552, data.length);
+    while (i < blockEnd) {
+      s1 += data[i++];
+      s2 += s1;
+    }
+    s1 %= 65521;
+    s2 %= 65521;
+  }
+  return ((s2 << 16) | s1) >>> 0;
+}
+
 // ============================================================================
 // Pure-TS RFC 1951 Inflate (Stored, Fixed Huffman, Dynamic Huffman)
 // ============================================================================
@@ -342,7 +359,7 @@ export function inflateRaw(
   return inflateRawWithConsumed(compressed, maxOutputBytes).output;
 }
 
-/** Decompress a Zlib (RFC 1950) stream. */
+/** Decompress a Zlib (RFC 1950) stream and verify its Adler-32 checksum. */
 export function inflateZlib(
   zlibBytes: Uint8Array,
   maxOutputBytes = MAX_ZIP_ENTRY_BYTES
@@ -360,10 +377,35 @@ export function inflateZlib(
   if (start > zlibBytes.length - 4) {
     throw new Error("Truncated Zlib stream");
   }
-  return inflateRaw(zlibBytes.subarray(start, zlibBytes.length - 4), maxOutputBytes);
+  const { output, bytesConsumed } = inflateRawWithConsumed(
+    zlibBytes.subarray(start),
+    maxOutputBytes
+  );
+  const adlerOffset = start + bytesConsumed;
+  if (adlerOffset + 4 > zlibBytes.length) {
+    throw new Error("Truncated Zlib Adler-32 trailer");
+  }
+  const expectedAdler =
+    ((zlibBytes[adlerOffset] << 24) |
+      (zlibBytes[adlerOffset + 1] << 16) |
+      (zlibBytes[adlerOffset + 2] << 8) |
+      zlibBytes[adlerOffset + 3]) >>>
+    0;
+  const actualAdler = adler32(output);
+  if (actualAdler !== expectedAdler) {
+    throw new Error(
+      `Zlib Adler-32 mismatch: expected 0x${expectedAdler.toString(16).padStart(8, "0")}, got 0x${actualAdler.toString(16).padStart(8, "0")}`
+    );
+  }
+  for (let i = adlerOffset + 4; i < zlibBytes.length; i++) {
+    if (zlibBytes[i] !== 0) {
+      throw new Error("Corrupted Zlib stream: unexpected trailing non-zero bytes");
+    }
+  }
+  return output;
 }
 
-/** Decompress a single- or multi-member Gzip (RFC 1952) / BGZF stream. */
+/** Decompress a single- or multi-member Gzip (RFC 1952) / BGZF stream with CRC-32 & ISIZE checks. */
 export function gunzip(
   gzBytes: Uint8Array,
   maxOutputBytes = MAX_ZIP_ENTRY_BYTES
@@ -377,14 +419,22 @@ export function gunzip(
   let memberStart = 0;
 
   while (memberStart < gzBytes.length) {
-    // Allow trailing zero padding after valid member(s)
-    if (
-      chunks.length > 0 &&
-      (memberStart + 1 >= gzBytes.length ||
+    if (chunks.length > 0) {
+      // Allow ONLY another valid gzip member (`1f 8b`) or pure trailing `0x00` padding
+      if (
+        memberStart + 1 >= gzBytes.length ||
         gzBytes[memberStart] !== 0x1f ||
-        gzBytes[memberStart + 1] !== 0x8b)
-    ) {
-      break;
+        gzBytes[memberStart + 1] !== 0x8b
+      ) {
+        for (let k = memberStart; k < gzBytes.length; k++) {
+          if (gzBytes[k] !== 0) {
+            throw new Error(
+              `Corrupted Gzip stream: unexpected non-zero trailing byte 0x${gzBytes[k].toString(16).padStart(2, "0")} at offset ${k}`
+            );
+          }
+        }
+        break;
+      }
     }
     if (memberStart + 18 > gzBytes.length) {
       throw new Error("Truncated Gzip member");
@@ -406,11 +456,13 @@ export function gunzip(
     if ((flg & 0x08) !== 0) {
       // FNAME
       while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
+      if (offset >= gzBytes.length) throw new Error("Truncated Gzip FNAME header");
       offset++;
     }
     if ((flg & 0x10) !== 0) {
       // FCOMMENT
       while (offset < gzBytes.length && gzBytes[offset] !== 0) offset++;
+      if (offset >= gzBytes.length) throw new Error("Truncated Gzip FCOMMENT header");
       offset++;
     }
     if ((flg & 0x02) !== 0) {
@@ -426,9 +478,26 @@ export function gunzip(
       gzBytes.subarray(offset),
       remainingBudget
     );
-    const trailerEnd = offset + bytesConsumed + 8;
+    const trailerOffset = offset + bytesConsumed;
+    const trailerEnd = trailerOffset + 8;
     if (trailerEnd > gzBytes.length) {
       throw new Error("Truncated Gzip trailer");
+    }
+
+    const tv = new DataView(gzBytes.buffer, gzBytes.byteOffset + trailerOffset, 8);
+    const expectedCrc = tv.getUint32(0, true);
+    const expectedIsize = tv.getUint32(4, true);
+    const actualCrc = crc32(output);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(
+        `Gzip CRC-32 mismatch: expected 0x${expectedCrc.toString(16).padStart(8, "0")}, got 0x${actualCrc.toString(16).padStart(8, "0")}`
+      );
+    }
+    const actualIsize = output.length >>> 0;
+    if (actualIsize !== expectedIsize) {
+      throw new Error(
+        `Gzip ISIZE mismatch: expected ${expectedIsize} bytes, got ${actualIsize}`
+      );
     }
 
     totalOutput += output.length;
@@ -531,14 +600,23 @@ export function readZipEntries(
   const maxTotalBytes = options.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-  // Locate End of Central Directory (EOCD: 0x06054b50) scanning backward
+  // Locate End of Central Directory (EOCD: 0x06054b50) scanning backward,
+  // validating EOCD comment length matches EOF and Central Directory offset points to PK\x01\x02.
   let eocdOffset = -1;
   const minSearch = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minSearch; i--) {
-    if (view.getUint32(i, true) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+    if (view.getUint32(i, true) !== 0x06054b50) continue;
+    const commentLen = view.getUint16(i + 20, true);
+    if (i + 22 + commentLen !== bytes.length) continue;
+    const cdEntries = view.getUint16(i + 10, true);
+    const cdOffset = view.getUint32(i + 16, true);
+    if (cdEntries > 0 && cdEntries !== 0xffff && cdOffset !== 0xffffffff) {
+      if (cdOffset + 4 > i || view.getUint32(cdOffset, true) !== 0x02014b50) {
+        continue;
+      }
     }
+    eocdOffset = i;
+    break;
   }
 
   const entries: ZipEntry[] = [];

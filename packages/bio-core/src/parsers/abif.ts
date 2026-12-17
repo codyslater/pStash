@@ -9,7 +9,7 @@ import type { Ab1TraceData, BaseChannel } from "../types/alignment";
 import {
   computeMottTrim,
   decodeLatin1,
-  decodeUtf8,
+  toText,
   toUint8Array,
 } from "./utils";
 import { inflateZlib, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES } from "./zip";
@@ -86,6 +86,16 @@ function readUint16ArrayBE(slice: Uint8Array): number[] {
   return out;
 }
 
+function readInt32ArrayBE(slice: Uint8Array): number[] {
+  const count = Math.floor(slice.length / 4);
+  const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+  const out = new Array<number>(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getInt32(i * 4, false);
+  }
+  return out;
+}
+
 function readUint8Array(slice: Uint8Array): number[] {
   const out = new Array<number>(slice.length);
   for (let i = 0; i < slice.length; i++) {
@@ -99,12 +109,24 @@ function readPascalOrCString(slice: Uint8Array, elemType: number): string {
   if (elemType === 18) {
     // pString: 1-byte length prefix
     const len = Math.min(slice[0], slice.length - 1);
-    return decodeLatin1(slice, 1, 1 + len).trim();
+    return toText(slice.subarray(1, 1 + len)).trim();
   }
   // cString / char array
   let end = slice.length;
   while (end > 0 && slice[end - 1] === 0) end--;
-  return decodeLatin1(slice, 0, end).trim();
+  return toText(slice.subarray(0, end)).trim();
+}
+
+function isNonEmptyAbifEntry(
+  bytes: Uint8Array,
+  entry: AbifDirEntry | undefined
+): entry is AbifDirEntry {
+  if (!entry || entry.numElems === 0 || entry.dataSize === 0) return false;
+  const raw = getAbifEntryBytes(bytes, entry);
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== 0) return true;
+  }
+  return false;
 }
 
 /**
@@ -190,28 +212,52 @@ export function parseAb1(
     const base = channelOrder[ch];
     if (entry) {
       const rawBytes = getAbifEntryBytes(bytes, entry);
-      traces[base] =
-        entry.elemType === 5
-          ? readUint16ArrayBE(rawBytes)
-          : readInt16ArrayBE(rawBytes);
+      if (entry.elemType === 3) {
+        traces[base] = readUint16ArrayBE(rawBytes);
+      } else if (entry.elemType === 5) {
+        traces[base] =
+          entry.elemSize === 4
+            ? readInt32ArrayBE(rawBytes)
+            : readUint16ArrayBE(rawBytes);
+      } else {
+        traces[base] = readInt16ArrayBE(rawBytes);
+      }
     }
   }
 
-  // Called base sequence (PBAS2/PBAS1), Phred qualities (PCON2/PCON1), and peak locations (PLOC2/PLOC1).
-  // Read PLOC as Uint16 (supporting traces > 32,767 samples) and filter all three in lockstep
-  // so stripping non-alpha bytes from PBAS never desynchronizes base-to-peak or base-to-quality indices.
-  const pbasEntry = entries.get("PBAS2") ?? entries.get("PBAS1");
+  // Prefer user-edited PBAS1 / PCON1 / PLOC1 when non-empty over raw basecaller PBAS2 / PCON2 / PLOC2.
+  const pbas1 = entries.get("PBAS1");
+  const pbas2 = entries.get("PBAS2");
+  const useEditedCalls = isNonEmptyAbifEntry(bytes, pbas1);
+  const pbasEntry = useEditedCalls ? pbas1 : pbas2;
   const rawSeq = pbasEntry ? decodeLatin1(getAbifEntryBytes(bytes, pbasEntry)) : "";
 
-  const pconEntry = entries.get("PCON2") ?? entries.get("PCON1");
+  const pcon1 = entries.get("PCON1");
+  const pcon2 = entries.get("PCON2");
+  const pconEntry = useEditedCalls
+    ? (pcon1 && pcon1.numElems > 0 ? pcon1 : pcon2)
+    : (pcon2 && pcon2.numElems > 0 ? pcon2 : pcon1);
   const rawQualities = pconEntry
     ? readUint8Array(getAbifEntryBytes(bytes, pconEntry))
     : new Array<number>(rawSeq.length).fill(0);
 
-  const plocEntry = entries.get("PLOC2") ?? entries.get("PLOC1");
+  const ploc1 = entries.get("PLOC1");
+  const ploc2 = entries.get("PLOC2");
+  const plocEntry = useEditedCalls
+    ? (ploc1 && ploc1.numElems > 0 ? ploc1 : ploc2)
+    : (ploc2 && ploc2.numElems > 0 ? ploc2 : ploc1);
   const rawPeakLocations = plocEntry
-    ? readUint16ArrayBE(getAbifEntryBytes(bytes, plocEntry))
+    ? plocEntry.elemType === 5 && plocEntry.elemSize === 4
+      ? readInt32ArrayBE(getAbifEntryBytes(bytes, plocEntry))
+      : readUint16ArrayBE(getAbifEntryBytes(bytes, plocEntry))
     : [];
+
+  const maxTraceLen = Math.max(
+    traces.A.length,
+    traces.C.length,
+    traces.G.length,
+    traces.T.length
+  );
 
   let sequence = "";
   const qualities: number[] = [];
@@ -223,7 +269,12 @@ export function parseAb1(
       sequence += ch.toUpperCase();
       qualities.push(i < rawQualities.length ? rawQualities[i] : 0);
       if (hasPeaks && i < rawPeakLocations.length) {
-        peakLocations.push(rawPeakLocations[i]);
+        const rawPeak = rawPeakLocations[i];
+        const clampedPeak =
+          maxTraceLen > 0
+            ? Math.max(0, Math.min(maxTraceLen - 1, rawPeak))
+            : Math.max(0, rawPeak);
+        peakLocations.push(clampedPeak);
       }
     }
   }
@@ -464,7 +515,7 @@ function extractScfSampleName(
   size: number
 ): string | undefined {
   if (size <= 0 || offset + size > bytes.length) return undefined;
-  const text = decodeUtf8(bytes.subarray(offset, offset + size));
+  const text = toText(bytes.subarray(offset, offset + size));
   const m = /^(?:NAME|SMPL)=(.+)$/m.exec(text);
   return m ? m[1].trim() : undefined;
 }
@@ -745,7 +796,7 @@ export function parseZtr(
       }
     } else if (chunkType === "TEXT") {
       const start = decoded.length > 0 && decoded[0] === 0 ? 1 : 0;
-      const parts = decodeUtf8(decoded.subarray(start)).split("\0");
+      const parts = toText(decoded.subarray(start)).split("\0");
       for (let i = 0; i + 1 < parts.length; i += 2) {
         if (parts[i] === "NAME" || parts[i] === "SMPL") {
           sampleName = parts[i + 1].trim();

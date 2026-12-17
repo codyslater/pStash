@@ -255,7 +255,7 @@ function sniffZipSubtype(bytes: Uint8Array, ext: string): DetectedFormatInfo {
 }
 
 function sniffCsvSubtype(text: string): DetectedFormatId | null {
-  const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const firstLine = text.split(/\r\n|\n|\r/, 1)[0]?.trim() ?? "";
   if (!firstLine) return null;
   const delim = firstLine.includes("\t") ? "\t" : firstLine.includes(",") ? "," : null;
   if (!delim) return null;
@@ -292,47 +292,58 @@ function sniffCsvSubtype(text: string): DetectedFormatId | null {
 }
 
 function isFastqText(text: string): boolean {
-  if (!text.startsWith("@")) return false;
-  const lines = text.split(/\r?\n/);
-  if (lines.length < 4) return false;
-  const header = lines[0].trim();
-  if (header.length < 2) return false;
+  const lines = text.split(/\r\n|\n|\r/);
+  let idx = 0;
+  while (idx < lines.length && lines[idx].trim() === "") idx++;
+  if (idx >= lines.length || !lines[idx].startsWith("@")) return false;
 
-  // Scan past 1 or more wrapped sequence lines until '+' separator
-  let seqLen = 0;
-  let i = 1;
-  while (i < lines.length && i < 2048) {
-    const line = lines[i].trim();
-    if (line.startsWith("+")) {
-      break;
+  let checkedRecords = 0;
+  while (idx < lines.length && checkedRecords < 32) {
+    while (idx < lines.length && lines[idx].trim() === "") idx++;
+    if (idx >= lines.length) break;
+    const header = lines[idx].trim();
+    if (!header.startsWith("@") || header.length < 2) return false;
+    idx++;
+
+    // Scan past 0 or more wrapped sequence lines until '+' separator
+    let seqLen = 0;
+    while (idx < lines.length && idx < 2048) {
+      const rawLine = lines[idx];
+      if (rawLine.startsWith("+")) {
+        break;
+      }
+      if (!rawLine.trim()) {
+        idx++;
+        continue;
+      }
+      if (/\s/.test(rawLine) || !/^[A-Za-z.\-*]+$/.test(rawLine)) {
+        return false;
+      }
+      seqLen += rawLine.length;
+      idx++;
     }
-    if (!line) {
-      i++;
-      continue;
-    }
-    if (!/^[A-Za-z.\-*]+$/.test(line)) {
+    if (idx >= lines.length || !lines[idx].startsWith("+")) {
       return false;
     }
-    seqLen += line.length;
-    i++;
-  }
-  if (seqLen === 0 || i >= lines.length || !lines[i].trim().startsWith("+")) {
-    return false;
-  }
+    idx++; // skip '+'
 
-  // Must have at least one non-empty quality line after '+'
-  let qualLen = 0;
-  for (let j = i + 1; j < lines.length && qualLen < seqLen; j++) {
-    const qLine = lines[j].trim();
-    if (!qLine) continue;
-    // Printable ASCII quality characters (33..126)
-    for (let k = 0; k < qLine.length; k++) {
-      const code = qLine.charCodeAt(k);
-      if (code < 33 || code > 126) return false;
+    // Read quality lines matching sequence length (reject ASCII < 33 or > 126 including space/tab/DEL)
+    let qualLen = 0;
+    while (idx < lines.length && qualLen < seqLen) {
+      const qLine = lines[idx];
+      idx++;
+      if (qLine === "") continue;
+      for (let k = 0; k < qLine.length; k++) {
+        const code = qLine.charCodeAt(k);
+        if (code < 33 || code > 126) return false;
+      }
+      qualLen += qLine.length;
     }
-    qualLen += qLine.length;
+    if (qualLen !== seqLen) return false;
+    checkedRecords++;
+    if (seqLen > 0) return true;
   }
-  return qualLen > 0;
+  return checkedRecords > 0;
 }
 
 function isPureIupacText(text: string): boolean {
@@ -346,7 +357,7 @@ function isPureIupacText(text: string): boolean {
   // Pure canonical DNA/RNA (A/C/G/T/U/N only)
   const isPureCoreNuc = /^[ACGTUNacgtun]+$/.test(stripped);
   const lines = text
-    .split(/\r?\n/)
+    .split(/\r\n|\n|\r/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
 
@@ -423,6 +434,14 @@ export function detectFormat(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): DetectedFormatInfo {
+  return detectFormatInternal(input, filename, true);
+}
+
+function detectFormatInternal(
+  input: Uint8Array | ArrayBuffer | string,
+  filename: string | undefined,
+  allowGzipUnwrap: boolean
+): DetectedFormatInfo {
   const ext = fileExtension(filename);
   const bytes = toUint8Array(input);
 
@@ -483,8 +502,8 @@ export function detectFormat(
     return sniffZipSubtype(bytes, ext);
   }
 
-  // Gzip (.fastq.gz / .fq.gz — check extension before assuming fastq-gz so .gb.gz/.fasta.gz aren't misdetected)
-  if (matchesBytes(bytes, 0, [0x1f, 0x8b])) {
+  // Gzip / BGZF (.fastq.gz, .fq.gz, .gb.gz, .gb.bgz, .fasta.gz, .pro.gz, .embl.gz, .gff3.gz, etc.)
+  if (allowGzipUnwrap && matchesBytes(bytes, 0, [0x1f, 0x8b])) {
     const lowerFile = (filename?.split(/[\\/]/).pop() ?? "").toLowerCase();
     if (ext === ".bam" || lowerFile.endsWith(".bam")) {
       return {
@@ -497,32 +516,24 @@ export function detectFormat(
           "Convert BAM to SAM or FASTQ using `samtools fastq` or `samtools view` before importing.",
       };
     }
-    if (ext === ".fastq.gz" || ext === ".fq.gz") {
-      return {
-        format: "fastq-gz",
-        tier: 2,
-        mimeType: "application/gzip",
-        extension: ext,
-      };
-    }
-    // If filename has an explicit non-FASTQ inner extension (e.g. .gb.gz, .gbk.gz, .fasta.gz, .fa.gz, .gff3.gz),
-    // do not misclassify it as fastq-gz.
-    const compoundGzMatch = /(\.[a-z0-9]+)\.gz$/i.exec(lowerFile);
-    if (compoundGzMatch) {
-      const innerExt = compoundGzMatch[1].toLowerCase();
-      if (innerExt !== ".fastq" && innerExt !== ".fq") {
+    try {
+      const decompressed = gunzip(bytes);
+      if (matchesBytes(decompressed, 0, [0x42, 0x41, 0x4d, 0x01])) {
         return {
-          format: "unknown",
+          format: "unsupported-proprietary",
           tier: 3,
-          mimeType: "application/gzip",
-          extension: `${innerExt}.gz`,
+          mimeType: "application/octet-stream",
+          extension: ".bam",
+          software: "BAM Binary Alignment",
+          guidance:
+            "Convert BAM to SAM or FASTQ using `samtools fastq` or `samtools view` before importing.",
         };
       }
-    }
-    // No contradicting extension: inspect decompressed payload if valid gzip to confirm FASTQ
-    try {
-      const decompressed = toText(gunzip(bytes)).trimStart();
-      if (isFastqText(decompressed)) {
+      const innerFilename = filename
+        ? filename.replace(/\.(?:gz|bgz|bgzf)$/i, "")
+        : undefined;
+      const inner = detectFormatInternal(decompressed, innerFilename, false);
+      if (inner.format === "fastq") {
         return {
           format: "fastq-gz",
           tier: 2,
@@ -530,12 +541,7 @@ export function detectFormat(
           extension: ext || ".fastq.gz",
         };
       }
-      return {
-        format: "unknown",
-        tier: 3,
-        mimeType: "application/gzip",
-        extension: ext || ".gz",
-      };
+      return inner;
     } catch {
       return {
         format: "unknown",
@@ -570,8 +576,10 @@ export function detectFormat(
     };
   }
 
-  // 2. Text header inspection
-  const text = (typeof input === "string" ? input : toText(bytes)).trimStart();
+  // 2. Text header inspection (normalize CR/CRLF -> LF so classic Mac `\r` works with multiline regexes)
+  const text = (typeof input === "string" ? input : toText(bytes))
+    .replace(/\r\n|\r/g, "\n")
+    .trimStart();
   if (!text) {
     return { format: "unknown", tier: 3, mimeType: "application/octet-stream", extension: ext || undefined };
   }
@@ -668,7 +676,7 @@ export function detectFormat(
   }
 
   // GFF3
-  if (/^##gff-version\s+3/i.test(text) || ext === ".gff3" || ext === ".gff") {
+  if (/^##gff-version\s+3/im.test(text) || ext === ".gff3" || ext === ".gff") {
     return {
       format: "gff3",
       tier: 1,
@@ -715,7 +723,7 @@ export function detectFormat(
 
   // FASTA (including leading `;`-commented FASTA)
   const firstNonCommentLine = text
-    .split(/\r?\n/)
+    .split(/\r\n|\n|\r/)
     .map((l) => l.trim())
     .find((l) => l.length > 0 && !l.startsWith(";"));
   if (firstNonCommentLine?.startsWith(">")) {
