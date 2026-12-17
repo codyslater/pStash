@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.5] - 2026-12-17
+
+### Security & Hardening
+
+- **Desktop & Tauri IPC Hardening:** Migrated remaining `window.__TAURI__` calls in `@pstash/web` to bundled `@tauri-apps/api` and disabled `withGlobalTauri` (`false`), scoped shell URL opening, capped concurrent `pty_spawn` sessions (`8`) with OS shell allowlisting and `$HOME`/`ApprovedVaultScope` cwd restrictions, enforced `ApprovedReadScope`/`ApprovedVaultScope` validation on genome index FASTA/GTF inputs in `crispr_build_genome_index`, restricted `agent_setup.rs` release binary lookup to bundle/executable directories, and tightened `mcp_bridge.rs` WebSocket origin checks plus per-session `auth_token` authentication.
+- **Sync, Compliance, Local Services & Client Storage:** Replaced the static step-up TOTP stub with RFC 6238 time-based verification (`timingSafeEqual` + replay protection), removed hardcoded `"pstash-tsa-key"` and dev JWT fallback secrets, added `Sec-WebSocket-Protocol` authentication, `Host` validation, 4 MB payload limits, and room caps on `sync-server`, added DNS-rebinding `Host` checks plus optional Bearer/concurrency/rate limits on `genome-api`, eliminated prototype pollution in `.ini`/XML `.plist` migration parsers (`Object.create(null)` + forbidden key filtering), and stopped persisting Google OAuth `accessToken`/`refreshToken` to `localStorage`.
+
+### Changed
+
+- **Scientific Labels & Trademark Notices:** Clarified parametric/heuristic model documentation (`CFD_MISMATCH_WEIGHTS`, Doench 2016-inspired scoring), marked `sync-server` compliance helpers as experimental / not independently 21 CFR Part 11 validated, updated workspace summaries (`README.md`, `@pstash/plugin-sdk`), and aligned third-party trademark disclaimers across `README.md` and `docs/MIGRATION_GUIDE.md`.
+
+---
+
 ## [0.1.4] - 2026-12-17
 
 ### Added
