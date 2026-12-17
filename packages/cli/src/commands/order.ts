@@ -110,6 +110,50 @@ function readSpec(file: string): { spec: ExperimentOrderSpec; text: string } {
   return { spec: parseExperimentTable(text), text };
 }
 
+/**
+ * Publish a complete set of files as ONE new run directory under `baseDir`.
+ * Files are staged in a hidden directory inside `baseDir` and made visible with a single rename to
+ * `<runPrefix>-<UTC time>-<8 hex>`. A failure removes the staging directory; earlier runs and any other files in
+ * `baseDir` are never modified. `baseDir` must not be a symlink (checked just before use, not atomically).
+ */
+export function publishOrderRunDirectory(
+  baseDir: string,
+  files: Record<string, string>,
+  options: { runPrefix?: string; onBeforeWriteFile?: (name: string) => void } = {},
+): { runDir: string; writtenFiles: string[] } {
+  const baseAbs = path.resolve(baseDir);
+  for (const name of Object.keys(files)) {
+    if (name === "" || name === "." || name.includes("/") || name.includes("\\") || name.includes("..") || name.includes("\0")) {
+      throw new Error(`Unsafe output file name "${name.replace(/\0/g, "\\0")}"`);
+    }
+  }
+  try {
+    const st = fs.lstatSync(baseAbs);
+    if (st.isSymbolicLink()) throw new Error(`Refusing to write through symlink "${baseDir}"`);
+    if (!st.isDirectory()) throw new Error(`Output path "${baseDir}" exists and is not a directory`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  fs.mkdirSync(baseAbs, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(baseAbs, ".pstash-order-stage-"));
+  try {
+    const writtenFiles: string[] = [];
+    for (const [name, content] of Object.entries(files)) {
+      options.onBeforeWriteFile?.(name);
+      fs.writeFileSync(path.join(stage, name), content, "utf8");
+      writtenFiles.push(name);
+    }
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const finalDir = path.join(baseAbs, `${options.runPrefix ?? "run"}-${stamp}-${crypto.randomBytes(4).toString("hex")}`);
+    if (fs.existsSync(finalDir)) throw new Error(`Run directory "${path.basename(finalDir)}" already exists`);
+    fs.renameSync(stage, finalDir);
+    return { runDir: finalDir, writtenFiles };
+  } catch (err) {
+    fs.rmSync(stage, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 function describeError(e: unknown): string {
   if (e instanceof VendorOrderError) return `${e.message}${e.issues.length ? `\n  - ${e.issues.join("\n  - ")}` : ""}`;
   return e instanceof Error ? e.message : String(e);
@@ -156,7 +200,7 @@ export function registerOrderCommand(program: Command): void {
       "after",
       [
         "",
-        "Offline only: pStash never contacts a vendor and nothing is ordered. Upload the files in the vendor's portal.",
+        "Offline planning: no vendor network call is made and no order is submitted. Upload the files in the vendor's portal.\n`plan` publishes each run as a new run-<time>-<id> directory under --out; `--sync` only pushes locally saved constructs to the local pStash Desktop.",
         "",
         "Examples:",
         "  $ pstash order plan constructs.tsv --out orders/ --vault ./vault --inventory past_order.csv --json",
@@ -176,7 +220,7 @@ export function registerOrderCommand(program: Command): void {
   order
     .command("plan <spec>")
     .description("Plan every oligo, fragment and PCR for a batch of constructs from a manifest (.json) or a construct table (.csv/.tsv)")
-    .requiredOption("--out <dir>", "Directory for vendor sheets, tables, expected gel and order_summary.md")
+    .requiredOption("--out <dir>", "Base directory; the run is published as a new run-<time>-<id> subdirectory")
     .option("--vault <dir>", "Vault whose constructs and oligos count as already owned and resolve construct names")
     .option("--inventory <sheet>", "Past order sheet or inventory table (CSV/TSV/FASTA); repeatable", collect, [] as string[])
     .option("--plate-threshold <n>", "Switch IDT tube orders to a 96-well plate at this many oligos", "24")
@@ -233,16 +277,10 @@ export function registerOrderCommand(program: Command): void {
             { plateThreshold, polymerase },
           );
 
-          const outDir = path.resolve(opts.out);
-          fs.mkdirSync(outDir, { recursive: true });
-          const emitted: Array<{ file: string; sha256: string }> = [];
-          for (const [name, content] of Object.entries(plan.files)) {
-            writeText(path.join(outDir, name), content);
-            emitted.push({ file: name, sha256: sha256(content) });
-          }
+          const emitted = Object.entries(plan.files).map(([file, content]) => ({ file, sha256: sha256(content) }));
           const ledger = {
             tool: "pstash order plan",
-            note: "Offline calculation. Nothing was sent to a vendor or ordered.",
+            note: "Offline calculation. No vendor was contacted and nothing was ordered.",
             input: { file: path.basename(specFile), sha256: sha256(specText) },
             inventorySheets: sheets.hashes,
             vaultChecked: Boolean(vault),
@@ -250,7 +288,9 @@ export function registerOrderCommand(program: Command): void {
             emitted,
             problems: plan.problems,
           };
-          writeText(path.join(outDir, "order_ledger.json"), `${JSON.stringify(ledger, null, 2)}\n`);
+          const allFiles: Record<string, string> = { ...plan.files, "order_ledger.json": `${JSON.stringify(ledger, null, 2)}\n` };
+          const published = publishOrderRunDirectory(opts.out, allFiles);
+          const outDir = published.runDir;
 
           const saved: Array<{ id: string; path: string; synced: boolean }> = [];
           if (opts.saveConstructs && vault) {

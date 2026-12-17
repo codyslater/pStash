@@ -338,13 +338,66 @@ describe("@pstash/mcp-server E2E", () => {
     expect(res.isError).toBe(true);
     expect(JSON.stringify(res.content)).toMatch(/symlink/);
     expect(fs.existsSync(outside)).toBe(false);
-    fs.symlinkSync(outside, path.join(vaultDir, "linkdir", "idt_oligos.csv"));
+    // a symlinked base directory (or a symlinked component on the way to it) is refused and nothing is written
+    fs.symlinkSync(path.join(vaultDir, "linkdir"), path.join(vaultDir, "linked-base"));
     const plan = await client.callTool({
       name: "order_plan_experiment",
-      arguments: { checkVaultInventory: false, outputDir: "linkdir", constructs: [{ id: "L1", strategy: "pcr_amplicon", backbone: "pUC19", insert: "500-1100" }] },
+      arguments: { checkVaultInventory: false, outputDir: "linked-base/deeper", constructs: [{ id: "L1", strategy: "pcr_amplicon", backbone: "pUC19", insert: "500-1100" }] },
     });
     expect(plan.isError).toBe(true);
     expect(fs.existsSync(outside)).toBe(false);
+  });
+
+  it("order_plan_experiment publishes each run atomically; VaultManager.writeOutputDirectory is interruption- and symlink-safe", async () => {
+    const dir = path.join(tmpDir, "atomic-vault");
+    fs.mkdirSync(dir, { recursive: true });
+    const vm = new VaultManager(dir);
+    fs.mkdirSync(path.join(dir, "orders"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "orders", "user-notes.txt"), "keep me");
+    const dnaSeq = (n: number, seed: number) => {
+      let x = seed;
+      let out = "";
+      for (let i = 0; i < n; i++) {
+        x = (x * 1103515245 + 12345) & 0x7fffffff;
+        out += "ACGT"[(x >> 16) & 3];
+      }
+      return out;
+    };
+    const one = await callJsonTool<{ outputDir: string; fileNames: string[] }>(client, "order_plan_experiment", {
+      checkVaultInventory: false, outputDir: "orders",
+      constructs: [{ id: "X1", strategy: "direct_fragment", insert: dnaSeq(420, 3) }, { id: "X2", strategy: "pcr_amplicon", backbone: "pUC19", insert: "500-1100" }],
+    });
+    const frag = fs.readFileSync(path.join(vaultDir, one.outputDir, "twist_gene_fragments.csv"), "utf8");
+    // run 2 owns everything from run 1, so it emits fewer files into a NEW directory
+    const two = await callJsonTool<{ outputDir: string; fileNames: string[] }>(client, "order_plan_experiment", {
+      checkVaultInventory: false, outputDir: "orders",
+      constructs: [{ id: "X1", strategy: "direct_fragment", insert: dnaSeq(420, 3) }],
+      inventorySheets: [{ name: "past.csv", content: frag }],
+    });
+    expect(two.outputDir).not.toBe(one.outputDir);
+    expect(two.fileNames).not.toContain("twist_gene_fragments.csv");
+    expect(fs.readdirSync(path.join(vaultDir, two.outputDir)).sort()).toEqual([...two.fileNames].sort());
+    expect(fs.existsSync(path.join(vaultDir, one.outputDir, "twist_gene_fragments.csv"))).toBe(true);
+
+    // direct unit checks
+    let n = 0;
+    const before = fs.readdirSync(path.join(dir, "orders")).sort();
+    expect(() => vm.writeOutputDirectory("orders", { "a.txt": "1", "b.txt": "2" }, false, { onBeforeWriteFile: () => { if (++n === 2) throw new Error("boom"); } })).toThrow(/boom/);
+    expect(fs.readdirSync(path.join(dir, "orders")).sort()).toEqual(before);
+    expect(fs.readFileSync(path.join(dir, "orders", "user-notes.txt"), "utf8")).toBe("keep me");
+    expect(() => vm.writeOutputDirectory("orders", { "../evil": "x" })).toThrow(/Unsafe output file name/);
+    expect(() => vm.writeOutputDirectory(path.join(tmpDir, "outside-base"), { "a.txt": "1" }, false)).toThrow(/outside the configured vault/);
+    expect(fs.existsSync(path.join(tmpDir, "outside-base"))).toBe(false);
+    fs.mkdirSync(path.join(tmpDir, "real-target"), { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, "real-target"), path.join(dir, "sneaky"));
+    expect(() => vm.writeOutputDirectory("sneaky", { "a.txt": "1" })).toThrow(/symlink|escapes the vault/);
+    expect(() => vm.writeOutputDirectory("sneaky/inner", { "a.txt": "1" })).toThrow(/symlink|escapes the vault/);
+    expect(fs.readdirSync(path.join(tmpDir, "real-target"))).toEqual([]);
+    // a symlink that stays inside the vault is refused by the component check itself
+    fs.symlinkSync(path.join(dir, "orders"), path.join(dir, "inner-link"));
+    expect(() => vm.writeOutputDirectory("inner-link", { "a.txt": "1" })).toThrow(/Refusing to write through symlink/);
+    expect(() => vm.writeOutputDirectory("inner-link/deeper", { "a.txt": "1" })).toThrow(/Refusing to write through symlink/);
+    expect(() => vm.writeOutputDirectory("orders/user-notes.txt", { "a.txt": "1" })).toThrow(/not a directory/);
   });
 
   it("order_plan_experiment: plans a mixed batch from a table, reuses past order sheets, writes only inside the vault", async () => {
@@ -370,7 +423,7 @@ describe("@pstash/mcp-server E2E", () => {
     ];
     const planned = await callJsonTool<{
       ok: boolean; orderBlocks: Array<{ bucket: string; ordered: number; reused: number; files: string[] }>; writtenPaths: string[];
-      pcrReactions: Array<{ taC: number; heteroDimerDg: number }>; files: Record<string, string>; savedConstructs: string[];
+      pcrReactions: Array<{ taC: number; heteroDimerDg: number }>; files: Record<string, string>; savedConstructs: string[]; outputDir: string;
     }>(client, "order_plan_experiment", {
       constructs: spec, checkVaultInventory: false, outputDir: "orders/plan1", includeFiles: true, saveConstructs: true,
     });
@@ -379,7 +432,8 @@ describe("@pstash/mcp-server E2E", () => {
     expect(Number.isFinite(planned.pcrReactions[0].taC)).toBe(true);
     expect(planned.orderBlocks.find((b) => b.bucket === "idt_oligos")!.ordered).toBe(2);
     expect(planned.writtenPaths.every((p) => p.startsWith(vaultDir))).toBe(true);
-    expect(fs.existsSync(path.join(vaultDir, "orders/plan1/order_summary.md"))).toBe(true);
+    expect(planned.outputDir).toMatch(/^orders\/plan1\/run-\d{8}T\d{6}Z-[0-9a-f]{8}$/);
+    expect(fs.existsSync(path.join(vaultDir, planned.outputDir, "order_summary.md"))).toBe(true);
     expect(planned.savedConstructs.length).toBe(2);
 
     // the past order sheets we just produced make everything HAVE_IT

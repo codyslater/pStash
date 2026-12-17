@@ -345,8 +345,8 @@ All 53 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 ### Vendor Order Sheets & Experiment Planning (2 tools)
 | Tool | Purpose |
 | :--- | :--- |
-| `order_export_vendor_sheet` | Build a deterministic, fail-closed IDT (oligo tube/plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes) upload sheet from an item list. Items already in the vault or in supplied inventory sheets are marked `HAVE_IT` and left out; Twist published limits are screened. Offline: no vendor API is contacted; output stays inside the vault. |
-| `order_plan_experiment` | Plan a mixed batch (`restriction_swap`, `gibson`, `golden_gate`, `pcr_amplicon`, `sdm`, `direct_fragment`, `clonal_gene`) from a structured list or a CSV/TSV construct table: primer-pair Tm/Ta/hairpin/dimer QC, deduplicated oligos and fragments, reuse of vault items, freezer oligos and past order sheets (`HAVE_IT`, `REUSE_CANDIDATE`), vendor upload sheets, PCR and cloning tables, expected digest gel, and a bench checklist. |
+| `order_export_vendor_sheet` | Build a deterministic, fail-closed IDT (oligo tube/plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes) upload sheet from an item list. Items already in the vault or in supplied inventory sheets are marked `HAVE_IT` and left out; Twist published limits are screened. Offline: no vendor network call is made and no order is submitted; output stays inside the vault. |
+| `order_plan_experiment` | Plan a mixed batch (`restriction_swap`, `gibson`, `golden_gate`, `pcr_amplicon`, `sdm`, `direct_fragment`, `clonal_gene`) from a structured list or a CSV/TSV construct table: primer-pair Tm/Ta/hairpin/dimer QC, deduplicated oligos and fragments, reuse of vault items, freezer oligos and past order sheets (`HAVE_IT`, `REUSE_CANDIDATE`), vendor upload sheets, PCR and cloning tables, expected digest gel, and a bench checklist. With `outputDir`, each run is published atomically as a new `run-<time>-<id>` subdirectory. |
 
 ### Verification, CRISPR, Codon Optimization, Diff & Migration (8 tools)
 | Tool | Purpose |

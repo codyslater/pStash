@@ -8,6 +8,7 @@
  *   `.pstash/custom-features.json`, `.pstash/enzyme-sets.json`
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -704,8 +705,8 @@ export class VaultManager {
   ): string {
     const absPath = this.resolvePath(targetPath, allowOutsideVault);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    // A symlink at the final component (including a dangling one, which realpath cannot resolve) would make the
-    // write land wherever it points, outside the containment check above.
+    // Reject an existing symlink at the final component (including a dangling one, which realpath cannot resolve).
+    // This is an inspect-then-write check, not an atomic containment guarantee.
     try {
       if (fs.lstatSync(absPath).isSymbolicLink()) {
         throw new Error(`Refusing to write through symlink "${targetPath}"`);
@@ -719,6 +720,77 @@ export class VaultManager {
       fs.writeFileSync(absPath, content);
     }
     return absPath;
+  }
+
+  /**
+   * Publish a set of output files as ONE new run directory under `targetBaseDir`.
+   *
+   * Every file is written into a hidden staging directory inside the base directory (same filesystem) and the finished
+   * set is made visible with a single rename to `<runPrefix>-<UTC timestamp>-<8 hex>`. A failure or interruption removes
+   * the staging directory and leaves every earlier run and every other file in the base directory untouched, so a run is
+   * never a mix of two plans and never sits beside stale sheets from an earlier one. The base directory and each existing
+   * component between the vault root and it must not be a symlink (checked immediately before use, not atomically).
+   */
+  writeOutputDirectory(
+    targetBaseDir: string,
+    files: Record<string, string | Uint8Array>,
+    allowOutsideVault = false,
+    options: { runPrefix?: string; onBeforeWriteFile?: (name: string) => void } = {},
+  ): { runDir: string; absoluteRunDir: string; writtenPaths: string[] } {
+    const baseAbs = this.resolvePath(targetBaseDir, allowOutsideVault);
+    for (const name of Object.keys(files)) {
+      if (name === "" || name === "." || name.includes("/") || name.includes("\\") || name.includes("..") || name.includes("\0")) {
+        throw new Error(`Unsafe output file name "${name.replace(/\0/g, "\\0")}"`);
+      }
+    }
+    const rejectLink = (p: string): void => {
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(p);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw err;
+      }
+      if (st.isSymbolicLink()) throw new Error(`Refusing to write through symlink "${p}"`);
+      if (!st.isDirectory()) throw new Error(`Output path "${p}" exists and is not a directory`);
+    };
+    const rel = path.relative(this.rootDir, baseAbs);
+    if (rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      let cur = this.rootDir;
+      for (const part of rel.split(path.sep)) {
+        cur = path.join(cur, part);
+        rejectLink(cur);
+      }
+    } else {
+      rejectLink(baseAbs);
+    }
+    fs.mkdirSync(baseAbs, { recursive: true });
+    rejectLink(baseAbs);
+
+    const stage = fs.mkdtempSync(path.join(baseAbs, ".pstash-order-stage-"));
+    try {
+      const writtenNames: string[] = [];
+      for (const [name, content] of Object.entries(files)) {
+        options.onBeforeWriteFile?.(name);
+        if (typeof content === "string") fs.writeFileSync(path.join(stage, name), content, "utf8");
+        else fs.writeFileSync(path.join(stage, name), content);
+        writtenNames.push(name);
+      }
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+      const runName = `${options.runPrefix ?? "run"}-${stamp}-${crypto.randomBytes(4).toString("hex")}`;
+      const finalDir = path.join(baseAbs, runName);
+      if (fs.existsSync(finalDir)) throw new Error(`Run directory "${runName}" already exists`);
+      fs.renameSync(stage, finalDir);
+      const relRun = path.relative(this.rootDir, finalDir);
+      return {
+        runDir: relRun.startsWith("..") || path.isAbsolute(relRun) ? finalDir : relRun.split(path.sep).join("/"),
+        absoluteRunDir: finalDir,
+        writtenPaths: writtenNames.map((n) => path.join(finalDir, n)),
+      };
+    } catch (err) {
+      fs.rmSync(stage, { recursive: true, force: true });
+      throw err;
+    }
   }
 
   /** Load a Sanger chromatogram trace (`.ab1`, `.scf`, `.ztr`). */

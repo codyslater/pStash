@@ -3665,7 +3665,7 @@ export function registerAllTools(
     {
       title: "Export Vendor Order Sheet (IDT / Twist) with Reuse Check",
       description:
-        "Build a deterministic, fail-closed order-ready upload file for IDT (oligos, plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes). Items already in the vault or in supplied inventory snapshots (exact, reverse-complement, or circular rotation) are marked HAVE_IT and excluded from the vendor file. No vendor API is contacted.",
+        "Build a deterministic, fail-closed order-ready upload file for IDT (oligos, plate, gBlocks, eBlocks, oPools) or Twist (gene fragments, clonal genes). Items already in the vault or in supplied inventory snapshots (exact, reverse-complement, or circular rotation) are marked HAVE_IT and excluded from the vendor file. No vendor network call is made.",
       inputSchema: {
         vendorFormat: z.enum([
           "idt_bulk_csv",
@@ -3833,7 +3833,7 @@ export function registerAllTools(
     {
       title: "Plan an Experiment's Orders (cloning, PCR and synthesis, IDT + Twist)",
       description:
-        "Plan a mixed batch of constructs (restriction_swap, gibson, golden_gate, pcr_amplicon, sdm, direct_fragment, clonal_gene) from a structured list or a CSV/TSV construct table. Designs/validates every primer pair (Tm, Ta, hairpin, self- and hetero-dimer dG), deduplicates all oligos and fragments, subtracts what the vault, the freezer oligo list and imported past order sheets already hold (HAVE_IT, plus REUSE_CANDIDATE freezer oligos that could amplify a template), and returns fail-closed IDT/Twist upload sheets, PCR and cloning tables, expected digest bands and gel, and a bench checklist. No vendor API is contacted; nothing is ordered.",
+        "Plan a mixed batch of constructs (restriction_swap, gibson, golden_gate, pcr_amplicon, sdm, direct_fragment, clonal_gene) from a structured list or a CSV/TSV construct table. Designs/validates every primer pair (Tm, Ta, hairpin, self- and hetero-dimer dG), deduplicates all oligos and fragments, subtracts what the vault, the freezer oligo list and imported past order sheets already hold (HAVE_IT, plus REUSE_CANDIDATE freezer oligos that could amplify a template), and returns fail-closed IDT/Twist upload sheets, PCR and cloning tables, expected digest bands and gel, and a bench checklist. No vendor network call is made and no order is submitted.",
       inputSchema: {
         constructs: z
           .array(
@@ -3868,7 +3868,7 @@ export function registerAllTools(
         plateThreshold: z.number().int().min(1).max(96).optional().default(24),
         polymerase: PolymeraseEnum.optional().default("q5"),
         poolName: z.string().optional(),
-        outputDir: z.string().optional().describe("Vault-relative directory to write every file into"),
+        outputDir: z.string().optional().describe("Vault-relative base directory; each run is published atomically as a new run-<time>-<id> subdirectory, never into an existing one"),
         saveConstructs: z.boolean().optional().default(false).describe("Save each planned product construct into the vault"),
         includeFiles: z.boolean().optional().default(false).describe("Return the full text of every generated file"),
       },
@@ -3904,12 +3904,12 @@ export function registerAllTools(
           { plateThreshold: args.plateThreshold, polymerase: args.polymerase as PolymeraseId, poolName: args.poolName },
         );
 
-        const writtenPaths: string[] = [];
+        let writtenPaths: string[] = [];
+        let publishedDir: string | undefined;
         if (args.outputDir) {
-          const dir = args.outputDir.replace(/[\\/]+$/, "");
-          for (const [name, content] of Object.entries(plan.files)) {
-            writtenPaths.push(vault.writeOutputFile(`${dir}/${name}`, content, false));
-          }
+          const published = vault.writeOutputDirectory(args.outputDir, plan.files, false);
+          writtenPaths = published.writtenPaths;
+          publishedDir = published.runDir;
         }
         const savedConstructs: string[] = [];
         if (args.saveConstructs) {
@@ -3930,6 +3930,7 @@ export function registerAllTools(
           orderSummaryMarkdown: plan.files["order_summary.md"],
           problems: plan.problems,
           warnings: [...warnings, ...plan.warnings],
+          ...(publishedDir ? { outputDir: publishedDir } : {}),
           writtenPaths,
           savedConstructs,
           ...(args.includeFiles ? { files: plan.files } : {}),

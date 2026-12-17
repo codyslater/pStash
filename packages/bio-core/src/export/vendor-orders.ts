@@ -96,8 +96,9 @@ export interface VendorExportOptions {
 }
 
 /**
- * Neutralize spreadsheet formula injection: a text cell that starts with = + - @ tab or CR is prefixed with a quote.
- * Plain numbers (including negative ones such as -3.04) are left untouched.
+ * Neutralize selected leading spreadsheet formula characters: a text cell that starts with = + - @ tab or CR is prefixed
+ * with a quote. Plain numbers (including negative ones such as -3.04) are left untouched. This is a targeted mitigation,
+ * not a guarantee against every CSV-injection technique.
  */
 export function safeCell(v: string | number | undefined): string {
   if (typeof v === "number") return String(v);
