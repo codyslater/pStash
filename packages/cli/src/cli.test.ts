@@ -1280,6 +1280,14 @@ describe("@pstash/cli E2E", () => {
     expect(second.addedOligos).toEqual([]);
     expect(second.addedConstructs).toEqual([]);
     expect(second.skippedExisting).toHaveLength(3);
+    // a paired primer sheet imports, counts as inventory and can be checked
+    const paired = path.join(dir, "paired.tsv");
+    fs.writeFileSync(paired, `new_name_rt\trt_primer_5to3\tnew_name_fwd\tfwd_primer_5to3\nPR_RT\t${dna(28, 31)}\tPR_F\t${dna(26, 32)}\n`);
+    const pairImp = runCliJson<{ addedOligos: string[] }>(["order", "import", paired, "--vault", vault, "--json"]);
+    expect(pairImp.addedOligos).toEqual(["PR_RT", "PR_F"]);
+    const pairChk = JSON.parse(runCliCmd(["order", "check-idt", paired, "--kind", "oligo", "--json"]).stdout) as { reports: Array<{ name: string; oligoClass: string }> };
+    expect(pairChk.reports.map((r) => r.name)).toEqual(["PR_RT", "PR_F"]);
+    expect(pairChk.reports[0].oligoClass).toBe("standard");
     // imported oligos are now owned for a later plan
     const withVault = runCliJson<{ reusedItems: Array<{ status: string; name: string }> }>([
       "order", "plan", path.join(dir, "constructs.tsv"), "--out", path.join(dir, "o5"), "--vault", vault, "--json",

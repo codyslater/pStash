@@ -858,12 +858,20 @@ export function parseInventorySnapshot(content: string, sourceLabel: string, kin
     return -1;
   };
   const singleSeq = header.map((h, i) => (SEQ_HEADERS.has(h) ? i : -1)).filter((i) => i >= 0);
-  // paired columns: <prefix>_seq / <prefix>_sequence / <prefix>_primer with <prefix>_name / <prefix>_primer_name
+  // Paired primer columns, matched by header pattern only: a sequence column carries a role token
+  // (fwd|forward|rev|reverse|rt|f|r|left|right) plus a sequence word (seq|sequence|5_3|5to3|primer); its name column
+  // carries the same role token and "name" (or "id"), e.g. fwd_name/fwd_seq, new_name_rt/rt_primer_5to3.
+  const roleOf = (h: string): string | null => {
+    const m = /(?:^|_)(fwd|forward|rev|reverse|rt|left|right|f|r)(?:_|$)/.exec(h);
+    if (!m) return null;
+    return { fwd: "f", forward: "f", f: "f", left: "f", rev: "r", reverse: "r", r: "r", right: "r", rt: "rt" }[m[1]] ?? null;
+  };
+  const isNameHeader = (h: string): boolean => /(?:^|_)(name|id)(?:_|$)/.test(h);
   const pairs: Array<{ seqI: number; nameI: number }> = [];
   header.forEach((h, i) => {
-    const m = /^(fwd|forward|rev|reverse|f|r|left|right)_(?:primer_)?(?:seq|sequence|5_3|primer)$/.exec(h);
-    if (!m) return;
-    const nameI = find([`${m[1]}_name`, `${m[1]}_primer_name`, `${m[1]}_id`]);
+    const role = roleOf(h);
+    if (!role || isNameHeader(h) || !/(seq|sequence|5_?3|5to3|primer)/.test(h)) return;
+    const nameI = header.findIndex((n, j) => j !== i && isNameHeader(n) && roleOf(n) === role);
     pairs.push({ seqI: i, nameI });
   });
   const nameI = find(NAME_HEADERS);
@@ -999,6 +1007,8 @@ export interface ExperimentConstructSpec {
   backbone?: string;
   /** Insert(s): raw DNA sequence or construct reference. Several inserts are separated by `|` (gibson, golden_gate). */
   insert?: string;
+  /** Name for the synthesized insert fragment (default `<id>_insert`; several inserts separated by `|`). */
+  insertName?: string;
   /** Restriction swap: enzymes cutting vector and insert. Golden Gate: the Type IIS enzyme (first entry). */
   enzymes?: string[];
   insertEnzymes?: string[];
@@ -1035,11 +1045,13 @@ const TABLE_ALIASES: Record<string, keyof ExperimentConstructSpec | "ignore"> = 
   fwd_name: "fwdName", rev_name: "revName",
   mutation: "mutation", cds_feature: "cdsFeature", feature: "cdsFeature",
   vendor: "vendor", verify_enzymes: "verifyEnzymes", verify: "verifyEnzymes", notes: "notes",
-  vector_name: "vector", insertion_site: "insertionSite",
+  insert_name: "insertName", vector_name: "vector", insertion_site: "insertionSite",
 };
 
 const VENDOR_SYNONYMS: Record<string, VendorBucket> = {
-  idt_oligos: "idt_oligos", idt_oligo: "idt_oligos", idt_gblocks: "idt_gblocks", gblock: "idt_gblocks", gblocks: "idt_gblocks",
+  idt_oligos: "idt_oligos", idt_oligo: "idt_oligos", idt_bulk_csv: "idt_oligos", idt_bulk_tsv: "idt_oligos", idt_plate: "idt_oligos",
+  idt_gblocks_csv: "idt_gblocks", idt_eblocks_plate: "idt_eblocks", idt_opools_csv: "idt_opools", twist_gene_fragments_csv: "twist_gene_fragments",
+  twist_clonal_genes_csv: "twist_clonal_genes", idt_gblocks: "idt_gblocks", gblock: "idt_gblocks", gblocks: "idt_gblocks",
   idt_eblocks: "idt_eblocks", eblock: "idt_eblocks", eblocks: "idt_eblocks", idt_opools: "idt_opools", opool: "idt_opools", opools: "idt_opools",
   twist_gene_fragments: "twist_gene_fragments", twist_fragment: "twist_gene_fragments", twist: "twist_gene_fragments", twist_clonal_genes: "twist_clonal_genes",
   twist_clonal_gene: "twist_clonal_genes",
@@ -1076,6 +1088,7 @@ export function parseExperimentTable(content: string): ExperimentOrderSpec {
     const c: ExperimentConstructSpec = { id: rec.id, strategy: strategy as ExperimentStrategy };
     if (rec.backbone) c.backbone = rec.backbone;
     if (rec.insert) c.insert = rec.insert;
+    if (rec.insertName) c.insertName = rec.insertName;
     if (rec.enzymes) c.enzymes = splitList(rec.enzymes);
     if (rec.insertEnzymes) c.insertEnzymes = splitList(rec.insertEnzymes);
     if (rec.fwdPrimer) c.fwdPrimer = rec.fwdPrimer;

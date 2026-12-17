@@ -343,3 +343,30 @@ describe("checkIdtLimits (offline published-guideline check)", () => {
     expect(checkIdtLimits("x", `${balanced(100, 1)}${"N".repeat(40)}${balanced(100, 2)}`, "gblock").overall).toBe("FAIL");
   });
 });
+
+describe("generic paired-primer columns and table aliases", () => {
+  it("reads paired primer sheets by header pattern (role token + name/sequence columns)", () => {
+    const tsv =
+      "pair\tnew_name_rt\trt_primer_5to3\tnew_name_fwd\tfwd_primer_5to3\tnotes\n" +
+      "1\tPairA_RT\tACGTACGTACGTACGTACGTAA\tPairA_F\tTTGGCCAATTGGCCAATTGGCC\tx\n";
+    const recs = parseInventorySnapshot(tsv, "pairs.tsv");
+    expect(recs.map((r) => [r.name, r.sequence])).toEqual([
+      ["PairA_RT", "ACGTACGTACGTACGTACGTAA"],
+      ["PairA_F", "TTGGCCAATTGGCCAATTGGCC"],
+    ]);
+    const csv = "Forward Name,Forward Primer Sequence,Reverse Name,Reverse Primer Sequence\nF1,ACGTTGCAACGTTGCAACGT,R1,TTGCAATTGCAATTGCAAGG\n";
+    expect(parseInventorySnapshot(csv, "p.csv").map((r) => r.name)).toEqual(["F1", "R1"]);
+    // a plain notes column that merely mentions a role word is not a sequence column
+    expect(parseInventorySnapshot("name,sequence,reverse_notes\nx,ACGTACGTACGTACGTACGT,hello\n", "n.csv")).toHaveLength(1);
+  });
+  it("accepts vendor-format aliases, insert_name and an insert range in the construct table", () => {
+    const spec = parseExperimentTable(
+      "construct_id,strategy,backbone,insert,insert_name,vendor\n" +
+        "A,direct_fragment,,ACGT,mine,twist_gene_fragments_csv\nB,gibson,v,x,,idt_gblocks_csv\nC,pcr_amplicon,v,500-1100,,idt_bulk_csv\nD,clonal_gene,,ACGT,,twist_clonal_genes_csv\n",
+    );
+    expect(spec.constructs.map((c) => c.vendor)).toEqual(["twist_gene_fragments", "idt_gblocks", "idt_oligos", "twist_clonal_genes"]);
+    expect(spec.constructs[0].insertName).toBe("mine");
+    expect(spec.constructs[2].insert).toBe("500-1100");
+    expect(parseExperimentTable("name,strategy,vendor\nZ,gibson,idt_eblocks_plate\nY,gibson,idt_opools_csv\n").constructs.map((c) => c.vendor)).toEqual(["idt_eblocks", "idt_opools"]);
+  });
+});

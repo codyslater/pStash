@@ -247,17 +247,19 @@ export function planExperimentOrders(
       if (c.strategy === "restriction_swap") {
         const vector = wholeConstruct(need(c.backbone, "a backbone"));
         const ref = need(c.insert, "an insert");
-        const part = resolvePart(ref, `${c.id}_insert`);
+        const part = resolvePart(ref, c.insertName ?? `${c.id}_insert`);
         const r = cloneRestrictionLigation({
           vector, inserts: [{ construct: part.construct, start: part.start, end: part.end, reverseComplement: part.reverseComplement }], vectorEnzymes: need(c.enzymes?.join(","), "enzymes").split(","),
           insertEnzymes: c.insertEnzymes ?? c.enzymes, productName: c.id,
         });
         product = r.construct;
-        if (part.synthesized) addFragment(c, `${c.id}_insert`, part.construct.sequence);
+        if (part.synthesized) addFragment(c, c.insertName ?? `${c.id}_insert`, part.construct.sequence);
         if (r.warnings.length) row.qcStatus = `WARN(${r.warnings.length})`;
       } else if (c.strategy === "gibson" || c.strategy === "golden_gate") {
         const backbone = resolvePart(need(c.backbone, "a backbone"), `${c.id}_backbone`);
-        const ins = splitInserts(need(c.insert, "at least one insert")).map((x, i) => resolvePart(x, `${c.id}_insert${i + 1}`));
+        const insNames = (c.insertName ?? "").split("|").map((x) => x.trim());
+        const insName = (i: number): string => insNames[i] || `${c.id}_insert${i + 1}`;
+        const ins = splitInserts(need(c.insert, "at least one insert")).map((x, i) => resolvePart(x, insName(i)));
         const parts: CloningPart[] = [backbone, ...ins].map(({ synthesized: _s, ...part }) => part);
         const r =
           c.strategy === "gibson"
@@ -268,14 +270,30 @@ export function planExperimentOrders(
               });
         product = r.construct;
         for (const p of r.primerOrders) addOligo(p.name, p.sequence, c.id, { scale: p.scale, purification: p.purification });
-        ins.forEach((p, i) => p.synthesized && c.vendor && addFragment(c, `${c.id}_insert${i + 1}`, p.construct.sequence));
+        ins.forEach((p, i) => p.synthesized && c.vendor && addFragment(c, insName(i), p.construct.sequence));
+        // every designed part primer pair goes on the PCR sheet, with the same thermodynamic QC as any other reaction
+        const byName = new Map(r.primerOrders.map((o) => [o.name, o]));
+        for (const f of r.primers.filter((x) => x.strand === 1)) {
+          const stem = f.name.replace(/_F$/, "");
+          const rv = r.primers.find((x) => x.strand === -1 && x.name === `${stem}_R`);
+          if (!rv || !byName.has(f.name) || !byName.has(rv.name)) continue;
+          const span = rv.end - f.start + (f.tailLength ?? 0) + (rv.tailLength ?? 0);
+          pairQc(c, stem.replace(/_(Gib|BsaI|BsmBI|BbsI|Esp3I|SapI|PaqCI)$/, ""), f.name, f.sequence, rv.name, rv.sequence, span > 0 ? span : "");
+        }
         if (r.warnings.length) row.qcStatus = `WARN(${r.warnings.length})`;
       } else if (c.strategy === "pcr_amplicon") {
         const template = wholeConstruct(need(c.backbone, "a template"));
         let fwd = c.fwdPrimer ? normalizeVendorOligoSequence(c.fwdPrimer) : "";
         let rev = c.revPrimer ? normalizeVendorOligoSequence(c.revPrimer) : "";
         if ((fwd && !rev) || (!fwd && rev)) throw new Error("provide both fwd_primer and rev_primer, or neither (to auto-design from cds_feature)");
-        if (!fwd) {
+        if (!fwd && /^\d+\s*-\s*\d+$/.test((c.insert ?? "").trim())) {
+          const [rs, re] = (c.insert as string).split("-").map((x) => Number.parseInt(x, 10));
+          if (!(re > rs) || re > template.sequence.length) throw new Error(`target range ${c.insert} must satisfy start < end <= ${template.sequence.length}`);
+          const pairs = designPcrPrimers(template, rs, re, { thermo, maxPairs: 1 });
+          if (pairs.length === 0) throw new Error(`could not design a primer pair for range ${c.insert}`);
+          fwd = pairs[0].forward.sequence;
+          rev = pairs[0].reverse.sequence;
+        } else if (!fwd) {
           const feat = template.features.find((f) => f.name.toLowerCase() === (c.cdsFeature ?? "").toLowerCase());
           if (!feat || feat.segments.length === 0) throw new Error(`no primers given and feature "${c.cdsFeature ?? ""}" not found on "${template.name}"`);
           const pairs = designPcrPrimers(template, feat.segments[0].start, feat.segments[feat.segments.length - 1].end, { thermo, maxPairs: 1 });

@@ -324,6 +324,29 @@ describe("@pstash/mcp-server E2E", () => {
     expect(none.warnings.join(" ")).toMatch(/Nothing to order/);
   });
 
+  it("order tools refuse to write through a pre-planted symlink inside the vault", async () => {
+    const outside = path.join(tmpDir, "order-symlink-escape-target.csv");
+    fs.mkdirSync(path.join(vaultDir, "linkdir"), { recursive: true });
+    fs.symlinkSync(outside, path.join(vaultDir, "linkdir", "twist.csv"));
+    const res = await client.callTool({
+      name: "order_export_vendor_sheet",
+      arguments: {
+        vendorFormat: "idt_bulk_csv", checkVaultInventory: false, outputPath: "linkdir/twist.csv",
+        items: [{ name: "ol", sequence: "ACGTACGTTGCATGCAACGTAGCT" }],
+      },
+    });
+    expect(res.isError).toBe(true);
+    expect(JSON.stringify(res.content)).toMatch(/symlink/);
+    expect(fs.existsSync(outside)).toBe(false);
+    fs.symlinkSync(outside, path.join(vaultDir, "linkdir", "idt_oligos.csv"));
+    const plan = await client.callTool({
+      name: "order_plan_experiment",
+      arguments: { checkVaultInventory: false, outputDir: "linkdir", constructs: [{ id: "L1", strategy: "pcr_amplicon", backbone: "pUC19", insert: "500-1100" }] },
+    });
+    expect(plan.isError).toBe(true);
+    expect(fs.existsSync(outside)).toBe(false);
+  });
+
   it("order_plan_experiment: plans a mixed batch from a table, reuses past order sheets, writes only inside the vault", async () => {
     const insert = "GAATTC" + "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA".repeat(5) + "AAGCTT";
     const table =

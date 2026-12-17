@@ -154,6 +154,34 @@ describe("planExperimentOrders", () => {
     expect(bad.constructs[0].qcStatus).toMatch(/slice/);
   });
 
+  it("puts Gibson and Golden Gate designed primer pairs on the PCR sheet with full QC", () => {
+    const ids = plan.pcrReactions.map((r) => r.constructId);
+    expect(ids.filter((i) => i === "GB1").length).toBeGreaterThanOrEqual(1);
+    expect(ids.filter((i) => i === "GG1").length).toBeGreaterThanOrEqual(1);
+    for (const r of plan.pcrReactions.filter((x) => x.constructId === "GB1" || x.constructId === "GG1")) {
+      for (const v of [r.fwdTmC, r.revTmC, r.taC, r.fwdHairpinDg, r.revSelfDimerDg, r.heteroDimerDg]) expect(Number.isFinite(v)).toBe(true);
+      expect(r.ampliconBp === "" || Number(r.ampliconBp) > 0).toBe(true);
+      expect(r.fwdStatus).toBe("ORDER");
+    }
+    expect(plan.files["pcr_reactions.tsv"]).toContain("GB1");
+    // every designed primer on the sheet is also in the IDT upload (no orphan rows)
+    const idt = plan.files["idt_oligos.csv"];
+    for (const r of plan.pcrReactions) expect(idt).toContain(r.fwdSeq);
+  });
+
+  it("designs primers for a numeric start-end range and honours insert_name", () => {
+    const p = planExperimentOrders(
+      { constructs: [{ id: "R1", strategy: "pcr_amplicon", backbone: "pUC19", insert: "500-1100" }, { id: "R2", strategy: "restriction_swap", backbone: "pUC19", insert: INSERT, insertName: "my_fragment", enzymes: ["EcoRI", "HindIII"], vendor: "twist_gene_fragments" }] },
+      resolver(),
+    );
+    expect(p.problems).toEqual([]);
+    expect(p.pcrReactions.find((r) => r.constructId === "R1")).toBeDefined();
+    expect(Number(p.constructs[0].productBp)).toBeGreaterThanOrEqual(600);
+    expect(p.files["twist_gene_fragments.csv"]).toContain("my_fragment,");
+    const bad = planExperimentOrders({ constructs: [{ id: "R3", strategy: "pcr_amplicon", backbone: "pUC19", insert: "900-100" }] }, resolver());
+    expect(bad.constructs[0].qcStatus).toMatch(/ERROR.*start < end/);
+  });
+
   it("plans from a spreadsheet table", () => {
     const table = `construct_id,strategy,backbone,insert,enzymes,verify_enzymes\nT1,restriction_swap,pUC19,${INSERT},EcoRI;HindIII,EcoRI;HindIII\nT2,direct_fragment,,${dna(350, 9)},,\n`;
     const p = planExperimentOrders(parseExperimentTable(table), resolver());

@@ -704,6 +704,15 @@ export class VaultManager {
   ): string {
     const absPath = this.resolvePath(targetPath, allowOutsideVault);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    // A symlink at the final component (including a dangling one, which realpath cannot resolve) would make the
+    // write land wherever it points, outside the containment check above.
+    try {
+      if (fs.lstatSync(absPath).isSymbolicLink()) {
+        throw new Error(`Refusing to write through symlink "${targetPath}"`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
     if (typeof content === "string") {
       fs.writeFileSync(absPath, content, "utf8");
     } else {
