@@ -152,6 +152,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const openWave1Tools = useWorkbenchStore((s) => s.openWave1Tools);
   const openWave2Studio = useWorkbenchStore((s) => s.openWave2Studio);
   const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
+  const setOrderPlannerOpen = useWorkbenchStore((s) => s.setOrderPlannerOpen);
   const setCollabModalOpen = useWorkbenchStore((s) => s.setCollabModalOpen);
   const addToast = useWorkbenchStore((s) => s.addToast);
 
@@ -639,6 +640,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         keywords: "campaign kanban board sprint tracking notion sheets",
         onSelect: () => {
           setCampaignBoardOpen(true);
+          setOpen(false);
+        },
+      },
+      {
+        id: "action-order-planner",
+        group: "Actions",
+        title: "Open IDT & Twist Order Planner",
+        subtitle: "Offline order sheets, experiment planner, past-order import and limit checks",
+        icon: <Layers className={`w-4 h-4 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
+        keywords: "idt twist order sheet gblock eblock opool fragment clonal gene planner import export check",
+        onSelect: () => {
+          setOrderPlannerOpen(true);
           setOpen(false);
         },
       },

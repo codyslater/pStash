@@ -65,6 +65,7 @@ export interface LeftSidebarRailProps {
   onOpenConstructByName: (name: string) => void;
   registryEntities?: RegistryEntity[];
   onOpenRegistryEntity?: (entityId: string) => void;
+  onOpenOrderPlanner?: () => void;
 }
 
 export interface VaultExplorerProps {
@@ -100,6 +101,8 @@ export interface OligoLibraryPanelProps {
   onAddOligo: (oligo: Primer) => void;
   onDeleteOligo: (id: string) => void;
   onOpenConstructByName: (name: string) => void;
+  /** Optional: shows an "Order Planner" shortcut in the toolbar. */
+  onOpenOrderPlanner?: () => void;
 }
 
 export interface LabNotesPanelProps {

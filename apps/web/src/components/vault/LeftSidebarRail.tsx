@@ -39,6 +39,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
   onOpenConstructByName,
   registryEntities,
   onOpenRegistryEntity,
+  onOpenOrderPlanner,
 }) => {
   const t = getRailTheme(theme);
   const idPrefix = useId();
@@ -163,6 +164,7 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
             onAddOligo={onAddOligo}
             onDeleteOligo={onDeleteOligo}
             onOpenConstructByName={onOpenConstructByName}
+            onOpenOrderPlanner={onOpenOrderPlanner}
           />
         )}
 

@@ -1103,6 +1103,7 @@ export interface WorkbenchState {
   wave2StudioOpen: boolean;
   wave2StudioTab: "editing" | "quant" | "qpcr" | "structure" | "assays";
   campaignBoardOpen: boolean;
+  orderPlannerOpen: boolean;
   collabModalOpen: boolean;
   aiProviderConfig: AiProviderConfig;
   notionConfig: NotionIntegrationConfig;
@@ -1242,6 +1243,7 @@ export interface WorkbenchState {
   openWave2Studio: (tab?: "editing" | "quant" | "qpcr" | "structure" | "assays") => void;
   closeWave2Studio: () => void;
   setCampaignBoardOpen: (open: boolean) => void;
+  setOrderPlannerOpen: (open: boolean) => void;
   setCollabModalOpen: (open: boolean) => void;
   setAiProviderConfig: (patch: Partial<AiProviderConfig>) => void;
   setNotionConfig: (patch: Partial<NotionIntegrationConfig>) => void;
@@ -1471,6 +1473,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   wave2StudioOpen: false,
   wave2StudioTab: "editing",
   campaignBoardOpen: false,
+  orderPlannerOpen: false,
   collabModalOpen: false,
   aiProviderConfig: (() => {
     try {
@@ -2727,6 +2730,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   openWave2Studio: (tab = "editing") => set({ wave2StudioOpen: true, wave2StudioTab: tab }),
   closeWave2Studio: () => set({ wave2StudioOpen: false }),
   setCampaignBoardOpen: (campaignBoardOpen) => set({ campaignBoardOpen }),
+  setOrderPlannerOpen: (orderPlannerOpen) => set({ orderPlannerOpen }),
   setCollabModalOpen: (collabModalOpen) => set({ collabModalOpen }),
 
   setAiProviderConfig: (patch) => {

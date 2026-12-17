@@ -150,6 +150,7 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
   onAddOligo,
   onDeleteOligo,
   onOpenConstructByName,
+  onOpenOrderPlanner,
 }) => {
   const t = getRailTheme(theme);
   const polyShort = POLYMERASE_SHORT_LABEL[defaultPolymerase] ?? "Q5";
@@ -464,6 +465,18 @@ export const OligoLibraryPanel: React.FC<OligoLibraryPanelProps> = ({
             <Upload className="h-3.5 w-3.5" />
             <span>CSV</span>
           </button>
+
+          {onOpenOrderPlanner && (
+            <button
+              type="button"
+              onClick={onOpenOrderPlanner}
+              title="Plan IDT / Twist orders (offline)"
+              className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${t.buttonSecondary}`}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              <span>Order Planner</span>
+            </button>
+          )}
 
           {/* Export Order Dropdown */}
           <div className="relative" data-oligo-export>
