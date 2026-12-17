@@ -99,6 +99,12 @@ fn apply_native_vibrancy(window: &tauri::WebviewWindow) {
             let _ = apply_acrylic(window, Some((18, 21, 30, 215)));
         }
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        // No native vibrancy on Linux; the window renders opaque.
+        let _ = window;
+    }
 }
 
 fn build_native_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {

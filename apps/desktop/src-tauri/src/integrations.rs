@@ -373,6 +373,7 @@ pub struct LocalGoogleDriveFolder {
 }
 
 fn collect_google_drive_roots() -> Vec<PathBuf> {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_mut))]
     let mut roots = Vec::new();
     #[cfg(target_os = "macos")]
     {
