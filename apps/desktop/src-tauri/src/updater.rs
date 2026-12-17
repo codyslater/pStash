@@ -1,4 +1,4 @@
-//! Lightweight GitHub Releases update checker & verified browser launcher (Option A).
+//! Lightweight GitHub Releases update checker & verified browser launcher.
 //!
 //! Queries `api.github.com/repos/jameshyojaelee/pStash/releases/latest` on demand
 //! (or on throttled 24h startup check) and opens only verified `https://github.com/jameshyojaelee/pStash/...`
@@ -323,37 +323,11 @@ pub async fn check_for_updates(
 
 /// Open a verified `https://github.com/jameshyojaelee/pStash/...` release or installer URL in the default browser.
 #[tauri::command]
-pub fn open_release_url(url: String) -> Result<(), String> {
+pub fn open_release_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     if !is_allowed_release_url(&url) {
         return Err("Refusing to open non-pStash GitHub release URL".to_string());
     }
-    #[cfg(target_os = "macos")]
-    {
-        let status = std::process::Command::new("open")
-            .arg(&url)
-            .status()
-            .map_err(|e| format!("Failed to launch macOS browser via 'open': {}", e))?;
-        if !status.success() {
-            return Err(format!("macOS 'open' exited with status {}", status));
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &url])
-            .spawn()
-            .map_err(|e| format!("Failed to launch Windows browser via rundll32: {}", e))?;
-        Ok(())
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("Failed to launch Linux browser via xdg-open: {}", e))?;
-        Ok(())
-    }
+    crate::integrations::launch_system_browser(&app, &url)
 }
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
+/**
+ * Electronic signature workflow engine & step-up verifier.
+ * NOTE: Reference implementation for experimental sync-server workflows — NOT yet independently 21 CFR Part 11 validated.
+ */
 import crypto from "node:crypto";
 import { assertPermission, type AuthPrincipal } from "../auth/rbac";
 import { type MaterializedDocument } from "../crdt/doc-engine";
@@ -72,12 +76,61 @@ export interface StepUpVerifier {
   verify(userId: string, proof: StepUpProof): Promise<boolean>;
 }
 
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function decodeBase32Secret(raw: string): Buffer | null {
+  const clean = raw.replace(/[\s=-]+/g, "").toUpperCase();
+  if (clean.length < 8 || !/^[A-Z2-7]+$/.test(clean)) {
+    return null;
+  }
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) return null;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+/** Generate a 6-digit RFC 6238 / RFC 4226 TOTP code (30s step, HMAC-SHA1). */
+export function generateTotpCode(
+  secret: string | Buffer,
+  timestampMs = Date.now(),
+  stepSeconds = 30,
+  digits = 6,
+): string {
+  const counter = Math.floor(timestampMs / 1000 / stepSeconds);
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeBigUInt64BE(BigInt(counter));
+  const keyBuf = Buffer.isBuffer(secret)
+    ? secret
+    : (decodeBase32Secret(secret) ?? Buffer.from(secret, "utf8"));
+  const hmac = crypto.createHmac("sha1", keyBuf).update(counterBuf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const codeInt =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(codeInt % 10 ** digits).padStart(digits, "0");
+}
+
 /**
- * Verifies user step-up credentials using scrypt password digests or HMAC TOTP/challenge tokens.
+ * Verifies user step-up credentials using scrypt password digests or RFC 6238 TOTP tokens
+ * with constant-time comparison and per-user step replay protection.
+ * NOTE: `"webauthn"` and `"oidc_acr"` are unimplemented in `InMemoryStepUpVerifier` and always return `false`.
  */
 export class InMemoryStepUpVerifier implements StepUpVerifier {
   private readonly passwordHashes = new Map<string, string>();
   private readonly totpSecrets = new Map<string, string>();
+  private readonly lastAcceptedTotpStep = new Map<string, number>();
 
   registerPassword(userId: string, password: string): void {
     const salt = crypto.randomBytes(16).toString("hex");
@@ -87,6 +140,7 @@ export class InMemoryStepUpVerifier implements StepUpVerifier {
 
   registerTotpSecret(userId: string, secret: string): void {
     this.totpSecrets.set(userId, secret);
+    this.lastAcceptedTotpStep.delete(userId);
   }
 
   async verify(userId: string, proof: StepUpProof): Promise<boolean> {
@@ -108,14 +162,33 @@ export class InMemoryStepUpVerifier implements StepUpVerifier {
     if (proof.method === "totp") {
       const secret = this.totpSecrets.get(userId);
       if (!secret) return false;
-      const expected = crypto
-        .createHmac("sha256", secret)
-        .update("pstash-stepup-totp")
-        .digest("hex")
-        .slice(0, 6);
-      return proof.credential === expected;
+      const candidate = proof.credential.trim();
+      if (!/^\d{6}$/.test(candidate)) return false;
+
+      const stepSeconds = 30;
+      const currentStep = Math.floor(Date.now() / 1000 / stepSeconds);
+      const lastAccepted = this.lastAcceptedTotpStep.get(userId);
+      const candidateBuf = Buffer.from(candidate, "utf8");
+
+      for (const offset of [0, -1, 1]) {
+        const step = currentStep + offset;
+        if (lastAccepted !== undefined && step <= lastAccepted) {
+          continue;
+        }
+        const expected = generateTotpCode(secret, step * stepSeconds * 1000, stepSeconds, 6);
+        const expectedBuf = Buffer.from(expected, "utf8");
+        if (
+          candidateBuf.length === expectedBuf.length &&
+          crypto.timingSafeEqual(candidateBuf, expectedBuf)
+        ) {
+          this.lastAcceptedTotpStep.set(userId, step);
+          return true;
+        }
+      }
+      return false;
     }
 
+    // `"webauthn"` and `"oidc_acr"` require external hardware/IdP verification and are not implemented here.
     return false;
   }
 }
@@ -124,19 +197,39 @@ export interface TsaSigner {
   stamp(messageImprintSha256: string): TsaTimestampToken;
 }
 
+/** Development/example PEN OID only — configure a production organization OID via `PSTASH_TSA_POLICY_OID` when deploying. */
+export const DEV_LOCAL_TSA_POLICY_OID = "1.3.6.1.4.1.55555.1.1";
+
 export class LocalTsaSigner implements TsaSigner {
   private readonly authority: string;
   private readonly signingSecret: string;
+  private readonly policyOid: string;
 
-  constructor(authority = "urn:pstash:local-tsa", signingSecret = "pstash-tsa-key") {
+  constructor(
+    authority = "urn:pstash:local-tsa",
+    signingSecret?: string,
+    policyOid = DEV_LOCAL_TSA_POLICY_OID,
+  ) {
     this.authority = authority;
-    this.signingSecret = signingSecret;
+    if (signingSecret !== undefined) {
+      const trimmed = signingSecret.trim();
+      if (trimmed === "pstash-tsa-key" || trimmed.length < 16) {
+        throw new Error(
+          "LocalTsaSigner requires an explicit secret of at least 16 characters (never the legacy placeholder).",
+        );
+      }
+      this.signingSecret = trimmed;
+    } else {
+      // Ephemeral random dev key when omitted in local tests/development
+      this.signingSecret = crypto.randomBytes(32).toString("hex");
+    }
+    this.policyOid = policyOid;
   }
 
   stamp(messageImprintSha256: string): TsaTimestampToken {
     const genTime = new Date().toISOString();
     const serialNumber = crypto.randomBytes(8).toString("hex");
-    const policyOid = "1.3.6.1.4.1.55555.1.1";
+    const policyOid = this.policyOid;
     const sigHex = crypto
       .createHmac("sha256", this.signingSecret)
       .update(`${policyOid}|${genTime}|${serialNumber}|${messageImprintSha256}`)

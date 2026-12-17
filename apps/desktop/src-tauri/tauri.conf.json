@@ -11,7 +11,7 @@
   },
   "app": {
     "macOSPrivateApi": true,
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
         "label": "main",
@@ -32,6 +32,11 @@
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://* http://127.0.0.1:* http://localhost:* http://[::1]:* https://eutils.ncbi.nlm.nih.gov https://blast.ncbi.nlm.nih.gov https://www.addgene.org https://media.addgene.org https://rest.uniprot.org https://rest.ensembl.org https://parts.igem.org https://data.rcsb.org https://files.rcsb.org https://alphafold.ebi.ac.uk https://gggenome.dbcls.jp"
+    }
+  },
+  "plugins": {
+    "shell": {
+      "open": "^https?://"
     }
   },
   "bundle": {

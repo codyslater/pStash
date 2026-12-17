@@ -31,7 +31,7 @@ import {
 } from "../../store/workbench-store";
 import { getCanvasFonts, getUiScaleXtermFontSize } from "../../canvas";
 import { runAutoAnnotateAsync } from "../../workers/useBioWorker";
-import { getTauriInvoke, isTauriEnvironment } from "../common";
+import { getTauriInvoke, getTauriListen, isTauriEnvironment } from "../common";
 
 export interface TerminalDrawerProps {
   activeConstruct: Construct | null;
@@ -369,17 +369,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             lastSentRows = spawned.rows || term.rows || 20;
             ptyConnected = true;
 
-            const win = window as unknown as {
-              __TAURI__?: {
-                event?: {
-                  listen?: <T>(
-                    event: string,
-                    cb: (evt: { payload: T }) => void,
-                  ) => Promise<() => void>;
-                };
-              };
-            };
-            const listen = win.__TAURI__?.event?.listen;
+            const listen = getTauriListen();
             if (listen) {
               unlistenData = await listen<{ sessionId: string; data: string }>(
                 "pty://data",

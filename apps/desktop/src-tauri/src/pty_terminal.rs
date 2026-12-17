@@ -10,6 +10,27 @@ use tauri::{AppHandle, Emitter, State};
 
 const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const PTY_COALESCE_MAX_BYTES: usize = 32 * 1024;
+const MAX_CONCURRENT_PTY_SESSIONS: usize = 8;
+
+const ALLOWED_UNIX_SHELLS: &[&str] = &[
+    "/bin/zsh",
+    "/bin/bash",
+    "/bin/sh",
+    "/usr/bin/zsh",
+    "/usr/bin/bash",
+    "/usr/local/bin/zsh",
+    "/usr/local/bin/bash",
+    "/opt/homebrew/bin/zsh",
+    "/opt/homebrew/bin/bash",
+];
+
+const ALLOWED_WINDOWS_SHELLS: &[&str] = &[
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "c:\\windows\\system32\\cmd.exe",
+    "c:\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,28 +114,110 @@ impl Drop for PtyManager {
     }
 }
 
-fn resolve_default_shell(requested: Option<String>) -> String {
+fn is_allowlisted_shell(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        ALLOWED_WINDOWS_SHELLS.contains(&lower.as_str())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ALLOWED_WINDOWS_SHELLS;
+        ALLOWED_UNIX_SHELLS.contains(&trimmed)
+    }
+}
+
+fn validate_and_resolve_shell(requested: Option<String>) -> Result<String, String> {
     if let Some(s) = requested {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            if !is_allowlisted_shell(trimmed) {
+                return Err(format!(
+                    "Rejected non-allowlisted shell '{}'. Permitted shells are OS system shells only.",
+                    trimmed
+                ));
+            }
+            return Ok(trimmed.to_string());
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".to_string())
+        if let Ok(env_shell) = std::env::var("COMSPEC") {
+            let trimmed = env_shell.trim();
+            if is_allowlisted_shell(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Ok("powershell.exe".to_string())
     }
 
     #[cfg(target_os = "macos")]
     {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            let trimmed = env_shell.trim();
+            if is_allowlisted_shell(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Ok("/bin/zsh".to_string())
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string())
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            let trimmed = env_shell.trim();
+            if is_allowlisted_shell(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Ok(if std::path::Path::new("/bin/bash").is_file() {
+            "/bin/bash".to_string()
+        } else {
+            "/bin/sh".to_string()
+        })
     }
+}
+
+fn resolve_allowed_pty_cwd(
+    raw_cwd: Option<&str>,
+    home_dir: Option<&std::path::Path>,
+    approved_vault_root: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let canonical_home = home_dir.map(crate::fs_vault::canonicalize_with_ancestor);
+    let canonical_vault = approved_vault_root.map(crate::fs_vault::canonicalize_with_ancestor);
+
+    let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(canonical_home.filter(|p| p.is_dir()));
+    };
+
+    let expanded = crate::fs_vault::expand_tilde(raw);
+    let canonical = crate::fs_vault::canonicalize_with_ancestor(&expanded);
+    if !canonical.is_dir() {
+        return Err(format!("PTY working directory is not a valid directory: '{}'", raw));
+    }
+
+    let in_home = canonical_home
+        .as_ref()
+        .map(|home| canonical.starts_with(home))
+        .unwrap_or(false);
+    let in_vault = canonical_vault
+        .as_ref()
+        .map(|vault| canonical.starts_with(vault))
+        .unwrap_or(false);
+
+    if !in_home && !in_vault {
+        return Err(
+            "Access denied: PTY working directory must be inside your home directory or approved vault folder."
+                .to_string(),
+        );
+    }
+
+    Ok(Some(canonical))
 }
 
 /// Incrementally decodes UTF-8 bytes across arbitrary PTY read chunk boundaries,
@@ -161,14 +264,35 @@ pub fn decode_utf8_stream_chunk(pending: &mut Vec<u8>, incoming: &[u8]) -> Strin
 pub fn pty_spawn(
     app: AppHandle,
     state: State<'_, PtyManager>,
+    vault_scope: State<'_, crate::fs_vault::ApprovedVaultScope>,
     cols: Option<u16>,
     rows: Option<u16>,
     cwd: Option<String>,
     shell: Option<String>,
 ) -> Result<PtySpawnResult, String> {
+    {
+        let sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "PTY session table lock poisoned".to_string())?;
+        if sessions.len() >= MAX_CONCURRENT_PTY_SESSIONS {
+            return Err(format!(
+                "Maximum concurrent PTY sessions ({}) reached",
+                MAX_CONCURRENT_PTY_SESSIONS
+            ));
+        }
+    }
+
     let cols = cols.unwrap_or(100).clamp(20, 400);
     let rows = rows.unwrap_or(24).clamp(5, 160);
-    let shell_cmd = resolve_default_shell(shell);
+    let shell_cmd = validate_and_resolve_shell(shell)?;
+    let approved_vault = vault_scope.get_root();
+    let home = dirs::home_dir();
+    let working_dir = resolve_allowed_pty_cwd(
+        cwd.as_deref(),
+        home.as_deref(),
+        approved_vault.as_deref(),
+    )?;
 
     let pty_system = native_pty_system();
     let pair = pty_system
@@ -185,10 +309,6 @@ pub fn pty_spawn(
     cmd.env("COLORTERM", "truecolor");
     cmd.env("PSTASH_DESKTOP", "1");
 
-    let working_dir = cwd
-        .map(|raw| crate::fs_vault::expand_tilde(&raw))
-        .filter(|p| p.is_dir())
-        .or_else(dirs::home_dir);
     if let Some(dir) = working_dir {
         cmd.cwd(dir);
     }
@@ -415,5 +535,41 @@ mod tests {
         let out = decode_utf8_stream_chunk(&mut pending, b"ok\xFF\xFEend");
         assert!(pending.is_empty());
         assert_eq!(out, "ok\u{FFFD}\u{FFFD}end");
+    }
+
+    #[test]
+    fn rejects_non_allowlisted_shells_and_out_of_scope_cwd() {
+        assert!(validate_and_resolve_shell(Some("/tmp/evil.sh".to_string())).is_err());
+        assert!(validate_and_resolve_shell(Some("python3 -c 'import pty'".to_string())).is_err());
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            validate_and_resolve_shell(Some("/bin/sh".to_string())).unwrap(),
+            "/bin/sh"
+        );
+
+        let base = std::env::temp_dir().join(format!("pstash-pty-test-{}", std::process::id()));
+        let home = base.join("home");
+        let vault = base.join("vault");
+        let outside = base.join("outside");
+        let _ = std::fs::create_dir_all(&home);
+        let _ = std::fs::create_dir_all(&vault);
+        let _ = std::fs::create_dir_all(&outside);
+
+        assert!(resolve_allowed_pty_cwd(
+            Some(&outside.to_string_lossy()),
+            Some(&home),
+            Some(&vault)
+        )
+        .is_err());
+        assert!(resolve_allowed_pty_cwd(
+            Some(&vault.to_string_lossy()),
+            Some(&home),
+            Some(&vault)
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(MAX_CONCURRENT_PTY_SESSIONS, 8);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

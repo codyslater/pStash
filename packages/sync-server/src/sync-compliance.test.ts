@@ -17,7 +17,11 @@ import {
   InMemoryAuditBackingStore,
   verifyAuditChain,
 } from "./compliance/audit-chain";
-import { InMemoryStepUpVerifier } from "./compliance/e-signatures";
+import {
+  generateTotpCode,
+  InMemoryStepUpVerifier,
+  LocalTsaSigner,
+} from "./compliance/e-signatures";
 import {
   applyCrdtOperations,
   createEmptyDocument,
@@ -272,10 +276,11 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       },
     ];
 
-    // Connect a WebSocket listener in ORG_A to observe live broadcast
-    const ws = new WebSocket(
-      `${wsUrl}?token=${encodeURIComponent(viewerToken)}&docId=${docId}`,
-    );
+    // Connect a WebSocket listener in ORG_A using subprotocol bearer auth (not query string)
+    const ws = new WebSocket(`${wsUrl}?docId=${docId}`, [
+      "pstash.v1",
+      `pstash.auth.${viewerToken}`,
+    ]);
     const wsMessages: Array<Record<string, unknown>> = [];
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
@@ -713,13 +718,15 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       ]),
     ).toThrow(/Forbidden CRDT/);
 
-    // 3. Startup defaults to 127.0.0.1 and refuses weak/unset JWT secret on 0.0.0.0 or production
+    // 3. Startup defaults to 127.0.0.1 and refuses weak/unset JWT or TSA secret on 0.0.0.0 or production
     const prevHost = process.env.PSTASH_SYNC_HOST;
     const prevSecret = process.env.PSTASH_JWT_SECRET;
+    const prevTsaSecret = process.env.PSTASH_TSA_SECRET;
     const prevEnv = process.env.NODE_ENV;
     try {
       delete process.env.PSTASH_SYNC_HOST;
       delete process.env.PSTASH_JWT_SECRET;
+      delete process.env.PSTASH_TSA_SECRET;
       process.env.NODE_ENV = "development";
       const localSrv = createSyncServerFromEnv();
       expect(localSrv.host).toBe("127.0.0.1");
@@ -734,8 +741,12 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       process.env.PSTASH_JWT_SECRET = "too-short-secret";
       expect(() => createSyncServerFromEnv()).toThrow(/PSTASH_JWT_SECRET/);
 
-      // Strong secret (>=32 chars) succeeds
+      // Missing PSTASH_TSA_SECRET in production must throw
       process.env.PSTASH_JWT_SECRET = "a".repeat(32);
+      expect(() => createSyncServerFromEnv()).toThrow(/PSTASH_TSA_SECRET/);
+
+      // Strong JWT + TSA secrets (>=32 chars) succeed
+      process.env.PSTASH_TSA_SECRET = "b".repeat(32);
       const prodSrv = createSyncServerFromEnv();
       expect(prodSrv.host).toBe("127.0.0.1");
     } finally {
@@ -743,8 +754,40 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       else process.env.PSTASH_SYNC_HOST = prevHost;
       if (prevSecret === undefined) delete process.env.PSTASH_JWT_SECRET;
       else process.env.PSTASH_JWT_SECRET = prevSecret;
+      if (prevTsaSecret === undefined) delete process.env.PSTASH_TSA_SECRET;
+      else process.env.PSTASH_TSA_SECRET = prevTsaSecret;
       if (prevEnv === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = prevEnv;
     }
+
+    // 4. Hardening regressions: RFC 6238 TOTP + replay block, TSA placeholder reject, malformed URI 400, WS ?token= reject
+    const verifier = new InMemoryStepUpVerifier();
+    const base32Secret = "JBSWY3DPEHPK3PXP";
+    verifier.registerTotpSecret("u1", base32Secret);
+    const codeNow = generateTotpCode(base32Secret, Date.now());
+    expect(await verifier.verify("u1", { method: "totp", credential: codeNow })).toBe(true);
+    expect(await verifier.verify("u1", { method: "totp", credential: codeNow })).toBe(false);
+    expect(await verifier.verify("u1", { method: "webauthn", credential: "x" })).toBe(false);
+
+    expect(() => new LocalTsaSigner("urn:test", "pstash-tsa-key")).toThrow();
+
+    const badUriRes = await fetch(`${baseUrl}/v1/crdt/%E0%A4%A`, {
+      headers: { authorization: `Bearer ${scientistToken}` },
+    });
+    expect(badUriRes.status).toBe(400);
+
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const wsLegacy = new WebSocket(
+          `${wsUrl}?token=${encodeURIComponent(viewerToken)}`,
+        );
+        wsLegacy.once("open", () => {
+          wsLegacy.close();
+          resolve();
+        });
+        wsLegacy.once("error", reject);
+        wsLegacy.once("unexpected-response", () => reject(new Error("rejected")));
+      }),
+    ).rejects.toThrow();
   });
 });

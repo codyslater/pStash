@@ -246,4 +246,58 @@ describe("@pstash/genome-api HTTP microservice", () => {
     expect(json.reports[0].hits[0].regionClass).toBe("CDS");
     expect(json.reports[0].hits[0].gene).toBe("TP53");
   }, 120_000);
+
+  it("enforces Host DNS-rebinding checks, optional Bearer auth, and rate limits", async () => {
+    const genomesDir = makeTempDir("pstash-genomes-auth-");
+    const srv = await createGenomeApiServer({
+      port: 0,
+      genomesDir,
+      binaryPath: null,
+      token: "secret-genome-token",
+      rateLimitPerMinute: 2,
+    });
+    activeServers.push(srv);
+
+    const noAuth = await fetch(`${srv.url}/v1/genomes`);
+    expect(noAuth.status).toBe(401);
+
+    const withAuth = await fetch(`${srv.url}/v1/genomes`, {
+      headers: { Authorization: "Bearer secret-genome-token" },
+    });
+    expect(withAuth.status).toBe(200);
+
+    // Rate limit (max 2 POSTs per minute)
+    const body = JSON.stringify({
+      genomeId: "inline",
+      fastaText: fasta,
+      guides: [{ id: "g1", spacer }],
+    });
+    const r1 = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-genome-token",
+      },
+      body,
+    });
+    const r2 = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-genome-token",
+      },
+      body,
+    });
+    const r3 = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer secret-genome-token",
+      },
+      body,
+    });
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(r3.status).toBe(429);
+  });
 });

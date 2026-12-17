@@ -1,3 +1,7 @@
+/**
+ * Experimental CRDT sync, blob storage, audit chain, and e-signature HTTP/WebSocket server.
+ * NOTE: Reference implementation — not yet independently 21 CFR Part 11 validated.
+ */
 import crypto from "node:crypto";
 import http from "node:http";
 import os from "node:os";
@@ -73,6 +77,9 @@ export interface SyncServerOptions {
   crdtEngine?: CrdtDocumentEngine;
   stepUpVerifier?: StepUpVerifier;
   tsaSigner?: TsaSigner;
+  tsaSigningSecret?: string;
+  tsaPolicyOid?: string;
+  allowLegacyQueryToken?: boolean;
   signatureService?: ElectronicSignatureService;
   enforceDistinctWitness?: boolean;
 }
@@ -85,8 +92,19 @@ interface WsClientMeta {
 }
 
 const DEV_INSECURE_JWT_SECRET = "pstash-dev-insecure-secret-change-me";
+const DEV_INSECURE_TSA_SECRET = "pstash-tsa-key";
 const MIN_JWT_SECRET_LENGTH = 32;
+const MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_ROOMS_PER_WS_CLIENT = 100;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function defaultSyncBlobDir(): string {
+  return path.join(os.homedir(), ".pstash", "sync-blobs");
+}
+
+function generateEphemeralSecret(): string {
+  return crypto.randomBytes(32).toString("hex");
+}
 
 function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
@@ -96,23 +114,35 @@ function assertStartupJwtSecurity(
   host: string,
   jwtHmacSecret: string | undefined,
   jwksUri: string | undefined,
+  opts?: { requireTsaSecret?: boolean; tsaSigningSecret?: string },
 ): void {
   const isProd = process.env.NODE_ENV === "production";
   const isNonLoopback = !isLoopbackHost(host);
   if (!isProd && !isNonLoopback) {
     return;
   }
-  if (jwksUri && jwksUri.trim().length > 0 && !jwtHmacSecret) {
-    return;
+  const hasJwksOnly = Boolean(jwksUri && jwksUri.trim().length > 0 && !jwtHmacSecret);
+  if (!hasJwksOnly) {
+    const secret = jwtHmacSecret?.trim() ?? "";
+    if (
+      secret.length < MIN_JWT_SECRET_LENGTH ||
+      secret === DEV_INSECURE_JWT_SECRET
+    ) {
+      throw new Error(
+        `Refusing to start pStash sync-server on host "${host}" (NODE_ENV=${process.env.NODE_ENV ?? "unset"}): PSTASH_JWT_SECRET must be set to a strong secret of at least ${MIN_JWT_SECRET_LENGTH} characters.`,
+      );
+    }
   }
-  const secret = jwtHmacSecret?.trim() ?? "";
-  if (
-    secret.length < MIN_JWT_SECRET_LENGTH ||
-    secret === DEV_INSECURE_JWT_SECRET
-  ) {
-    throw new Error(
-      `Refusing to start pStash sync-server on host "${host}" (NODE_ENV=${process.env.NODE_ENV ?? "unset"}): PSTASH_JWT_SECRET must be set to a strong secret of at least ${MIN_JWT_SECRET_LENGTH} characters.`,
-    );
+  if (opts?.requireTsaSecret) {
+    const tsaSecret = opts.tsaSigningSecret?.trim() ?? "";
+    if (
+      tsaSecret.length < MIN_JWT_SECRET_LENGTH ||
+      tsaSecret === DEV_INSECURE_TSA_SECRET
+    ) {
+      throw new Error(
+        `Refusing to start pStash sync-server on host "${host}" (NODE_ENV=${process.env.NODE_ENV ?? "unset"}): PSTASH_TSA_SECRET must be set to a strong secret of at least ${MIN_JWT_SECRET_LENGTH} characters.`,
+      );
+    }
   }
 }
 
@@ -297,6 +327,59 @@ function sendJson(
   res.end(body);
 }
 
+function validateHostHeaderForUrl(rawHost: string | undefined): string {
+  const trimmed = (rawHost ?? "localhost").trim();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("@") || /\s/.test(trimmed)) {
+    throw new HttpError(400, "invalid_host", "Malformed Host header");
+  }
+  if (trimmed.startsWith("[")) {
+    const endIdx = trimmed.indexOf("]");
+    if (endIdx === -1) {
+      throw new HttpError(400, "invalid_host", "Malformed IPv6 Host header");
+    }
+    const tail = trimmed.slice(endIdx + 1);
+    if (tail && !/^:\d+$/.test(tail)) {
+      throw new HttpError(400, "invalid_host", "Malformed IPv6 Host port");
+    }
+    return trimmed;
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1 && !/^\d+$/.test(trimmed.slice(colonIdx + 1))) {
+    throw new HttpError(400, "invalid_host", "Malformed Host port");
+  }
+  return trimmed;
+}
+
+function parseRequestUrl(req: http.IncomingMessage): URL {
+  const safeHost = validateHostHeaderForUrl(req.headers.host);
+  try {
+    return new URL(req.url ?? "/", `http://${safeHost}`);
+  } catch {
+    throw new HttpError(400, "invalid_uri", "Malformed request URL");
+  }
+}
+
+function decodePathSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "invalid_uri", "Malformed percent-encoding in URL path");
+  }
+}
+
+function extractWsSubprotocolToken(req: http.IncomingMessage): string | undefined {
+  const raw = req.headers["sec-websocket-protocol"];
+  const headerVal = Array.isArray(raw) ? raw.join(",") : raw;
+  if (!headerVal) return undefined;
+  for (const entry of headerVal.split(",")) {
+    const trimmed = entry.trim();
+    if (trimmed.startsWith("pstash.auth.") && trimmed.length > "pstash.auth.".length) {
+      return trimmed.slice("pstash.auth.".length);
+    }
+  }
+  return undefined;
+}
+
 export class PstashSyncServer {
   readonly host: string;
   readonly port: number;
@@ -311,34 +394,59 @@ export class PstashSyncServer {
   private readonly wsClients = new Set<WsClientMeta>();
   private readonly httpServer: http.Server;
   private readonly wss: WebSocketServer;
+  private readonly allowLegacyQueryToken: boolean;
   private listeningPort: number | null = null;
 
   constructor(options: SyncServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 0;
+    this.allowLegacyQueryToken = options.allowLegacyQueryToken ?? false;
+
+    const envJwtSecret = process.env.PSTASH_JWT_SECRET?.trim();
+    const tsaSigningSecret =
+      options.tsaSigningSecret?.trim() || process.env.PSTASH_TSA_SECRET?.trim();
+    const requireTsaSecret = !options.tsaSigner && !options.signatureService;
 
     const authConfig: AuthVerifierConfig = options.authConfig ?? {
       jwtHmacSecret:
-        process.env.PSTASH_JWT_SECRET ?? DEV_INSECURE_JWT_SECRET,
+        envJwtSecret && envJwtSecret.length > 0
+          ? envJwtSecret
+          : generateEphemeralSecret(),
       apiTokenStore: new ScopedApiTokenStore(),
     };
     assertStartupJwtSecurity(
       this.host,
-      authConfig.jwtHmacSecret,
+      options.authConfig
+        ? authConfig.jwtHmacSecret
+        : (envJwtSecret ?? authConfig.jwtHmacSecret),
       authConfig.jwksUri,
+      { requireTsaSecret, tsaSigningSecret },
     );
+    // Reject explicitly passed weak placeholder secrets even on loopback dev
+    if (
+      authConfig.jwtHmacSecret === DEV_INSECURE_JWT_SECRET ||
+      (!options.authConfig && envJwtSecret && (process.env.NODE_ENV === "production" || !isLoopbackHost(this.host)) && envJwtSecret.length < MIN_JWT_SECRET_LENGTH)
+    ) {
+      throw new Error("Refusing to configure PstashSyncServer with placeholder JWT secret");
+    }
 
     this.tokenVerifier = new TokenVerifier(authConfig);
 
     this.blobStore =
       options.blobStore ??
-      new LocalFsBlobStore(path.join(os.tmpdir(), "pstash-sync-blobs"));
+      new LocalFsBlobStore(defaultSyncBlobDir());
 
     const backing = options.auditBacking ?? new InMemoryAuditBackingStore();
     this.auditStore = options.auditStore ?? new AuditChainStore(backing);
     this.crdtEngine = options.crdtEngine ?? new CrdtDocumentEngine();
     this.stepUpVerifier = options.stepUpVerifier ?? new InMemoryStepUpVerifier();
-    const tsaSigner = options.tsaSigner ?? new LocalTsaSigner();
+    const tsaSigner =
+      options.tsaSigner ??
+      new LocalTsaSigner(
+        "urn:pstash:local-tsa",
+        tsaSigningSecret,
+        options.tsaPolicyOid?.trim() || undefined,
+      );
 
     this.signatureService =
       options.signatureService ??
@@ -353,7 +461,12 @@ export class PstashSyncServer {
       void this.handleHttp(req, res);
     });
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: MAX_WS_PAYLOAD_BYTES,
+      handleProtocols: (protocols) =>
+        protocols.has("pstash.v1") ? "pstash.v1" : false,
+    });
     this.httpServer.on("upgrade", (req, socket, head) => {
       void this.handleWsUpgrade(req, socket, head);
     });
@@ -405,10 +518,14 @@ export class PstashSyncServer {
     head: Buffer,
   ): Promise<void> {
     try {
-      const url = new URL(req.url ?? "/ws", "http://localhost");
-      const tokenParam = url.searchParams.get("token");
-      const principal = tokenParam
-        ? await this.tokenVerifier.verifyBearerToken(tokenParam)
+      const url = parseRequestUrl(req);
+      const subprotocolToken = extractWsSubprotocolToken(req);
+      const queryToken = this.allowLegacyQueryToken
+        ? url.searchParams.get("token")
+        : null;
+      const presentedToken = subprotocolToken ?? queryToken;
+      const principal = presentedToken
+        ? await this.tokenVerifier.verifyBearerToken(presentedToken)
         : await this.tokenVerifier.verifyAuthorizationHeader(
             req.headers.authorization,
           );
@@ -492,7 +609,18 @@ export class PstashSyncServer {
       }
 
       if (type === "subscribe" && typeof msg.docId === "string") {
-        meta.rooms.add(this.roomKey(orgId, workspaceId, msg.docId));
+        const key = this.roomKey(orgId, workspaceId, msg.docId);
+        if (!meta.rooms.has(key) && meta.rooms.size >= MAX_ROOMS_PER_WS_CLIENT) {
+          meta.ws.send(
+            JSON.stringify({
+              type: "error",
+              code: "room_limit_exceeded",
+              maxRooms: MAX_ROOMS_PER_WS_CLIENT,
+            }),
+          );
+          return;
+        }
+        meta.rooms.add(key);
         meta.ws.send(
           JSON.stringify({ type: "subscribed", docId: msg.docId }),
         );
@@ -541,7 +669,7 @@ export class PstashSyncServer {
   ): Promise<void> {
     try {
       const method = (req.method ?? "GET").toUpperCase();
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const url = parseRequestUrl(req);
       const pathname = url.pathname;
 
       if (method === "GET" && pathname === "/health") {
@@ -731,7 +859,7 @@ export class PstashSyncServer {
           parsed.data.remoteSequence,
         );
         sendJson(res, 200, {
-          docId: decodeURIComponent(conflictMatch[1]),
+          docId: decodePathSegment(conflictMatch[1]),
           ...result,
         });
         return;
@@ -748,7 +876,7 @@ export class PstashSyncServer {
           url.searchParams.get("workspaceId") ?? principal.workspaceId;
         assertTenantAccess(principal, orgId, workspaceId);
 
-        const docId = decodeURIComponent(docMatch[1]);
+        const docId = decodePathSegment(docMatch[1]);
         const doc = this.crdtEngine.getDocument(orgId, workspaceId, docId);
         if (!doc) {
           throw new HttpError(404, "document_not_found", `Document '${docId}' not found`);
@@ -995,7 +1123,7 @@ export class PstashSyncServer {
           url.searchParams.get("workspaceId") ?? principal.workspaceId;
         assertTenantAccess(principal, orgId, workspaceId);
 
-        const docId = decodeURIComponent(sigMatch[1]);
+        const docId = decodePathSegment(sigMatch[1]);
         sendJson(res, 200, {
           docId,
           state: this.signatureService.getState(orgId, workspaceId, docId),
@@ -1076,9 +1204,13 @@ export function createSyncServerFromEnv(): PstashSyncServer {
   const port = Number(process.env.PSTASH_SYNC_PORT ?? "8787");
   const blobBackend = process.env.PSTASH_BLOB_BACKEND ?? "local";
   const envJwtSecret = process.env.PSTASH_JWT_SECRET?.trim();
+  const envTsaSecret = process.env.PSTASH_TSA_SECRET?.trim();
   const jwksUri = process.env.PSTASH_JWKS_URI?.trim() || undefined;
 
-  assertStartupJwtSecurity(host, envJwtSecret, jwksUri);
+  assertStartupJwtSecurity(host, envJwtSecret, jwksUri, {
+    requireTsaSecret: true,
+    tsaSigningSecret: envTsaSecret,
+  });
 
   const blobStore: BlobStore =
     blobBackend === "s3"
@@ -1090,18 +1222,20 @@ export function createSyncServerFromEnv(): PstashSyncServer {
           secretAccessKey: process.env.PSTASH_S3_SECRET_KEY ?? "",
         })
       : new LocalFsBlobStore(
-          process.env.PSTASH_BLOB_DIR ?? path.join(os.tmpdir(), "pstash-blobs"),
+          process.env.PSTASH_BLOB_DIR ?? defaultSyncBlobDir(),
         );
 
   return new PstashSyncServer({
     host,
     port: Number.isFinite(port) ? port : 8787,
     blobStore,
+    tsaSigningSecret: envTsaSecret,
+    tsaPolicyOid: process.env.PSTASH_TSA_POLICY_OID?.trim() || undefined,
     authConfig: {
       jwtHmacSecret:
         envJwtSecret && envJwtSecret.length > 0
           ? envJwtSecret
-          : DEV_INSECURE_JWT_SECRET,
+          : generateEphemeralSecret(),
       jwksUri,
       issuer: process.env.PSTASH_JWT_ISSUER,
       audience: process.env.PSTASH_JWT_AUDIENCE,

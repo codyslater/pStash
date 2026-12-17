@@ -34,6 +34,7 @@ import {
   QuickStartModal,
   ShortcutsModal,
   getTauriInvoke,
+  getTauriListen,
   isTauriEnvironment,
 } from "./components/common";
 
@@ -386,17 +387,7 @@ export function App() {
 
     void (async () => {
       try {
-        const win = window as unknown as {
-          __TAURI__?: {
-            event?: {
-              listen?: <T>(
-                event: string,
-                cb: (evt: { payload: T }) => void,
-              ) => Promise<() => void>;
-            };
-          };
-        };
-        const listen = win.__TAURI__?.event?.listen;
+        const listen = getTauriListen();
         if (!listen || cancelled) return;
 
         unlistenOpen = await listen<string[]>("pstash://open-files", (evt) => {
@@ -695,9 +686,18 @@ export function App() {
       if (invoke) {
         for (const cmd of ["get_bridge_status", "ws_bridge_status"]) {
           try {
-            const status = await invoke<{ url?: string; port?: number }>(cmd);
-            if (status?.url) return status.url;
-            if (status?.port) return `ws://127.0.0.1:${status.port}`;
+            const status = await invoke<{ url?: string; port?: number; token?: string }>(cmd);
+            const rawUrl =
+              status?.url ??
+              (status?.port ? `ws://127.0.0.1:${status.port}` : null);
+            if (rawUrl) {
+              if (status?.token) {
+                const wsUrl = new URL(rawUrl);
+                wsUrl.searchParams.set("token", status.token);
+                return wsUrl.toString();
+              }
+              return rawUrl;
+            }
           } catch {
             // try next command name
           }

@@ -89,6 +89,7 @@ import {
   resolveFontPreset,
   resolveUiScale,
 } from "../canvas";
+import { getTauriInvoke } from "../components/common/platform";
 
 export type { FontPreset, UiScale };
 
@@ -1490,8 +1491,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.notion.config.v1") : null;
       const sessionTok = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.notion.token.v1") : null;
       const parsed = raw ? (JSON.parse(raw) as Partial<NotionIntegrationConfig>) : {};
+      // Migrate/scrub legacy persisted tokens out of localStorage
+      if (typeof window !== "undefined" && raw && parsed.token) {
+        try {
+          if (!sessionTok) {
+            window.sessionStorage.setItem("pstash.notion.token.v1", parsed.token);
+          }
+          window.localStorage.setItem(
+            "pstash.notion.config.v1",
+            JSON.stringify({ ...parsed, token: "" }),
+          );
+        } catch {
+          // ignore
+        }
+      }
       return {
-        token: sessionTok ?? parsed.token ?? "",
+        token: sessionTok || parsed.token || "",
         defaultParentId: parsed.defaultParentId ?? "",
         defaultParentType: parsed.defaultParentType ?? "page",
         defaultParentTitle: parsed.defaultParentTitle,
@@ -1506,8 +1521,22 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.google.config.v1") : null;
       const sessionTok = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.google.token.v1") : null;
       const parsed = raw ? (JSON.parse(raw) as Partial<GoogleIntegrationConfig>) : {};
+      // Migrate/scrub any legacy tokens or refresh tokens out of localStorage
+      if (typeof window !== "undefined" && raw && (parsed.accessToken || parsed.refreshToken)) {
+        try {
+          if (!sessionTok && parsed.accessToken) {
+            window.sessionStorage.setItem("pstash.google.token.v1", parsed.accessToken);
+          }
+          window.localStorage.setItem(
+            "pstash.google.config.v1",
+            JSON.stringify({ ...parsed, accessToken: "", refreshToken: undefined }),
+          );
+        } catch {
+          // ignore
+        }
+      }
       return {
-        accessToken: sessionTok ?? parsed.accessToken ?? "",
+        accessToken: sessionTok || parsed.accessToken || "",
         defaultDriveFolderId: parsed.defaultDriveFolderId ?? "",
         defaultSpreadsheetId: parsed.defaultSpreadsheetId ?? "",
         localDriveFolderPath: parsed.localDriveFolderPath ?? "",
@@ -2743,7 +2772,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         window.sessionStorage.setItem("pstash.google.token.v1", next.accessToken);
         window.localStorage.setItem(
           "pstash.google.config.v1",
-          JSON.stringify({ ...next, accessToken: "" }),
+          JSON.stringify({ ...next, accessToken: "", refreshToken: undefined }),
         );
       }
     } catch {
@@ -3240,14 +3269,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!target) return false;
 
     const invokeFn: TauriInvokeFn | null =
-      invokeOpt ??
-      (typeof window !== "undefined"
-        ? ((
-            window as unknown as {
-              __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
-            }
-          ).__TAURI__?.core?.invoke ?? null)
-        : null);
+      invokeOpt ?? getTauriInvoke();
 
     if (!invokeFn || !state.vaultFolderPath) {
       get().addToast({

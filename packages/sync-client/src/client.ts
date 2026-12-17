@@ -52,7 +52,10 @@ export interface WebSocketLike {
   onerror: ((ev: unknown) => void) | null;
 }
 
-export type WebSocketFactory = (url: string) => WebSocketLike;
+export type WebSocketFactory = (
+  url: string,
+  protocols?: string | string[],
+) => WebSocketLike;
 
 export interface SyncClientOptions {
   baseUrl: string;
@@ -246,7 +249,8 @@ export class PstashSyncClient {
     this.fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.wsFactory =
       options.webSocketFactory ??
-      ((url: string) => new globalThis.WebSocket(url) as unknown as WebSocketLike);
+      ((url: string, protocols?: string | string[]) =>
+        new globalThis.WebSocket(url, protocols) as unknown as WebSocketLike);
     this.reconnectOpts = {
       enabled: options.reconnect?.enabled ?? true,
       baseDelayMs: options.reconnect?.baseDelayMs ?? 250,
@@ -598,7 +602,6 @@ export class PstashSyncClient {
     if (docId) this.subscribedDocs.add(docId);
 
     const url = new URL(this.wsUrl);
-    url.searchParams.set("token", this.token);
     url.searchParams.set("clientId", this.clientId);
     if (docId) url.searchParams.set("docId", docId);
 
@@ -606,7 +609,10 @@ export class PstashSyncClient {
       this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
     );
 
-    const ws = this.wsFactory(url.toString());
+    const protocols = this.token
+      ? ["pstash.v1", `pstash.auth.${this.token}`]
+      : ["pstash.v1"];
+    const ws = this.wsFactory(url.toString(), protocols);
     this.ws = ws;
 
     ws.onopen = () => {

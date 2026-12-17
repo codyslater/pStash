@@ -11,8 +11,10 @@ export {
   detectPlatform,
   formatShortcut,
   getTauriInvoke,
+  getTauriListen,
   isMacPlatform,
   isTauriEnvironment,
   type PlatformKey,
   type TauriInvokeFn,
+  type TauriListenFn,
 } from "./platform";

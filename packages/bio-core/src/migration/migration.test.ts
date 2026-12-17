@@ -117,6 +117,21 @@ CDS = #6366F1
     expect(plist.UniqueCuttersOnly).toBe(true);
     expect(plist.MinRecognitionLength).toBe(6);
     expect(plist.PreferredSuppliers).toEqual(["NEB", "Promega"]);
+
+    // Prototype pollution attempts in INI and XML plist must be blocked cleanly
+    const pollutedIni = parseIni(
+      "[__proto__]\npollutedIni = yes\n[Safe]\n__proto__ = bad\nconstructor = bad\n%5F%5Fproto%5F%5F = encodedBad\n%5F%5Fproto%5F%5F/nested = slashBad\nvalid = ok\n"
+    );
+    expect((({} as Record<string, unknown>).pollutedIni)).toBeUndefined();
+    expect(pollutedIni["Safe"]?.["valid"]).toBe("ok");
+    expect(Object.getPrototypeOf(pollutedIni)).toBeNull();
+
+    const pollutedPlist = parseXmlPlist(
+      `<plist><dict><key>__proto__</key><dict><key>pollutedPlist</key><true/></dict><key>constructor</key><string>bad</string><key>safeKey</key><string>ok</string></dict></plist>`
+    );
+    expect((({} as Record<string, unknown>).pollutedPlist)).toBeUndefined();
+    expect(pollutedPlist.safeKey).toBe("ok");
+    expect(Object.getPrototypeOf(pollutedPlist)).toBeNull();
   });
 
   it("converts Benchling HTML notebook entries into clean Markdown", () => {

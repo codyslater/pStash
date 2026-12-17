@@ -7,6 +7,7 @@
  * - `POST /v1/offtargets` Screen candidate spacers via `pstash-offtarget` CLI binary or pure-TS FASTA fallback
  */
 
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -34,6 +35,14 @@ export interface GenomeApiServerOptions {
   binaryPath?: string | null;
   maxBodyBytes?: number;
   corsOrigin?: string;
+  /** Additional permitted Host header hostnames (loopback hosts allowed by default). */
+  allowedHosts?: string[];
+  /** Optional Bearer token protecting `/v1/genomes` and `/v1/offtargets` (falls back to `PSTASH_GENOME_API_TOKEN`). */
+  token?: string;
+  /** Maximum concurrent `POST /v1/offtargets` searches (default: 4). */
+  maxConcurrentJobs?: number;
+  /** Sliding-window 60-second request cap on `POST /v1/offtargets` (default: 60). */
+  rateLimitPerMinute?: number;
 }
 
 export interface GenomeEntry {
@@ -65,6 +74,56 @@ const ENZYME_BY_ID: Record<number, string> = {
   1: "SaCas9",
   2: "Cas12a",
 };
+
+function extractHostHeaderHostname(rawHostHeader: string): string | null {
+  const trimmed = rawHostHeader.trim().toLowerCase();
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("@") || /\s/.test(trimmed)) {
+    return null;
+  }
+  if (trimmed.startsWith("[")) {
+    const endIdx = trimmed.indexOf("]");
+    if (endIdx === -1) return null;
+    const rest = trimmed.slice(endIdx + 1);
+    if (rest && !/^:\d+$/.test(rest)) return null;
+    return trimmed.slice(0, endIdx + 1);
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1) {
+    if (!/^\d+$/.test(trimmed.slice(colonIdx + 1))) return null;
+    return trimmed.slice(0, colonIdx);
+  }
+  return trimmed;
+}
+
+function isAllowedHostHeader(
+  rawHostHeader: string | undefined,
+  bindHost: string,
+  allowedHosts: ReadonlySet<string>,
+): boolean {
+  if (!rawHostHeader) return false;
+  const hostname = extractHostHeaderHostname(rawHostHeader);
+  if (!hostname) return false;
+  if (LOOPBACK_HOSTS.has(hostname)) return true;
+  if (allowedHosts.has(hostname)) return true;
+  const normalizedBind = bindHost.trim().toLowerCase();
+  return (
+    normalizedBind !== "0.0.0.0" &&
+    normalizedBind !== "::" &&
+    hostname === normalizedBind
+  );
+}
+
+function constantTimeTokenMatch(headerVal: string | undefined, expectedToken: string): boolean {
+  if (!headerVal) return false;
+  const m = /^Bearer\s+(.+)$/i.exec(headerVal.trim());
+  if (!m) return false;
+  const presentedBuf = Buffer.from(m[1].trim(), "utf8");
+  const expectedBuf = Buffer.from(expectedToken, "utf8");
+  return (
+    presentedBuf.length === expectedBuf.length &&
+    crypto.timingSafeEqual(presentedBuf, expectedBuf)
+  );
+}
 
 function isAllowedDefaultOrigin(origin: string): boolean {
   const lower = origin.trim().toLowerCase();
@@ -128,9 +187,9 @@ function readPvgenomeHeader(filePath: string): {
       const enzymeId = header.readUInt8(12);
       const numChroms = header.readUInt32LE(16);
       const numSitesBig = header.readBigUInt64LE(24);
-      // Wait: layout in lib.rs is:
-      // 0..8 magic, 8..12 version, 12 enzyme, 13 spacer_len, 14 include_nag, 15 pad
-      // 16..20 num_chroms, 20..24 num_genes, 24..32 num_sites? Wait: gid_len is at 32..36!
+      // Header offsets: 0..8 magic, 8..12 version, 12 enzyme, 13 spacer_len,
+      // 14 include_nag, 15 pad, 16..20 num_chroms, 20..24 num_genes,
+      // 24..32 num_sites, 32..36 gid_len, 36.. genome_id UTF-8 bytes.
       const gidLenBuf = Buffer.alloc(4);
       fs.readSync(fd, gidLenBuf, 0, 4, 32);
       const gidLen = gidLenBuf.readUInt32LE(0);
@@ -415,8 +474,30 @@ export async function createGenomeApiServer(
   const binaryPath = resolveOfftargetBinary(options.binaryPath);
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const configuredCorsOrigin = options.corsOrigin;
+  const allowedHosts = new Set<string>(
+    (options.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
+  );
+  const authToken =
+    options.token !== undefined
+      ? options.token.trim() || undefined
+      : process.env.PSTASH_GENOME_API_TOKEN?.trim() || undefined;
+  const maxConcurrentJobs = Math.max(1, options.maxConcurrentJobs ?? 4);
+  const rateLimitPerMinute = Math.max(1, options.rateLimitPerMinute ?? 60);
+  let activeJobs = 0;
+  const recentPostTimestamps: number[] = [];
 
   const server = http.createServer(async (req, res) => {
+    const rawHostHeader = Array.isArray(req.headers.host)
+      ? req.headers.host[0]
+      : req.headers.host;
+    if (!isAllowedHostHeader(rawHostHeader, host, allowedHosts)) {
+      sendJson(res, 403, {
+        ok: false,
+        error: "Rejected invalid Host header (DNS rebinding protection).",
+      });
+      return;
+    }
+
     const method = (req.method ?? "GET").toUpperCase();
     const urlPath = (req.url ?? "/").split("?")[0];
     const rawOrigin = Array.isArray(req.headers.origin)
@@ -466,6 +547,22 @@ export async function createGenomeApiServer(
       return;
     }
 
+    if (authToken && (urlPath === "/v1/genomes" || urlPath === "/v1/offtargets")) {
+      const rawAuth = Array.isArray(req.headers.authorization)
+        ? req.headers.authorization[0]
+        : req.headers.authorization;
+      if (!constantTimeTokenMatch(rawAuth, authToken)) {
+        res.setHeader("WWW-Authenticate", 'Bearer realm="pstash-genome-api"');
+        sendJson(
+          res,
+          401,
+          { ok: false, error: "Missing or invalid Bearer token." },
+          corsOrigin,
+        );
+        return;
+      }
+    }
+
     if (method === "GET" && urlPath === "/v1/genomes") {
       const genomes = scanGenomesDir(genomesDir).map(({ path: _path, ...rest }) => rest);
       sendJson(res, 200, { ok: true, genomes }, corsOrigin);
@@ -473,6 +570,36 @@ export async function createGenomeApiServer(
     }
 
     if (method === "POST" && urlPath === "/v1/offtargets") {
+      const now = Date.now();
+      while (recentPostTimestamps.length > 0 && now - recentPostTimestamps[0] >= 60_000) {
+        recentPostTimestamps.shift();
+      }
+      if (recentPostTimestamps.length >= rateLimitPerMinute) {
+        sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            error: `Rate limit exceeded (max ${rateLimitPerMinute} queries per minute).`,
+          },
+          corsOrigin,
+        );
+        return;
+      }
+      if (activeJobs >= maxConcurrentJobs) {
+        sendJson(
+          res,
+          503,
+          {
+            ok: false,
+            error: `Server busy (max ${maxConcurrentJobs} concurrent off-target searches).`,
+          },
+          corsOrigin,
+        );
+        return;
+      }
+      recentPostTimestamps.push(now);
+
       let bodyObj: Record<string, unknown>;
       try {
         bodyObj = await readJsonBody(req, maxBodyBytes);
@@ -509,6 +636,7 @@ export async function createGenomeApiServer(
         return;
       }
 
+      activeJobs++;
       try {
         // 1. Inline FASTA provided in request
         if (payload.fastaText) {
@@ -612,6 +740,8 @@ export async function createGenomeApiServer(
           },
           corsOrigin,
         );
+      } finally {
+        activeJobs = Math.max(0, activeJobs - 1);
       }
       return;
     }

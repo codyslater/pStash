@@ -49,7 +49,7 @@ impl ApprovedReadScope {
     }
 }
 
-fn validate_approved_read_path(
+pub(crate) fn validate_approved_read_path(
     raw_path: &Path,
     canonical_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {

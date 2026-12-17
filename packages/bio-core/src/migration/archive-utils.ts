@@ -24,6 +24,8 @@ export {
 // 1. Pure-TS INI Parser (SnapGene.ini / Qt QSettings)
 // ============================================================================
 
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function decodeQtKey(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -32,12 +34,16 @@ function decodeQtKey(raw: string): string {
   }
 }
 
+function createSafeRecord<V>(): Record<string, V> {
+  return Object.create(null) as Record<string, V>;
+}
+
 /**
  * Parse an INI / Qt QSettings file (`SnapGene.ini`) into a nested section -> key -> value map.
  * Keys outside any section are placed under `"General"`.
  */
 export function parseIni(text: string): Record<string, Record<string, string>> {
-  const result: Record<string, Record<string, string>> = {};
+  const result = createSafeRecord<Record<string, string>>();
   let currentSection = "General";
 
   const lines = text.split(/\r?\n/);
@@ -46,10 +52,17 @@ export function parseIni(text: string): Record<string, Record<string, string>> {
     if (!line || line.startsWith("#") || line.startsWith(";")) continue;
 
     if (line.startsWith("[") && line.endsWith("]")) {
-      currentSection = decodeQtKey(line.slice(1, -1).trim()) || "General";
-      if (!result[currentSection]) result[currentSection] = {};
+      const candidateSection = decodeQtKey(line.slice(1, -1).trim()) || "General";
+      if (FORBIDDEN_PROTO_KEYS.has(candidateSection)) {
+        currentSection = "";
+        continue;
+      }
+      currentSection = candidateSection;
+      if (!result[currentSection]) result[currentSection] = createSafeRecord<string>();
       continue;
     }
+
+    if (!currentSection) continue;
 
     const eqIdx = line.indexOf("=");
     if (eqIdx === -1) continue;
@@ -72,7 +85,16 @@ export function parseIni(text: string): Record<string, Record<string, string>> {
       key = key.slice(slash + 1);
     }
 
-    if (!result[targetSection]) result[targetSection] = {};
+    if (
+      !targetSection ||
+      !key ||
+      FORBIDDEN_PROTO_KEYS.has(targetSection) ||
+      FORBIDDEN_PROTO_KEYS.has(key)
+    ) {
+      continue;
+    }
+
+    if (!result[targetSection]) result[targetSection] = createSafeRecord<string>();
     result[targetSection][key] = val;
   }
 
@@ -127,14 +149,14 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
     const tagName = rawTag.split(/\s+/)[0].replace(/\/$/, "").toLowerCase();
     const isSelfClosing = rawTag.endsWith("/");
     if (isSelfClosing) {
-      if (tagName === "dict") return {};
+      if (tagName === "dict") return createSafeRecord<unknown>();
       if (tagName === "array") return [];
       if (tagName === "string") return "";
       return undefined;
     }
 
     if (tagName === "dict") {
-      const obj: Record<string, unknown> = {};
+      const obj = createSafeRecord<unknown>();
       for (;;) {
         skipWs();
         if (pos >= body.length) {
@@ -157,6 +179,9 @@ export function parseXmlPlist(text: string): Record<string, unknown> {
           throw new Error(
             `Malformed XML plist: expected value for key "${keyVal}" inside <dict> at offset ${valPos}`
           );
+        }
+        if (FORBIDDEN_PROTO_KEYS.has(keyVal)) {
+          continue;
         }
         obj[keyVal] = val;
       }

@@ -295,6 +295,9 @@ const MIT_WEIGHTS: [f64; 20] = [
     0.732, 0.828, 0.615, 0.804, 0.685, 0.583,
 ];
 
+/// Parametric positional/mismatch-class CFD penalty approximation inspired by
+/// Doench et al. (2016) Rule Set 2 (indexed `[rRNA_2bit][dDNA_2bit][pos_0..19]`),
+/// rather than verbatim empirical Supplementary Table 19 frequencies.
 #[rustfmt::skip]
 const CFD_MISMATCH_WEIGHTS: [[[f64; 20]; 4]; 4] = [
     [
@@ -1847,9 +1850,29 @@ fn resolve_genome_index_path(
     ))
 }
 
+fn validate_genome_input_path(
+    raw_path: &std::path::Path,
+    read_roots: &[PathBuf],
+    vault_root: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    let mut allowed: Vec<PathBuf> = read_roots
+        .iter()
+        .map(|r| crate::fs_vault::canonicalize_with_ancestor(r))
+        .collect();
+    if let Some(vault) = vault_root {
+        let canon_vault = crate::fs_vault::canonicalize_with_ancestor(vault);
+        if !allowed.iter().any(|r| r == &canon_vault) {
+            allowed.push(canon_vault);
+        }
+    }
+    crate::migration_probe::validate_approved_read_path(raw_path, &allowed)
+}
+
 /// Build a `.pvgenome` index from FASTA (+ optional GTF/GFF3) into `~/.pstash/genomes/<genome_id>.<enzyme>.pvgenome`.
 #[tauri::command]
 pub async fn crispr_build_genome_index(
+    read_scope: tauri::State<'_, crate::migration_probe::ApprovedReadScope>,
+    vault_scope: tauri::State<'_, crate::fs_vault::ApprovedVaultScope>,
     fasta_path: String,
     gtf_path: Option<String>,
     genome_id: String,
@@ -1859,21 +1882,31 @@ pub async fn crispr_build_genome_index(
     let clean_id = sanitize_genome_id(&genome_id)?;
     let cas = CasEnzyme::from_str_name(enzyme.as_deref().unwrap_or("SpCas9"))?;
     let nag = include_nag.unwrap_or(true);
+    let read_roots = read_scope.snapshot();
+    let vault_root = vault_scope.get_root();
 
     tokio::task::spawn_blocking(move || {
-        let fasta = PathBuf::from(&fasta_path);
+        let fasta = validate_genome_input_path(
+            std::path::Path::new(&fasta_path),
+            &read_roots,
+            vault_root.as_deref(),
+        )?;
         if !fasta.is_file() {
             return Err(format!("FASTA file not found: '{}'", fasta_path));
         }
-        let gtf_buf = gtf_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        if let Some(ref g) = gtf_buf {
-            if !g.is_file() {
-                return Err(format!("GTF/GFF file not found: '{}'", g.display()));
+        let gtf_buf = if let Some(raw_gtf) = gtf_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let valid_gtf = validate_genome_input_path(
+                std::path::Path::new(raw_gtf),
+                &read_roots,
+                vault_root.as_deref(),
+            )?;
+            if !valid_gtf.is_file() {
+                return Err(format!("GTF/GFF file not found: '{}'", valid_gtf.display()));
             }
-        }
+            Some(valid_gtf)
+        } else {
+            None
+        };
         let genomes_dir = default_genomes_dir()?;
         let out_path = genomes_dir.join(format!("{}.{}.pvgenome", clean_id, cas.file_slug()));
         build_and_save_pvgenome(
@@ -2134,6 +2167,41 @@ mod tests {
             cas12_out
         );
         assert!(resolve_genome_index_path(&dir, "hg38", "hg38", Some(CasEnzyme::SaCas9)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_read_or_vault_scope_for_genome_index_inputs() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pstash_genome_scope_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let approved_dir = dir.join("approved");
+        let vault_dir = dir.join("vault");
+        let secret_dir = dir.join("outside");
+        fs::create_dir_all(&approved_dir).unwrap();
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+
+        let approved_fa = approved_dir.join("ref.fa");
+        let vault_gtf = vault_dir.join("genes.gtf");
+        let outside_fa = secret_dir.join("secret.fa");
+        fs::write(&approved_fa, ">chr1\nACGT\n").unwrap();
+        fs::write(&vault_gtf, "").unwrap();
+        fs::write(&outside_fa, ">secret\nACGT\n").unwrap();
+
+        let err = validate_genome_input_path(&outside_fa, &[approved_dir.clone()], Some(&vault_dir))
+            .unwrap_err();
+        assert!(err.contains("Access denied"), "unexpected error: {}", err);
+
+        assert!(validate_genome_input_path(&approved_fa, &[approved_dir.clone()], None).is_ok());
+        assert!(validate_genome_input_path(&vault_gtf, &[], Some(&vault_dir)).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

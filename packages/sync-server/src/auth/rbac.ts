@@ -377,17 +377,24 @@ export class TokenVerifier {
       }
 
       if (this.config.jwtPublicKeyPem) {
+        const alg = this.config.jwtPublicKeyAlg ?? "RS256";
         const key = await importSPKI(
           this.config.jwtPublicKeyPem,
-          this.config.jwtPublicKeyAlg ?? "RS256",
+          alg,
         );
-        const { payload } = await jwtVerify(rawToken, key, verifyOpts);
+        const { payload } = await jwtVerify(rawToken, key, {
+          ...verifyOpts,
+          algorithms: [alg],
+        });
         return claimsToPrincipal(payload);
       }
 
       if (this.config.jwtHmacSecret) {
         const key = new TextEncoder().encode(this.config.jwtHmacSecret);
-        const { payload } = await jwtVerify(rawToken, key, verifyOpts);
+        const { payload } = await jwtVerify(rawToken, key, {
+          ...verifyOpts,
+          algorithms: ["HS256"],
+        });
         return claimsToPrincipal(payload);
       }
     } catch (err) {

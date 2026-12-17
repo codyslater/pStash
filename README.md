@@ -108,10 +108,10 @@ npm run typecheck && npm test
 
 - `packages/bio-data` — REBASE enzymes, ligation fidelity matrices, codon tables, DNA ladders
 - `packages/bio-core` — Codecs, digests, gels, thermodynamics, cloning, verification, CRISPR/Cas13, Bio-Compiler & assays
-- `packages/crispr-index` — Rust FM-index builder & whole-genome CRISPR off-target screener
+- `packages/crispr-index` — Rust 2-bit packed 4-mer seed-partition index builder & whole-genome CRISPR off-target screener
 - `packages/genome-api` — Local whole-genome off-target & reference sequence HTTP service
 - `packages/lims-core` — Local-first LIMS registry, freezer/plate inventory & liquid-handler worklist engine
-- `packages/mcp-server` — 50-tool STDIO/HTTP MCP server + live WebSocket bridge
+- `packages/mcp-server` — 51-tool STDIO/HTTP MCP server + live WebSocket bridge
 - `packages/cli` — `pstash` CLI (`--json`, `--sync`, `git-init`, `install-agent`)
 - `packages/plugin-sdk` — Official Plugin & Bio-Pack SDK for custom enzymes, feature packs & exporters
 - `packages/sync-client` — Real-time collaborative vault sync client

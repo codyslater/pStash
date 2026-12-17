@@ -508,37 +508,55 @@ fn find_workspace_dist(rel_path: &str) -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
 
     if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent().map(|p| p.to_path_buf());
-        for _ in 0..9 {
-            if let Some(dir) = cur {
-                roots.push(dir.clone());
-                cur = dir.parent().map(|p| p.to_path_buf());
-            } else {
-                break;
+        if let Some(exe_dir) = exe.parent() {
+            roots.push(exe_dir.to_path_buf());
+            roots.push(exe_dir.join("resources"));
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = exe_dir.parent() {
+                roots.push(contents_dir.join("Resources"));
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            if let Some(prefix_dir) = exe_dir.parent() {
+                roots.push(prefix_dir.join("lib").join("pStash"));
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut cur = Some(exe_dir.to_path_buf());
+                for _ in 0..9 {
+                    if let Some(dir) = cur {
+                        roots.push(dir.clone());
+                        cur = dir.parent().map(|p| p.to_path_buf());
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur = Some(cwd);
-        for _ in 0..6 {
-            if let Some(dir) = cur {
-                roots.push(dir.clone());
-                cur = dir.parent().map(|p| p.to_path_buf());
-            } else {
-                break;
-            }
-        }
-    }
-
-    // Compile-time manifest dir (apps/desktop/src-tauri) -> repo root is 3 parents up
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
+    #[cfg(debug_assertions)]
     {
-        roots.push(repo_root.to_path_buf());
+        if let Ok(cwd) = std::env::current_dir() {
+            let mut cur = Some(cwd);
+            for _ in 0..6 {
+                if let Some(dir) = cur {
+                    roots.push(dir.clone());
+                    cur = dir.parent().map(|p| p.to_path_buf());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Compile-time manifest dir (apps/desktop/src-tauri) -> repo root is 3 parents up
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            roots.push(repo_root.to_path_buf());
+        }
     }
 
     for root in roots {

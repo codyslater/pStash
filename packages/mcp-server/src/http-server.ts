@@ -618,7 +618,16 @@ export async function startPStashHttpMcpServer(
     }
 
     const method = (req.method ?? "GET").toUpperCase();
-    const requestUrl = new URL(req.url ?? "/", resolvedUrl);
+    let requestUrl: URL;
+    try {
+      requestUrl = new URL(req.url ?? "/", resolvedUrl);
+    } catch {
+      sendJson(res, 400, {
+        error: "Bad Request",
+        message: "Malformed request URL.",
+      });
+      return;
+    }
     const pathname = requestUrl.pathname;
 
     // CORS preflight

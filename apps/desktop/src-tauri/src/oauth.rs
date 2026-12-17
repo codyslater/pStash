@@ -206,41 +206,12 @@ async fn write_and_close(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
     let _ = stream.shutdown().await;
 }
 
-fn launch_system_browser(auth_url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let status = std::process::Command::new("open")
-            .arg(auth_url)
-            .status()
-            .map_err(|e| format!("Failed to launch macOS browser via 'open': {}", e))?;
-        if !status.success() {
-            return Err(format!("macOS 'open' exited with status {}", status));
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", auth_url])
-            .spawn()
-            .map_err(|e| format!("Failed to launch Windows browser via rundll32: {}", e))?;
-        Ok(())
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(auth_url)
-            .spawn()
-            .map_err(|e| format!("Failed to launch Linux browser via xdg-open: {}", e))?;
-        Ok(())
-    }
-}
-
 /// Start an ephemeral (or configured `redirectPort`) loopback OAuth 2.0 listener, open system browser,
 /// wait up to 180 seconds for `/oauth/callback`, validate CSRF state, and exchange
 /// the authorization code + PKCE S256 verifier for an access token.
 #[tauri::command]
 pub async fn oauth_pkce_login(
+    app: tauri::AppHandle,
     http_state: tauri::State<'_, crate::integrations::IntegrationHttpClient>,
     req: OAuthPkceStartRequest,
 ) -> Result<OAuthPkceResult, String> {
@@ -292,7 +263,7 @@ pub async fn oauth_pkce_login(
         )
     };
 
-    launch_system_browser(&auth_url)?;
+    crate::integrations::launch_system_browser(&app, &auth_url)?;
 
     // Loop up to MAX_CALLBACK_CONNECTIONS within the 180s deadline, skipping non-GET/preflight/favicon requests
     let deadline = tokio::time::Instant::now() + Duration::from_secs(OAUTH_TIMEOUT_SECS);
@@ -362,7 +333,11 @@ pub async fn oauth_pkce_login(
             return Err(format!("OAuth denied: {}", err));
         }
 
-        if params.get("state").map(|s| s.as_str()) != Some(state_nonce.as_str()) {
+        let state_valid = params
+            .get("state")
+            .map(|s| crate::integrations::constant_time_eq(s.as_bytes(), state_nonce.as_bytes()))
+            .unwrap_or(false);
+        if !state_valid {
             let resp = build_callback_html_response(
                 "400 Bad Request",
                 "Invalid OAuth State",

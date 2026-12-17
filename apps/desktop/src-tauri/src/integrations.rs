@@ -91,7 +91,7 @@ impl IntegrationHttpClient {
             .timeout(std::time::Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build hardened reqwest client with redirects disabled");
         Self { client }
     }
 
@@ -591,6 +591,36 @@ pub fn write_local_drive_files(
     }
 
     Ok(written)
+}
+
+/// Constant-time byte slice equality check for CSRF nonces, bearer tokens, and secrets.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Open a verified `https://` URL in the user's system browser via `tauri-plugin-shell`.
+pub fn launch_system_browser(app: &tauri::AppHandle, raw_url: &str) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Refusing to open malformed browser URL".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Invalid browser URL: {}", e))?;
+    if parsed.scheme() != "https" {
+        return Err("Refusing to open non-HTTPS URL in system browser".to_string());
+    }
+    use tauri_plugin_shell::ShellExt;
+    #[allow(deprecated)]
+    app.shell()
+        .open(parsed.as_str(), None)
+        .map_err(|e| format!("Failed to launch system browser: {}", e))
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 /**
- * CRISPR Cas endonuclease specifications and Doench et al. (2016) Rule Set 2 / Azimuth
- * on-target sgRNA efficiency scoring weights.
+ * CRISPR Cas endonuclease specifications and a Doench et al. (2016)-inspired
+ * linear/logistic positional on-target sgRNA efficiency heuristic (not the verbatim
+ * Azimuth gradient-boosted regression tree).
  *
  * Reference:
  * - Doench JG et al. (2016) "Optimized sgRNA design to maximize activity and minimize
@@ -247,7 +248,7 @@ export const CRISPR_CLONING_VECTORS: Record<string, CrisprCloningVectorPreset> =
 };
 
 export interface DoenchRs2Weights {
-  /** Logistic regression intercept calibrated on Doench 2016 30-mer context. */
+  /** Logistic regression intercept used by the Doench 2016-inspired 30-mer heuristic. */
   intercept: number;
   /** Window layout: [0..3]=4nt upstream, [4..23]=20nt spacer, [24..26]=PAM (NGG), [27..29]=3nt downstream. */
   contextLength: number;
@@ -270,8 +271,9 @@ export interface DoenchRs2Weights {
 }
 
 /**
- * Empirically calibrated Doench (2014/2016) Rule Set 2 / Azimuth positional
- * single-nucleotide and dinucleotide weight matrix over the canonical 30-nt context:
+ * Doench (2014/2016)-inspired linear/logistic positional single-nucleotide and
+ * dinucleotide heuristic weights over the canonical 30-nt context (not the exact
+ * Azimuth gradient-boosted regression tree):
  *   indices  0..3  : 4 bp upstream of protospacer
  *   indices  4..23 : 20 bp protospacer (spacer positions 1..20)
  *   indices 24..26 : 3 bp PAM (NGG)

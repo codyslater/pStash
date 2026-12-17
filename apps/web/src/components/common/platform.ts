@@ -2,6 +2,9 @@
  * Centralized platform detection & shortcut label formatting.
  */
 
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen as tauriListen } from "@tauri-apps/api/event";
+
 export type PlatformKey = "darwin" | "win32" | "linux";
 
 export function detectPlatform(): PlatformKey {
@@ -26,13 +29,21 @@ export type TauriInvokeFn = <T = unknown>(
   args?: Record<string, unknown>,
 ) => Promise<T>;
 
+export type TauriListenFn = <T = unknown>(
+  event: string,
+  cb: (evt: { payload: T }) => void,
+) => Promise<() => void>;
+
 export function getTauriInvoke(): TauriInvokeFn | null {
-  if (typeof window === "undefined") return null;
-  const win = window as unknown as {
-    __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
-    __TAURI_INTERNALS__?: { invoke?: TauriInvokeFn };
-  };
-  return win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke ?? null;
+  if (!isTauriEnvironment()) return null;
+  return <T = unknown>(cmd: string, args?: Record<string, unknown>) =>
+    tauriInvoke<T>(cmd, args);
+}
+
+export function getTauriListen(): TauriListenFn | null {
+  if (!isTauriEnvironment()) return null;
+  return <T = unknown>(event: string, cb: (evt: { payload: T }) => void) =>
+    tauriListen<T>(event, cb);
 }
 
 /**

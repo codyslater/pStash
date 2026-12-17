@@ -2,6 +2,7 @@
   "name": "@pstash/sync-server",
   "version": "0.1.4",
   "private": true,
+  "description": "Experimental CRDT sync & compliance reference server (not yet independently 21 CFR Part 11 validated).",
   "license": "MIT",
   "repository": {
     "type": "git",

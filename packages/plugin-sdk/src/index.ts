@@ -1,8 +1,6 @@
 /**
- * @pstash/plugin-sdk — Sandboxed Plugin & Bio-Pack Extension SDK for pStash.
- *
- * Allows academic labs and biotech teams to register custom restriction enzymes,
- * proprietary feature packs, custom bench protocols, and custom export formats.
+ * @pstash/plugin-sdk — Plugin & Bio-Pack Extension SDK for extending pStash with
+ * custom restriction enzymes, proprietary feature packs, custom bench protocols, and exporters.
  */
 
 import type { Construct, RestrictionEnzyme } from "@pstash/bio-core";
@@ -57,7 +55,7 @@ export function definePStashPlugin(manifest: PStashPluginManifest): PStashPlugin
 }
 
 /**
- * In-memory sandboxed registry managing loaded pStash plugins.
+ * In-memory plugin registry managing loaded pStash plugins.
  */
 export class PStashPluginRegistry {
   private readonly plugins = new Map<string, PStashPluginManifest>();

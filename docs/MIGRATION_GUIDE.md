@@ -159,3 +159,7 @@ pstash migrate --from geneious ~/Exports/CloningProject.geneious \
    pstash git-init --dir ~/LabVault
    ```
 3. **Re-Run Safely Anytime:** Running `pstash migrate ... --conflict skip` on an updated export folder is deterministic and idempotent—only new constructs, features, oligos, or notes are added.
+
+---
+
+*All third-party product names, file formats, and trademarks (including SnapGene, Benchling, Geneious, ApE, Vector NTI, NEB, Thermo Fisher, IDT, and Twist) are the property of their respective owners. pStash is an independent open-source project and is not affiliated with or endorsed by them.*
