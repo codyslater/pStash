@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import {
   type Construct,
+  type HttpTransport,
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
   concatBytes,
@@ -19,6 +20,7 @@ import {
   writeGenBank,
   writeSnapGene,
 } from "@pstash/bio-core";
+import { runNotionSync } from "./index";
 
 const CLI_BIN = path.resolve(__dirname, "../dist/index.js");
 
@@ -1229,6 +1231,160 @@ describe("@pstash/cli E2E", () => {
       const parsedErr = JSON.parse(badPortRes.stdout) as { ok: boolean; error: string };
       expect(parsedErr.ok).toBe(false);
       expect(parsedErr.error).toMatch(/Invalid --port/i);
+    }
+  });
+
+  it("validates `pstash notion-sync` CLI flags and runs 2-way vault <-> Notion DB sync via runNotionSync", async () => {
+    const helpRes = runCliCmd(["notion-sync", "--help"]);
+    expect(helpRes.status).toBe(0);
+    expect(helpRes.stdout).toContain("--db");
+    expect(helpRes.stdout).toContain("--direction");
+    expect(helpRes.stdout).toContain("--dry-run");
+
+    const missingDb = runCliCmd(["notion-sync", "--json"]);
+    expect(missingDb.status).not.toBe(0);
+    expect(JSON.parse(missingDb.stdout).ok).toBe(false);
+
+    const badDir = runCliJson<{ ok: boolean; error: string }>(
+      ["notion-sync", "--db", "db-123", "--direction", "sideways", "--json"],
+      2,
+    );
+    expect(badDir.ok).toBe(false);
+    expect(badDir.error).toMatch(/--direction/i);
+
+    const missingEnv = runCliJson<{ ok: boolean; error: string }>(
+      ["notion-sync", "--db", "db-123", "--env", "PSTASH_MISSING_NOTION_TOK", "--json"],
+      1,
+    );
+    expect(missingEnv.ok).toBe(false);
+    expect(missingEnv.error).toMatch(/PSTASH_MISSING_NOTION_TOK/);
+
+    // End-to-end runNotionSync with temp vault + mocked HttpTransport + env var token
+    const notionVault = path.join(tmpDir, "notion_sync_vault");
+    fs.mkdirSync(notionVault, { recursive: true });
+    fs.writeFileSync(
+      path.join(notionVault, "pUC19.pstash.json"),
+      writePstash(PUC19_CONSTRUCT),
+      "utf8",
+    );
+
+    const dbId = "99999999-8888-7777-6666-555555555555";
+    const schemaProps: Record<string, unknown> = { Name: { type: "title", title: {} } };
+    const createdPages: string[] = [];
+
+    const transport: HttpTransport = async (req) => {
+      const cleanPath = req.url.replace("https://api.notion.com/v1", "").split("?")[0];
+      if (cleanPath === `/databases/${dbId}` && req.method === "GET") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            id: dbId,
+            title: [{ plain_text: "CLI Registry" }],
+            properties: schemaProps,
+          }),
+        };
+      }
+      if (cleanPath === `/databases/${dbId}` && req.method === "PATCH") {
+        const patch = JSON.parse(req.body ?? "{}") as { properties: Record<string, Record<string, unknown>> };
+        for (const [k, v] of Object.entries(patch.properties)) {
+          schemaProps[k] = { type: Object.keys(v)[0], ...v };
+        }
+        return { status: 200, ok: true, text: JSON.stringify({ id: dbId, properties: schemaProps }) };
+      }
+      if (cleanPath === `/databases/${dbId}/query` && req.method === "POST") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            has_more: false,
+            results: [
+              {
+                id: "cli-remote-row",
+                url: "https://notion.so/cliremote",
+                last_edited_time: "2026-12-17T12:00:00.000Z",
+                properties: {
+                  Name: { type: "title", title: [{ plain_text: "pCliRemote" }] },
+                  "pStash ID": { type: "rich_text", rich_text: [{ plain_text: "cli-remote-1" }] },
+                  Topology: { type: "select", select: { name: "circular" } },
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (cleanPath === "/blocks/cli-remote-row/children" && req.method === "GET") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            has_more: false,
+            results: [
+              {
+                type: "code",
+                code: {
+                  language: "plain text",
+                  rich_text: [{ plain_text: "ATGCGATCGATCGATCGATCGATC" }],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (cleanPath === "/pages" && req.method === "POST") {
+        const body = JSON.parse(req.body ?? "{}") as {
+          properties: { Name?: { title?: Array<{ text?: { content?: string } }> } };
+        };
+        const title = body.properties.Name?.title?.[0]?.text?.content ?? "";
+        createdPages.push(title);
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ id: `cli-page-${createdPages.length}`, url: "https://notion.so/p" }),
+        };
+      }
+      return { status: 200, ok: true, text: "{}" };
+    };
+
+    const prevToken = process.env.PSTASH_NOTION_TOKEN;
+    process.env.PSTASH_NOTION_TOKEN = "ntn_cli_env_token";
+    try {
+      const dry = await runNotionSync({
+        db: dbId,
+        envVar: "PSTASH_NOTION_TOKEN",
+        vault: notionVault,
+        direction: "both",
+        dryRun: true,
+        transport,
+      });
+      expect(dry.ok).toBe(true);
+      expect(dry.dryRun).toBe(true);
+      expect(dry.created).toBe(1);
+      expect(dry.pulled).toBe(1);
+      expect(createdPages).toHaveLength(0);
+      expect(fs.existsSync(path.join(notionVault, "pCliRemote.pstash.json"))).toBe(false);
+
+      const applied = await runNotionSync({
+        db: dbId,
+        envVar: "PSTASH_NOTION_TOKEN",
+        vault: notionVault,
+        direction: "both",
+        dryRun: false,
+        transport,
+      });
+      expect(applied.ok).toBe(true);
+      expect(applied.dryRun).toBe(false);
+      expect(applied.created).toBe(1);
+      expect(applied.pulled).toBe(1);
+      expect(createdPages).toEqual(["pUC19"]);
+      expect(applied.savedPaths).toEqual(["pCliRemote.pstash.json"]);
+      expect(fs.existsSync(path.join(notionVault, "pCliRemote.pstash.json"))).toBe(true);
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env.PSTASH_NOTION_TOKEN;
+      } else {
+        process.env.PSTASH_NOTION_TOKEN = prevToken;
+      }
     }
   });
 });

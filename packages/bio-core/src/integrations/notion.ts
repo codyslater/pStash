@@ -20,6 +20,8 @@ import type {
 import type { BioProposal } from "../ai/bio-compiler";
 import type { WetLabTriageReport } from "../ai/wetlab-triage";
 import { extractProtocolEntities, type ExtractedProtocolEntities } from "../ai/wetlab-triage";
+import { buildPStashDeepLink, encodeEmbedConstructPayload } from "../export/deep-link";
+import { bytesToBase64, concatBytes, createBaseConstruct, encodeUtf8, makeSlugId } from "../parsers/utils";
 import { gcContent } from "../sequence/iupac";
 import {
   createDefaultFetchTransport,
@@ -49,6 +51,55 @@ export interface HttpTransportRequest {
   method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
   headers: Record<string, string>;
   body?: string;
+  bodyBase64?: string;
+}
+
+export interface NotionFileUploadResult {
+  id: string;
+  status: string;
+}
+
+export type NotionSyncDirection = "push" | "pull" | "both";
+export type NotionSyncConflictPolicy = "local_wins" | "notion_wins" | "skip";
+
+export type NotionDbSyncAction = "create" | "update" | "pull" | "conflict" | "unchanged";
+
+export interface NotionDbSyncItem {
+  action: NotionDbSyncAction;
+  constructId: string;
+  name: string;
+  notionPageId?: string;
+  notionPageUrl?: string;
+  uploadedMapFileId?: string;
+  deepLink?: string;
+  reason?: string;
+}
+
+export interface SyncConstructsWithNotionDatabaseOptions {
+  databaseId: string;
+  constructs: ReadonlyArray<Construct>;
+  verificationById?: Record<string, VerificationReport>;
+  direction?: NotionSyncDirection;
+  dryRun?: boolean;
+  createMissingColumns?: boolean;
+  conflictPolicy?: NotionSyncConflictPolicy;
+  renderMapPng?: (construct: Construct) => Promise<Uint8Array | null | undefined>;
+  embedViewerBaseUrl?: string;
+  buildDeepLink?: (construct: Construct) => string;
+}
+
+export interface NotionDatabaseSyncResult {
+  dryRun: boolean;
+  databaseId: string;
+  databaseTitle?: string;
+  titlePropertyName: string;
+  created: number;
+  updated: number;
+  pulled: number;
+  conflicts: number;
+  ensuredColumns: string[];
+  items: NotionDbSyncItem[];
+  pulledConstructs: Construct[];
 }
 
 export interface HttpTransportResponse {
@@ -108,7 +159,7 @@ interface RichTextAnnotations {
 
 interface RichTextSegment {
   type: "text";
-  text: { content: string };
+  text: { content: string; link?: { url: string } };
   annotations?: RichTextAnnotations;
 }
 
@@ -134,12 +185,14 @@ function richTextSegments(
   content: string,
   annotations?: RichTextAnnotations,
   maxSegments = NOTION_RICH_TEXT_SEGMENTS_PER_BLOCK,
+  linkUrl?: string,
 ): RichTextSegment[] {
+  const linkObj = linkUrl ? { link: { url: linkUrl } } : {};
   if (!content) {
     return [
       {
         type: "text",
-        text: { content: "" },
+        text: { content: "", ...linkObj },
         ...(annotations ? { annotations } : {}),
       },
     ];
@@ -150,7 +203,7 @@ function richTextSegments(
     const nextEnd = safeCodePointEnd(content, offset, NOTION_RICH_TEXT_SEGMENT_MAX);
     segments.push({
       type: "text",
-      text: { content: content.slice(offset, nextEnd) },
+      text: { content: content.slice(offset, nextEnd), ...linkObj },
       ...(annotations ? { annotations } : {}),
     });
     offset = nextEnd;
@@ -237,6 +290,150 @@ function calloutBlocks(text: string, emoji = "🧬"): NotionBlock[] {
       icon: { type: "emoji", emoji },
     },
   }));
+}
+
+function deepLinkCalloutBlock(params: {
+  summaryText: string;
+  emoji?: string;
+  deepLink: string;
+  embedViewerUrl?: string;
+}): NotionBlock {
+  const segments: RichTextSegment[] = [
+    ...richTextSegments(params.summaryText, undefined, 25),
+    ...richTextSegments(" · ", undefined, 1),
+    ...richTextSegments(params.deepLink, { code: true }, 5, params.deepLink),
+  ];
+  if (params.embedViewerUrl) {
+    segments.push(
+      ...richTextSegments(" · ", undefined, 1),
+      ...richTextSegments("Interactive Map", { bold: true }, 5, params.embedViewerUrl),
+    );
+  }
+  return {
+    object: "block",
+    type: "callout",
+    callout: {
+      rich_text: segments.slice(0, NOTION_RICH_TEXT_SEGMENTS_PER_BLOCK),
+      icon: { type: "emoji", emoji: params.emoji ?? "🧬" },
+    },
+  };
+}
+
+function notionImageBlock(fileUploadId: string, caption?: string): NotionBlock {
+  return {
+    object: "block",
+    type: "image",
+    image: {
+      type: "file_upload",
+      file_upload: { id: fileUploadId },
+      ...(caption ? { caption: richTextSegments(caption, undefined, 10) } : {}),
+    },
+  };
+}
+
+function extractConstructLineage(construct: Construct): string[] {
+  const seen = new Set<string>();
+  const parents: string[] = [];
+  for (const node of construct.history ?? []) {
+    for (const name of node.parentNames ?? []) {
+      const trimmed = name.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        parents.push(trimmed);
+      }
+    }
+  }
+  return parents;
+}
+
+function extractConstructMarkers(construct: Construct): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const pushMarker = (raw: string) => {
+    const clean = raw.trim().replace(/,/g, ";").slice(0, 100);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  };
+  for (const r of construct.metadata.inventory?.resistance ?? []) {
+    pushMarker(r);
+  }
+  for (const f of construct.features) {
+    if (f.type === "resistance" || f.type === "reporter") {
+      pushMarker(f.name);
+    }
+  }
+  return out;
+}
+
+function resolveVerificationStatusBadge(
+  construct: Construct,
+  verification?: VerificationReport | null,
+): { badge: string; selectLabel: "Verified" | "Discrepancies" | "Unverified" } {
+  if (verification) {
+    return verification.passed
+      ? {
+          badge: `✅ Verified (${verification.coveragePercent.toFixed(1)}% cov)`,
+          selectLabel: "Verified",
+        }
+      : {
+          badge: `⚠️ Discrepancies (${verification.variants.length})`,
+          selectLabel: "Discrepancies",
+        };
+  }
+  const invStatus = construct.metadata.inventory?.sequenceVerified;
+  if (invStatus === "verified") {
+    return { badge: "✅ Verified", selectLabel: "Verified" };
+  }
+  if (invStatus === "mismatches") {
+    return { badge: "⚠️ Discrepancies", selectLabel: "Discrepancies" };
+  }
+  return { badge: "Unverified", selectLabel: "Unverified" };
+}
+
+function generateMultipartBoundary(): string {
+  const buf = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < buf.length; i++) {
+      buf[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `pstash_notion_${hex}`;
+}
+
+/**
+ * Assemble an RFC 7578 `multipart/form-data` binary payload into a `Uint8Array` + base64
+ * without corrupting binary bytes (PNG images, SnapGene `.dna`, `.ab1` chromatograms).
+ */
+export function buildMultipartFormDataBinary(params: {
+  fieldName: string;
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}): { boundary: string; contentType: string; bodyBytes: Uint8Array; bodyBase64: string } {
+  const boundary = generateMultipartBoundary();
+  const safeField = params.fieldName.replace(/[\r\n"\\\x00-\x1f]/g, "_").trim() || "file";
+  const safeFilename = params.filename.replace(/[\r\n"\\\x00-\x1f]/g, "_").trim() || "upload.bin";
+  const safeMimeType =
+    params.mimeType.replace(/[\r\n\x00-\x1f]/g, "").trim() || "application/octet-stream";
+
+  const headerPart = encodeUtf8(
+    `--${boundary}\r\nContent-Disposition: form-data; name="${safeField}"; filename="${safeFilename}"\r\nContent-Type: ${safeMimeType}\r\n\r\n`,
+  );
+  const footerPart = encodeUtf8(`\r\n--${boundary}--\r\n`);
+  const bodyBytes = concatBytes([headerPart, params.bytes, footerPart]);
+  return {
+    boundary,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    bodyBytes,
+    bodyBase64: bytesToBase64(bodyBytes),
+  };
 }
 
 const NOTION_CODE_LANGUAGES = new Set([
@@ -514,30 +711,80 @@ export function markdownToNotionBlocks(markdown: string): NotionBlock[] {
   return blocks;
 }
 
+export interface ConstructNotionPayloadOptions {
+  verification?: VerificationReport | null;
+  titlePropertyName?: string;
+  uploadedMapFileId?: string;
+  deepLink?: string;
+  embedViewerUrl?: string;
+  extraProperties?: Record<string, unknown>;
+}
+
+export interface CloningPlanNotionPayloadOptions {
+  titlePropertyName?: string;
+  uploadedMapFileId?: string;
+  deepLink?: string;
+  embedViewerUrl?: string;
+}
+
+export interface ElnNotionPayloadOptions {
+  titlePropertyName?: string;
+  uploadedMapFileId?: string;
+  deepLink?: string;
+  embedViewerUrl?: string;
+  verificationBadge?: string;
+  parentNames?: string[];
+}
+
 /**
  * Build a Notion Page or Database row payload for a pStash Plasmid / Construct.
  */
 export function buildConstructNotionPayload(
   construct: Construct,
   parent: { page_id: string } | { database_id: string },
-  options: {
-    verification?: VerificationReport | null;
-    titlePropertyName?: string;
-  } = {},
+  options: ConstructNotionPayloadOptions = {},
 ): NotionPagePayload {
   const gc = construct.moleculeType === "protein" ? 0 : gcContent(construct.sequence);
   const titleProp = options.titlePropertyName ?? ("database_id" in parent ? "Name" : "title");
-  const verBadge = options.verification
-    ? options.verification.passed
-      ? `Verified (${options.verification.coveragePercent.toFixed(1)}% cov)`
-      : `Discrepancies (${options.verification.variants.length})`
-    : "Unverified";
+  const { badge: verBadge } = resolveVerificationStatusBadge(construct, options.verification);
+  const lineage = extractConstructLineage(construct);
+  const deepLink =
+    options.deepLink ??
+    buildPStashDeepLink({
+      construct: construct.name || construct.id,
+      view: "split",
+    });
+
+  const summaryParts = [
+    `${construct.name}`,
+    `${construct.sequence.length.toLocaleString()} bp ${construct.topology}`,
+    `GC ${gc.toFixed(1)}%`,
+    `${construct.features.length} features`,
+    verBadge,
+  ];
+  if (lineage.length > 0) {
+    summaryParts.push(`Lineage: ${lineage.join(" → ")}`);
+  }
 
   const blocks: NotionBlock[] = [
-    ...calloutBlocks(
-      `${construct.name} · ${construct.sequence.length.toLocaleString()} bp ${construct.topology} · GC ${gc.toFixed(1)}% · ${construct.features.length} features · ${verBadge}`,
-      "🧬",
-    ),
+    deepLinkCalloutBlock({
+      summaryText: summaryParts.join(" · "),
+      emoji: "🧬",
+      deepLink,
+      embedViewerUrl: options.embedViewerUrl,
+    }),
+  ];
+
+  if (options.uploadedMapFileId) {
+    blocks.push(
+      notionImageBlock(
+        options.uploadedMapFileId,
+        `${construct.name} (${construct.sequence.length.toLocaleString()} bp ${construct.topology}) plasmid map`,
+      ),
+    );
+  }
+
+  blocks.push(
     headingBlock(2, "Construct Metadata"),
     ...tableBlocks(
       ["Property", "Value"],
@@ -548,11 +795,12 @@ export function buildConstructNotionPayload(
         ["Molecule Type", construct.moleculeType],
         ["GC Content", `${gc.toFixed(1)}%`],
         ["Sequencing Status", verBadge],
-        ["pStash Deep Link", `pstash://open?id=${encodeURIComponent(construct.id)}`],
+        ...(lineage.length > 0 ? [["Parent Lineage", lineage.join(" → ")]] : []),
+        ["pStash Deep Link", deepLink],
       ],
       "Construct Metadata",
     ),
-  ];
+  );
 
   if (construct.features.length > 0) {
     blocks.push(headingBlock(2, `Annotated Features (${construct.features.length})`));
@@ -597,6 +845,7 @@ export function buildConstructNotionPayload(
   }
 
   const properties: Record<string, unknown> = {
+    ...(options.extraProperties ?? {}),
     [titleProp]: { title: richTextSegments(construct.name, undefined, 10) },
   };
 
@@ -615,16 +864,49 @@ export function buildConstructNotionPayload(
 export function buildCloningPlanNotionPayload(
   proposal: BioProposal,
   parent: { page_id: string } | { database_id: string },
-  titlePropertyName?: string,
+  titlePropertyOrOptions?: string | CloningPlanNotionPayloadOptions,
 ): NotionPagePayload {
-  const titleProp = titlePropertyName ?? ("database_id" in parent ? "Name" : "title");
-  const blocks: NotionBlock[] = [
-    ...calloutBlocks(
-      `${proposal.title} · Bio-Compiler: ${proposal.verification.verdict.toUpperCase()} (${proposal.verification.summaryBadges.join(" · ")})`,
-      proposal.verification.verdict === "verified" ? "✅" : "⚠️",
-    ),
-    ...paragraphBlocks(proposal.rationale),
+  const options: CloningPlanNotionPayloadOptions =
+    typeof titlePropertyOrOptions === "string"
+      ? { titlePropertyName: titlePropertyOrOptions }
+      : titlePropertyOrOptions ?? {};
+  const titleProp =
+    options.titlePropertyName ?? ("database_id" in parent ? "Name" : "title");
+  const lineage = extractConstructLineage(proposal.afterConstruct);
+  const deepLink =
+    options.deepLink ??
+    buildPStashDeepLink({
+      construct: proposal.afterConstruct.name || proposal.afterConstruct.id,
+      view: "split",
+    });
+
+  const summaryParts = [
+    proposal.title,
+    `Bio-Compiler: ${proposal.verification.verdict.toUpperCase()} (${proposal.verification.summaryBadges.join(" · ")})`,
   ];
+  if (lineage.length > 0) {
+    summaryParts.push(`Lineage: ${lineage.join(" → ")}`);
+  }
+
+  const blocks: NotionBlock[] = [
+    deepLinkCalloutBlock({
+      summaryText: summaryParts.join(" · "),
+      emoji: proposal.verification.verdict === "verified" ? "✅" : "⚠️",
+      deepLink,
+      embedViewerUrl: options.embedViewerUrl,
+    }),
+  ];
+
+  if (options.uploadedMapFileId) {
+    blocks.push(
+      notionImageBlock(
+        options.uploadedMapFileId,
+        `${proposal.afterConstruct.name} (${proposal.afterConstruct.sequence.length.toLocaleString()} bp) map`,
+      ),
+    );
+  }
+
+  blocks.push(...paragraphBlocks(proposal.rationale));
 
   if (proposal.planSteps && proposal.planSteps.length > 0) {
     blocks.push(headingBlock(2, "Cloning Execution Plan"));
@@ -683,9 +965,42 @@ export function buildElnNotionPayload(
   title: string,
   markdownBody: string,
   parent: { page_id: string } | { database_id: string },
-  titlePropertyName?: string,
+  titlePropertyOrOptions?: string | ElnNotionPayloadOptions,
 ): NotionPagePayload {
-  const titleProp = titlePropertyName ?? ("database_id" in parent ? "Name" : "title");
+  const options: ElnNotionPayloadOptions =
+    typeof titlePropertyOrOptions === "string"
+      ? { titlePropertyName: titlePropertyOrOptions }
+      : titlePropertyOrOptions ?? {};
+  const titleProp =
+    options.titlePropertyName ?? ("database_id" in parent ? "Name" : "title");
+  const deepLink =
+    options.deepLink ??
+    buildPStashDeepLink({
+      note: title,
+      view: "notebook",
+    });
+
+  const summaryParts = [title];
+  if (options.verificationBadge) {
+    summaryParts.push(options.verificationBadge);
+  }
+  if (options.parentNames && options.parentNames.length > 0) {
+    summaryParts.push(`Lineage: ${options.parentNames.join(" → ")}`);
+  }
+
+  const children: NotionBlock[] = [
+    deepLinkCalloutBlock({
+      summaryText: summaryParts.join(" · "),
+      emoji: "📓",
+      deepLink,
+      embedViewerUrl: options.embedViewerUrl,
+    }),
+  ];
+  if (options.uploadedMapFileId) {
+    children.push(notionImageBlock(options.uploadedMapFileId, `${title} map`));
+  }
+  children.push(...markdownToNotionBlocks(markdownBody));
+
   return {
     parent,
     title,
@@ -693,7 +1008,7 @@ export function buildElnNotionPayload(
     properties: {
       [titleProp]: { title: richTextSegments(title, undefined, 10) },
     },
-    children: markdownToNotionBlocks(markdownBody),
+    children,
   };
 }
 
@@ -758,21 +1073,19 @@ export function extractNotionId(pageIdOrUrl: string): string {
 function extractNotionTitle(item: Record<string, unknown>): string {
   // Database title array
   if (Array.isArray(item.title)) {
-    const t = (item.title as Array<{ plain_text?: string }>)
-      .map((r) => r.plain_text ?? "")
-      .join("")
-      .trim();
+    const t = richTextArrayToString(item.title).trim();
     if (t) return t;
   }
   // Page properties
-  const props = item.properties as Record<string, { type?: string; title?: Array<{ plain_text?: string }> }> | undefined;
+  const props = item.properties as Record<string, { type?: string; title?: unknown }> | undefined;
   if (props) {
     for (const prop of Object.values(props)) {
-      if (prop?.type === "title" && Array.isArray(prop.title)) {
-        const t = prop.title
-          .map((r) => r.plain_text ?? "")
-          .join("")
-          .trim();
+      if (
+        prop &&
+        (prop.type === "title" || Array.isArray(prop.title)) &&
+        Array.isArray(prop.title)
+      ) {
+        const t = richTextArrayToString(prop.title).trim();
         if (t) return t;
       }
     }
@@ -923,6 +1236,26 @@ export function notionBlocksToMarkdown(
     if (type === "child_database") {
       const dbTitle = (data?.title ?? "").trim() || "Untitled Database";
       lines.push(`${indent}- 🗃️ **${dbTitle}**`);
+      continue;
+    }
+
+    if (type === "image") {
+      const imgData = block.image as
+        | {
+            caption?: unknown;
+            external?: { url?: string };
+            file?: { url?: string };
+            file_upload?: { id?: string };
+          }
+        | undefined;
+      const caption = richTextArrayToString(imgData?.caption) || "Plasmid Map";
+      const imgUrl =
+        imgData?.external?.url ??
+        imgData?.file?.url ??
+        (imgData?.file_upload?.id ? `notion-file-upload://${imgData.file_upload.id}` : "");
+      if (imgUrl) {
+        lines.push(`${indent}![${caption}](${imgUrl})`);
+      }
       continue;
     }
 
@@ -1232,5 +1565,745 @@ export class NotionClient {
         : "title";
     const payload = buildElnNotionPayload(title, report.elnMarkdown, parent, titleProp);
     return this.pushPage(payload);
+  }
+
+  /**
+   * Upload binary bytes (e.g. rasterized PNG plasmid map) to Notion via the 2-step File Upload API:
+   * 1) `POST /v1/file_uploads` (single_part metadata)
+   * 2) `POST /v1/file_uploads/{id}/send` (multipart/form-data binary payload via `bodyBase64`)
+   */
+  async uploadFile(
+    filename: string,
+    mimeType: string,
+    bytes: Uint8Array,
+  ): Promise<NotionFileUploadResult> {
+    if (!bytes || bytes.length === 0) {
+      throw new Error("Cannot upload an empty file to Notion.");
+    }
+    const safeFilename = filename.replace(/[\r\n"\\\x00-\x1f]/g, "_").trim() || "plasmid-map.png";
+    const safeMimeType = mimeType.replace(/[\r\n\x00-\x1f]/g, "").trim() || "application/octet-stream";
+
+    const created = await this.requestJson<{ id?: string; status?: string }>(
+      "/file_uploads",
+      "POST",
+      {
+        mode: "single_part",
+        filename: safeFilename,
+        content_type: safeMimeType,
+      },
+    );
+    if (!created.id) {
+      throw new Error("Notion file_uploads API did not return a file upload id.");
+    }
+
+    const form = buildMultipartFormDataBinary({
+      fieldName: "file",
+      filename: safeFilename,
+      mimeType: safeMimeType,
+      bytes,
+    });
+
+    const sendRes = await executeHttpWithRetry(
+      this.transport,
+      {
+        url: `${NOTION_API_BASE}/file_uploads/${encodeURIComponent(created.id)}/send`,
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          "Notion-Version": NOTION_API_VERSION,
+          "Content-Type": form.contentType,
+        },
+        bodyBase64: form.bodyBase64,
+      },
+      {
+        maxRetries: this.options.maxRetries,
+        baseDelayMs: this.options.baseDelayMs,
+      },
+    );
+    if (!sendRes.ok) {
+      throw new Error(formatHttpApiError("Notion File Upload", sendRes));
+    }
+    const sent = parseJsonResponse<{ id?: string; status?: string }>("Notion File Upload", sendRes);
+    return {
+      id: sent.id ?? created.id,
+      status: sent.status ?? created.status ?? "uploaded",
+    };
+  }
+
+  /**
+   * Two-way registry sync between pStash constructs and a Notion Plasmid Database:
+   * - Inspects schema (`GET /databases/{id}`) and optionally adds missing typed columns (`PATCH /databases/{id}`)
+   * - Queries existing rows (`POST /databases/{id}/query` paginated)
+   * - Computes deterministic diff (`create`, `update`, `pull`, `conflict`, `unchanged`)
+   * - Supports `dryRun: true` preview, in-place row updates (`PATCH /pages/{id}`), PNG map upload, and pulling new rows
+   */
+  async syncConstructsWithNotionDatabase(
+    options: SyncConstructsWithNotionDatabaseOptions,
+  ): Promise<NotionDatabaseSyncResult> {
+    const cleanDbId = extractNotionId(options.databaseId);
+    const direction: NotionSyncDirection = options.direction ?? "both";
+    const dryRun = Boolean(options.dryRun);
+    const createMissingColumns = options.createMissingColumns !== false;
+    const conflictPolicy: NotionSyncConflictPolicy = options.conflictPolicy ?? "local_wins";
+
+    const db = await this.requestJson<Record<string, unknown>>(
+      `/databases/${encodeURIComponent(cleanDbId)}`,
+      "GET",
+    );
+    const databaseTitle = extractNotionTitle(db);
+    const titlePropertyName = extractNotionTitlePropertyName(db) ?? "Name";
+    this.databaseTitlePropCache.set(normalizeNotionIdKey(cleanDbId), titlePropertyName);
+
+    const rawSchemaProps = (
+      db.properties && typeof db.properties === "object" ? db.properties : {}
+    ) as Record<string, { type?: string }>;
+
+    const resolveColKey = (
+      schema: Record<string, { type?: string }>,
+      canonical: string,
+    ): string | undefined => {
+      if (canonical in schema) return canonical;
+      const lower = canonical.toLowerCase();
+      for (const k of Object.keys(schema)) {
+        if (k.trim().toLowerCase() === lower) {
+          return k;
+        }
+      }
+      return undefined;
+    };
+
+    const desiredColumnSchemas: Array<[string, Record<string, unknown>, string]> = [
+      ["pStash ID", { rich_text: {} }, "rich_text"],
+      ["Length (bp)", { number: { format: "number" } }, "number"],
+      [
+        "Topology",
+        {
+          select: {
+            options: [
+              { name: "circular", color: "purple" },
+              { name: "linear", color: "blue" },
+            ],
+          },
+        },
+        "select",
+      ],
+      ["GC %", { number: { format: "number" } }, "number"],
+      [
+        "Verification",
+        {
+          select: {
+            options: [
+              { name: "Verified", color: "green" },
+              { name: "Discrepancies", color: "red" },
+              { name: "Unverified", color: "gray" },
+            ],
+          },
+        },
+        "select",
+      ],
+      ["Markers", { multi_select: {} }, "multi_select"],
+      ["Deep Link", { url: {} }, "url"],
+      ["Lineage", { rich_text: {} }, "rich_text"],
+      ["Last Synced", { date: {} }, "date"],
+    ];
+
+    const effectiveSchema: Record<string, { type?: string }> = { ...rawSchemaProps };
+    const colKeys = new Map<string, string>();
+    const missingSchemaPatch: Record<string, unknown> = {};
+    const ensuredColumns: string[] = [];
+
+    for (const [canonical, schemaDef, defaultType] of desiredColumnSchemas) {
+      const found = resolveColKey(effectiveSchema, canonical);
+      if (found) {
+        colKeys.set(canonical, found);
+      } else if (createMissingColumns) {
+        colKeys.set(canonical, canonical);
+        missingSchemaPatch[canonical] = schemaDef;
+        effectiveSchema[canonical] = { type: defaultType };
+        ensuredColumns.push(canonical);
+      }
+    }
+
+    if (ensuredColumns.length > 0 && !dryRun) {
+      await this.requestJson(`/databases/${encodeURIComponent(cleanDbId)}`, "PATCH", {
+        properties: missingSchemaPatch,
+      });
+    }
+
+    // Query all existing rows (paginated)
+    const rawRows: Array<Record<string, unknown>> = [];
+    let nextCursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const queryData = await this.requestJson<{
+        results?: Array<Record<string, unknown>>;
+        has_more?: boolean;
+        next_cursor?: string | null;
+      }>(`/databases/${encodeURIComponent(cleanDbId)}/query`, "POST", {
+        page_size: 100,
+        ...(nextCursor ? { start_cursor: nextCursor } : {}),
+      });
+      rawRows.push(...(queryData.results ?? []));
+      if (!queryData.has_more || !queryData.next_cursor) {
+        break;
+      }
+      nextCursor = queryData.next_cursor;
+    }
+
+    interface ParsedDbRow {
+      pageId: string;
+      pageUrl: string;
+      lastEditedTime?: string;
+      title: string;
+      pStashId: string;
+      lengthBp: number | null;
+      topology: string;
+      gcPercent: number | null;
+      verification: string;
+      markers: string[];
+      deepLink: string;
+      lineage: string;
+      lastSynced?: string;
+      sequence?: string;
+    }
+
+    const readPropText = (props: Record<string, unknown>, key?: string): string => {
+      if (!key) return "";
+      const prop = props[key] as
+        | {
+            type?: string;
+            rich_text?: unknown;
+            title?: unknown;
+            url?: string | null;
+            select?: { name?: string } | null;
+          }
+        | undefined;
+      if (!prop || typeof prop !== "object") return "";
+      if (Array.isArray(prop.rich_text)) return richTextArrayToString(prop.rich_text).trim();
+      if (Array.isArray(prop.title)) return richTextArrayToString(prop.title).trim();
+      if (typeof prop.url === "string") return prop.url.trim();
+      if (prop.select?.name) return prop.select.name.trim();
+      return "";
+    };
+
+    const readPropNumber = (props: Record<string, unknown>, key?: string): number | null => {
+      if (!key) return null;
+      const prop = props[key] as { number?: number | null } | undefined;
+      return typeof prop?.number === "number" && Number.isFinite(prop.number) ? prop.number : null;
+    };
+
+    const readPropMarkers = (props: Record<string, unknown>, key?: string): string[] => {
+      if (!key) return [];
+      const prop = props[key] as
+        | { multi_select?: Array<{ name?: string }>; rich_text?: unknown }
+        | undefined;
+      if (Array.isArray(prop?.multi_select)) {
+        return prop.multi_select
+          .map((m) => (m.name ?? "").trim())
+          .filter(Boolean);
+      }
+      if (Array.isArray(prop?.rich_text)) {
+        return richTextArrayToString(prop.rich_text)
+          .split(/[;,]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      return [];
+    };
+
+    const readPropDate = (props: Record<string, unknown>, key?: string): string | undefined => {
+      if (!key) return undefined;
+      const prop = props[key] as { date?: { start?: string | null } | null } | undefined;
+      const s = prop?.date?.start;
+      return typeof s === "string" && s.trim() ? s.trim() : undefined;
+    };
+
+    const seqColKey = resolveColKey(effectiveSchema, "Sequence");
+
+    const parsedRows: ParsedDbRow[] = rawRows.map((row) => {
+      const props = (
+        row.properties && typeof row.properties === "object" ? row.properties : {}
+      ) as Record<string, unknown>;
+      const pageId = String(row.id ?? "");
+      const pageUrl =
+        typeof row.url === "string" && row.url
+          ? row.url
+          : pageId
+            ? `https://www.notion.so/${pageId.replace(/-/g, "")}`
+            : "";
+      return {
+        pageId,
+        pageUrl,
+        lastEditedTime:
+          typeof row.last_edited_time === "string" ? row.last_edited_time : undefined,
+        title: extractNotionTitle(row),
+        pStashId: readPropText(props, colKeys.get("pStash ID")),
+        lengthBp: readPropNumber(props, colKeys.get("Length (bp)")),
+        topology: readPropText(props, colKeys.get("Topology")).toLowerCase(),
+        gcPercent: readPropNumber(props, colKeys.get("GC %")),
+        verification: readPropText(props, colKeys.get("Verification")),
+        markers: readPropMarkers(props, colKeys.get("Markers")),
+        deepLink: readPropText(props, colKeys.get("Deep Link")),
+        lineage: readPropText(props, colKeys.get("Lineage")),
+        lastSynced: readPropDate(props, colKeys.get("Last Synced")),
+        sequence: readPropText(props, seqColKey) || undefined,
+      };
+    });
+
+    // Deterministic 1-to-1 matching: pStash ID first, then exact Name fallback
+    const matchedRowByConstructIdx = new Map<number, ParsedDbRow>();
+    const matchedConstructByRowIdx = new Map<number, Construct>();
+
+    const rowIdxById = new Map<string, number>();
+    parsedRows.forEach((r, idx) => {
+      const idKey = r.pStashId.trim().toLowerCase();
+      if (idKey && !rowIdxById.has(idKey)) {
+        rowIdxById.set(idKey, idx);
+      }
+    });
+
+    options.constructs.forEach((c, cIdx) => {
+      const rIdx = rowIdxById.get(c.id.trim().toLowerCase());
+      if (rIdx !== undefined && !matchedConstructByRowIdx.has(rIdx)) {
+        matchedRowByConstructIdx.set(cIdx, parsedRows[rIdx]);
+        matchedConstructByRowIdx.set(rIdx, c);
+      }
+    });
+
+    const rowIdxByTitle = new Map<string, number>();
+    parsedRows.forEach((r, idx) => {
+      if (matchedConstructByRowIdx.has(idx)) return;
+      const tKey = r.title.trim().toLowerCase();
+      if (tKey && tKey !== "untitled notion item" && !rowIdxByTitle.has(tKey)) {
+        rowIdxByTitle.set(tKey, idx);
+      }
+    });
+
+    options.constructs.forEach((c, cIdx) => {
+      if (matchedRowByConstructIdx.has(cIdx)) return;
+      const rIdx = rowIdxByTitle.get(c.name.trim().toLowerCase());
+      if (rIdx !== undefined && !matchedConstructByRowIdx.has(rIdx)) {
+        matchedRowByConstructIdx.set(cIdx, parsedRows[rIdx]);
+        matchedConstructByRowIdx.set(rIdx, c);
+      }
+    });
+
+    const syncTimestampIso = new Date().toISOString();
+
+    const buildRowProperties = (
+      c: Construct,
+      deepLink: string,
+      includeTitle: boolean,
+    ): {
+      props: Record<string, unknown>;
+      desiredGc: number;
+      desiredVer: string;
+      desiredMarkers: string[];
+      desiredLineage: string;
+    } => {
+      const gc = c.moleculeType === "protein" ? 0 : Number(gcContent(c.sequence).toFixed(1));
+      const { selectLabel: verLabel } = resolveVerificationStatusBadge(
+        c,
+        options.verificationById?.[c.id] ?? null,
+      );
+      const markers = extractConstructMarkers(c);
+      const lineageText = extractConstructLineage(c).join(" → ");
+      const props: Record<string, unknown> = {};
+
+      if (includeTitle) {
+        props[titlePropertyName] = { title: richTextSegments(c.name, undefined, 10) };
+      }
+
+      const setTextOrSelect = (canonical: string, val: string, linkUrl?: string) => {
+        const key = colKeys.get(canonical);
+        if (!key) return;
+        const propType = effectiveSchema[key]?.type;
+        if (propType === "url") {
+          props[key] = { url: val || null };
+        } else if (propType === "select") {
+          props[key] = val ? { select: { name: val } } : { select: null };
+        } else {
+          props[key] = { rich_text: val ? richTextSegments(val, undefined, 5, linkUrl) : [] };
+        }
+      };
+
+      const setNumber = (canonical: string, val: number) => {
+        const key = colKeys.get(canonical);
+        if (!key) return;
+        props[key] = { number: val };
+      };
+
+      setTextOrSelect("pStash ID", c.id);
+      setNumber("Length (bp)", c.sequence.length);
+      setTextOrSelect("Topology", c.topology);
+      setNumber("GC %", gc);
+      setTextOrSelect("Verification", verLabel);
+
+      const markersKey = colKeys.get("Markers");
+      if (markersKey) {
+        if (effectiveSchema[markersKey]?.type === "rich_text") {
+          props[markersKey] = {
+            rich_text: markers.length > 0 ? richTextSegments(markers.join(", "), undefined, 5) : [],
+          };
+        } else {
+          props[markersKey] = { multi_select: markers.map((name) => ({ name })) };
+        }
+      }
+
+      setTextOrSelect("Deep Link", deepLink, deepLink);
+      setTextOrSelect("Lineage", lineageText);
+
+      const lastSyncedKey = colKeys.get("Last Synced");
+      if (lastSyncedKey) {
+        props[lastSyncedKey] = { date: { start: syncTimestampIso } };
+      }
+
+      return {
+        props,
+        desiredGc: gc,
+        desiredVer: verLabel,
+        desiredMarkers: markers,
+        desiredLineage: lineageText,
+      };
+    };
+
+    const resolveConstructDeepLink = (c: Construct): string =>
+      options.buildDeepLink
+        ? options.buildDeepLink(c)
+        : buildPStashDeepLink({ construct: c.name || c.id, view: "split" });
+
+    const resolveEmbedViewerUrl = (c: Construct): string | undefined => {
+      if (!options.embedViewerBaseUrl) return undefined;
+      try {
+        const token = encodeEmbedConstructPayload(c);
+        const base = options.embedViewerBaseUrl.replace(/#.*$/, "");
+        return `${base}#embed=${token}`;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const buildConstructFromNotionRow = async (
+      row: ParsedDbRow,
+      existing?: Construct,
+    ): Promise<Construct> => {
+      let blocks: Array<Record<string, unknown>> = [];
+      if (!dryRun && row.pageId) {
+        try {
+          blocks = await this.fetchBlockChildrenRecursive(row.pageId, 0);
+        } catch {
+          blocks = [];
+        }
+      }
+      let extractedSeq = (row.sequence ?? "").replace(/\s+/g, "").toUpperCase();
+      if (!extractedSeq) {
+        for (const b of blocks) {
+          if (b.type === "code") {
+            const codeData = b.code as { rich_text?: unknown } | undefined;
+            const rawCode = richTextArrayToString(codeData?.rich_text)
+              .replace(/^>[^\n]*\n?/, "")
+              .replace(/\s+/g, "")
+              .toUpperCase();
+            if (/^[ACGTUNRYKMSWBDHV]{12,}$/.test(rawCode)) {
+              extractedSeq = rawCode;
+              break;
+            }
+          }
+        }
+      }
+      const markdown = notionBlocksToMarkdown(blocks);
+      const baseSeq = extractedSeq || existing?.sequence || "";
+      const base = createBaseConstruct({
+        id:
+          existing?.id ||
+          row.pStashId ||
+          makeSlugId("notion", row.title || row.pageId.slice(0, 8)),
+        name: row.title || existing?.name || "Untitled Notion Construct",
+        description: markdown || existing?.description,
+        sequence: baseSeq,
+        topology:
+          row.topology === "linear"
+            ? "linear"
+            : row.topology === "circular"
+              ? "circular"
+              : existing?.topology ?? "circular",
+        moleculeType: existing?.moleculeType,
+        createdAt: existing?.metadata.createdAt,
+        updatedAt: row.lastEditedTime ?? syncTimestampIso,
+        tags: Array.from(
+          new Set(["notion-sync", ...(existing?.metadata.tags ?? []), ...row.markers]),
+        ),
+      });
+      if (existing) {
+        base.features = existing.features;
+        base.primers = existing.primers;
+        base.history = existing.history;
+        base.alignments = existing.alignments;
+      }
+      const invStatus =
+        row.verification.toLowerCase() === "verified"
+          ? "verified"
+          : row.verification.toLowerCase().includes("discrep") ||
+              row.verification.toLowerCase().includes("mismatch")
+            ? "mismatches"
+            : "unverified";
+      base.metadata.inventory = {
+        ...(existing?.metadata.inventory ?? {}),
+        sequenceVerified: invStatus,
+        ...(row.markers.length > 0 ? { resistance: row.markers } : {}),
+      };
+      return base;
+    };
+
+    const items: NotionDbSyncItem[] = [];
+    const pulledConstructs: Construct[] = [];
+    let created = 0;
+    let updated = 0;
+    let pulled = 0;
+    let conflicts = 0;
+
+    // 1. Process local constructs (create or update matched Notion rows)
+    for (let cIdx = 0; cIdx < options.constructs.length; cIdx++) {
+      const c = options.constructs[cIdx];
+      const matchedRow = matchedRowByConstructIdx.get(cIdx);
+      const deepLink = resolveConstructDeepLink(c);
+      const { props, desiredGc, desiredVer, desiredMarkers, desiredLineage } =
+        buildRowProperties(c, deepLink, true);
+
+      if (!matchedRow) {
+        if (direction === "pull") {
+          continue;
+        }
+        let notionPageId: string | undefined;
+        let notionPageUrl: string | undefined;
+        let uploadedMapFileId: string | undefined;
+
+        if (!dryRun) {
+          if (options.renderMapPng) {
+            const pngBytes = await options.renderMapPng(c);
+            if (pngBytes && pngBytes.length > 0) {
+              const uploadRes = await this.uploadFile(
+                `${c.name.replace(/[^a-zA-Z0-9._-]+/g, "_") || "plasmid"}-map.png`,
+                "image/png",
+                pngBytes,
+              );
+              uploadedMapFileId = uploadRes.id;
+            }
+          }
+          const payload = buildConstructNotionPayload(c, { database_id: cleanDbId }, {
+            verification: options.verificationById?.[c.id] ?? null,
+            titlePropertyName,
+            uploadedMapFileId,
+            deepLink,
+            embedViewerUrl: resolveEmbedViewerUrl(c),
+            extraProperties: props,
+          });
+          const pushed = await this.pushPage(payload);
+          notionPageId = pushed.id;
+          notionPageUrl = pushed.url;
+        }
+
+        created++;
+        items.push({
+          action: "create",
+          constructId: c.id,
+          name: c.name,
+          notionPageId,
+          notionPageUrl,
+          uploadedMapFileId,
+          deepLink,
+        });
+        continue;
+      }
+
+      // Matched row exists: compare relevant columns (excluding Last Synced)
+      const normMarkers = (arr: string[]) => [...arr].map((s) => s.trim()).sort().join("|");
+      const propsDiffer =
+        matchedRow.title !== c.name ||
+        (colKeys.has("pStash ID") && matchedRow.pStashId !== c.id) ||
+        (colKeys.has("Length (bp)") && matchedRow.lengthBp !== c.sequence.length) ||
+        (colKeys.has("Topology") && matchedRow.topology !== c.topology) ||
+        (colKeys.has("GC %") &&
+          Math.abs((matchedRow.gcPercent ?? -1) - desiredGc) > 0.05) ||
+        (colKeys.has("Verification") && matchedRow.verification !== desiredVer) ||
+        (colKeys.has("Markers") &&
+          normMarkers(matchedRow.markers) !== normMarkers(desiredMarkers)) ||
+        (colKeys.has("Deep Link") && matchedRow.deepLink !== deepLink) ||
+        (colKeys.has("Lineage") && matchedRow.lineage !== desiredLineage);
+
+      const rowEditedMs = matchedRow.lastEditedTime ? Date.parse(matchedRow.lastEditedTime) : Number.NaN;
+      const lastSyncedMs = matchedRow.lastSynced ? Date.parse(matchedRow.lastSynced) : Number.NaN;
+      const localUpdatedMs = Date.parse(c.metadata.updatedAt);
+
+      const notionEditedSinceSync =
+        Number.isFinite(rowEditedMs) &&
+        Number.isFinite(lastSyncedMs) &&
+        rowEditedMs > lastSyncedMs + 2000;
+      const localEditedSinceSync =
+        Number.isFinite(localUpdatedMs) &&
+        Number.isFinite(lastSyncedMs) &&
+        localUpdatedMs > lastSyncedMs + 2000;
+      const untrackedRemoteNewer =
+        !Number.isFinite(lastSyncedMs) &&
+        Number.isFinite(rowEditedMs) &&
+        Number.isFinite(localUpdatedMs) &&
+        rowEditedMs > localUpdatedMs + 2000 &&
+        propsDiffer;
+
+      const isConflict =
+        direction === "both" &&
+        ((notionEditedSinceSync && localEditedSinceSync && propsDiffer) || untrackedRemoteNewer);
+
+      if (isConflict) {
+        conflicts++;
+        if (conflictPolicy === "skip") {
+          items.push({
+            action: "conflict",
+            constructId: c.id,
+            name: c.name,
+            notionPageId: matchedRow.pageId,
+            notionPageUrl: matchedRow.pageUrl,
+            deepLink,
+            reason: "Both local construct and Notion row changed since last sync (skipped)",
+          });
+          continue;
+        }
+        if (conflictPolicy === "notion_wins") {
+          const pulledConstruct = await buildConstructFromNotionRow(matchedRow, c);
+          pulledConstructs.push(pulledConstruct);
+          pulled++;
+          items.push({
+            action: "pull",
+            constructId: pulledConstruct.id,
+            name: pulledConstruct.name,
+            notionPageId: matchedRow.pageId,
+            notionPageUrl: matchedRow.pageUrl,
+            deepLink,
+            reason: "Conflict resolved via notion_wins",
+          });
+          continue;
+        }
+      }
+
+      if (
+        !isConflict &&
+        direction === "both" &&
+        notionEditedSinceSync &&
+        !localEditedSinceSync &&
+        propsDiffer
+      ) {
+        const pulledConstruct = await buildConstructFromNotionRow(matchedRow, c);
+        pulledConstructs.push(pulledConstruct);
+        pulled++;
+        items.push({
+          action: "pull",
+          constructId: pulledConstruct.id,
+          name: pulledConstruct.name,
+          notionPageId: matchedRow.pageId,
+          notionPageUrl: matchedRow.pageUrl,
+          deepLink,
+          reason: "Notion row edited more recently than local construct",
+        });
+        continue;
+      }
+
+      if (propsDiffer && (direction === "push" || direction === "both")) {
+        let uploadedMapFileId: string | undefined;
+        if (!dryRun) {
+          await this.requestJson(
+            `/pages/${encodeURIComponent(matchedRow.pageId)}`,
+            "PATCH",
+            { properties: props },
+          );
+          if (options.renderMapPng) {
+            const pngBytes = await options.renderMapPng(c);
+            if (pngBytes && pngBytes.length > 0) {
+              const uploadRes = await this.uploadFile(
+                `${c.name.replace(/[^a-zA-Z0-9._-]+/g, "_") || "plasmid"}-map.png`,
+                "image/png",
+                pngBytes,
+              );
+              uploadedMapFileId = uploadRes.id;
+              await this.requestJson(
+                `/blocks/${encodeURIComponent(matchedRow.pageId)}/children`,
+                "PATCH",
+                {
+                  children: [
+                    notionImageBlock(
+                      uploadedMapFileId,
+                      `${c.name} (${c.sequence.length.toLocaleString()} bp ${c.topology}) plasmid map`,
+                    ),
+                  ],
+                },
+              );
+            }
+          }
+        }
+        updated++;
+        items.push({
+          action: isConflict ? "conflict" : "update",
+          constructId: c.id,
+          name: c.name,
+          notionPageId: matchedRow.pageId,
+          notionPageUrl: matchedRow.pageUrl,
+          uploadedMapFileId,
+          deepLink,
+          ...(isConflict ? { reason: "Conflict resolved via local_wins" } : {}),
+        });
+      } else if (direction === "pull" && propsDiffer) {
+        const pulledConstruct = await buildConstructFromNotionRow(matchedRow, c);
+        pulledConstructs.push(pulledConstruct);
+        pulled++;
+        items.push({
+          action: "pull",
+          constructId: pulledConstruct.id,
+          name: pulledConstruct.name,
+          notionPageId: matchedRow.pageId,
+          notionPageUrl: matchedRow.pageUrl,
+          deepLink,
+        });
+      } else {
+        items.push({
+          action: "unchanged",
+          constructId: c.id,
+          name: c.name,
+          notionPageId: matchedRow.pageId,
+          notionPageUrl: matchedRow.pageUrl,
+          deepLink,
+        });
+      }
+    }
+
+    // 2. Pull unmatched Notion rows when direction is "pull" or "both"
+    if (direction === "pull" || direction === "both") {
+      for (let rIdx = 0; rIdx < parsedRows.length; rIdx++) {
+        if (matchedConstructByRowIdx.has(rIdx)) continue;
+        const row = parsedRows[rIdx];
+        const pulledConstruct = await buildConstructFromNotionRow(row);
+        pulledConstructs.push(pulledConstruct);
+        pulled++;
+        items.push({
+          action: "pull",
+          constructId: pulledConstruct.id,
+          name: pulledConstruct.name,
+          notionPageId: row.pageId,
+          notionPageUrl: row.pageUrl,
+          deepLink: row.deepLink || resolveConstructDeepLink(pulledConstruct),
+        });
+      }
+    }
+
+    return {
+      dryRun,
+      databaseId: cleanDbId,
+      databaseTitle,
+      titlePropertyName,
+      created,
+      updated,
+      pulled,
+      conflicts,
+      ensuredColumns,
+      items,
+      pulledConstructs,
+    };
   }
 }

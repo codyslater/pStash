@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BookPlus,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -15,6 +17,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { useWorkbenchStore } from "../../store/workbench-store";
 import {
   alignPairwise,
   detectMixedPeaks,
@@ -357,7 +360,11 @@ function impactBadge(
   }
 }
 
-export const VerificationPanel: React.FC<VerificationPanelProps> = ({
+export const VerificationPanel: React.FC<
+  VerificationPanelProps & {
+    onLogToTodaysNote?: (sectionMarkdown: string, linkedConstructName?: string) => void;
+  }
+> = ({
   construct,
   theme,
   colorBlindSafe,
@@ -371,6 +378,7 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
   onExportConstruct,
   onSelectRange,
   onUpdateConstruct,
+  onLogToTodaysNote,
 }) => {
   const p = getPanelPalette(theme);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -423,6 +431,7 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [attachedNotice, setAttachedNotice] = useState(false);
+  const [loggedNotice, setLoggedNotice] = useState(false);
   const [showQualityBars, setShowQualityBars] = useState(true);
 
   // Sync / hydrate from storedVerificationReport & storedTraces (e.g. window drag-drop)
@@ -456,6 +465,7 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
       );
       setErrorMsg(null);
       setAttachedNotice(false);
+      setLoggedNotice(false);
     } else {
       if (tracesChanged && nextStoredTraces.length > 0) {
         pendingScrollReadPosRef.current = null;
@@ -944,6 +954,65 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
   const report = activeReport?.report ?? null;
   const existingAlignmentsCount = construct.alignments.length;
 
+  const handleLogVerificationToNote = () => {
+    const activeAlignments = report?.alignments ?? savedAlignmentsSummary?.alignments ?? [];
+    const activeVariants = report?.variants ?? savedAlignmentsSummary?.variants ?? [];
+    const statusLabel =
+      (report?.status ?? savedAlignmentsSummary?.status) === "verified"
+        ? "VERIFIED"
+        : (report?.status ?? savedAlignmentsSummary?.status) === "mismatches"
+          ? "MISMATCHES"
+          : "LOW COVERAGE";
+    const covPct = report
+      ? report.coveragePercent
+      : construct.sequence.length > 0 && activeAlignments.length > 0
+        ? Math.min(
+            100,
+            (activeAlignments.reduce((acc, a) => acc + a.alignedLength, 0) /
+              construct.sequence.length) *
+              100,
+          )
+        : 0;
+    const meanId =
+      activeAlignments.length > 0
+        ? activeAlignments.reduce((acc, a) => acc + a.identityPercent, 0) /
+          activeAlignments.length
+        : 0;
+
+    const lines: string[] = [
+      `### Sequence Verification — [[@${construct.name}]] (${statusLabel})`,
+      "",
+      `- **Construct:** [[@${construct.name}]] (${construct.sequence.length.toLocaleString()} bp, ${construct.topology})`,
+      `- **Coverage:** ${covPct.toFixed(1)}% · **Mean Identity:** ${meanId.toFixed(1)}% · **Reads:** ${activeAlignments.length} · **Variants:** ${activeVariants.length}`,
+    ];
+    if (report?.summary) {
+      lines.push(`- **Summary:** ${report.summary}`);
+    }
+    if (activeVariants.length > 0) {
+      lines.push("- **Variant Calls:**");
+      for (const v of activeVariants.slice(0, 10)) {
+        const loc = v.featureName ? ` in ${v.featureName}` : "";
+        const aa = v.aaChange ? ` (${v.aaChange})` : "";
+        lines.push(
+          `  - Pos ${v.refPos + 1} bp: \`${v.refBase || "—"} → ${v.readBase || "—"}\` · ${v.impact}${aa}${loc}`,
+        );
+      }
+      if (activeVariants.length > 10) {
+        lines.push(`  - …and ${activeVariants.length - 10} more variant(s)`);
+      }
+    }
+    lines.push("", `![[verify:${construct.name}]]`);
+
+    const md = lines.join("\n");
+    if (onLogToTodaysNote) {
+      onLogToTodaysNote(md, construct.name);
+    } else {
+      useWorkbenchStore.getState().appendToTodaysNote(md, construct.name);
+    }
+    setLoggedNotice(true);
+    setTimeout(() => setLoggedNotice(false), 1800);
+  };
+
   return (
     <div className={`flex h-full flex-col ${p.root}`}>
       {renderModeSwitcher()}
@@ -1195,7 +1264,7 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
                 />
               </div>
 
-              {/* Attach to Construct Button */}
+              {/* Attach to Construct & Log to Today's Note Buttons */}
               <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
                 <span className={`font-mono text-[11px] ${p.textMuted}`}>
                   {report.alignments.length} read
@@ -1203,18 +1272,37 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
                   {report.variants.length} variant
                   {report.variants.length === 1 ? "" : "s"}
                 </span>
-                <button
-                  type="button"
-                  onClick={handleAttachToConstruct}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
-                    attachedNotice ? p.buttonSecondary : p.buttonPrimary
-                  }`}
-                >
-                  <Link2 className="h-3 w-3" />
-                  {attachedNotice
-                    ? "Attached to Map Ring"
-                    : "Attach Verification"}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleLogVerificationToNote}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+                    title="Log verification coverage, identity, variants & live QC embed to Today's Note"
+                  >
+                    {loggedNotice ? (
+                      <Check
+                        className={`h-3 w-3 ${
+                          p.isDark ? "text-emerald-400" : "text-emerald-700"
+                        }`}
+                      />
+                    ) : (
+                      <BookPlus className="h-3 w-3" />
+                    )}
+                    {loggedNotice ? "Logged" : "Log to Today's Note"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAttachToConstruct}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${
+                      attachedNotice ? p.buttonSecondary : p.buttonPrimary
+                    }`}
+                  >
+                    <Link2 className="h-3 w-3" />
+                    {attachedNotice
+                      ? "Attached to Map Ring"
+                      : "Attach Verification"}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1578,15 +1666,34 @@ export const VerificationPanel: React.FC<VerificationPanelProps> = ({
                         : "Attached"}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleClearAttached}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${p.buttonSecondary}`}
-                  title="Remove all attached alignments from construct"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  Clear attached
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleLogVerificationToNote}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+                    title="Log verification verdict & live QC embed to Today's Note"
+                  >
+                    {loggedNotice ? (
+                      <Check
+                        className={`h-3 w-3 ${
+                          p.isDark ? "text-emerald-400" : "text-emerald-700"
+                        }`}
+                      />
+                    ) : (
+                      <BookPlus className="h-3 w-3" />
+                    )}
+                    {loggedNotice ? "Logged" : "Log to Today's Note"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearAttached}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${p.buttonSecondary}`}
+                    title="Remove all attached alignments from construct"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Clear attached
+                  </button>
+                </div>
               </div>
               <p className={`text-[11px] ${p.textSecondary}`}>
                 {savedAlignmentsSummary.alignments.length} attached read

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, CheckCircle2, Download, Info, RefreshCw, X } from "lucide-react";
 import {
+  type Construct,
   type SyncEvent,
+  decodeEmbedConstructPayload,
   reverseComplement,
   sliceCircular,
 } from "@pstash/bio-core";
@@ -27,11 +29,15 @@ import {
   BioProposalDrawer,
   InlineAiBar,
 } from "./components/ai";
+import { SplitNotebookView } from "./components/eln";
+import { ReadOnlyEmbedViewer } from "./components/embed";
 import { buildUiContextSnapshot } from "./lib/ai-client";
+import { applyPStashDeepLink } from "./lib/deep-link-nav";
 import {
   ErrorBoundary,
   NewConstructModal,
   QuickStartModal,
+  ScientificValidationModal,
   ShortcutsModal,
   getTauriInvoke,
   getTauriListen,
@@ -84,14 +90,23 @@ export function App() {
 
   const leftSidebarOpen = useWorkbenchStore((s) => s.leftSidebarOpen);
   const rightInspectorOpen = useWorkbenchStore((s) => s.rightInspectorOpen);
+  const setRightInspectorOpen = useWorkbenchStore((s) => s.setRightInspectorOpen);
   const leftSidebarWidth = useWorkbenchStore((s) => s.leftSidebarWidth);
   const rightInspectorWidth = useWorkbenchStore((s) => s.rightInspectorWidth);
+  const viewMode = useWorkbenchStore((s) => s.viewMode);
+  const setViewMode = useWorkbenchStore((s) => s.setViewMode);
   const rightInspectorTab = useWorkbenchStore((s) => s.rightInspectorTab);
   const sidebarTab = useWorkbenchStore((s) => s.sidebarTab);
   const wizardState = useWorkbenchStore((s) => s.wizardState);
   const newConstructOpen = useWorkbenchStore((s) => s.newConstructOpen);
   const quickStartOpen = useWorkbenchStore((s) => s.quickStartOpen);
   const shortcutsOpen = useWorkbenchStore((s) => s.shortcutsOpen);
+  const scientificValidationOpen = useWorkbenchStore(
+    (s) => s.scientificValidationOpen,
+  );
+  const setScientificValidationOpen = useWorkbenchStore(
+    (s) => s.setScientificValidationOpen,
+  );
   const limsOpen = useWorkbenchStore((s) => s.limsOpen);
   const limsSelectedEntityId = useWorkbenchStore((s) => s.limsSelectedEntityId);
   const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
@@ -158,8 +173,27 @@ export function App() {
 
   const [dismissedCorruptBanner, setDismissedCorruptBanner] = useState(false);
   const [resizingPane, setResizingPane] = useState<"left" | "right" | null>(null);
+  const [embedConstruct, setEmbedConstruct] = useState<Construct | null>(() => {
+    if (typeof window === "undefined") return null;
+    return window.location.hash
+      ? decodeEmbedConstructPayload(window.location.hash)
+      : null;
+  });
   const hiddenOpenFileRef = useRef<HTMLInputElement>(null);
   const openedPathToConstructIdsRef = useRef<Map<string, string[]>>(new Map());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromHash = () => {
+      setEmbedConstruct(
+        window.location.hash
+          ? decodeEmbedConstructPayload(window.location.hash)
+          : null,
+      );
+    };
+    window.addEventListener("hashchange", syncFromHash);
+    return () => window.removeEventListener("hashchange", syncFromHash);
+  }, []);
 
   useEffect(() => {
     const existingIds = new Set(constructs.map((c) => c.id));
@@ -372,13 +406,42 @@ export function App() {
 
     let unlistenOpen: (() => void) | null = null;
     let unlistenMenu: (() => void) | null = null;
+    let unlistenDeepLink: (() => void) | null = null;
     let cancelled = false;
+    const recentDeepLinks = new Map<string, number>();
+
+    const dispatchDeepLinks = (rawList: string[]) => {
+      const now = Date.now();
+      for (const [k, ts] of recentDeepLinks.entries()) {
+        if (now - ts >= 500) recentDeepLinks.delete(k);
+      }
+      for (const raw of rawList) {
+        if (typeof raw !== "string") continue;
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const lastTs = recentDeepLinks.get(trimmed);
+        if (lastTs !== undefined && now - lastTs < 500) continue;
+        recentDeepLinks.set(trimmed, now);
+        applyPStashDeepLink(trimmed);
+      }
+    };
 
     // Drain any files queued at app launch
     void invoke<string[]>("get_pending_open_files")
       .then((paths) => {
         if (!cancelled && Array.isArray(paths) && paths.length > 0) {
           void importNativePaths(paths);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+
+    // Drain any pstash:// deep links queued at app launch
+    void invoke<string[]>("get_pending_deep_links")
+      .then((urls) => {
+        if (!cancelled && Array.isArray(urls) && urls.length > 0) {
+          dispatchDeepLinks(urls);
         }
       })
       .catch(() => {
@@ -395,6 +458,17 @@ export function App() {
             void importNativePaths(evt.payload);
           }
         });
+
+        unlistenDeepLink = await listen<string[] | string>(
+          "pstash://deep-link",
+          (evt) => {
+            if (Array.isArray(evt.payload)) {
+              dispatchDeepLinks(evt.payload);
+            } else if (typeof evt.payload === "string") {
+              dispatchDeepLinks([evt.payload]);
+            }
+          },
+        );
 
         unlistenMenu = await listen<string>("pstash://menu", (evt) => {
           const id = evt.payload;
@@ -450,6 +524,7 @@ export function App() {
       cancelled = true;
       unlistenOpen?.();
       unlistenMenu?.();
+      unlistenDeepLink?.();
     };
   }, [importNativePaths]);
 
@@ -466,6 +541,7 @@ export function App() {
         store.newConstructOpen ||
         store.quickStartOpen ||
         store.shortcutsOpen ||
+        store.scientificValidationOpen ||
         store.limsOpen ||
         Boolean(store.activeProposalId) ||
         store.wave1ToolsOpen ||
@@ -548,6 +624,13 @@ export function App() {
         return;
       }
 
+      // Cmd+Shift+N / Ctrl+Shift+N -> Toggle Split Notebook View
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "n" && !isEditableElement(e.target)) {
+        e.preventDefault();
+        store.setViewMode(store.viewMode === "notebook" ? "split" : "notebook");
+        return;
+      }
+
       // Cmd+\ / Ctrl+\ -> Split View Toggle (VS Code convention)
       if (mod && !e.shiftKey && !e.altKey && (e.key === "\\" || e.code === "Backslash")) {
         e.preventDefault();
@@ -581,6 +664,11 @@ export function App() {
         if (e.code === "Digit3") {
           e.preventDefault();
           store.setViewMode("sequence");
+          return;
+        }
+        if (e.code === "Digit4") {
+          e.preventDefault();
+          store.setViewMode("notebook");
           return;
         }
         // Alt+Shift+C -> Copy Reverse Complement of active selection
@@ -856,6 +944,25 @@ export function App() {
     };
   }, []);
 
+  if (embedConstruct) {
+    return (
+      <div className="h-screen w-screen overflow-hidden">
+        <ReadOnlyEmbedViewer
+          construct={embedConstruct}
+          onOpenInWorkbench={(c) => {
+            addConstruct(c, true);
+            window.history.replaceState(
+              null,
+              "",
+              window.location.pathname + window.location.search,
+            );
+            setEmbedConstruct(null);
+          }}
+        />
+      </div>
+    );
+  }
+
   const isDark = theme === "dark";
 
   return (
@@ -1089,25 +1196,54 @@ export function App() {
           </>
         )}
 
-        {/* Center Workbench: Synchronized Map + Sequence + Slide-Up Bio Console + Selection HUD */}
+        {/* Center Workbench: Synchronized Map + Sequence + Split ELN + Slide-Up Bio Console + Selection HUD */}
         <main className="@container flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-          <ErrorBoundary
-            variant="panel"
-            paneName="Sequence & Map Workbench"
-            isDark={isDark}
-            resetKey={activeConstructId}
-            onRecoverCloseTab={
-              activeConstructId ? () => closeTab(activeConstructId) : undefined
-            }
-          >
-            <SplitWorkbench
-              construct={activeConstruct}
-              cutSites={cutSites}
-              isScanningCutSites={isScanning}
-            />
-          </ErrorBoundary>
+          {viewMode === "notebook" ? (
+            <ErrorBoundary
+              variant="panel"
+              paneName="Split Lab Notebook"
+              isDark={isDark}
+              resetKey={activeNoteId ?? "notebook"}
+            >
+              <SplitNotebookView
+                onExitNotebookMode={(m) => setViewMode(m ?? "split")}
+                onOpenConstructInStudio={(id, m) => {
+                  selectConstruct(id);
+                  setViewMode(m ?? "split");
+                }}
+                onOpenVerify={(id) => {
+                  selectConstruct(id);
+                  setViewMode("split");
+                  setRightInspectorTab("verify");
+                  setRightInspectorOpen(true);
+                }}
+                onLaunchCloningWizard={(id) => {
+                  selectConstruct(id);
+                  openWizard("golden_gate");
+                }}
+              />
+            </ErrorBoundary>
+          ) : (
+            <ErrorBoundary
+              variant="panel"
+              paneName="Sequence & Map Workbench"
+              isDark={isDark}
+              resetKey={activeConstructId}
+              onRecoverCloseTab={
+                activeConstructId ? () => closeTab(activeConstructId) : undefined
+              }
+            >
+              <SplitWorkbench
+                construct={activeConstruct}
+                cutSites={cutSites}
+                isScanningCutSites={isScanning}
+              />
+            </ErrorBoundary>
+          )}
           <TerminalDrawer activeConstruct={activeConstruct} />
-          <SelectionHud construct={activeConstruct} />
+          {viewMode !== "notebook" && (
+            <SelectionHud construct={activeConstruct} />
+          )}
         </main>
 
         {/* Right Contextual Inspector Panel (Resizable; RightInspectorPanel owns its <aside>) */}
@@ -1300,6 +1436,16 @@ export function App() {
         onTryMigrationWizard={() => setMigrationWizardOpen(true)}
         onTryCommandPalette={() => setCommandPaletteOpen(true)}
         onTryBioConsole={() => setTerminalOpen(true)}
+        onOpenScientificValidation={() => {
+          dismissQuickStart();
+          setScientificValidationOpen(true);
+        }}
+      />
+
+      <ScientificValidationModal
+        isOpen={scientificValidationOpen}
+        isDark={isDark}
+        onClose={() => setScientificValidationOpen(false)}
       />
 
       <ShortcutsModal

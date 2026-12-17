@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 const MAX_PROXY_REDIRECTS: usize = 5;
+const MAX_PROXY_REQUEST_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_PROXY_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 static DRIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -217,6 +218,49 @@ pub struct ApiProxyRequest {
     pub method: String,
     pub headers: Option<HashMap<String, String>>,
     pub body: Option<String>,
+    #[serde(default)]
+    pub body_base64: Option<String>,
+}
+
+fn decode_proxy_request_body(
+    body: Option<&str>,
+    body_base64: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    if body.is_some() && body_base64.is_some() {
+        return Err("ApiProxyRequest cannot specify both 'body' and 'bodyBase64'".to_string());
+    }
+    if let Some(b64) = body_base64 {
+        let trimmed = b64.trim();
+        let max_encoded_len = MAX_PROXY_REQUEST_BYTES.div_ceil(3) * 4;
+        if trimmed.len() > max_encoded_len {
+            return Err(format!(
+                "Proxy base64 request body exceeds {} byte decoded cap",
+                MAX_PROXY_REQUEST_BYTES
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|e| format!("Invalid bodyBase64 payload: {}", e))?;
+        if decoded.len() > MAX_PROXY_REQUEST_BYTES {
+            return Err(format!(
+                "Decoded proxy request body ({} bytes) exceeds {} byte cap",
+                decoded.len(),
+                MAX_PROXY_REQUEST_BYTES
+            ));
+        }
+        return Ok(Some(decoded));
+    }
+    if let Some(text) = body {
+        if text.len() > MAX_PROXY_REQUEST_BYTES {
+            return Err(format!(
+                "Proxy text request body ({} bytes) exceeds {} byte cap",
+                text.len(),
+                MAX_PROXY_REQUEST_BYTES
+            ));
+        }
+        return Ok(Some(text.as_bytes().to_vec()));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Serialize)]
@@ -241,7 +285,8 @@ pub async fn api_proxy_request(
         reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| format!("Invalid HTTP method '{}'", req.method))?;
     let mut current_headers = validate_and_collect_headers(req.headers)?;
-    let mut current_body = req.body;
+    let mut current_body =
+        decode_proxy_request_body(req.body.as_deref(), req.body_base64.as_deref())?;
 
     let client = http_state.client();
     let mut resp = None;
@@ -254,8 +299,8 @@ pub async fn api_proxy_request(
 
         let mut builder = client.request(current_method.clone(), current_url.as_str());
         builder = builder.headers(header_map);
-        if let Some(ref body_str) = current_body {
-            builder = builder.body(body_str.clone());
+        if let Some(ref raw_bytes) = current_body {
+            builder = builder.body(raw_bytes.clone());
         }
 
         let candidate = builder
@@ -767,5 +812,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn decode_proxy_request_body_handles_binary_base64_and_enforces_16_mib_cap() {
+        assert_eq!(decode_proxy_request_body(None, None).unwrap(), None);
+        assert_eq!(
+            decode_proxy_request_body(Some("{\"ok\":true}"), None).unwrap(),
+            Some(b"{\"ok\":true}".to_vec())
+        );
+
+        let png_stub: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_stub);
+        assert_eq!(
+            decode_proxy_request_body(None, Some(&encoded)).unwrap(),
+            Some(png_stub)
+        );
+
+        // Mutually ambiguous body + bodyBase64 must be rejected
+        let both_err = decode_proxy_request_body(Some("text"), Some(&encoded))
+            .expect_err("must reject simultaneous body and bodyBase64");
+        assert!(both_err.contains("bodyBase64"));
+
+        // Invalid base64 must be rejected
+        let bad_b64 = decode_proxy_request_body(None, Some("not!valid!base64"))
+            .expect_err("must reject invalid base64");
+        assert!(bad_b64.contains("Invalid bodyBase64"));
+
+        // Exact 16 MiB decoded payload is allowed
+        let exact_cap = vec![0x41u8; MAX_PROXY_REQUEST_BYTES];
+        let exact_b64 = base64::engine::general_purpose::STANDARD.encode(&exact_cap);
+        assert_eq!(
+            decode_proxy_request_body(None, Some(&exact_b64))
+                .unwrap()
+                .map(|v| v.len()),
+            Some(MAX_PROXY_REQUEST_BYTES)
+        );
+
+        // > 16 MiB decoded payload must be rejected
+        let over_cap = vec![0x41u8; MAX_PROXY_REQUEST_BYTES + 1];
+        let over_b64 = base64::engine::general_purpose::STANDARD.encode(&over_cap);
+        let over_err = decode_proxy_request_body(None, Some(&over_b64))
+            .expect_err("must reject >16 MiB decoded bodyBase64");
+        assert!(over_err.contains("cap"));
     }
 }

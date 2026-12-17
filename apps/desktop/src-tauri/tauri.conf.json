@@ -37,6 +37,11 @@
   "plugins": {
     "shell": {
       "open": "https?://.+"
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["pstash"]
+      }
     }
   },
   "bundle": {

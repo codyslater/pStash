@@ -26,7 +26,7 @@ export interface UiContextSnapshot {
   activeConstructLength: number;
   topology: "circular" | "linear" | null;
   moleculeType: "dna" | "rna" | "protein" | null;
-  viewMode: "map" | "split" | "sequence";
+  viewMode: "map" | "split" | "sequence" | "notebook";
   mapMode: "circular" | "linear";
   rightInspectorTab: string;
   openTabIds: string[];

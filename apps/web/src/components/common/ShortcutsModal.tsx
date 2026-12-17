@@ -42,6 +42,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({
         { keys: formatShortcut("1", { alt: true, shift: true }), desc: "Map-Only View" },
         { keys: formatShortcut("2", { alt: true, shift: true }), desc: "Split View (Map + Sequence)" },
         { keys: formatShortcut("3", { alt: true, shift: true }), desc: "Sequence-Only View" },
+        { keys: formatShortcut("N", { mod: true, shift: true }), desc: "Toggle Full-Canvas Split Notebook (ELN)" },
         { keys: formatShortcut("B", { mod: true }), desc: "Toggle Left Vault Sidebar" },
         { keys: formatShortcut("B", { mod: true, shift: true }), desc: "Toggle Right Inspector Panel" },
         {

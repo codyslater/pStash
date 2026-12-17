@@ -10,7 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6D28D9?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/jameshyojaelee/pStash/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows%20%7C%20Linux-0D9488?style=flat-square" alt="macOS, Windows, and Linux Desktop" /></a>
   <a href="docs/FORMAT_SPEC.md"><img src="https://img.shields.io/badge/Formats-25%2B-4F46E5?style=flat-square" alt="25+ Bio Formats" /></a>
-  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-51%20Tools-059669?style=flat-square" alt="51-Tool MCP Server" /></a>
+  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-52%20Tools-059669?style=flat-square" alt="52-Tool MCP Server" /></a>
 </p>
 
 <br />
@@ -30,7 +30,7 @@
 </p>
 <p>
   <a href="#cli--ai-agents">
-    <img src="docs/assets/btn-cli.svg" alt="CLI & 51-Tool MCP Server" height="48" />
+    <img src="docs/assets/btn-cli.svg" alt="CLI & 52-Tool MCP Server" height="48" />
   </a>
   &nbsp;
   <a href="#run-locally">
@@ -61,7 +61,7 @@
 - **Plasmid Maps & Sequence Editor** — Retina circular/linear maps, 6-frame translation, Dark & Light print SVG export.
 - **Lossless 25+ Format Codecs** — Full Read/Write for SnapGene `.dna`/`.rna`/`.prot`, GenBank, ApE, FASTA, plus `.ab1` Sanger Contigs & Nanopore FASTQ.
 - **In-Silico Cloning & QC** — Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger `.ab1` Contigs & Nanopore verification, virtual gels.
-- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 51-tool MCP server with live canvas sync.
+- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 52-tool MCP server with live canvas sync.
 
 ---
 
@@ -70,6 +70,15 @@
 | ![In-Silico Cloning & Golden Gate](docs/screenshots/golden-gate-wizard.png) | ![Sanger & Nanopore Alignment + Chromatograms](docs/screenshots/verification-gel.png) |
 | **Virtual Agarose Gel & Restriction Digest** | **CRISPR gRNA Design & Off-Target Scoring** |
 | ![Virtual Agarose Gel & Restriction Digest](docs/screenshots/agarose-gel.png) | ![CRISPR gRNA Design & Off-Target Scoring](docs/screenshots/crispr-designer.png) |
+
+---
+
+## Scientific Validation & Local-First Guarantee
+
+- **Biopython 1.85 Differential Oracle (`scripts/biopython_diff_fuzz.py`):** `20,250` IUPAC codon translation checks across 6 NCBI genetic tables (`3,375` codons × tables `1, 2, 3, 4, 5, 11`), `541` REBASE restriction enzymes audited against `Bio.Restriction`, and `1,500` seeded cloning, digest, serialization, and whole-plasmid verification cases — **`0` divergences**.
+- **Open Vendor Corpus & CI Suite:** `19` open-licensed Biopython vendor test fixtures (`.dna`, `.gb`/`.gb.bgz`, `.embl`, `.xdna`/`.xprt`, `.ab1.gz`, `.gff`, `.fastq`/`.bgz`, `.pro.gz`) in [`realworld-corpus.test.ts`](packages/bio-core/src/parsers/realworld-corpus.test.ts), `.scf` v2/v3 & `.ztr` v1.2 trace codecs, and `600+` automated Vitest tests across workspaces.
+- **In-App Runnable Self-Test:** Execute `runScientificSelfTest()` in `@pstash/bio-core` (or click **Run Built-In Self-Test Now** inside the Desktop/Web **Scientific Validation** modal) to verify `12` deterministic bioinformatics invariants live on your machine with zero network I/O.
+- **Plain-File Local-First Guarantee:** All constructs, chromatograms, and lab notes remain standard plain files on disk (`.dna`, `.gb`, `.md`, `.pstash.json`) with native Git `.dna` diffing (`pstash git-init`) — zero SaaS lock-in, works 100% offline.
 
 ---
 
@@ -111,7 +120,7 @@ npm run typecheck && npm test
 - `packages/crispr-index` — Rust 2-bit packed 4-mer seed-partition index builder & whole-genome CRISPR off-target screener
 - `packages/genome-api` — Local whole-genome off-target & reference sequence HTTP service
 - `packages/lims-core` — Local-first LIMS registry, freezer/plate inventory & liquid-handler worklist engine
-- `packages/mcp-server` — 51-tool STDIO/HTTP MCP server + live WebSocket bridge
+- `packages/mcp-server` — 52-tool STDIO/HTTP MCP server + live WebSocket bridge
 - `packages/cli` — `pstash` CLI (`--json`, `--sync`, `git-init`, `install-agent`)
 - `packages/plugin-sdk` — Official Plugin & Bio-Pack SDK for custom enzymes, feature packs & exporters
 - `packages/sync-client` — Real-time collaborative vault sync client

@@ -16,6 +16,7 @@
     "core:event:default",
     "dialog:default",
     "fs:default",
-    "shell:default"
+    "shell:default",
+    "deep-link:default"
   ]
 }

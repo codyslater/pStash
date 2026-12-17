@@ -16,8 +16,10 @@ import {
   cleanSequenceForMolecule,
   deduplicateTraceAlignments,
   mapDiskPathToExportFormat,
+  parseLabNoteMarkdown,
   resolveTraceVerifyStatus,
   sanitizeConstruct,
+  serializeLabNoteMarkdown,
   spliceConstructIntoMultiRecordPayload,
   useWorkbenchStore,
   type TauriInvokeFn,
@@ -721,5 +723,206 @@ describe("workbench-store reliability & data integrity", () => {
     );
     expect(directSplice.redirectedFeaturesToSidecar).toBe(true);
     expect(directSplice.sidecar?.path).toContain(".pstash.json");
+  });
+
+  it("B3: supports notebook ViewMode, appendToTodaysNote, vault notes/*.md sync, and bench gel asset helpers", async () => {
+    const store = useWorkbenchStore.getState();
+
+    // 1. ViewMode "notebook"
+    store.setViewMode("notebook");
+    expect(useWorkbenchStore.getState().viewMode).toBe("notebook");
+    store.setViewMode("split");
+
+    // 2. appendToTodaysNote creates today's note at index 0, appends timestamped blocks, and optionally switches viewMode
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const expectedTitle = `${yyyy}-${mm}-${dd} — Lab Notebook`;
+
+    const firstNote = store.appendToTodaysNote(
+      "### Verification QC\n\nVerified [[@pET28a-eGFP]] at 100% coverage.\n\n![[verify:pET28a-eGFP]]",
+      "pET28a-eGFP",
+      false,
+    );
+    expect(firstNote.title).toBe(expectedTitle);
+    expect(useWorkbenchStore.getState().notes[0].id).toBe(firstNote.id);
+    expect(useWorkbenchStore.getState().activeNoteId).toBe(firstNote.id);
+    expect(firstNote.linkedConstructNames).toContain("pET28a-eGFP");
+    expect(
+      useWorkbenchStore
+        .getState()
+        .toasts.some((t) => t.title.includes(expectedTitle)),
+    ).toBe(true);
+
+    // Second append reuses same daily note and refreshes linkedConstructNames + viewMode
+    const secondNote = useWorkbenchStore
+      .getState()
+      .appendToTodaysNote(
+        "Designed guides for [[@pUC19]].",
+        "pUC19",
+        true,
+      );
+    expect(secondNote.id).toBe(firstNote.id);
+    expect(secondNote.linkedConstructNames).toEqual(
+      expect.arrayContaining(["pET28a-eGFP", "pUC19"]),
+    );
+    expect(useWorkbenchStore.getState().viewMode).toBe("notebook");
+
+    // 3. Unsaved dirty note protection & vault notes/*.md loading + debounced write
+    useWorkbenchStore.getState().resetStarterVault();
+    const unsavedNote = {
+      ...useWorkbenchStore.getState().notes[0],
+      content: "# Unsaved Local Edit\n\nKeep me over older disk copy!",
+    };
+    useWorkbenchStore.getState().updateNote(unsavedNote);
+
+    const diskOlderSameId = serializeLabNoteMarkdown({
+      id: unsavedNote.id,
+      title: unsavedNote.title,
+      tags: ["disk-old"],
+      updatedAt: "2025-01-01T00:00:00.000Z",
+      content: "# Stale Disk Copy",
+    });
+    const diskBrandNew = serializeLabNoteMarkdown({
+      id: "note-disk-fresh",
+      title: "Disk Protocol Note",
+      tags: ["protocol", "vault"],
+      updatedAt: "2026-12-17T10:00:00.000Z",
+      content: "Loaded from vault disk with [[@pUC19]].",
+    });
+
+    const diskFiles = new Map<string, Uint8Array>([
+      ["/vault/notes/old-starter.md", new TextEncoder().encode(diskOlderSameId)],
+      ["/vault/notes/disk-protocol.md", new TextEncoder().encode(diskBrandNew)],
+    ]);
+
+    const writtenNotePaths: string[] = [];
+    const mockInvoke: TauriInvokeFn = async <T,>(
+      cmd: string,
+      args?: Record<string, unknown>,
+    ): Promise<T> => {
+      if (cmd === "vault_read_dir") {
+        return [
+          {
+            name: "old-starter.md",
+            path: "/vault/notes/old-starter.md",
+            relativePath: "notes/old-starter.md",
+            isDir: false,
+            sizeBytes: diskFiles.get("/vault/notes/old-starter.md")!.length,
+            modifiedMs: 1735689600000,
+          },
+          {
+            name: "disk-protocol.md",
+            path: "/vault/notes/disk-protocol.md",
+            relativePath: "notes/disk-protocol.md",
+            isDir: false,
+            sizeBytes: diskFiles.get("/vault/notes/disk-protocol.md")!.length,
+            modifiedMs: 1765965600000,
+          },
+        ] as unknown as T;
+      }
+      if (cmd === "vault_read_file") {
+        const p = String(args?.path);
+        const bytes = diskFiles.get(p);
+        if (!bytes) throw new Error(`Missing ${p}`);
+        return {
+          path: p,
+          name: p.split("/").pop(),
+          bytesBase64: bytesToBase64(bytes),
+        } as unknown as T;
+      }
+      if (cmd === "vault_write_file") {
+        const p = String(args?.path);
+        writtenNotePaths.push(p);
+        if (typeof args?.text === "string") {
+          diskFiles.set(p, new TextEncoder().encode(args.text));
+        } else if (typeof args?.bytesBase64 === "string") {
+          diskFiles.set(p, base64ToBytes(args.bytesBase64));
+        }
+        return undefined as unknown as T;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    await useWorkbenchStore.getState().openVaultFolder("/vault", mockInvoke);
+    const afterOpen = useWorkbenchStore.getState();
+
+    // Unsaved dirty note was NOT overwritten by disk copy
+    const preserved = afterOpen.notes.find((n) => n.id === unsavedNote.id);
+    expect(preserved?.content).toContain("Unsaved Local Edit");
+
+    // Brand new disk note WAS loaded and mapped in noteFilesById
+    const loadedFresh = afterOpen.notes.find((n) => n.id === "note-disk-fresh");
+    expect(loadedFresh).toBeDefined();
+    expect(loadedFresh?.linkedConstructNames).toEqual(["pUC19"]);
+    expect(afterOpen.noteFilesById["note-disk-fresh"]).toBe("/vault/notes/disk-protocol.md");
+
+    // Mutating note via updateNote & appendToTodaysNote triggers debounced atomic vault_write_file
+    useWorkbenchStore.getState().updateNote({
+      ...loadedFresh!,
+      content: "Updated content on disk with [[@pET28a-eGFP]].",
+    });
+    useWorkbenchStore.getState().appendToTodaysNote("Bench gel verified.", "pUC19");
+    await vi.advanceTimersByTimeAsync(350);
+
+    expect(writtenNotePaths).toContain("/vault/notes/disk-protocol.md");
+    expect(
+      writtenNotePaths.some((p) => p.startsWith("/vault/notes/") && p.endsWith(".md")),
+    ).toBe(true);
+    const diskUpdatedRaw = new TextDecoder().decode(
+      diskFiles.get("/vault/notes/disk-protocol.md")!,
+    );
+    const reparsed = parseLabNoteMarkdown(diskUpdatedRaw);
+    expect(reparsed.content).toContain("Updated content on disk");
+    expect(reparsed.linkedConstructNames).toEqual(["pET28a-eGFP"]);
+
+    // 4. saveBenchGelAsset & loadBenchGelAssetDataUrl in Desktop mode
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const pngFile = {
+      name: "EcoRI Digest Gel.png",
+      type: "image/png",
+      size: pngBytes.length,
+      arrayBuffer: async () => pngBytes.slice().buffer,
+    } as unknown as File;
+
+    const assetRef = await useWorkbenchStore
+      .getState()
+      .saveBenchGelAsset(pngFile, mockInvoke);
+    expect(assetRef).toMatch(/^notes\/assets\/\d+-EcoRI_Digest_Gel\.png$/);
+    expect(diskFiles.has(`/vault/${assetRef}`)).toBe(true);
+
+    const loadedDataUrl = await useWorkbenchStore
+      .getState()
+      .loadBenchGelAssetDataUrl(assetRef, mockInvoke);
+    expect(loadedDataUrl).toBe(`data:image/png;base64,${bytesToBase64(pngBytes)}`);
+
+    // Unsupported SVG upload must fail cleanly
+    const svgFile = {
+      name: "evil.svg",
+      type: "image/svg+xml",
+      size: 64,
+      arrayBuffer: async () => new TextEncoder().encode("<svg></svg>").buffer,
+    } as unknown as File;
+    await expect(
+      useWorkbenchStore.getState().saveBenchGelAsset(svgFile, mockInvoke),
+    ).rejects.toThrow(/Unsupported bench gel image format/i);
+
+    // 5. Browser-only mode (no vaultFolderPath): 2 MiB size cap + safe PNG data URL
+    useWorkbenchStore.getState().setVaultFolderPath(null);
+    const oversizedPng = {
+      name: "huge.png",
+      type: "image/png",
+      size: 3 * 1024 * 1024,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    } as unknown as File;
+    await expect(
+      useWorkbenchStore.getState().saveBenchGelAsset(oversizedPng),
+    ).rejects.toThrow(/2 MiB/i);
+
+    const browserDataUrl = await useWorkbenchStore
+      .getState()
+      .saveBenchGelAsset(pngFile);
+    expect(browserDataUrl).toBe(`data:image/png;base64,${bytesToBase64(pngBytes)}`);
   });
 });

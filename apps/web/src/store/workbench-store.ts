@@ -90,10 +90,21 @@ import {
   resolveUiScale,
 } from "../canvas";
 import { getTauriInvoke } from "../components/common/platform";
+import {
+  MAX_BENCH_GEL_BROWSER_BYTES,
+  buildNoteSlug,
+  extractLinkedConstructNames,
+  isSafeRasterImageDataUrl,
+  isSafeVaultAssetPath,
+  parseLabNoteMarkdown,
+  serializeLabNoteMarkdown,
+} from "../components/eln/eln-utils";
+
+export { parseLabNoteMarkdown, serializeLabNoteMarkdown };
 
 export type { FontPreset, UiScale };
 
-export type ViewMode = "split" | "map" | "sequence";
+export type ViewMode = "split" | "map" | "sequence" | "notebook";
 export type MapMode = "circular" | "linear";
 export type ThemeMode = "dark" | "light";
 export type SidebarTab = "vault" | "oligos" | "notes";
@@ -587,14 +598,7 @@ function createStarterConstructs(): Construct[] {
 }
 
 function extractWikilinks(markdown: string): string[] {
-  const matches = new Set<string>();
-  const re = /\[\[@([^\]]+)\]\]/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(markdown)) !== null) {
-    const name = m[1].trim();
-    if (name) matches.add(name);
-  }
-  return Array.from(matches);
+  return extractLinkedConstructNames(markdown);
 }
 
 interface PersistedDocumentsSnapshot {
@@ -725,6 +729,103 @@ function buildRevisionsMap(constructs: Construct[]): Record<string, number> {
 let docSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDocWrite = false;
 let importGenerationCounter = 0;
+let activeVaultInvoke: TauriInvokeFn | null = null;
+const noteDiskTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingNoteWrites = new Map<string, string>();
+
+function resolveVaultInvoke(explicit?: TauriInvokeFn | null): TauriInvokeFn | null {
+  return explicit ?? activeVaultInvoke ?? getTauriInvoke();
+}
+
+function resolveVaultNotePath(
+  state: Pick<WorkbenchState, "vaultFolderPath" | "noteFilesById">,
+  note: LabNote,
+): string | null {
+  if (!state.vaultFolderPath) return null;
+  const existing = state.noteFilesById[note.id];
+  if (existing) return existing;
+  const root = state.vaultFolderPath.replace(/[/\\]+$/, "");
+  const slug = buildNoteSlug(note.title || note.id);
+  let candidate = `${root}/notes/${slug}.md`;
+  const usedPaths = new Set(
+    Object.entries(state.noteFilesById)
+      .filter(([id]) => id !== note.id)
+      .map(([, path]) => path),
+  );
+  if (usedPaths.has(candidate)) {
+    const suffix = buildNoteSlug(note.id.slice(-8));
+    candidate = `${root}/notes/${slug}-${suffix}.md`;
+  }
+  return candidate;
+}
+
+function cancelAllNoteDiskWrites(): void {
+  for (const timer of noteDiskTimers.values()) {
+    clearTimeout(timer);
+  }
+  noteDiskTimers.clear();
+  pendingNoteWrites.clear();
+}
+
+async function flushSingleNoteWriteToVault(
+  noteId: string,
+  getState: () => WorkbenchState,
+  setState: (partial: Partial<WorkbenchState> | ((prev: WorkbenchState) => Partial<WorkbenchState>)) => void,
+  invokeOpt?: TauriInvokeFn | null,
+): Promise<void> {
+  const state = getState();
+  const note = state.notes.find((n) => n.id === noteId);
+  if (!note) {
+    pendingNoteWrites.delete(noteId);
+    return;
+  }
+  const invokeFn = resolveVaultInvoke(invokeOpt);
+  const targetPath = resolveVaultNotePath(state, note);
+  if (!invokeFn || !targetPath) return;
+
+  const text = serializeLabNoteMarkdown(note);
+  try {
+    await invokeFn("vault_write_file", { path: targetPath, text });
+    pendingNoteWrites.delete(noteId);
+    setState((prev) => ({
+      dirtyNoteIds: prev.dirtyNoteIds.filter((id) => id !== noteId),
+      noteFilesById:
+        prev.noteFilesById[noteId] === targetPath
+          ? prev.noteFilesById
+          : { ...prev.noteFilesById, [noteId]: targetPath },
+    }));
+  } catch {
+    // Keep note marked dirty so subsequent saves or manual retries do not lose it
+  }
+}
+
+function schedulePersistNoteToVault(
+  note: LabNote,
+  getState: () => WorkbenchState,
+  setState: (partial: Partial<WorkbenchState> | ((prev: WorkbenchState) => Partial<WorkbenchState>)) => void,
+): void {
+  const state = getState();
+  const invokeFn = resolveVaultInvoke();
+  const targetPath = resolveVaultNotePath(state, note);
+  if (!invokeFn || !targetPath) return;
+
+  pendingNoteWrites.set(note.id, targetPath);
+  setState((prev) => ({
+    noteFilesById:
+      prev.noteFilesById[note.id] === targetPath
+        ? prev.noteFilesById
+        : { ...prev.noteFilesById, [note.id]: targetPath },
+  }));
+
+  const prevTimer = noteDiskTimers.get(note.id);
+  if (prevTimer) clearTimeout(prevTimer);
+
+  const timer = setTimeout(() => {
+    noteDiskTimers.delete(note.id);
+    void flushSingleNoteWriteToVault(note.id, getState, setState);
+  }, 250);
+  noteDiskTimers.set(note.id, timer);
+}
 
 function writeDocsNow(state: WorkbenchState): { ok: boolean; error: string | null } {
   if (typeof window === "undefined") return { ok: true, error: null };
@@ -1167,6 +1268,8 @@ export interface WorkbenchState {
   oligos: Primer[];
   notes: LabNote[];
   activeNoteId: string | null;
+  noteFilesById: Record<string, string>;
+  dirtyNoteIds: string[];
   verificationReports: Record<string, VerificationReport>;
   loadedTracesByConstruct: Record<string, StoredVerificationEvidence>;
   vaultFolderPath: string | null;
@@ -1192,6 +1295,7 @@ export interface WorkbenchState {
   quickStartOpen: boolean;
   quickStartDismissed: boolean;
   shortcutsOpen: boolean;
+  scientificValidationOpen: boolean;
   wizardState: WizardState;
 
   // AI-native & Lab Integrations state
@@ -1276,6 +1380,7 @@ export interface WorkbenchState {
   setQuickStartOpen: (open: boolean) => void;
   dismissQuickStart: () => void;
   setShortcutsOpen: (open: boolean) => void;
+  setScientificValidationOpen: (open: boolean) => void;
   openWizard: (tab?: WizardTab, subMode?: WizardSubMode) => void;
   closeWizard: () => void;
   checkForUpdates: (options?: {
@@ -1327,6 +1432,16 @@ export interface WorkbenchState {
   createNoteWithContent: (title: string, content: string, tags?: string[]) => LabNote;
   updateNote: (note: LabNote) => void;
   deleteNote: (id: string) => void;
+  appendToTodaysNote: (
+    sectionMarkdown: string,
+    linkedConstructName?: string,
+    switchToNotebook?: boolean,
+  ) => LabNote;
+  saveBenchGelAsset: (file: File, invoke?: TauriInvokeFn | null) => Promise<string>;
+  loadBenchGelAssetDataUrl: (
+    assetPath: string,
+    invoke?: TauriInvokeFn | null,
+  ) => Promise<string | null>;
 
   // AI-native & Integration actions
   proposeBioEdit: (proposal: BioProposal, openReview?: boolean) => void;
@@ -1481,7 +1596,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   viewMode:
     persistedPrefs.viewMode === "map" ||
     persistedPrefs.viewMode === "sequence" ||
-    persistedPrefs.viewMode === "split"
+    persistedPrefs.viewMode === "split" ||
+    persistedPrefs.viewMode === "notebook"
       ? persistedPrefs.viewMode
       : "split",
   mapMode: persistedPrefs.mapMode === "linear" ? "linear" : "circular",
@@ -1514,6 +1630,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     initialNotes.some((n) => n.id === persistedDocs.activeNoteId)
       ? persistedDocs.activeNoteId
       : (initialNotes[0]?.id ?? null),
+  noteFilesById: {},
+  dirtyNoteIds: [],
   verificationReports: {},
   loadedTracesByConstruct: {},
   vaultFolderPath: loadSessionVaultFolderPath(),
@@ -1554,6 +1672,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   quickStartOpen: !initialQuickStartDismissed && persistedDocs === null,
   quickStartDismissed: initialQuickStartDismissed,
   shortcutsOpen: false,
+  scientificValidationOpen: false,
   wizardState: { isOpen: false, tab: "golden_gate" },
 
   updateAutoCheck: initialUpdateState.autoCheck,
@@ -1897,6 +2016,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     writePrefsNow(get());
   },
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
+  setScientificValidationOpen: (scientificValidationOpen) =>
+    set({ scientificValidationOpen }),
   openWizard: (tab, subMode) =>
     set((state) => ({
       wizardState: {
@@ -2596,10 +2717,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({
       notes: [note, ...state.notes],
       activeNoteId: note.id,
+      dirtyNoteIds: state.dirtyNoteIds.includes(note.id)
+        ? state.dirtyNoteIds
+        : [...state.dirtyNoteIds, note.id],
       sidebarTab: "notes",
       leftSidebarOpen: true,
     }));
     schedulePersistDocs(get, set);
+    schedulePersistNoteToVault(note, get, set);
   },
 
   createNoteWithContent: (title, content, tags = ["ai-triage"]) => {
@@ -2615,10 +2740,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((state) => ({
       notes: [note, ...state.notes],
       activeNoteId: id,
+      dirtyNoteIds: state.dirtyNoteIds.includes(id)
+        ? state.dirtyNoteIds
+        : [...state.dirtyNoteIds, id],
       sidebarTab: "notes",
       leftSidebarOpen: true,
     }));
     schedulePersistDocs(get, set);
+    schedulePersistNoteToVault(note, get, set);
     return note;
   },
 
@@ -2806,18 +2935,32 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     };
     set((state) => ({
       notes: state.notes.map((n) => (n.id === enriched.id ? enriched : n)),
+      dirtyNoteIds: state.dirtyNoteIds.includes(enriched.id)
+        ? state.dirtyNoteIds
+        : [...state.dirtyNoteIds, enriched.id],
     }));
     schedulePersistDocs(get, set);
+    schedulePersistNoteToVault(enriched, get, set);
   },
 
   deleteNote: (id) => {
     const deleted = get().notes.find((n) => n.id === id);
     if (!deleted) return;
+    const prevTimer = noteDiskTimers.get(id);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      noteDiskTimers.delete(id);
+    }
+    pendingNoteWrites.delete(id);
     set((state) => {
       const notes = state.notes.filter((n) => n.id !== id);
       const activeNoteId =
         state.activeNoteId === id ? (notes[0]?.id ?? null) : state.activeNoteId;
-      return { notes, activeNoteId };
+      return {
+        notes,
+        activeNoteId,
+        dirtyNoteIds: state.dirtyNoteIds.filter((nid) => nid !== id),
+      };
     });
     get().addToast({
       kind: "info",
@@ -2829,12 +2972,232 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set((state) => ({
             notes: [deleted, ...state.notes],
             activeNoteId: deleted.id,
+            dirtyNoteIds: state.dirtyNoteIds.includes(deleted.id)
+              ? state.dirtyNoteIds
+              : [...state.dirtyNoteIds, deleted.id],
           }));
           schedulePersistDocs(get, set);
+          schedulePersistNoteToVault(deleted, get, set);
         },
       },
     });
     schedulePersistDocs(get, set);
+  },
+
+  appendToTodaysNote: (sectionMarkdown, linkedConstructName, switchToNotebook = false) => {
+    const now = new Date();
+    const yyyy = now.getFullYear();
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const dd = String(now.getDate()).padStart(2, "0");
+    const hh = String(now.getHours()).padStart(2, "0");
+    const min = String(now.getMinutes()).padStart(2, "0");
+    const todayStr = `${yyyy}-${mm}-${dd}`;
+    const todayTitle = `${todayStr} — Lab Notebook`;
+    const todayId = `note-daily-${todayStr}`;
+    const nowIso = now.toISOString();
+    const timeTag = `${hh}:${min}`;
+
+    const trimmedSection = sectionMarkdown.trim();
+    const formattedSection = /^#{2,3}\s+/.test(trimmedSection)
+      ? /^#{2,3}\s+\[\d{2}:\d{2}\]/.test(trimmedSection)
+        ? trimmedSection
+        : trimmedSection.replace(/^(#{2,3})\s+/, `$1 [${timeTag}] `)
+      : `### [${timeTag}] Lab Entry\n\n${trimmedSection}`;
+
+    const state = get();
+    const existing = state.notes.find(
+      (n) =>
+        n.id === todayId ||
+        n.title.trim().toLowerCase() === todayTitle.toLowerCase(),
+    );
+
+    let targetNote: LabNote;
+    let nextNotes: LabNote[];
+
+    if (existing) {
+      const baseBody = existing.content.trimEnd();
+      const nextContent = baseBody
+        ? `${baseBody}\n\n---\n\n${formattedSection}\n`
+        : `# ${existing.title}\n\n${formattedSection}\n`;
+      const links = extractWikilinks(nextContent);
+      if (
+        linkedConstructName &&
+        !links.some((l) => l.toLowerCase() === linkedConstructName.toLowerCase())
+      ) {
+        links.push(linkedConstructName);
+      }
+      targetNote = {
+        ...existing,
+        content: nextContent,
+        updatedAt: nowIso,
+        linkedConstructNames: links,
+      };
+      nextNotes = state.notes.map((n) => (n.id === existing.id ? targetNote : n));
+    } else {
+      const nextContent = `# ${todayTitle}\n\n${formattedSection}\n`;
+      const links = extractWikilinks(nextContent);
+      if (
+        linkedConstructName &&
+        !links.some((l) => l.toLowerCase() === linkedConstructName.toLowerCase())
+      ) {
+        links.push(linkedConstructName);
+      }
+      targetNote = {
+        id: todayId,
+        title: todayTitle,
+        content: nextContent,
+        tags: ["daily-log", todayStr],
+        updatedAt: nowIso,
+        linkedConstructNames: links,
+      };
+      nextNotes = [targetNote, ...state.notes];
+    }
+
+    set((prev) => ({
+      notes: nextNotes,
+      activeNoteId: targetNote.id,
+      dirtyNoteIds: prev.dirtyNoteIds.includes(targetNote.id)
+        ? prev.dirtyNoteIds
+        : [...prev.dirtyNoteIds, targetNote.id],
+      ...(switchToNotebook ? { viewMode: "notebook" as ViewMode } : {}),
+    }));
+
+    if (switchToNotebook) {
+      writePrefsNow(get());
+    }
+    schedulePersistDocs(get, set);
+    schedulePersistNoteToVault(targetNote, get, set);
+
+    get().addToast({
+      kind: "success",
+      title: `Logged to ${todayTitle}`,
+      description: linkedConstructName
+        ? `Linked [[@${linkedConstructName}]] at ${timeTag}`
+        : `Appended timestamped entry at ${timeTag}`,
+      ...(!switchToNotebook
+        ? {
+            action: {
+              label: "Open Notebook",
+              onClick: () => get().setViewMode("notebook"),
+            },
+          }
+        : {}),
+    });
+
+    return targetNote;
+  },
+
+  saveBenchGelAsset: async (file, invokeOpt) => {
+    const rawName = (file.name || "bench-gel.png").trim();
+    const extMatch = /\.([a-zA-Z0-9]+)$/.exec(rawName);
+    const rawExt = extMatch ? extMatch[1].toLowerCase() : "";
+    const mimeRaw = (file.type || "").toLowerCase();
+
+    let canonicalExt: "png" | "jpg" | "webp" | null = null;
+    if (rawExt === "png" || mimeRaw === "image/png") canonicalExt = "png";
+    else if (rawExt === "jpg" || rawExt === "jpeg" || mimeRaw === "image/jpeg") canonicalExt = "jpg";
+    else if (rawExt === "webp" || mimeRaw === "image/webp") canonicalExt = "webp";
+
+    if (!canonicalExt) {
+      throw new Error("Unsupported bench gel image format. Use .png, .jpg, or .webp.");
+    }
+
+    const mimeType =
+      canonicalExt === "png"
+        ? "image/png"
+        : canonicalExt === "webp"
+          ? "image/webp"
+          : "image/jpeg";
+
+    const vaultFolderPath = get().vaultFolderPath;
+    const invokeFn = resolveVaultInvoke(invokeOpt);
+
+    if (vaultFolderPath && invokeFn) {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      if (bytes.byteLength > 12 * 1024 * 1024) {
+        throw new Error("Bench gel image exceeds 12 MiB vault asset limit.");
+      }
+      const stemRaw = rawName.replace(/\.[^.]+$/, "");
+      const safeStem = sanitizeFileName(stemRaw).slice(0, 48) || "bench-gel";
+      const fileName = `${Date.now()}-${safeStem}.${canonicalExt}`;
+      const relPath = `notes/assets/${fileName}`;
+      const absPath = `${vaultFolderPath.replace(/[/\\]+$/, "")}/${relPath}`;
+      await invokeFn("vault_write_file", {
+        path: absPath,
+        bytesBase64: bytesToBase64(bytes),
+      });
+      return relPath;
+    }
+
+    if (file.size > MAX_BENCH_GEL_BROWSER_BYTES) {
+      throw new Error(
+        "Bench gel image exceeds 2 MiB browser limit. Open a Desktop Vault Folder for larger images.",
+      );
+    }
+
+    if (typeof FileReader !== "undefined") {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") resolve(reader.result);
+          else reject(new Error("Failed to read image file"));
+        };
+        reader.onerror = () => reject(reader.error ?? new Error("Failed to read image file"));
+        reader.readAsDataURL(file);
+      });
+      if (isSafeRasterImageDataUrl(dataUrl)) {
+        return dataUrl;
+      }
+    }
+
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength > MAX_BENCH_GEL_BROWSER_BYTES) {
+      throw new Error(
+        "Bench gel image exceeds 2 MiB browser limit. Open a Desktop Vault Folder for larger images.",
+      );
+    }
+    const fallbackUrl = `data:${mimeType};base64,${bytesToBase64(bytes)}`;
+    if (!isSafeRasterImageDataUrl(fallbackUrl)) {
+      throw new Error("Invalid raster image data URL.");
+    }
+    return fallbackUrl;
+  },
+
+  loadBenchGelAssetDataUrl: async (assetPath, invokeOpt) => {
+    const trimmed = assetPath.trim();
+    if (!trimmed) return null;
+    if (isSafeRasterImageDataUrl(trimmed)) return trimmed;
+    if (!isSafeVaultAssetPath(trimmed)) return null;
+
+    const vaultFolderPath = get().vaultFolderPath;
+    const invokeFn = resolveVaultInvoke(invokeOpt);
+    if (!vaultFolderPath || !invokeFn) return null;
+
+    const root = vaultFolderPath.replace(/[/\\]+$/, "");
+    const fullPath =
+      trimmed.startsWith(`${root}/`) || trimmed.startsWith(`${root}\\`)
+        ? trimmed
+        : `${root}/${trimmed.replace(/^[/\\]+/, "")}`;
+
+    const lower = trimmed.toLowerCase();
+    const mimeType = lower.endsWith(".png")
+      ? "image/png"
+      : lower.endsWith(".webp")
+        ? "image/webp"
+        : "image/jpeg";
+
+    try {
+      const payload = await invokeFn<{ bytesBase64?: string }>("vault_read_file", {
+        path: fullPath,
+      });
+      if (!payload?.bytesBase64) return null;
+      const dataUrl = `data:${mimeType};base64,${payload.bytesBase64}`;
+      return isSafeRasterImageDataUrl(dataUrl) ? dataUrl : null;
+    } catch {
+      return null;
+    }
   },
 
   importFiles: async (fileList) => {
@@ -3184,12 +3547,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setVaultFolderPath: (path) => {
+    if (!path) {
+      activeVaultInvoke = null;
+      cancelAllNoteDiskWrites();
+    }
     saveSessionVaultFolderPath(path);
     set({ vaultFolderPath: path });
   },
 
   openVaultFolder: async (folderPath, invoke) => {
     saveSessionVaultFolderPath(folderPath);
+    activeVaultInvoke = invoke;
     set({ vaultFolderPath: folderPath });
     try {
       const entries = await invoke<
@@ -3252,12 +3620,89 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }));
       }
 
+      const noteCandidates = entries.filter(
+        (e) =>
+          !e.isDir &&
+          e.sizeBytes <= 4 * 1024 * 1024 &&
+          /^notes\/.*\.md$/i.test(e.relativePath || "") &&
+          !/^notes\/assets\//i.test(e.relativePath || ""),
+      );
+
+      const loadedNotes: Array<{ note: LabNote; path: string }> = [];
+      const utf8Decoder = new TextDecoder();
+      for (const entry of noteCandidates) {
+        try {
+          const payload = await invoke<{
+            path: string;
+            name: string;
+            bytesBase64: string;
+          }>("vault_read_file", { path: entry.path });
+          const rawText = utf8Decoder.decode(base64ToBytes(payload.bytesBase64));
+          const parsed = parseLabNoteMarkdown(rawText, {
+            fileName: entry.relativePath || entry.name,
+            updatedAt: entry.modifiedMs
+              ? new Date(entry.modifiedMs).toISOString()
+              : undefined,
+          });
+          loadedNotes.push({ note: parsed, path: entry.path });
+        } catch {
+          // Skip unreadable individual note file cleanly
+        }
+      }
+
+      if (loadedNotes.length > 0) {
+        set((state) => {
+          const dirtySet = new Set(state.dirtyNoteIds);
+          const existingMap = new Map(state.notes.map((n) => [n.id, n]));
+          const nextFiles = { ...state.noteFilesById };
+          const incomingById = new Map<string, LabNote>();
+
+          for (const item of loadedNotes) {
+            nextFiles[item.note.id] = item.path;
+            const existing = existingMap.get(item.note.id);
+            if (existing && dirtySet.has(existing.id)) {
+              continue;
+            }
+            if (existing) {
+              const existingMs = Date.parse(existing.updatedAt) || 0;
+              const diskMs = Date.parse(item.note.updatedAt) || 0;
+              if (existingMs > diskMs) {
+                continue;
+              }
+            }
+            incomingById.set(item.note.id, item.note);
+          }
+
+          const updatedExisting = state.notes.map((n) => incomingById.get(n.id) ?? n);
+          const existingIds = new Set(state.notes.map((n) => n.id));
+          const brandNew = loadedNotes
+            .filter((item) => !existingIds.has(item.note.id))
+            .map((item) => item.note);
+          const mergedNotes = [...brandNew, ...updatedExisting];
+          const activeNoteId =
+            state.activeNoteId && mergedNotes.some((n) => n.id === state.activeNoteId)
+              ? state.activeNoteId
+              : (mergedNotes[0]?.id ?? null);
+
+          return {
+            notes: mergedNotes,
+            activeNoteId,
+            noteFilesById: nextFiles,
+          };
+        });
+        schedulePersistDocs(get, set);
+      }
+
       get().addToast({
-        kind: loaded.length > 0 ? "success" : "info",
+        kind: loaded.length > 0 || loadedNotes.length > 0 ? "success" : "info",
         title:
           loaded.length > 0
-            ? `Opened vault folder (${loaded.length} construct${loaded.length === 1 ? "" : "s"})`
-            : "Vault folder linked",
+            ? `Opened vault folder (${loaded.length} construct${loaded.length === 1 ? "" : "s"}${
+                loadedNotes.length > 0 ? ` · ${loadedNotes.length} note${loadedNotes.length === 1 ? "" : "s"}` : ""
+              })`
+            : loadedNotes.length > 0
+              ? `Opened vault folder (${loadedNotes.length} note${loadedNotes.length === 1 ? "" : "s"})`
+              : "Vault folder linked",
         description: folderPath,
       });
       return loaded.length;
@@ -3424,6 +3869,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   flushPersistence: () => {
+    if (pendingNoteWrites.size > 0 || noteDiskTimers.size > 0) {
+      const pendingIds = Array.from(
+        new Set([...noteDiskTimers.keys(), ...pendingNoteWrites.keys()]),
+      );
+      for (const timer of noteDiskTimers.values()) {
+        clearTimeout(timer);
+      }
+      noteDiskTimers.clear();
+      for (const noteId of pendingIds) {
+        void flushSingleNoteWriteToVault(noteId, get, set);
+      }
+    }
     if (!pendingDocWrite && !docSaveTimer) return;
     cancelScheduledDocSave();
     const res = writeDocsNow(get());
@@ -3808,6 +4265,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   resetStarterVault: () => {
     // 1. Cancel any queued save timer & invalidate in-flight file imports
     cancelScheduledDocSave();
+    cancelAllNoteDiskWrites();
+    activeVaultInvoke = null;
     importGenerationCounter += 1;
 
     // 2. Preserve a pre-reset recovery snapshot in localStorage (best-effort)
@@ -3836,6 +4295,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       oligos,
       notes,
       activeNoteId: notes[0].id,
+      noteFilesById: {},
+      dirtyNoteIds: [],
       activeEnzymes: DEFAULT_ACTIVE_ENZYMES,
       customFeatures: [],
       customEnzymeSets: [],

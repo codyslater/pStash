@@ -1,5 +1,6 @@
 pub mod agent_setup;
 pub mod crispr_offtarget;
+pub mod deep_link;
 pub mod fs_vault;
 pub mod integrations;
 pub mod mcp_bridge;
@@ -9,6 +10,7 @@ pub mod pty_terminal;
 pub mod updater;
 
 use agent_setup::HttpMcpManager;
+use deep_link::{collect_cli_deep_links, PendingDeepLinks};
 use fs_vault::ApprovedVaultScope;
 use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
 use migration_probe::ApprovedReadScope;
@@ -17,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_deep_link::DeepLinkExt;
 
 const SUPPORTED_OPEN_EXTS: &[&str] = &[
     "dna", "rna", "prot", "ftrs", "gb", "gbk", "genbank", "gp", "gbff", "ape", "ma4", "pa4",
@@ -209,11 +212,13 @@ pub fn run() {
     let bridge_state = Arc::new(BridgeState::new(ws_port));
     let bridge_for_setup = Arc::clone(&bridge_state);
     let cli_files = collect_cli_open_files();
+    let cli_deep_links = collect_cli_deep_links();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(PtyManager::new())
         .manage(HttpMcpManager::new())
         .manage(ApprovedVaultScope::new())
@@ -221,6 +226,7 @@ pub fn run() {
         .manage(integrations::IntegrationHttpClient::new())
         .manage(bridge_state)
         .manage(PendingOpenFiles::default())
+        .manage(PendingDeepLinks::default())
         .setup(move |app| {
             // Attach native menu bar
             if let Ok(menu) = build_native_menu(app.handle()) {
@@ -247,10 +253,32 @@ pub fn run() {
                 let _ = app.emit("pstash://open-files", &cli_files);
             }
 
+            // Register protocol schemes in dev/Linux mode and wire pstash:// deep-link listener
+            #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
+            {
+                let _ = app.deep_link().register_all();
+            }
+
+            if !cli_deep_links.is_empty() {
+                deep_link::handle_incoming_deep_links(app.handle(), cli_deep_links);
+            }
+
+            if let Ok(Some(current_urls)) = app.deep_link().get_current() {
+                let urls: Vec<String> = current_urls.into_iter().map(|u| u.to_string()).collect();
+                deep_link::handle_incoming_deep_links(app.handle(), urls);
+            }
+
+            let app_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                let urls: Vec<String> = event.urls().into_iter().map(|u| u.to_string()).collect();
+                deep_link::handle_incoming_deep_links(&app_handle, urls);
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_pending_open_files,
+            deep_link::get_pending_deep_links,
             fs_vault::vault_pick_folder,
             fs_vault::vault_read_dir,
             fs_vault::vault_read_file,
@@ -290,12 +318,17 @@ pub fn run() {
     app.run(|app_handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Opened { urls } => {
-            let paths: Vec<String> = urls
-                .into_iter()
-                .filter_map(|url| url.to_file_path().ok())
-                .filter(|p| is_supported_open_file(p))
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
+            let mut paths: Vec<String> = Vec::new();
+            let mut deep_links: Vec<String> = Vec::new();
+            for url in urls {
+                if url.scheme().eq_ignore_ascii_case("pstash") {
+                    deep_links.push(url.to_string());
+                } else if let Ok(path) = url.to_file_path() {
+                    if is_supported_open_file(&path) {
+                        paths.push(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
             if !paths.is_empty() {
                 app_handle.state::<ApprovedReadScope>().approve_paths(&paths);
                 app_handle.state::<PendingOpenFiles>().push_paths(paths.clone());
@@ -304,6 +337,9 @@ pub fn run() {
                     let _ = window.unminimize();
                     let _ = window.set_focus();
                 }
+            }
+            if !deep_links.is_empty() {
+                deep_link::handle_incoming_deep_links(app_handle, deep_links);
             }
         }
         tauri::RunEvent::Exit => {

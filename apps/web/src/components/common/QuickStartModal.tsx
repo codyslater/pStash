@@ -7,6 +7,7 @@ import {
   Compass,
   FileUp,
   GitMerge,
+  ShieldCheck,
   Sparkles,
   Terminal,
   X,
@@ -22,6 +23,7 @@ export interface QuickStartModalProps {
   onTryMigrationWizard: () => void;
   onTryCommandPalette: () => void;
   onTryBioConsole: () => void;
+  onOpenScientificValidation?: () => void;
 }
 
 export const QuickStartModal: React.FC<QuickStartModalProps> = ({
@@ -32,6 +34,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
   onTryMigrationWizard,
   onTryCommandPalette,
   onTryBioConsole,
+  onOpenScientificValidation,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -262,17 +265,36 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
               : "bg-slate-50 border-slate-200"
           }`}
         >
-          <button
-            type="button"
-            onClick={() => onClose(true)}
-            className={`text-xs font-medium cursor-pointer ${
-              isDark
-                ? "text-slate-400 hover:text-slate-200"
-                : "text-slate-600 hover:text-slate-900"
-            }`}
-          >
-            Skip tour
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onClose(true)}
+              className={`text-xs font-medium cursor-pointer ${
+                isDark
+                  ? "text-slate-400 hover:text-slate-200"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Skip tour
+            </button>
+            {onOpenScientificValidation && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose(true);
+                  onOpenScientificValidation();
+                }}
+                className={`text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  isDark
+                    ? "text-emerald-300 hover:text-emerald-200"
+                    : "text-emerald-700 hover:text-emerald-800"
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Scientific Validation
+              </button>
+            )}
+          </div>
 
           <div className="flex items-center gap-2">
             {step > 0 && (

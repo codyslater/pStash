@@ -1,8 +1,10 @@
 import React, { useState } from "react";
 import {
+  ArrowLeftRight,
   BookOpen,
   CheckCircle2,
   Cloud,
+  Eye,
   HardDrive,
   Key,
   Loader2,
@@ -12,6 +14,8 @@ import {
 } from "lucide-react";
 import {
   NotionClient,
+  type NotionDatabaseSyncResult,
+  type NotionSyncDirection,
   type NotionTargetSummary,
 } from "@pstash/bio-core";
 import {
@@ -22,6 +26,7 @@ import {
   loadGoogleOAuthSession,
   saveGoogleOAuthSession,
 } from "../../lib/ai-client";
+import { rasterizeConstructMapPng } from "../../lib/snapshot-png";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { getTauriInvoke } from "../common";
 
@@ -39,10 +44,17 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   const setNotionConfig = useWorkbenchStore((s) => s.setNotionConfig);
   const googleConfig = useWorkbenchStore((s) => s.googleConfig);
   const setGoogleConfig = useWorkbenchStore((s) => s.setGoogleConfig);
+  const constructs = useWorkbenchStore((s) => s.constructs);
+  const verificationReports = useWorkbenchStore((s) => s.verificationReports);
+  const addConstruct = useWorkbenchStore((s) => s.addConstruct);
   const addToast = useWorkbenchStore((s) => s.addToast);
 
   const [testingNotion, setTestingNotion] = useState(false);
   const [notionTargets, setNotionTargets] = useState<NotionTargetSummary[]>([]);
+  const [uploadMapPngOnSync, setUploadMapPngOnSync] = useState(true);
+  const [syncDirection, setSyncDirection] = useState<NotionSyncDirection>("both");
+  const [notionSyncBusy, setNotionSyncBusy] = useState<"preview" | "sync" | null>(null);
+  const [dbSyncResult, setDbSyncResult] = useState<NotionDatabaseSyncResult | null>(null);
   const [testingGoogle, setTestingGoogle] = useState(false);
   const [oauthBusy, setOauthBusy] = useState<"google" | null>(null);
   const [googleClientId, setGoogleClientId] = useState(() => loadGoogleOAuthSession().clientId ?? "");
@@ -106,6 +118,58 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
       });
     } finally {
       setTestingNotion(false);
+    }
+  };
+
+  const handleNotionDbSync = async (dryRun: boolean) => {
+    if (!notionConfig.token.trim()) {
+      addToast({ kind: "info", title: "Paste a Notion Internal Integration token first" });
+      return;
+    }
+    if (!notionConfig.defaultParentId.trim()) {
+      addToast({
+        kind: "info",
+        title: "Select or enter a Notion Database ID first",
+        description: "Click 'Test & List Pages' or paste a target Notion Database ID.",
+      });
+      return;
+    }
+    setNotionSyncBusy(dryRun ? "preview" : "sync");
+    try {
+      const client = new NotionClient(notionConfig.token, createIntegrationTransport());
+      const result = await client.syncConstructsWithNotionDatabase({
+        databaseId: notionConfig.defaultParentId.trim(),
+        constructs,
+        verificationById: verificationReports,
+        direction: syncDirection,
+        dryRun,
+        createMissingColumns: true,
+        renderMapPng:
+          !dryRun && uploadMapPngOnSync
+            ? async (construct) => rasterizeConstructMapPng(construct, { theme: "light" })
+            : undefined,
+      });
+      setDbSyncResult(result);
+      if (!dryRun && result.pulledConstructs.length > 0) {
+        for (const pulled of result.pulledConstructs) {
+          addConstruct(pulled, false);
+        }
+      }
+      addToast({
+        kind: "success",
+        title: dryRun
+          ? `Dry Run Preview: ${result.databaseTitle ?? "Notion DB"}`
+          : `Synced ${result.databaseTitle ?? "Notion DB"}`,
+        description: `Created ${result.created} · Updated ${result.updated} · Pulled ${result.pulled}${result.conflicts > 0 ? ` · Conflicts ${result.conflicts}` : ""}`,
+      });
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: dryRun ? "Notion sync preview failed" : "Notion database sync failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setNotionSyncBusy(null);
     }
   };
 
@@ -452,6 +516,134 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
               <option value="database">Database (Plasmid Registry)</option>
             </select>
           </div>
+        </div>
+
+        {/* Two-Way Database Sync (Benchling-Style Registry Sync) */}
+        <div
+          className={`p-3 rounded-lg border space-y-2.5 ${
+            isDark ? "border-indigo-500/25 bg-indigo-950/15" : "border-indigo-200 bg-indigo-50/50"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium inline-flex items-center gap-1.5">
+              <ArrowLeftRight className="w-3.5 h-3.5 text-indigo-400" />
+              Two-Way Database Sync (Benchling-Style Registry Sync)
+            </span>
+            <span className={`text-[11px] font-mono ${mutedText}`}>
+              {constructs.length} construct(s)
+            </span>
+          </div>
+
+          {notionConfig.defaultParentType !== "database" && (
+            <p className="text-[11px] text-amber-400">
+              Select a <code className="font-mono">[DATABASE]</code> target above or set Parent
+              Type to Database for registry sync.
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-2 text-[11px] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={uploadMapPngOnSync}
+                onChange={(e) => setUploadMapPngOnSync(e.target.checked)}
+              />
+              <span className={mutedText}>Upload Plasmid Map PNG on Sync</span>
+            </label>
+
+            <select
+              aria-label="Notion database sync direction"
+              value={syncDirection}
+              onChange={(e) =>
+                setSyncDirection(e.target.value as NotionSyncDirection)
+              }
+              className={`${inputClass} w-auto min-w-[150px]`}
+            >
+              <option value="both">Both (Push ↔ Pull)</option>
+              <option value="push">Push Only (pStash → DB)</option>
+              <option value="pull">Pull Only (DB → pStash)</option>
+            </select>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={notionSyncBusy !== null}
+              onClick={() => void handleNotionDbSync(true)}
+              className={`h-8 px-3 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                isDark
+                  ? "border-white/[0.12] bg-[#131722] text-slate-200 hover:bg-white/[0.06]"
+                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+              }`}
+            >
+              {notionSyncBusy === "preview" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Eye className="w-3.5 h-3.5" />
+              )}
+              Preview Diff (Dry Run)
+            </button>
+
+            <button
+              type="button"
+              disabled={notionSyncBusy !== null}
+              onClick={() => void handleNotionDbSync(false)}
+              className="h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {notionSyncBusy === "sync" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              Sync Constructs ↔ Notion DB
+            </button>
+          </div>
+
+          {dbSyncResult && (
+            <div
+              className={`p-2.5 rounded-md border text-[11px] space-y-1.5 ${
+                isDark ? "border-white/[0.08] bg-[#0B0D12]" : "border-slate-200 bg-white"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {dbSyncResult.dryRun ? "Dry Run Diff Preview" : "Sync Complete"}
+                  {dbSyncResult.databaseTitle ? ` · ${dbSyncResult.databaseTitle}` : ""}
+                </span>
+                <div className="flex flex-wrap items-center gap-2 font-mono">
+                  <span className="text-emerald-400">+{dbSyncResult.created} created</span>
+                  <span className="text-sky-400">~{dbSyncResult.updated} updated</span>
+                  <span className="text-violet-400">↓{dbSyncResult.pulled} pulled</span>
+                  {dbSyncResult.conflicts > 0 && (
+                    <span className="text-amber-400">!{dbSyncResult.conflicts} conflicts</span>
+                  )}
+                </div>
+              </div>
+              {dbSyncResult.ensuredColumns.length > 0 && (
+                <p className={mutedText}>
+                  {dbSyncResult.dryRun ? "Would add columns:" : "Ensured columns:"}{" "}
+                  {dbSyncResult.ensuredColumns.join(", ")}
+                </p>
+              )}
+              {dbSyncResult.items.some((it) => it.action !== "unchanged") && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {dbSyncResult.items
+                    .filter((it) => it.action !== "unchanged")
+                    .slice(0, 6)
+                    .map((it) => (
+                      <span
+                        key={`${it.action}-${it.constructId}-${it.name}`}
+                        className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                          isDark ? "bg-white/[0.06] text-slate-200" : "bg-slate-100 text-slate-700"
+                        }`}
+                      >
+                        [{it.action}] {it.name}
+                      </span>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

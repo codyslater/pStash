@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   Camera,
   ChevronDown,
   CircleDot,
@@ -12,6 +13,7 @@ import {
   GitMerge,
   HelpCircle,
   Keyboard,
+  Link2,
   Moon,
   PanelLeft,
   PanelRight,
@@ -21,13 +23,19 @@ import {
   Redo2,
   RefreshCw,
   Settings,
+  Share2,
+  ShieldCheck,
   Sparkles,
   Sun,
   Terminal,
   Undo2,
   X,
 } from "lucide-react";
-import type { Construct } from "@pstash/bio-core";
+import {
+  buildPStashDeepLink,
+  encodeEmbedConstructPayload,
+  type Construct,
+} from "@pstash/bio-core";
 import {
   type ExportFileFormat,
   type MapMode,
@@ -113,6 +121,11 @@ export const TitleBar: React.FC = () => {
   const setCollabModalOpen = useWorkbenchStore((s) => s.setCollabModalOpen);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
+  const setScientificValidationOpen = useWorkbenchStore(
+    (s) => s.setScientificValidationOpen,
+  );
+  const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
+  const addToast = useWorkbenchStore((s) => s.addToast);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
   const undo = useWorkbenchStore((s) => s.undo);
   const redo = useWorkbenchStore((s) => s.redo);
@@ -198,6 +211,7 @@ export const TitleBar: React.FC = () => {
     { id: "map", label: "Map", shortcut: formatShortcut("1", { alt: true, shift: true }) },
     { id: "split", label: "Split", shortcut: formatShortcut("2", { alt: true, shift: true }) },
     { id: "sequence", label: "Sequence", shortcut: formatShortcut("3", { alt: true, shift: true }) },
+    { id: "notebook", label: "Notebook", shortcut: formatShortcut("N", { mod: true, shift: true }) },
   ];
 
   const mapOptions: Array<{ id: MapMode; label: string; icon: React.ReactNode }> = [
@@ -552,7 +566,7 @@ export const TitleBar: React.FC = () => {
         <div
           role="group"
           aria-label="Workbench layout view"
-          className={`relative h-7 grid grid-cols-3 items-center p-0.5 rounded-lg border text-[11px] font-medium ${
+          className={`relative h-7 grid grid-cols-4 items-center p-0.5 rounded-lg border text-[11px] font-medium ${
             isDark
               ? "bg-[#0B0D12] border-white/[0.08]"
               : "bg-slate-200/70 border-slate-300/70"
@@ -560,7 +574,7 @@ export const TitleBar: React.FC = () => {
         >
           <span
             aria-hidden="true"
-            className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/3)] rounded-md transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+            className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0.5 w-[calc((100%-4px)/4)] rounded-md transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
               isDark ? "bg-[#1A1E2B] shadow-xs" : "bg-white shadow-xs"
             }`}
             style={{
@@ -590,6 +604,7 @@ export const TitleBar: React.FC = () => {
                 }`}
               >
                 {opt.id === "split" && <Columns2 className="w-3 h-3" />}
+                {opt.id === "notebook" && <BookOpen className="w-3 h-3" />}
                 <span>{opt.label}</span>
               </button>
             );
@@ -597,7 +612,7 @@ export const TitleBar: React.FC = () => {
         </div>
 
         {/* Map Mode Switch (Circular / Linear) */}
-        {viewMode !== "sequence" && (
+        {viewMode !== "sequence" && viewMode !== "notebook" && (
           <div
             role="group"
             aria-label="Map projection"
@@ -860,6 +875,71 @@ export const TitleBar: React.FC = () => {
                     </span>
                   </button>
                 )}
+                <div
+                  className={`my-1 border-t ${
+                    isDark ? "border-white/[0.08]" : "border-slate-200"
+                  }`}
+                />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    const url = buildPStashDeepLink({
+                      construct: activeConstruct.name,
+                      view: viewMode,
+                    });
+                    void copyToClipboard(url, "pstash:// deep link");
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                    isDark
+                      ? "text-slate-200 hover:bg-indigo-500/20 hover:text-white"
+                      : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Copy pstash:// Deep Link</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    try {
+                      const token = encodeEmbedConstructPayload(activeConstruct);
+                      const base =
+                        typeof window !== "undefined" &&
+                        /^https?:$/i.test(window.location.protocol)
+                          ? `${window.location.origin}${window.location.pathname}`
+                          : "https://jameshyojaelee.github.io/pStash/";
+                      void copyToClipboard(
+                        `${base}#embed=${token}`,
+                        "Read-only #embed link",
+                      );
+                    } catch (err) {
+                      addToast({
+                        kind: "warning",
+                        title: "Construct exceeds #embed URL limit",
+                        description:
+                          err instanceof Error
+                            ? err.message
+                            : "Use Notion PNG upload or pstash:// deep link instead.",
+                      });
+                    }
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                    isDark
+                      ? "text-slate-200 hover:bg-indigo-500/20 hover:text-white"
+                      : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Share2 className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Copy Read-Only #embed Link</span>
+                  </span>
+                </button>
               </div>
             )}
           </div>
@@ -1119,6 +1199,22 @@ export const TitleBar: React.FC = () => {
                 >
                   ?
                 </kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  setScientificValidationOpen(true);
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                  isDark
+                    ? "text-slate-200 hover:bg-indigo-500/20"
+                    : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Scientific Validation &amp; Self-Test…</span>
               </button>
               <button
                 type="button"

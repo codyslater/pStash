@@ -19,6 +19,7 @@ import {
   type UiContextSnapshot,
   type VerificationReport,
   GoogleWorkspaceClient,
+  base64ToBytes,
   bytesToBase64,
   composeCloningPlan,
   decodeUtf8,
@@ -194,16 +195,21 @@ export function createIntegrationTransport(): HttpTransport {
             url: req.url,
             method: req.method,
             headers: req.headers,
-            body: req.body,
+            ...(req.body !== undefined ? { body: req.body } : {}),
+            ...(req.bodyBase64 !== undefined ? { bodyBase64: req.bodyBase64 } : {}),
           },
         },
       );
       return res;
     }
+    const rawBody =
+      req.bodyBase64 !== undefined
+        ? new Uint8Array(base64ToBytes(req.bodyBase64))
+        : req.body;
     const resp = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
-      body: req.body,
+      body: rawBody,
     });
     const headers: Record<string, string> = {};
     resp.headers?.forEach((v, k) => {
@@ -333,7 +339,7 @@ export function buildUiContextSnapshot(params: {
   activeConstructId: string | null;
   openTabIds: string[];
   selection: { start: number; end: number; wrapsOrigin?: boolean } | null;
-  viewMode: "map" | "split" | "sequence";
+  viewMode: "map" | "split" | "sequence" | "notebook";
   mapMode: "circular" | "linear";
   rightInspectorTab: string;
   verificationReports: Record<string, VerificationReport>;

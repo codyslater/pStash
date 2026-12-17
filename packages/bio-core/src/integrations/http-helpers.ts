@@ -2,7 +2,7 @@
  * Shared resilient HTTP helpers for Notion, Google Workspace, and AI integrations.
  */
 
-import { bytesToBase64, decodeUtf8 } from "../parsers/utils";
+import { base64ToBytes, bytesToBase64, decodeUtf8 } from "../parsers/utils";
 import type { HttpTransport, HttpTransportRequest, HttpTransportResponse } from "./notion";
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -105,10 +105,14 @@ export function parseJsonResponse<T>(providerLabel: string, res: HttpTransportRe
 
 export function createDefaultFetchTransport(): HttpTransport {
   return async (req) => {
+    const rawBody =
+      req.bodyBase64 !== undefined
+        ? new Uint8Array(base64ToBytes(req.bodyBase64))
+        : req.body;
     const res = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
-      body: req.body,
+      body: rawBody,
     });
     const headers: Record<string, string> = {};
     res.headers?.forEach((value, key) => {

@@ -216,12 +216,13 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 51 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(51);
+  it("registers all 52 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(52);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(51);
+    expect(names).toHaveLength(52);
+    expect(names).toContain("notion_sync_database");
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
@@ -697,6 +698,145 @@ describe("@pstash/mcp-server E2E", () => {
     expect(eventTypes.has("construct.created")).toBe(true);
     expect(eventTypes.has("verification.completed")).toBe(true);
     expect(eventTypes.has("migration.completed")).toBe(true);
+  });
+
+  it("executes notion_sync_database for dry-run preview, push, and pulling new Notion rows into the vault", async () => {
+    const missingTokenRes = await client.callTool({
+      name: "notion_sync_database",
+      arguments: { databaseId: "11111111-1111-1111-1111-111111111111" },
+    });
+    expect(missingTokenRes.isError).toBe(true);
+
+    const dbId = "11111111-2222-3333-4444-555555555555";
+    const schemaProps: Record<string, unknown> = {
+      Construct: { type: "title", title: {} },
+    };
+    const origFetch = globalThis.fetch;
+    const pushedTitles: string[] = [];
+
+    globalThis.fetch = (async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+      const bodyStr = typeof init?.body === "string" ? init.body : undefined;
+      const cleanPath = url.replace("https://api.notion.com/v1", "").split("?")[0];
+
+      if (cleanPath === `/databases/${dbId}` && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            id: dbId,
+            title: [{ plain_text: "MCP Registry DB" }],
+            properties: schemaProps,
+          }),
+          { status: 200 },
+        );
+      }
+      if (cleanPath === `/databases/${dbId}` && method === "PATCH") {
+        const patch = JSON.parse(bodyStr ?? "{}") as { properties: Record<string, Record<string, unknown>> };
+        for (const [k, v] of Object.entries(patch.properties)) {
+          schemaProps[k] = { type: Object.keys(v)[0], ...v };
+        }
+        return new Response(JSON.stringify({ id: dbId, properties: schemaProps }), { status: 200 });
+      }
+      if (cleanPath === `/databases/${dbId}/query` && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            has_more: false,
+            results: [
+              {
+                id: "notion-row-pull-1",
+                url: "https://notion.so/pull1",
+                last_edited_time: "2026-12-17T12:00:00.000Z",
+                properties: {
+                  Construct: { type: "title", title: [{ plain_text: "pMcpPulled" }] },
+                  "pStash ID": { type: "rich_text", rich_text: [{ plain_text: "mcp-pulled-1" }] },
+                  Topology: { type: "select", select: { name: "linear" } },
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (cleanPath === "/blocks/notion-row-pull-1/children" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            has_more: false,
+            results: [
+              {
+                type: "code",
+                code: {
+                  language: "plain text",
+                  rich_text: [{ plain_text: "ATGGTGAGCAAGGGCGAGGAGCTG" }],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (cleanPath === "/pages" && method === "POST") {
+        const body = JSON.parse(bodyStr ?? "{}") as {
+          properties: { Construct?: { title?: Array<{ text?: { content?: string } }> } };
+        };
+        const title = body.properties.Construct?.title?.[0]?.text?.content ?? "";
+        pushedTitles.push(title);
+        return new Response(
+          JSON.stringify({ id: `page-${pushedTitles.length}`, url: "https://notion.so/created" }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const dry = await callJsonTool<{
+        ok: boolean;
+        dryRun: boolean;
+        created: number;
+        pulled: number;
+        savedPaths: string[];
+      }>(client, "notion_sync_database", {
+        databaseId: dbId,
+        token: "ntn_mcp_test",
+        constructs: ["pUC19"],
+        direction: "both",
+        dryRun: true,
+      });
+      expect(dry.ok).toBe(true);
+      expect(dry.dryRun).toBe(true);
+      expect(dry.created).toBe(1);
+      expect(dry.pulled).toBe(1);
+      expect(dry.savedPaths).toEqual([]);
+      expect(pushedTitles).toHaveLength(0);
+
+      const applied = await callJsonTool<{
+        ok: boolean;
+        dryRun: boolean;
+        created: number;
+        pulled: number;
+        savedPaths: string[];
+        ensuredColumns: string[];
+      }>(client, "notion_sync_database", {
+        databaseId: dbId,
+        token: "ntn_mcp_test",
+        constructs: ["pUC19"],
+        direction: "both",
+        dryRun: false,
+      });
+      expect(applied.ok).toBe(true);
+      expect(applied.dryRun).toBe(false);
+      expect(applied.created).toBe(1);
+      expect(applied.pulled).toBe(1);
+      expect(pushedTitles).toEqual(["pUC19"]);
+      expect(applied.ensuredColumns).toContain("Deep Link");
+      expect(applied.savedPaths).toEqual(["pMcpPulled.pstash.json"]);
+      expect(fs.existsSync(path.join(vaultDir, "pMcpPulled.pstash.json"))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

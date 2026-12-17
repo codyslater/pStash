@@ -1,5 +1,5 @@
 /**
- * Registration of all 51 typed, Zod-validated pStash MCP tools.
+ * Registration of all 52 typed, Zod-validated pStash MCP tools.
  *
  * Every tool wraps deterministic `@pstash/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
@@ -170,6 +170,7 @@ export const ALL_TOOL_NAMES = [
   "rna_fold_mfe",
   "assay_analyze_plate",
   "assemble_sanger_contig",
+  "notion_sync_database",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -3656,6 +3657,111 @@ export function registerAllTools(
           referenceComparison: report.referenceComparison ?? null,
           summary: report.summary,
           ...(savedPath ? { savedPath } : {}),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 52. notion_sync_database
+  server.registerTool(
+    "notion_sync_database",
+    {
+      title: "Two-Way Sync Constructs with a Notion Database",
+      description:
+        "Inspect a Notion database schema, optionally create missing typed plasmid registry columns, preview diffs (--dry-run), push local vault constructs, and/or pull new Notion database rows back into the vault. Uses NOTION_API_KEY or PSTASH_NOTION_TOKEN env var if token is omitted.",
+      inputSchema: {
+        databaseId: z.string().min(1).describe("Target Notion database ID or URL"),
+        token: z
+          .string()
+          .optional()
+          .describe("Notion integration token (falls back to NOTION_API_KEY / PSTASH_NOTION_TOKEN)"),
+        direction: z
+          .enum(["push", "pull", "both"])
+          .optional()
+          .default("both")
+          .describe("Sync direction: push, pull, or both"),
+        dryRun: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Preview diff without writing to Notion or local vault"),
+        createMissingColumns: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Ensure missing typed registry columns exist on the Notion database"),
+        conflictPolicy: z
+          .enum(["local_wins", "notion_wins", "skip"])
+          .optional()
+          .default("local_wins")
+          .describe("Conflict resolution policy when both sides changed since Last Synced"),
+        constructs: z
+          .array(z.string().min(1))
+          .optional()
+          .describe("Optional subset of construct names, IDs, or vault paths to sync (defaults to all constructs in vault)"),
+        savePulledToVault: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Save pulled Notion rows into the vault when dryRun is false"),
+      },
+    },
+    async (args) => {
+      try {
+        const token =
+          args.token?.trim() ||
+          process.env.NOTION_API_KEY?.trim() ||
+          process.env.PSTASH_NOTION_TOKEN?.trim();
+        if (!token) {
+          throw new Error(
+            "Notion token required (pass `token` or set NOTION_API_KEY / PSTASH_NOTION_TOKEN).",
+          );
+        }
+
+        const constructList =
+          args.constructs && args.constructs.length > 0
+            ? args.constructs.map((ref) => vault.loadConstruct(ref).construct)
+            : vault.loadExistingVaultState().constructs;
+
+        const client = new NotionClient(token);
+        const result = await client.syncConstructsWithNotionDatabase({
+          databaseId: args.databaseId,
+          constructs: constructList,
+          direction: args.direction,
+          dryRun: args.dryRun,
+          createMissingColumns: args.createMissingColumns,
+          conflictPolicy: args.conflictPolicy,
+        });
+
+        const savedPaths: string[] = [];
+        if (
+          !result.dryRun &&
+          args.savePulledToVault &&
+          (args.direction === "pull" || args.direction === "both") &&
+          result.pulledConstructs.length > 0
+        ) {
+          for (const pulled of result.pulledConstructs) {
+            const saved = vault.saveConstruct(pulled, { format: "pstash" });
+            savedPaths.push(saved.relativePath);
+            sync.emitConstructCreated(pulled, saved.absolutePath, true);
+          }
+        }
+
+        return okResult({
+          ok: true,
+          dryRun: result.dryRun,
+          databaseId: result.databaseId,
+          databaseTitle: result.databaseTitle,
+          titlePropertyName: result.titlePropertyName,
+          created: result.created,
+          updated: result.updated,
+          pulled: result.pulled,
+          conflicts: result.conflicts,
+          ensuredColumns: result.ensuredColumns,
+          savedPaths,
+          items: result.items,
         });
       } catch (err) {
         return errResult(err);

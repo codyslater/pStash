@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import {
   ArrowLeftRight,
+  BookPlus,
+  Check,
   Compass,
   Dna,
   FlaskConical,
@@ -10,6 +12,8 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import type { Construct, Primer } from "@pstash/bio-core";
+import { useWorkbenchStore } from "../../store/workbench-store";
 import type { CloningWizardModalProps, WizardTab } from "./types";
 import { getWizardTheme } from "./shared";
 import { GibsonWizard } from "./GibsonWizard";
@@ -97,7 +101,87 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(",");
 
-export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
+function buildCloningLogMarkdown(
+  construct: Construct,
+  tab: WizardTab,
+  primers?: Primer[],
+): string {
+  const methodLabel =
+    WIZARD_TABS.find((tb) => tb.id === tab)?.label ?? "Cloning Assembly";
+  const allPrimers =
+    primers && primers.length > 0 ? primers : construct.primers;
+  const latestHistory =
+    construct.history.length > 0
+      ? construct.history[construct.history.length - 1]
+      : null;
+
+  const lines: string[] = [
+    `### ${methodLabel} — [[@${construct.name}]]`,
+    "",
+    `- **Product:** [[@${construct.name}]] (${construct.sequence.length.toLocaleString()} bp, ${construct.topology}, ${construct.features.length} features)`,
+  ];
+
+  if (latestHistory) {
+    lines.push(`- **Operation:** ${latestHistory.summary}`);
+    if (latestHistory.parentNames && latestHistory.parentNames.length > 0) {
+      lines.push(
+        `- **Parent Lineage:** ${latestHistory.parentNames.map((p) => `[[@${p}]]`).join(" + ")}`,
+      );
+    }
+    if (latestHistory.enzymesUsed && latestHistory.enzymesUsed.length > 0) {
+      lines.push(`- **Enzymes:** ${latestHistory.enzymesUsed.join(", ")}`);
+    }
+  } else if (construct.history.length > 0) {
+    const parents = Array.from(
+      new Set(construct.history.flatMap((h) => h.parentNames ?? [])),
+    );
+    if (parents.length > 0) {
+      lines.push(
+        `- **Lineage:** ${parents.map((p) => `[[@${p}]]`).join(" → ")}`,
+      );
+    }
+  }
+
+  if (allPrimers.length > 0) {
+    lines.push(`- **Cloning Primers:** ${allPrimers.length} oligo(s)`);
+  }
+
+  lines.push("", `![[map:${construct.name}]]`);
+  if (allPrimers.length > 0) {
+    lines.push("", `![[oligos:${construct.name}]]`);
+  }
+
+  return lines.join("\n");
+}
+
+function buildBatchCloningLogMarkdown(
+  batchConstructs: Construct[],
+  primers: Primer[],
+): string {
+  const first = batchConstructs[0];
+  const lines: string[] = [
+    `### Combinatorial Batch Assembly (${batchConstructs.length} constructs)`,
+    "",
+    `- **Library Size:** ${batchConstructs.length} constructs · ${primers.length} deduplicated primers`,
+    `- **Products:** ${batchConstructs
+      .slice(0, 8)
+      .map((c) => `[[@${c.name}]] (${c.sequence.length.toLocaleString()} bp)`)
+      .join(", ")}${batchConstructs.length > 8 ? `, +${batchConstructs.length - 8} more` : ""}`,
+  ];
+  if (first) {
+    lines.push("", `![[map:${first.name}]]`);
+    if (primers.length > 0 || first.primers.length > 0) {
+      lines.push("", `![[oligos:${first.name}]]`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export const CloningWizardModal: React.FC<
+  CloningWizardModalProps & {
+    onLogToTodaysNote?: (sectionMarkdown: string, linkedConstructName?: string) => void;
+  }
+> = ({
   isOpen,
   initialTab = "golden_gate",
   initialSubMode,
@@ -111,10 +195,17 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
   onConstructCreated,
   onBatchCreated,
   onCopyCli,
+  onLogToTodaysNote,
 }) => {
   const t = getWizardTheme(theme);
   const titleId = useId();
   const [activeTab, setActiveTab] = useState<WizardTab>(initialTab);
+  const [lastCreated, setLastCreated] = useState<{
+    construct: Construct;
+    primers?: Primer[];
+  } | null>(null);
+  const [autoLogOnAssemble, setAutoLogOnAssemble] = useState(false);
+  const [loggedNotice, setLoggedNotice] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
@@ -227,6 +318,68 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
     }
   };
 
+  const emitLogToNote = (markdown: string, constructName?: string) => {
+    if (onLogToTodaysNote) {
+      onLogToTodaysNote(markdown, constructName);
+    } else {
+      useWorkbenchStore.getState().appendToTodaysNote(markdown, constructName);
+    }
+    setLoggedNotice(true);
+    setTimeout(() => setLoggedNotice(false), 1800);
+  };
+
+  const handleLogCurrent = () => {
+    const target = lastCreated?.construct ?? activeConstruct ?? constructs[0];
+    if (!target) return;
+    const primers =
+      lastCreated?.construct.id === target.id ? lastCreated.primers : target.primers;
+    const md = buildCloningLogMarkdown(target, activeTab, primers);
+    emitLogToNote(md, target.name);
+  };
+
+  const wrappedOnConstructCreated = (construct: Construct, primers?: Primer[]) => {
+    setLastCreated({ construct, primers });
+    onConstructCreated(construct, primers);
+    const md = buildCloningLogMarkdown(construct, activeTab, primers);
+    if (autoLogOnAssemble) {
+      emitLogToNote(md, construct.name);
+    } else {
+      useWorkbenchStore.getState().addToast({
+        kind: "info",
+        title: `Log ${construct.name} to Today's Note?`,
+        description: "Capture lineage, plasmid map & cloning oligos in ELN",
+        durationMs: 7500,
+        action: {
+          label: "Log to Today's Note",
+          onClick: () => emitLogToNote(md, construct.name),
+        },
+      });
+    }
+  };
+
+  const wrappedOnBatchCreated = onBatchCreated
+    ? (batchConstructs: Construct[], batchPrimers: Primer[]) => {
+        if (batchConstructs[0]) {
+          setLastCreated({ construct: batchConstructs[0], primers: batchPrimers });
+        }
+        onBatchCreated(batchConstructs, batchPrimers);
+        const md = buildBatchCloningLogMarkdown(batchConstructs, batchPrimers);
+        if (autoLogOnAssemble) {
+          emitLogToNote(md, batchConstructs[0]?.name);
+        } else if (batchConstructs[0]) {
+          useWorkbenchStore.getState().addToast({
+            kind: "info",
+            title: `Log ${batchConstructs.length} batch constructs to Today's Note?`,
+            durationMs: 7500,
+            action: {
+              label: "Log to Today's Note",
+              onClick: () => emitLogToNote(md, batchConstructs[0]?.name),
+            },
+          });
+        }
+      }
+    : undefined;
+
   const panelProps = {
     constructs,
     activeConstruct,
@@ -236,8 +389,8 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
     colorBlindSafe,
     theme,
     onClose,
-    onConstructCreated,
-    onBatchCreated,
+    onConstructCreated: wrappedOnConstructCreated,
+    onBatchCreated: wrappedOnBatchCreated,
     onCopyCli,
   };
 
@@ -294,8 +447,36 @@ export const CloningWizardModal: React.FC<CloningWizardModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <label
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium cursor-pointer select-none ${t.buttonSecondary}`}
+              title="Automatically append assembled construct lineage, map, and oligos to Today's Lab Note"
+            >
+              <input
+                type="checkbox"
+                checked={autoLogOnAssemble}
+                onChange={(e) => setAutoLogOnAssemble(e.target.checked)}
+                className="h-3 w-3 accent-indigo-500"
+              />
+              <span>Auto-log</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={!lastCreated && !activeConstruct && constructs.length === 0}
+              onClick={handleLogCurrent}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 ${t.buttonSecondary}`}
+              title="Log active/assembled construct lineage, map, and primers to Today's Lab Note"
+            >
+              {loggedNotice ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <BookPlus className="w-3.5 h-3.5" />
+              )}
+              <span>{loggedNotice ? "Logged" : "Log to Today's Note"}</span>
+            </button>
+
             <span
-              className={`hidden md:inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+              className={`hidden lg:inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
                 t.isDark
                   ? "bg-white/[0.04] border-white/10 text-slate-300"
                   : "bg-white border-slate-200 text-slate-600"

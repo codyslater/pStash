@@ -5,7 +5,10 @@ import type { Feature } from "../types/construct";
 import {
   GoogleWorkspaceClient,
   NotionClient,
+  buildCloningPlanNotionPayload,
   buildConstructNotionPayload,
+  buildElnNotionPayload,
+  createBioProposal,
   extractNotionId,
   markdownToNotionBlocks,
   normalizeNotionCodeLanguage,
@@ -13,7 +16,9 @@ import {
   refreshGoogleAccessToken,
   rowsToGoogleSheetsTsv,
   type HttpTransport,
-} from "./index";
+} from "../index";
+import { createDefaultFetchTransport } from "./http-helpers";
+import { base64ToBytes } from "../parsers/utils";
 
 describe("Notion Integration Hardening", () => {
   const baseConstruct = STARTER_PLASMIDS[0];
@@ -344,6 +349,523 @@ describe("Notion Integration Hardening", () => {
     ]);
     expect(nestedMd).toContain("- Step 1");
     expect(nestedMd).toContain("  1. Substep A");
+  });
+
+  it("uploads binary PNG maps via 2-step Notion File Upload API without byte corruption", async () => {
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80, 0x42,
+    ]);
+    const calls: Array<{ url: string; method: string; contentType?: string; body?: string; bodyBase64?: string }> = [];
+
+    const transport: HttpTransport = async (req) => {
+      calls.push({
+        url: req.url,
+        method: req.method,
+        contentType: req.headers["Content-Type"],
+        body: req.body,
+        bodyBase64: req.bodyBase64,
+      });
+      if (req.url.endsWith("/file_uploads") && req.method === "POST") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ id: "fu-map-123", status: "pending" }),
+        };
+      }
+      if (req.url.endsWith("/file_uploads/fu-map-123/send") && req.method === "POST") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ id: "fu-map-123", status: "uploaded" }),
+        };
+      }
+      return { status: 404, ok: false, text: "not found" };
+    };
+
+    const client = new NotionClient("ntn_upload_tok", transport, { maxRetries: 0 });
+    await expect(client.uploadFile("empty.png", "image/png", new Uint8Array(0))).rejects.toThrow(
+      /empty file/i,
+    );
+
+    const uploaded = await client.uploadFile('pUC19\r\n"map".png', "image/png", pngBytes);
+    expect(uploaded).toEqual({ id: "fu-map-123", status: "uploaded" });
+    expect(calls).toHaveLength(2);
+
+    const initBody = JSON.parse(calls[0].body ?? "{}") as {
+      mode: string;
+      filename: string;
+      content_type: string;
+    };
+    expect(initBody).toEqual({
+      mode: "single_part",
+      filename: "pUC19___map_.png",
+      content_type: "image/png",
+    });
+
+    const sendCall = calls[1];
+    expect(sendCall.body).toBeUndefined();
+    expect(sendCall.bodyBase64).toBeTruthy();
+    expect(sendCall.contentType).toMatch(/^multipart\/form-data; boundary=pstash_notion_/);
+
+    const rawMultipart = base64ToBytes(sendCall.bodyBase64!);
+    const headerMarker = new TextEncoder().encode("\r\n\r\n");
+    let headerEnd = -1;
+    for (let i = 0; i <= rawMultipart.length - headerMarker.length; i++) {
+      if (
+        rawMultipart[i] === headerMarker[0] &&
+        rawMultipart[i + 1] === headerMarker[1] &&
+        rawMultipart[i + 2] === headerMarker[2] &&
+        rawMultipart[i + 3] === headerMarker[3]
+      ) {
+        headerEnd = i + 4;
+        break;
+      }
+    }
+    expect(headerEnd).toBeGreaterThan(0);
+    const headerText = new TextDecoder().decode(rawMultipart.slice(0, headerEnd));
+    expect(headerText).toContain('name="file"; filename="pUC19___map_.png"');
+    expect(headerText).toContain("Content-Type: image/png");
+
+    // Raw PNG bytes (including 0x00, 0xFF, 0xFE, 0x80) survive intact inside multipart body
+    const extractedFileBytes = rawMultipart.slice(headerEnd, headerEnd + pngBytes.length);
+    expect(Array.from(extractedFileBytes)).toEqual(Array.from(pngBytes));
+
+    // Also verify createDefaultFetchTransport forwards bodyBase64 as raw Uint8Array to fetch
+    const origFetch = globalThis.fetch;
+    let capturedFetchBody: unknown;
+    globalThis.fetch = (async (
+      _url: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1],
+    ) => {
+      capturedFetchBody = init?.body;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const fetchTransport = createDefaultFetchTransport();
+      await fetchTransport({
+        url: "https://api.notion.com/v1/file_uploads/fu-1/send",
+        method: "POST",
+        headers: { "Content-Type": "multipart/form-data; boundary=abc" },
+        bodyBase64: Buffer.from(pngBytes).toString("base64"),
+      });
+      expect(capturedFetchBody).toBeInstanceOf(Uint8Array);
+      expect(Array.from(capturedFetchBody as Uint8Array)).toEqual(Array.from(pngBytes));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("embeds uploaded map image block, clickable pstash:// deep link, verification badge, and lineage in Notion payloads", () => {
+    const lineageConstruct = {
+      ...baseConstruct,
+      history: [
+        {
+          id: "hist-1",
+          timestamp: "2026-12-17T00:00:00.000Z",
+          operation: "golden_gate" as const,
+          summary: "Assembled reporter",
+          parentIds: ["p1", "p2"],
+          parentNames: ["pUC19_Backbone", "eGFP_Insert"],
+        },
+      ],
+    };
+
+    const payload = buildConstructNotionPayload(
+      lineageConstruct,
+      { page_id: "page-1" },
+      {
+        uploadedMapFileId: "fu-img-99",
+        embedViewerUrl: "https://pstash.org/viewer#embed=v1.abc",
+        verification: {
+          constructId: lineageConstruct.id,
+          constructName: lineageConstruct.name,
+          constructLength: lineageConstruct.sequence.length,
+          verifiedAt: "2026-12-17T00:00:00.000Z",
+          passed: true,
+          status: "verified",
+          coveragePercent: 100,
+          coverageIntervals: [],
+          alignments: [],
+          variants: [],
+          impactSummary: {
+            missense: 0,
+            nonsense: 0,
+            frameshift: 0,
+            inFrameIndel: 0,
+            silent: 0,
+            nonCoding: 0,
+          },
+          summary: "100% match",
+        },
+      },
+    );
+
+    const callout = payload.children[0] as {
+      type: string;
+      callout: { rich_text: Array<{ text: { content: string; link?: { url: string } } }> };
+    };
+    expect(callout.type).toBe("callout");
+    const calloutLinks = callout.callout.rich_text
+      .map((r) => r.text.link?.url)
+      .filter((u): u is string => Boolean(u));
+    expect(calloutLinks).toContain(
+      `pstash://open?construct=${encodeURIComponent(lineageConstruct.name)}&view=split`,
+    );
+    expect(calloutLinks).toContain("https://pstash.org/viewer#embed=v1.abc");
+    const calloutJoined = callout.callout.rich_text.map((r) => r.text.content).join("");
+    expect(calloutJoined).toContain("Verified (100.0% cov)");
+    expect(calloutJoined).toContain("pUC19_Backbone → eGFP_Insert");
+
+    const imageBlock = payload.children[1] as {
+      object: string;
+      type: string;
+      image: { type: string; file_upload: { id: string }; caption: Array<{ text: { content: string } }> };
+    };
+    expect(imageBlock.object).toBe("block");
+    expect(imageBlock.type).toBe("image");
+    expect(imageBlock.image.type).toBe("file_upload");
+    expect(imageBlock.image.file_upload.id).toBe("fu-img-99");
+    expect(imageBlock.image.caption[0].text.content).toContain(lineageConstruct.name);
+
+    const proposal = createBioProposal({
+      title: "Clone eGFP",
+      rationale: "Golden Gate kit",
+      source: "composer",
+      beforeConstruct: null,
+      afterConstruct: lineageConstruct,
+    });
+    const planPayload = buildCloningPlanNotionPayload(proposal, { page_id: "page-1" }, {
+      uploadedMapFileId: "fu-plan-1",
+    });
+    expect(planPayload.children[1].type).toBe("image");
+    expect(JSON.stringify(planPayload.children[0])).toContain("pstash://open?construct=");
+
+    const elnPayload = buildElnNotionPayload("Experiment 12", "## Notes\nAll colonies clean.", { page_id: "page-1" }, {
+      uploadedMapFileId: "fu-eln-1",
+      deepLink: "pstash://open?note=Experiment+12&view=notebook",
+    });
+    expect(elnPayload.children[0].type).toBe("callout");
+    expect(elnPayload.children[1].type).toBe("image");
+    expect(JSON.stringify(elnPayload.children[0])).toContain("pstash://open?note=Experiment+12");
+  });
+
+  it("performs 2-way Notion database sync: dry-run preview, schema creation, row create with map PNG, in-place update without duplicates, idempotency, pull, and conflicts", async () => {
+    const dbId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const dbPropertiesSchema: Record<string, Record<string, unknown>> = {
+      Plasmid: { id: "title", type: "title", title: {} },
+    };
+
+    interface StoredDbPage {
+      id: string;
+      url: string;
+      last_edited_time: string;
+      properties: Record<string, unknown>;
+      blocks: Array<Record<string, unknown>>;
+    }
+
+    const storedPages = new Map<string, StoredDbPage>();
+    storedPages.set("row-remote-only", {
+      id: "row-remote-only",
+      url: "https://notion.so/rowremote",
+      last_edited_time: "2026-12-17T10:00:00.000Z",
+      properties: {
+        Plasmid: { type: "title", title: [{ plain_text: "pNotionPulled" }] },
+        "pStash ID": { type: "rich_text", rich_text: [{ plain_text: "notion-pulled-1" }] },
+        "Length (bp)": { type: "number", number: 36 },
+        Topology: { type: "select", select: { name: "linear" } },
+        Verification: { type: "select", select: { name: "Verified" } },
+        Markers: { type: "multi_select", multi_select: [{ name: "KanR" }] },
+      },
+      blocks: [
+        {
+          id: "blk-seq-1",
+          type: "code",
+          code: {
+            language: "plain text",
+            rich_text: [{ plain_text: "ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTG" }],
+          },
+        },
+        {
+          id: "blk-note-1",
+          type: "paragraph",
+          paragraph: {
+            rich_text: [{ plain_text: "Pulled directly from wet-lab Notion registry." }],
+          },
+        },
+      ],
+    });
+
+    const methodLog: string[] = [];
+    let pageCounter = 1;
+    let uploadCounter = 1;
+
+    const transport: HttpTransport = async (req) => {
+      const urlPath = req.url.replace("https://api.notion.com/v1", "");
+      methodLog.push(`${req.method} ${urlPath}`);
+
+      if (urlPath === `/databases/${dbId}` && req.method === "GET") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            id: dbId,
+            title: [{ plain_text: "Lab Plasmid Registry" }],
+            properties: dbPropertiesSchema,
+          }),
+        };
+      }
+      if (urlPath === `/databases/${dbId}` && req.method === "PATCH") {
+        const patch = JSON.parse(req.body ?? "{}") as { properties: Record<string, Record<string, unknown>> };
+        for (const [k, v] of Object.entries(patch.properties)) {
+          const typeKey = Object.keys(v)[0];
+          dbPropertiesSchema[k] = { type: typeKey, ...v };
+        }
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ id: dbId, properties: dbPropertiesSchema }),
+        };
+      }
+      if (urlPath === `/databases/${dbId}/query` && req.method === "POST") {
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            has_more: false,
+            results: Array.from(storedPages.values()).map((p) => ({
+              id: p.id,
+              url: p.url,
+              last_edited_time: p.last_edited_time,
+              properties: p.properties,
+            })),
+          }),
+        };
+      }
+      if (urlPath === "/file_uploads" && req.method === "POST") {
+        const id = `fu-${uploadCounter++}`;
+        return { status: 200, ok: true, text: JSON.stringify({ id, status: "pending" }) };
+      }
+      if (urlPath.startsWith("/file_uploads/") && urlPath.endsWith("/send") && req.method === "POST") {
+        const id = urlPath.split("/")[2];
+        return { status: 200, ok: true, text: JSON.stringify({ id, status: "uploaded" }) };
+      }
+      if (urlPath === "/pages" && req.method === "POST") {
+        const body = JSON.parse(req.body ?? "{}") as {
+          properties: Record<string, unknown>;
+          children?: Array<Record<string, unknown>>;
+        };
+        const id = `row-created-${pageCounter++}`;
+        const url = `https://notion.so/${id}`;
+        storedPages.set(id, {
+          id,
+          url,
+          last_edited_time: "2026-12-17T10:05:00.000Z",
+          properties: body.properties,
+          blocks: body.children ?? [],
+        });
+        return { status: 200, ok: true, text: JSON.stringify({ id, url }) };
+      }
+      if (urlPath.startsWith("/pages/") && req.method === "PATCH") {
+        const id = decodeURIComponent(urlPath.replace("/pages/", ""));
+        const existing = storedPages.get(id);
+        if (!existing) return { status: 404, ok: false, text: "missing page" };
+        const body = JSON.parse(req.body ?? "{}") as { properties: Record<string, unknown> };
+        existing.properties = { ...existing.properties, ...body.properties };
+        return { status: 200, ok: true, text: JSON.stringify({ id, url: existing.url }) };
+      }
+      const cleanPath = urlPath.split("?")[0];
+      if (cleanPath.startsWith("/blocks/") && cleanPath.endsWith("/children") && req.method === "GET") {
+        const id = decodeURIComponent(cleanPath.split("/")[2]);
+        const existing = storedPages.get(id);
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({ has_more: false, results: existing?.blocks ?? [] }),
+        };
+      }
+      if (cleanPath.startsWith("/blocks/") && cleanPath.endsWith("/children") && req.method === "PATCH") {
+        const id = decodeURIComponent(cleanPath.split("/")[2]);
+        const existing = storedPages.get(id);
+        const body = JSON.parse(req.body ?? "{}") as { children: Array<Record<string, unknown>> };
+        existing?.blocks.push(...body.children);
+        return { status: 200, ok: true, text: JSON.stringify({ results: [] }) };
+      }
+      return { status: 404, ok: false, text: `Unhandled ${req.method} ${urlPath}` };
+    };
+
+    const client = new NotionClient("ntn_sync", transport, { maxRetries: 0 });
+    const localConstruct = createBaseConstruct({
+      id: "local-puc19",
+      name: "pUC19_Local",
+      sequence: baseConstruct.sequence,
+      topology: "circular",
+      updatedAt: "2026-12-17T09:00:00.000Z",
+    });
+
+    // 1. Dry-run preview does NOT mutate Notion DB or upload files
+    const dryRes = await client.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: [localConstruct],
+      direction: "both",
+      dryRun: true,
+      createMissingColumns: true,
+      renderMapPng: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    });
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.titlePropertyName).toBe("Plasmid");
+    expect(dryRes.ensuredColumns).toContain("pStash ID");
+    expect(dryRes.ensuredColumns).toContain("Deep Link");
+    expect(dryRes.created).toBe(1);
+    expect(dryRes.pulled).toBe(1);
+    expect(dryRes.updated).toBe(0);
+    expect(methodLog.some((m) => m.startsWith("PATCH ") || m.startsWith("POST /pages"))).toBe(false);
+    expect(methodLog.some((m) => m.includes("file_uploads"))).toBe(false);
+
+    // 2. Apply real 2-way sync (creates missing columns, creates local row w/ PNG map, pulls remote row)
+    methodLog.length = 0;
+    const applyRes = await client.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: [localConstruct],
+      direction: "both",
+      dryRun: false,
+      createMissingColumns: true,
+      renderMapPng: async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47]),
+    });
+    expect(applyRes.dryRun).toBe(false);
+    expect(applyRes.created).toBe(1);
+    expect(applyRes.pulled).toBe(1);
+    expect(applyRes.updated).toBe(0);
+    expect(applyRes.ensuredColumns).toHaveLength(9);
+    expect(applyRes.pulledConstructs).toHaveLength(1);
+    expect(applyRes.pulledConstructs[0].id).toBe("notion-pulled-1");
+    expect(applyRes.pulledConstructs[0].sequence).toBe("ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTG");
+    expect(applyRes.pulledConstructs[0].description).toContain("Pulled directly");
+
+    const createdRow = storedPages.get("row-created-1");
+    expect(createdRow).toBeDefined();
+    expect(createdRow!.blocks.some((b) => b.type === "image")).toBe(true);
+    expect(storedPages.size).toBe(2);
+
+    // 3. Re-sync with both constructs unchanged -> idempotent (0 created, 0 updated, 0 pulled)
+    const syncedVault = [localConstruct, applyRes.pulledConstructs[0]];
+    // Align remote row timestamps so it is not falsely treated as edited after sync
+    const pulledRemoteRow = storedPages.get("row-remote-only")!;
+    pulledRemoteRow.properties["Last Synced"] = { date: { start: new Date(Date.now() + 60_000).toISOString() } };
+    pulledRemoteRow.properties["GC %"] = { number: Number(
+      ((("ATGGTGAGCAAGGGCGAGGAGCTGTTCACCGGGGTG".match(/[GC]/g)?.length ?? 0) / 36) * 100).toFixed(1),
+    ) };
+    pulledRemoteRow.properties["Deep Link"] = {
+      url: "pstash://open?construct=pNotionPulled&view=split",
+    };
+    pulledRemoteRow.properties["Lineage"] = { rich_text: [] };
+
+    methodLog.length = 0;
+    const noopRes = await client.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: syncedVault,
+      direction: "both",
+      dryRun: false,
+    });
+    expect(noopRes.created).toBe(0);
+    expect(noopRes.updated).toBe(0);
+    expect(noopRes.pulled).toBe(0);
+    expect(methodLog.some((m) => m.includes("/pages"))).toBe(false);
+
+    // 4. Modify localConstruct -> updates existing Notion row IN-PLACE via PATCH /pages/{id} with zero duplicates
+    const editedLocal = {
+      ...localConstruct,
+      sequence: `${localConstruct.sequence}ACGTACGT`,
+      metadata: {
+        ...localConstruct.metadata,
+        updatedAt: new Date(Date.now() + 120_000).toISOString(),
+        inventory: { ...localConstruct.metadata.inventory, sequenceVerified: "verified" as const },
+      },
+    };
+    methodLog.length = 0;
+    const updateRes = await client.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: [editedLocal, applyRes.pulledConstructs[0]],
+      direction: "both",
+      dryRun: false,
+    });
+    expect(updateRes.created).toBe(0);
+    expect(updateRes.updated).toBe(1);
+    expect(storedPages.size).toBe(2);
+    expect(methodLog).toContain("PATCH /pages/row-created-1");
+    expect(methodLog).not.toContain("POST /pages");
+
+    // 5. Conflict detection when both remote and local changed after Last Synced
+    createdRow!.last_edited_time = new Date(Date.now() + 300_000).toISOString();
+    createdRow!.properties["Last Synced"] = { date: { start: new Date(Date.now() + 10_000).toISOString() } };
+    const conflictLocal = {
+      ...editedLocal,
+      sequence: `${editedLocal.sequence}TTTT`,
+      metadata: { ...editedLocal.metadata, updatedAt: new Date(Date.now() + 250_000).toISOString() },
+    };
+    const conflictSkip = await client.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: [conflictLocal, applyRes.pulledConstructs[0]],
+      direction: "both",
+      conflictPolicy: "skip",
+      dryRun: true,
+    });
+    expect(conflictSkip.conflicts).toBe(1);
+    expect(conflictSkip.items.some((it) => it.action === "conflict")).toBe(true);
+
+    // 6. Paginated /databases/{id}/query + conflictPolicy: "notion_wins"
+    let sawStartCursor = false;
+    const paginatedTransport: HttpTransport = async (req) => {
+      const urlPath = req.url.replace("https://api.notion.com/v1", "").split("?")[0];
+      if (urlPath === `/databases/${dbId}/query` && req.method === "POST") {
+        const body = JSON.parse(req.body ?? "{}") as { start_cursor?: string };
+        if (!body.start_cursor) {
+          return {
+            status: 200,
+            ok: true,
+            text: JSON.stringify({
+              has_more: true,
+              next_cursor: "cur-db-2",
+              results: [
+                {
+                  id: createdRow!.id,
+                  url: createdRow!.url,
+                  last_edited_time: createdRow!.last_edited_time,
+                  properties: createdRow!.properties,
+                },
+              ],
+            }),
+          };
+        }
+        sawStartCursor = body.start_cursor === "cur-db-2";
+        return {
+          status: 200,
+          ok: true,
+          text: JSON.stringify({
+            has_more: false,
+            results: [
+              {
+                id: pulledRemoteRow.id,
+                url: pulledRemoteRow.url,
+                last_edited_time: pulledRemoteRow.last_edited_time,
+                properties: pulledRemoteRow.properties,
+              },
+            ],
+          }),
+        };
+      }
+      return transport(req);
+    };
+    const paginatedClient = new NotionClient("ntn_sync", paginatedTransport, { maxRetries: 0 });
+    const notionWins = await paginatedClient.syncConstructsWithNotionDatabase({
+      databaseId: dbId,
+      constructs: [conflictLocal, applyRes.pulledConstructs[0]],
+      direction: "both",
+      conflictPolicy: "notion_wins",
+      dryRun: true,
+    });
+    expect(sawStartCursor).toBe(true);
+    expect(notionWins.conflicts).toBe(1);
+    expect(notionWins.pulled).toBe(1);
   });
 });
 

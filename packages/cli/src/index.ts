@@ -22,6 +22,7 @@ import { registerDomesticateCommand } from "./commands/domesticate";
 import { registerInspectCommand } from "./commands/inspect";
 import { registerInstallAgentCommand } from "./commands/install-agent";
 import { registerMigrateCommand } from "./commands/migrate";
+import { registerNotionSyncCommand } from "./commands/notion-sync";
 import { registerPrimersCommand } from "./commands/primers";
 import { registerVerifyCommand } from "./commands/verify";
 import { registerWorkspaceCommands } from "./commands/workspace";
@@ -48,6 +49,11 @@ export {
   syncVerificationCompleted,
 } from "./sync-client";
 export { maybeConvertBinaryPlist, probeLocalInstallations } from "./migrate-paths";
+export {
+  runNotionSync,
+  type NotionSyncCliOptions,
+  type NotionSyncCliResult,
+} from "./commands/notion-sync";
 export {
   INSTALL_AGENT_TARGETS,
   mergeCodexTomlConfig,
@@ -97,6 +103,7 @@ export function createProgram(): Command {
   registerCodonOptCommand(program);
   registerDiffCommand(program);
   registerMigrateCommand(program);
+  registerNotionSyncCommand(program);
   registerInstallAgentCommand(program);
   registerWorkspaceCommands(program);
 

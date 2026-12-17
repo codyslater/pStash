@@ -17,12 +17,15 @@ import {
   Download,
   Edit3,
   Eye,
+  Maximize2,
   Plus,
   Search,
   Tag,
   Trash2,
   X,
 } from "lucide-react";
+import { useWorkbenchStore } from "../../store/workbench-store";
+import { parseBioEmbedToken } from "../eln/eln-utils";
 import {
   type LabNote,
   type LabNotesPanelProps,
@@ -444,6 +447,7 @@ function MarkdownPreview({
   onOpenConstructByName,
   onOpenRegistryEntity,
   onToggleTaskLine,
+  onExpandToNotebook,
 }: {
   content: string;
   constructs: Construct[];
@@ -452,6 +456,7 @@ function MarkdownPreview({
   onOpenConstructByName: (name: string) => void;
   onOpenRegistryEntity?: (entityId: string) => void;
   onToggleTaskLine?: (lineIdx: number) => void;
+  onExpandToNotebook?: () => void;
 }) {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   const blocks: React.ReactNode[] = [];
@@ -459,6 +464,50 @@ function MarkdownPreview({
 
   while (i < lines.length) {
     const line = lines[i];
+
+    // Standalone live bio-embed token (`![[...]]`)
+    if (line.trim().startsWith("![[") && line.trim().endsWith("]]")) {
+      const parsedEmbed = parseBioEmbedToken(line.trim());
+      if (parsedEmbed) {
+        const label =
+          parsedEmbed.kind === "map"
+            ? `Live Plasmid Map: ${parsedEmbed.constructName}`
+            : parsedEmbed.kind === "verify"
+              ? `Verification QC: ${parsedEmbed.constructName}`
+              : parsedEmbed.kind === "gel"
+                ? `Digest Gel: ${parsedEmbed.constructName}${parsedEmbed.enzymes.length > 0 ? ` (${parsedEmbed.enzymes.join("+")})` : ""}`
+                : parsedEmbed.kind === "oligos"
+                  ? `Oligo Table: ${parsedEmbed.constructName}`
+                  : `Reaction Mix: ${parsedEmbed.reaction.title}`;
+        blocks.push(
+          <button
+            key={`embed-${i}`}
+            type="button"
+            onClick={() => {
+              if (onExpandToNotebook) {
+                onExpandToNotebook();
+              } else {
+                useWorkbenchStore.getState().setViewMode("notebook");
+              }
+            }}
+            title="Expand into full-canvas Split Notebook to interact with this live bio-embed"
+            className={`my-1.5 flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium cursor-pointer transition-colors ${
+              isDark
+                ? "border-indigo-400/30 bg-indigo-500/12 text-indigo-100 hover:bg-indigo-500/20"
+                : "border-indigo-200 bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
+            }`}
+          >
+            <span className="truncate">{label}</span>
+            <span className="inline-flex shrink-0 items-center gap-1 text-[10px] opacity-80">
+              <Maximize2 className="h-2.5 w-2.5" />
+              Expand
+            </span>
+          </button>,
+        );
+        i++;
+        continue;
+      }
+    }
 
     // Fenced code block
     if (line.trim().startsWith("```")) {
@@ -711,7 +760,9 @@ function MarkdownPreview({
   return <div className="space-y-0.5">{blocks}</div>;
 }
 
-export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
+export const LabNotesPanel: React.FC<
+  LabNotesPanelProps & { onExpandToNotebook?: () => void }
+> = ({
   notes,
   activeNoteId,
   constructs,
@@ -723,6 +774,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
   onOpenConstructByName,
   registryEntities: registryEntitiesProp,
   onOpenRegistryEntity,
+  onExpandToNotebook,
 }) => {
   const t = getRailTheme(theme);
   const [query, setQuery] = useState("");
@@ -1016,6 +1068,23 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
           >
             <Plus className="h-3.5 w-3.5" />
             <span>New Note</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (onExpandToNotebook) {
+                onExpandToNotebook();
+              } else {
+                useWorkbenchStore.getState().setViewMode("notebook");
+              }
+            }}
+            title="Expand into full-canvas Split ELN Notebook"
+            aria-label="Expand lab notes to full-canvas notebook"
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${t.buttonSecondary}`}
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            <span>Expand</span>
           </button>
 
           <button
@@ -1462,6 +1531,7 @@ export const LabNotesPanel: React.FC<LabNotesPanelProps> = ({
                   onOpenConstructByName={onOpenConstructByName}
                   onOpenRegistryEntity={onOpenRegistryEntity}
                   onToggleTaskLine={handleToggleTaskLine}
+                  onExpandToNotebook={onExpandToNotebook}
                 />
               </div>
             )}

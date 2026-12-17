@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  BookPlus,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
   Save,
   Upload,
 } from "lucide-react";
+import { useWorkbenchStore } from "../../store/workbench-store";
 import {
   designCrisprGuides,
   getGGGenomeDatabaseId,
@@ -153,13 +155,18 @@ function renderMismatchedSpacer(
   );
 }
 
-export const CrisprPanel: React.FC<InspectorPanelProps> = ({
+export const CrisprPanel: React.FC<
+  InspectorPanelProps & {
+    onLogToTodaysNote?: (sectionMarkdown: string, linkedConstructName?: string) => void;
+  }
+> = ({
   construct,
   selection,
   theme,
   onSelectRange,
   onUpdateConstruct,
   onAddPrimer,
+  onLogToTodaysNote,
 }) => {
   const p = getPanelPalette(theme);
 
@@ -178,6 +185,8 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     null
   );
   const [savedNotice, setSavedNotice] = useState(false);
+  const [loggedHeaderNotice, setLoggedHeaderNotice] = useState(false);
+  const [loggedGuideId, setLoggedGuideId] = useState<string | null>(null);
 
   // Phase 2: Whole-Genome Off-Target & Lindel Frameshift state
   const [referenceGenome, setReferenceGenome] =
@@ -217,6 +226,8 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
   useEffect(() => {
     setTargetMode("auto");
     setSavedNotice(false);
+    setLoggedHeaderNotice(false);
+    setLoggedGuideId(null);
     setCopiedGuideId(null);
     setAddedOligoGuideId(null);
     setExpandedHitGuideIds(new Set());
@@ -721,6 +732,66 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
     setTimeout(() => setSavedNotice(false), 1800);
   };
 
+  const resolveCrisprTargetLabel = (): string => {
+    if (targetMode === "selection" && selection) {
+      return `Selection (${selection.start + 1}..${selection.end} bp)`;
+    }
+    if (targetMode.startsWith("featureId:")) {
+      const featId = targetMode.slice("featureId:".length);
+      const feat = construct.features.find((f) => f.id === featId);
+      if (feat) return `${feat.name} (${feat.type})`;
+    }
+    return `bp ${crisprResult.targetStart + 1}..${crisprResult.targetEnd}`;
+  };
+
+  const handleLogGuidesToNote = (guidesToLog: CrisprGuide[], singleGuideId?: string) => {
+    if (guidesToLog.length === 0) return;
+    const pamLabel = isCas13Enzyme(casEnzyme) ? "PFS" : "PAM";
+    const targetLabel = resolveCrisprTargetLabel();
+    const lines: string[] = [
+      `### CRISPR ${casEnzyme} Guide Design — [[@${construct.name}]]`,
+      "",
+      `- **Target Construct:** [[@${construct.name}]] (${construct.sequence.length.toLocaleString()} bp)`,
+      `- **Cas Enzyme:** \`${casEnzyme}\` (${pamLabel}: \`${casSpec.pam}\`, ${casSpec.spacerLength} nt spacer) · **Target Region:** ${targetLabel}`,
+      "",
+      `| Rank | Spacer (5'→3') | ${pamLabel} | Cut (bp) | RS2 Score | MIT / CFD | Cloning Oligos |`,
+      `| ---: | --- | --- | ---: | ---: | --- | --- |`,
+    ];
+
+    guidesToLog.forEach((guide, idx) => {
+      const offTargetReport =
+        (referenceGenome !== "local" ? genomeReports[guide.id] : undefined) ??
+        localOffTargetMap[guide.id];
+      const mit = offTargetReport?.mitSpecificity ?? guide.specificityScore;
+      const cfd = offTargetReport?.cfdSpecificity ?? guide.specificityScore;
+      const oligoText = guide.cloningOligos
+        ? `F: \`${guide.cloningOligos.forward}\` / R: \`${guide.cloningOligos.reverse}\``
+        : "Spacer only";
+      lines.push(
+        `| #${idx + 1} | \`${guide.spacer}\` | \`${guide.pam}\` | ${guide.cutPosition + 1} (${guide.strand === 1 ? "+" : "-"}) | ${guide.onTargetScore.toFixed(1)} | ${mit.toFixed(1)} / ${cfd.toFixed(1)} | ${oligoText} |`,
+      );
+    });
+
+    lines.push("", `![[map:${construct.name}]]`);
+    const md = lines.join("\n");
+    if (onLogToTodaysNote) {
+      onLogToTodaysNote(md, construct.name);
+    } else {
+      useWorkbenchStore.getState().appendToTodaysNote(md, construct.name);
+    }
+
+    if (singleGuideId) {
+      setLoggedGuideId(singleGuideId);
+      setTimeout(
+        () => setLoggedGuideId((prev) => (prev === singleGuideId ? null : prev)),
+        1800,
+      );
+    } else {
+      setLoggedHeaderNotice(true);
+      setTimeout(() => setLoggedHeaderNotice(false), 1800);
+    }
+  };
+
   const scoreColor = (score: number) => {
     if (score >= 65) return "bg-emerald-500";
     if (score >= 45) return "bg-amber-500";
@@ -754,23 +825,42 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
             />
           </div>
           {crisprResult.guides.length > 0 && (
-            <button
-              type="button"
-              onClick={handleSaveTopGuides}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${p.buttonSecondary}`}
-              title="Attach top guides to construct map"
-            >
-              {savedNotice ? (
-                <Check
-                  className={`h-3 w-3 ${
-                    p.isDark ? "text-emerald-400" : "text-emerald-700"
-                  }`}
-                />
-              ) : (
-                <Save className="h-3 w-3" />
-              )}
-              {savedNotice ? "Saved" : "Pin Top"}
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => handleLogGuidesToNote(crisprResult.guides.slice(0, 5))}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+                title="Log top ranked CRISPR guides & cloning oligos to Today's Note"
+              >
+                {loggedHeaderNotice ? (
+                  <Check
+                    className={`h-3 w-3 ${
+                      p.isDark ? "text-emerald-400" : "text-emerald-700"
+                    }`}
+                  />
+                ) : (
+                  <BookPlus className="h-3 w-3" />
+                )}
+                {loggedHeaderNotice ? "Logged" : "Log to Today's Note"}
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveTopGuides}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${p.buttonSecondary}`}
+                title="Attach top guides to construct map"
+              >
+                {savedNotice ? (
+                  <Check
+                    className={`h-3 w-3 ${
+                      p.isDark ? "text-emerald-400" : "text-emerald-700"
+                    }`}
+                  />
+                ) : (
+                  <Save className="h-3 w-3" />
+                )}
+                {savedNotice ? "Saved" : "Pin Top"}
+              </button>
+            </div>
           )}
         </div>
 
@@ -1702,6 +1792,26 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
 
               {/* Per-Guide Action Bar */}
               <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleLogGuidesToNote([guide], guide.id);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+                  title="Log this guide & cloning oligos to Today's Note"
+                >
+                  {loggedGuideId === guide.id ? (
+                    <Check
+                      className={`h-3 w-3 ${
+                        p.isDark ? "text-emerald-400" : "text-emerald-700"
+                      }`}
+                    />
+                  ) : (
+                    <BookPlus className="h-3 w-3" />
+                  )}
+                  {loggedGuideId === guide.id ? "Logged" : "Log"}
+                </button>
                 <button
                   type="button"
                   onClick={(e) => {
