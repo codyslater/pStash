@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.4] - 2026-12-17
+
+### Added
+
+- **Linux Desktop Support & Installers (PR #3 by `@codyslater`):** Added Linux desktop bundling (`.deb` and `.AppImage`) in `.github/workflows/release.yml` with `NO_STRIP=true` Ubuntu 24.04 AppImage hardening, Linux desktop Cargo checks in CI, and a Linux download button (`docs/assets/btn-linux.svg`) + install instructions in `README.md`.
+- **In-App GitHub Release Update Notifier:** Added lightweight desktop/web release update checking (`updater.rs` + `update-checker.ts`), silent daily desktop startup checks, a top-bar `Update v...` pill with OS-matched installer download & Skip controls, **Check for Updates…** in the Help menu, and an **App Updates** card in Settings → General.
+- **LIMS Bio-Registry Wikilinks in Sidebar Mini-ELN (Issue #1):** Extended `LabNotesPanel` `[[@...]]` autocomplete and live badges to resolve LIMS Registry entities (`STR-*`, `OLG-*`, `PLM-*`, `CLN-*`, `PRT-*`, `ABY-*`, `SMP-*`) alongside Vault constructs and open directly to that entity in `LimsWorkspaceModal`.
+
+### Fixed & Hardened
+
+- **INSDC Feature-Key, Qualifier-Key & Header Sanitization (Issue #5 by `@codyslater`):** Validated and sanitized `_gb_key`, `_gb_segment_strands`, `_gff_phases`, qualifier keys, and single-line headers (`ACCESSION`/`VERSION`/`ID`/`AC`) across `utils.ts`, `genbank.ts`, `embl.ts`, `gff3.ts`, `snapgene.ts`, `legacy-formats.ts`, and `pstash.ts` with regression coverage in `codecs-hardening.test.ts`.
+- **Atomic Multi-Platform GitHub Releases:** Reworked `.github/workflows/release.yml` so macOS, Windows, and Linux jobs upload artifacts first and `publish-release` publishes the GitHub Release only once all 3 platforms succeed.
+
+---
+
 ## [0.1.3] - 2026-12-17
 
 ### Added
