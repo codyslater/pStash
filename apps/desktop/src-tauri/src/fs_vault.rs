@@ -122,6 +122,25 @@ where
     FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
     FRemove: FnMut(&Path) -> std::io::Result<()>,
 {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(format!(
+                    "Refusing to overwrite directory {} via atomic file replace.",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect target {} before atomic replace: {}",
+                target.display(),
+                e
+            ));
+        }
+    }
+
     match rename_fn(tmp_path, target) {
         Ok(()) => Ok(()),
         Err(first_err) => {
@@ -462,20 +481,47 @@ pub fn vault_write_file_scoped(
     text: Option<String>,
 ) -> Result<u64, String> {
     let raw_target = expand_tilde(&path);
+    let canonical_root = scope
+        .get_root()
+        .map(|r| canonicalize_with_ancestor(&r))
+        .ok_or_else(|| {
+            "No approved vault folder selected. Pick a vault folder first.".to_string()
+        })?;
     let target = scope.validate_path(&raw_target)?;
-    let data: Vec<u8> = match (bytes_base64, text) {
-        (Some(b64), _) => BASE64
-            .decode(b64.as_bytes())
-            .map_err(|e| format!("Invalid base64 payload: {}", e))?,
-        (None, Some(s)) => s.into_bytes(),
-        (None, None) => return Err("Either bytesBase64 or text must be provided".to_string()),
-    };
 
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent dir {}: {}", parent.display(), e))?;
+    if target == canonical_root {
+        return Err(format!(
+            "Access denied: refusing to overwrite approved vault root directory \"{}\".",
+            canonical_root.display()
+        ));
+    }
+
+    if let Ok(raw_meta) = fs::symlink_metadata(&raw_target) {
+        if raw_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write through symbolic link: {}",
+                raw_target.display()
+            ));
         }
+    }
+
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(format!(
+                    "Refusing to overwrite directory via file write: {}",
+                    target.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symbolic link via file write: {}",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to stat {}: {}", target.display(), e)),
     }
 
     let nanos = SystemTime::now()
@@ -494,6 +540,47 @@ pub fn vault_write_file_scoped(
         nanos,
         seq
     ));
+
+    let tmp_parent = tmp_path.parent().ok_or_else(|| {
+        format!(
+            "Refusing to write file without a valid vault parent directory: {}",
+            target.display()
+        )
+    })?;
+    if !tmp_parent.starts_with(&canonical_root) {
+        return Err(format!(
+            "Access denied: staging directory \"{}\" escapes approved vault \"{}\".",
+            tmp_parent.display(),
+            canonical_root.display()
+        ));
+    }
+
+    let data: Vec<u8> = match (bytes_base64, text) {
+        (Some(b64), _) => BASE64
+            .decode(b64.as_bytes())
+            .map_err(|e| format!("Invalid base64 payload: {}", e))?,
+        (None, Some(s)) => s.into_bytes(),
+        (None, None) => return Err("Either bytesBase64 or text must be provided".to_string()),
+    };
+
+    if !tmp_parent.as_os_str().is_empty() {
+        fs::create_dir_all(tmp_parent)
+            .map_err(|e| format!("Failed to create parent dir {}: {}", tmp_parent.display(), e))?;
+        let canon_tmp_parent = fs::canonicalize(tmp_parent).map_err(|e| {
+            format!(
+                "Failed to canonicalize staging dir {}: {}",
+                tmp_parent.display(),
+                e
+            )
+        })?;
+        if !canon_tmp_parent.starts_with(&canonical_root) {
+            return Err(format!(
+                "Access denied: resolved staging directory \"{}\" escapes approved vault \"{}\".",
+                canon_tmp_parent.display(),
+                canonical_root.display()
+            ));
+        }
+    }
 
     let write_res: Result<(), String> = (|| {
         let mut tmp_file = fs::File::create(&tmp_path)
@@ -774,5 +861,125 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn vault_write_refuses_vault_root_subdirectories_and_symlinks_without_side_effects() {
+        let parent_dir = unique_tmp_dir("root_write_parent");
+        let vault_dir = parent_dir.join("vault");
+        let subdir = vault_dir.join("plasmids");
+        fs::create_dir_all(&subdir).expect("create vault and subdir");
+
+        let root_marker = vault_dir.join("keep_root.txt");
+        let sub_marker = subdir.join("keep_sub.pstash.json");
+        fs::write(&root_marker, "ROOT_INTACT").expect("write root marker");
+        fs::write(&sub_marker, "SUB_INTACT").expect("write sub marker");
+
+        let scope = ApprovedVaultScope::with_root(vault_dir.clone());
+        let canonical_root = canonicalize_with_ancestor(&vault_dir);
+        let canonical_parent = canonical_root.parent().expect("vault parent").to_path_buf();
+
+        // 1. Attempting to overwrite the vault root directory itself must fail cleanly
+        let root_err = vault_write_file_scoped(
+            &scope,
+            vault_dir.to_string_lossy().into_owned(),
+            None,
+            Some("OVERWRITE_ROOT".to_string()),
+        )
+        .expect_err("writing to vault root must be rejected");
+        assert!(
+            root_err.contains("vault root") || root_err.contains("directory"),
+            "unexpected error: {}",
+            root_err
+        );
+        assert!(vault_dir.is_dir(), "vault root must remain a directory");
+        assert_eq!(fs::read_to_string(&root_marker).unwrap(), "ROOT_INTACT");
+
+        // Ensure zero .pstash.tmp or .pstash.orig artifacts were created in canonical_root.parent()
+        let parent_entries: Vec<String> = fs::read_dir(&canonical_parent)
+            .expect("read parent")
+            .filter_map(|e| e.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(parent_entries, vec!["vault".to_string()]);
+
+        // 2. Attempting to overwrite an existing subdirectory must fail cleanly and preserve contents
+        let sub_err = vault_write_file_scoped(
+            &scope,
+            subdir.to_string_lossy().into_owned(),
+            None,
+            Some("OVERWRITE_SUBDIR".to_string()),
+        )
+        .expect_err("writing to existing subdirectory must be rejected");
+        assert!(
+            sub_err.contains("directory"),
+            "unexpected subdir error: {}",
+            sub_err
+        );
+        assert!(subdir.is_dir(), "subdirectory must remain a directory");
+        assert_eq!(fs::read_to_string(&sub_marker).unwrap(), "SUB_INTACT");
+
+        let vault_entries: Vec<String> = fs::read_dir(&canonical_root)
+            .expect("read vault")
+            .filter_map(|e| e.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert!(
+            !vault_entries
+                .iter()
+                .any(|n| n.contains(".pstash.tmp") || n.contains(".pstash.orig")),
+            "no staging or backup files should remain in vault: {:?}",
+            vault_entries
+        );
+
+        // 3. atomic_replace_with_ops must reject directory targets upfront without invoking rename/backup
+        let tmp_payload = parent_dir.join("payload.tmp");
+        fs::write(&tmp_payload, "PAYLOAD").unwrap();
+        let ops_called = std::sync::atomic::AtomicBool::new(false);
+        let atomic_dir_err = atomic_replace_with_ops(
+            &tmp_payload,
+            &subdir,
+            |_, _| {
+                ops_called.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            |_| {
+                ops_called.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect_err("atomic_replace_with_ops must refuse directory target");
+        assert!(atomic_dir_err.contains("directory"));
+        assert!(
+            !ops_called.load(Ordering::Relaxed),
+            "rename/remove ops must not run on directory target"
+        );
+
+        // 4. Symlinks inside the vault (dangling and in-vault) must be rejected
+        #[cfg(unix)]
+        {
+            let outside = parent_dir.join("outside_target.txt");
+            let dangling = vault_dir.join("dangling.txt");
+            std::os::unix::fs::symlink(&outside, &dangling).expect("create dangling symlink");
+            assert!(vault_write_file_scoped(
+                &scope,
+                dangling.to_string_lossy().into_owned(),
+                None,
+                Some("ESCAPED".to_string()),
+            )
+            .is_err());
+            assert!(!outside.exists(), "must not write through dangling symlink");
+
+            let in_vault_link = vault_dir.join("alias.txt");
+            std::os::unix::fs::symlink(&root_marker, &in_vault_link).expect("create in-vault symlink");
+            assert!(vault_write_file_scoped(
+                &scope,
+                in_vault_link.to_string_lossy().into_owned(),
+                None,
+                Some("VIA_SYMLINK".to_string()),
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(&root_marker).unwrap(), "ROOT_INTACT");
+        }
+
+        let _ = fs::remove_dir_all(&parent_dir);
     }
 }

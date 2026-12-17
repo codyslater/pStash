@@ -1,8 +1,12 @@
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -14,6 +18,189 @@ use tokio_tungstenite::tungstenite::Message;
 pub const DEFAULT_WS_BRIDGE_PORT: u16 = 47821;
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
+static WS_BRIDGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WsBridgeRuntimeInfo {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+}
+
+pub fn default_ws_bridge_file_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".pstash").join("ws-bridge.json"))
+}
+
+pub fn write_ws_bridge_file(
+    path: &Path,
+    port: u16,
+    token: &str,
+    pid: u32,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite non-regular WS bridge runtime path {}",
+                path.display()
+            ));
+        }
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        format!(
+            "WS bridge runtime path has no parent directory: {}",
+            path.display()
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed creating WS bridge dir {}: {}", parent.display(), e))?;
+
+    let payload = serde_json::to_string_pretty(&WsBridgeRuntimeInfo {
+        port,
+        token: token.to_string(),
+        pid,
+    })
+    .map_err(|e| format!("Failed serializing WS bridge runtime info: {}", e))?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = WS_BRIDGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ws-bridge.json".to_string());
+    let tmp_path = parent.join(format!(
+        ".{}.pstash.tmp.{}.{}.{}",
+        file_name, pid, nanos, seq
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        #[cfg(unix)]
+        let mut tmp_file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    format!(
+                        "Failed creating WS bridge temp file {}: {}",
+                        tmp_path.display(),
+                        e
+                    )
+                })?
+        };
+        #[cfg(not(unix))]
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "Failed creating WS bridge temp file {}: {}",
+                    tmp_path.display(),
+                    e
+                )
+            })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+                format!(
+                    "Failed setting 0600 permissions on WS bridge temp file {}: {}",
+                    tmp_path.display(),
+                    e
+                )
+            })?;
+        }
+
+        tmp_file
+            .write_all(payload.as_bytes())
+            .and_then(|_| tmp_file.write_all(b"\n"))
+            .map_err(|e| {
+                format!(
+                    "Failed writing WS bridge temp file {}: {}",
+                    tmp_path.display(),
+                    e
+                )
+            })?;
+        tmp_file.sync_all().map_err(|e| {
+            format!(
+                "Failed syncing WS bridge temp file {}: {}",
+                tmp_path.display(),
+                e
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    crate::fs_vault::atomic_replace_file(&tmp_path, path)
+}
+
+pub fn cleanup_ws_bridge_file(path: &Path, expected_pid: u32) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting WS bridge runtime file {}: {}",
+                path.display(),
+                e
+            ))
+        }
+    };
+    if meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed reading WS bridge runtime file {}: {}",
+                path.display(),
+                e
+            ))
+        }
+    };
+
+    let parsed: WsBridgeRuntimeInfo = match serde_json::from_str(&raw) {
+        Ok(info) => info,
+        Err(_) => return Ok(()),
+    };
+
+    if parsed.pid == expected_pid {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed removing WS bridge runtime file {}: {}",
+                    path.display(),
+                    e
+                ))
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn remove_own_ws_bridge_file() {
+    if let Some(path) = default_ws_bridge_file_path() {
+        let _ = cleanup_ws_bridge_file(&path, std::process::id());
+    }
+}
 
 /// Returns `true` only for Tauri WebView origins (plus Vite dev server port 5173 in debug builds).
 pub fn is_allowed_ws_origin(origin: &str) -> bool {
@@ -44,8 +231,9 @@ fn generate_ws_bridge_token() -> String {
 
 fn extract_ws_request_token(req: &Request) -> Option<String> {
     if let Some(auth_val) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(rest) = auth_val.trim().strip_prefix("Bearer ") {
-            let trimmed = rest.trim();
+        let trimmed_auth = auth_val.trim();
+        if trimmed_auth.len() > 7 && trimmed_auth[..7].eq_ignore_ascii_case("bearer ") {
+            let trimmed = trimmed_auth[7..].trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
@@ -186,10 +374,23 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
     tauri::async_runtime::spawn(async move {
         let listener = match bind_ws_listener_with_fallback(port).await {
             Ok(l) => {
-                if let Ok(local_addr) = l.local_addr() {
-                    state.set_bound_port(local_addr.port());
-                }
+                let bound_port = l.local_addr().map(|addr| addr.port()).unwrap_or(port);
+                state.set_bound_port(bound_port);
                 state.listening.store(true, Ordering::Relaxed);
+                if let Some(bridge_file) = default_ws_bridge_file_path() {
+                    if let Err(err) = write_ws_bridge_file(
+                        &bridge_file,
+                        bound_port,
+                        &state.auth_token,
+                        std::process::id(),
+                    ) {
+                        eprintln!(
+                            "[pstash-ws-bridge] Could not write bridge runtime file {}: {}",
+                            bridge_file.display(),
+                            err
+                        );
+                    }
+                }
                 l
             }
             Err(err) => {
@@ -220,15 +421,15 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
     });
 }
 
-async fn accept_checked_ws(
+async fn accept_checked_ws_with_auth_mode(
     stream: TcpStream,
     expected_token: &str,
+    allow_unauthenticated: bool,
 ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
     let mut cfg = WebSocketConfig::default();
     cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
     cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
     let expected = expected_token.to_string();
-    let require_token_env = std::env::var("PSTASH_WS_REQUIRE_TOKEN").ok().as_deref() == Some("1");
 
     tokio_tungstenite::accept_hdr_async_with_config(
         stream,
@@ -248,12 +449,15 @@ async fn accept_checked_ws(
                 }
             }
 
-            if origin_hdr.is_some() || require_token_env {
+            if origin_hdr.is_some() || !allow_unauthenticated {
                 let presented = extract_ws_request_token(req);
-                let authorized = presented
-                    .as_deref()
-                    .map(|tok| crate::integrations::constant_time_eq(tok.as_bytes(), expected.as_bytes()))
-                    .unwrap_or(false);
+                let authorized = !expected.is_empty()
+                    && presented
+                        .as_deref()
+                        .map(|tok| {
+                            crate::integrations::constant_time_eq(tok.as_bytes(), expected.as_bytes())
+                        })
+                        .unwrap_or(false);
                 if !authorized {
                     let mut err_resp = ErrorResponse::new(Some(
                         "Unauthorized: valid per-session WS bridge token required".to_string(),
@@ -267,6 +471,17 @@ async fn accept_checked_ws(
         Some(cfg),
     )
     .await
+}
+
+async fn accept_checked_ws(
+    stream: TcpStream,
+    expected_token: &str,
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
+    let allow_unauthenticated = std::env::var("PSTASH_WS_ALLOW_UNAUTHENTICATED")
+        .ok()
+        .as_deref()
+        == Some("1");
+    accept_checked_ws_with_auth_mode(stream, expected_token, allow_unauthenticated).await
 }
 
 async fn handle_client_connection(
@@ -528,5 +743,147 @@ mod tests {
             assert_eq!(counter.load(Ordering::Relaxed), 1);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn requires_token_for_originless_clients_and_accepts_bearer_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        // 1. Origin: None WITHOUT token must be rejected 401 by default
+        let server_unauth = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ok = accept_checked_ws_with_auth_mode(stream, "bridge-secret-123", false)
+                .await
+                .is_ok();
+            (listener, ok)
+        });
+        let mut client_unauth = TcpStream::connect(addr).await.expect("connect");
+        let req_unauth = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        client_unauth.write_all(req_unauth.as_bytes()).await.expect("write");
+        let mut buf1 = [0u8; 512];
+        let n1 = client_unauth.read(&mut buf1).await.expect("read");
+        let resp1 = String::from_utf8_lossy(&buf1[..n1]);
+        assert!(
+            resp1.contains("401"),
+            "Originless unauthenticated WS upgrade must return 401, got: {}",
+            resp1
+        );
+        let (listener, accepted_unauth) = server_unauth.await.expect("join");
+        assert!(!accepted_unauth);
+
+        // 2. Origin: None WITH wrong Bearer token must be rejected 401
+        let server_wrong = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ok = accept_checked_ws_with_auth_mode(stream, "bridge-secret-123", false)
+                .await
+                .is_ok();
+            (listener, ok)
+        });
+        let mut client_wrong = TcpStream::connect(addr).await.expect("connect");
+        let req_wrong = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+            addr.port()
+        );
+        client_wrong.write_all(req_wrong.as_bytes()).await.expect("write");
+        let mut buf2 = [0u8; 512];
+        let n2 = client_wrong.read(&mut buf2).await.expect("read");
+        let resp2 = String::from_utf8_lossy(&buf2[..n2]);
+        assert!(resp2.contains("401"), "Expected 401, got: {}", resp2);
+        let (listener, accepted_wrong) = server_wrong.await.expect("join");
+        assert!(!accepted_wrong);
+
+        // 3. Origin: None WITH valid Authorization: Bearer <token> succeeds 101
+        let server_ok = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ok = accept_checked_ws_with_auth_mode(stream, "bridge-secret-123", false)
+                .await
+                .is_ok();
+            (listener, ok)
+        });
+        let mut client_ok = TcpStream::connect(addr).await.expect("connect");
+        let req_ok = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer bridge-secret-123\r\n\r\n",
+            addr.port()
+        );
+        client_ok.write_all(req_ok.as_bytes()).await.expect("write");
+        let mut buf3 = [0u8; 512];
+        let n3 = client_ok.read(&mut buf3).await.expect("read");
+        let resp3 = String::from_utf8_lossy(&buf3[..n3]);
+        assert!(
+            resp3.contains("101"),
+            "Expected 101 Switching Protocols with Bearer header, got: {}",
+            resp3
+        );
+        let (listener, accepted_ok) = server_ok.await.expect("join");
+        assert!(accepted_ok);
+
+        // 4. Explicit opt-out allow_unauthenticated=true permits Origin: None without token
+        let server_opt_out = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            accept_checked_ws_with_auth_mode(stream, "bridge-secret-123", true)
+                .await
+                .is_ok()
+        });
+        let mut client_opt_out = TcpStream::connect(addr).await.expect("connect");
+        client_opt_out
+            .write_all(req_unauth.as_bytes())
+            .await
+            .expect("write");
+        let mut buf4 = [0u8; 512];
+        let n4 = client_opt_out.read(&mut buf4).await.expect("read");
+        let resp4 = String::from_utf8_lossy(&buf4[..n4]);
+        assert!(resp4.contains("101"), "Expected 101 on explicit allow_unauthenticated, got: {}", resp4);
+        assert!(server_opt_out.await.expect("join"));
+    }
+
+    #[test]
+    fn bridge_runtime_file_writes_0600_and_cleans_up_only_matching_pid() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pstash_ws_bridge_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let bridge_file = tmp_dir.join(".pstash").join("ws-bridge.json");
+
+        write_ws_bridge_file(&bridge_file, 47825, "tok_abc123", 4242)
+            .expect("write ws-bridge.json");
+        assert!(bridge_file.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&bridge_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "ws-bridge.json must have 0600 permissions");
+        }
+
+        let parsed: WsBridgeRuntimeInfo =
+            serde_json::from_str(&fs::read_to_string(&bridge_file).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            WsBridgeRuntimeInfo {
+                port: 47825,
+                token: "tok_abc123".to_string(),
+                pid: 4242,
+            }
+        );
+
+        // Mismatched PID must NOT delete another instance's runtime file
+        cleanup_ws_bridge_file(&bridge_file, 9999).expect("cleanup mismatch");
+        assert!(bridge_file.is_file());
+
+        // Matching PID removes the runtime file cleanly
+        cleanup_ws_bridge_file(&bridge_file, 4242).expect("cleanup match");
+        assert!(!bridge_file.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

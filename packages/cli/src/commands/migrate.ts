@@ -192,10 +192,27 @@ export function registerMigrateCommand(program: Command): void {
             vault.applyMergedVaultState(merged.mergedState, folderMap);
 
             if (opts.keepOriginal) {
-              for (const entry of entries) {
+              const usedDestPaths = new Set<string>();
+              for (const entry of rawEntries) {
                 const safeRel = sanitizeRelativeSubpath(entry.relativePath, "original file path");
                 if (!safeRel) continue;
-                const dest = vault.resolvePath(path.posix.join("originals", safeRel), false);
+                let dest = vault.resolvePath(path.posix.join("originals", safeRel), false);
+                if (usedDestPaths.has(dest) || fs.existsSync(dest)) {
+                  const parsed = path.posix.parse(safeRel);
+                  let suffix = 1;
+                  while (true) {
+                    const nextName = `${parsed.name}-${suffix}${parsed.ext}`;
+                    const candidateRel = parsed.dir
+                      ? path.posix.join(parsed.dir, nextName)
+                      : nextName;
+                    dest = vault.resolvePath(path.posix.join("originals", candidateRel), false);
+                    if (!usedDestPaths.has(dest) && !fs.existsSync(dest)) {
+                      break;
+                    }
+                    suffix += 1;
+                  }
+                }
+                usedDestPaths.add(dest);
                 fs.mkdirSync(path.dirname(dest), { recursive: true });
                 fs.writeFileSync(dest, entry.bytes);
               }

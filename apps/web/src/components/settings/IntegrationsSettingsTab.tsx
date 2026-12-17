@@ -11,7 +11,6 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
-  GoogleWorkspaceClient,
   NotionClient,
   type NotionTargetSummary,
 } from "@pstash/bio-core";
@@ -47,7 +46,9 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   const [testingGoogle, setTestingGoogle] = useState(false);
   const [oauthBusy, setOauthBusy] = useState<"google" | null>(null);
   const [googleClientId, setGoogleClientId] = useState(() => loadGoogleOAuthSession().clientId ?? "");
-  const [googleClientSecret, setGoogleClientSecret] = useState("");
+  const [googleClientSecret, setGoogleClientSecret] = useState(
+    () => loadGoogleOAuthSession().clientSecret ?? "",
+  );
   const [localDrives, setLocalDrives] = useState<LocalDriveFolder[]>([]);
 
   const normalizeNotionUuid = (id: string) => id.trim().toLowerCase().replace(/-/g, "");
@@ -185,11 +186,15 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
         ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         clientId: googleClientId.trim(),
+        ...(googleClientSecret.trim() ? { clientSecret: googleClientSecret.trim() } : {}),
       });
 
       let userEmail: string | undefined;
       try {
-        const client = new GoogleWorkspaceClient(res.accessToken, createIntegrationTransport());
+        const client = createGoogleWorkspaceClient(res.accessToken, {
+          clientId: googleClientId.trim(),
+          clientSecret: googleClientSecret.trim() || undefined,
+        });
         const user = await client.testConnection();
         userEmail = user.emailAddress ?? user.displayName;
       } catch {
@@ -523,7 +528,11 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
               <input
                 type="text"
                 value={googleClientId}
-                onChange={(e) => setGoogleClientId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setGoogleClientId(nextId);
+                  saveGoogleOAuthSession({ clientId: nextId.trim() });
+                }}
                 placeholder="Google Desktop OAuth Client ID (optional for 1-click PKCE browser sign-in)"
                 className={inputClass}
               />
@@ -543,7 +552,11 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
               <input
                 type="password"
                 value={googleClientSecret}
-                onChange={(e) => setGoogleClientSecret(e.target.value)}
+                onChange={(e) => {
+                  const nextSecret = e.target.value;
+                  setGoogleClientSecret(nextSecret);
+                  saveGoogleOAuthSession({ clientSecret: nextSecret.trim() });
+                }}
                 placeholder="Optional (required by Google Desktop OAuth clients for token exchange)"
                 className={inputClass}
               />

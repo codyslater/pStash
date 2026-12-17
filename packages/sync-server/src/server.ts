@@ -89,6 +89,7 @@ interface WsClientMeta {
   principal: AuthPrincipal;
   clientId: string;
   rooms: Set<string>;
+  presenceDocs: Set<string>;
 }
 
 const DEV_INSECURE_JWT_SECRET = "pstash-dev-insecure-secret-change-me";
@@ -114,15 +115,22 @@ function assertStartupJwtSecurity(
   host: string,
   jwtHmacSecret: string | undefined,
   jwksUri: string | undefined,
-  opts?: { requireTsaSecret?: boolean; tsaSigningSecret?: string },
+  opts?: {
+    requireTsaSecret?: boolean;
+    tsaSigningSecret?: string;
+    jwtPublicKeyPem?: string;
+  },
 ): void {
   const isProd = process.env.NODE_ENV === "production";
   const isNonLoopback = !isLoopbackHost(host);
   if (!isProd && !isNonLoopback) {
     return;
   }
-  const hasJwksOnly = Boolean(jwksUri && jwksUri.trim().length > 0 && !jwtHmacSecret);
-  if (!hasJwksOnly) {
+  const hasAsymmetricOnly =
+    !jwtHmacSecret &&
+    (Boolean(jwksUri && jwksUri.trim().length > 0) ||
+      Boolean(opts?.jwtPublicKeyPem && opts.jwtPublicKeyPem.trim().length > 0));
+  if (!hasAsymmetricOnly) {
     const secret = jwtHmacSecret?.trim() ?? "";
     if (
       secret.length < MIN_JWT_SECRET_LENGTH ||
@@ -392,6 +400,7 @@ export class PstashSyncServer {
 
   private readonly deltas = new Map<string, SyncDeltaRecord[]>();
   private readonly wsClients = new Set<WsClientMeta>();
+  private readonly signatureDocLocks = new Map<string, Promise<void>>();
   private readonly httpServer: http.Server;
   private readonly wss: WebSocketServer;
   private readonly allowLegacyQueryToken: boolean;
@@ -420,7 +429,11 @@ export class PstashSyncServer {
         ? authConfig.jwtHmacSecret
         : (envJwtSecret ?? authConfig.jwtHmacSecret),
       authConfig.jwksUri,
-      { requireTsaSecret, tsaSigningSecret },
+      {
+        requireTsaSecret,
+        tsaSigningSecret,
+        jwtPublicKeyPem: authConfig.jwtPublicKeyPem,
+      },
     );
     // Reject explicitly passed weak placeholder secrets even on loopback dev
     if (
@@ -464,8 +477,20 @@ export class PstashSyncServer {
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_WS_PAYLOAD_BYTES,
-      handleProtocols: (protocols) =>
-        protocols.has("pstash.v1") ? "pstash.v1" : false,
+      handleProtocols: (protocols) => {
+        if (protocols.has("pstash.v1")) {
+          return "pstash.v1";
+        }
+        for (const protocol of protocols) {
+          if (
+            protocol.startsWith("pstash.auth.") &&
+            protocol.length > "pstash.auth.".length
+          ) {
+            return protocol;
+          }
+        }
+        return false;
+      },
     });
     this.httpServer.on("upgrade", (req, socket, head) => {
       void this.handleWsUpgrade(req, socket, head);
@@ -473,11 +498,32 @@ export class PstashSyncServer {
   }
 
   private tenantKey(orgId: string, workspaceId: string): string {
-    return `${orgId}:${workspaceId}`;
+    return JSON.stringify([orgId, workspaceId]);
   }
 
   private roomKey(orgId: string, workspaceId: string, docId: string): string {
-    return `${orgId}:${workspaceId}:${docId}`;
+    return JSON.stringify([orgId, workspaceId, docId]);
+  }
+
+  private async withSignatureDocLock<T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.signatureDocLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.signatureDocLocks.set(key, current);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      if (this.signatureDocLocks.get(key) === current) {
+        this.signatureDocLocks.delete(key);
+      }
+      release();
+    }
   }
 
   private getTenantDeltas(orgId: string, workspaceId: string): SyncDeltaRecord[] {
@@ -517,6 +563,9 @@ export class PstashSyncServer {
     socket: import("node:stream").Duplex,
     head: Buffer,
   ): Promise<void> {
+    socket.on("error", () => {
+      socket.destroy();
+    });
     try {
       const url = parseRequestUrl(req);
       const subprotocolToken = extractWsSubprotocolToken(req);
@@ -535,11 +584,19 @@ export class PstashSyncServer {
       const docId = url.searchParams.get("docId");
 
       this.wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        });
         const meta: WsClientMeta = {
           ws,
           principal,
           clientId,
           rooms: new Set(),
+          presenceDocs: new Set(),
         };
         if (docId) {
           meta.rooms.add(
@@ -567,32 +624,36 @@ export class PstashSyncServer {
 
         ws.on("close", () => {
           this.wsClients.delete(meta);
-          for (const room of meta.rooms) {
-            const parts = room.split(":");
-            if (parts.length >= 3 && parts[2] !== "*") {
-              const roomDocId = parts.slice(2).join(":");
-              const remaining = this.crdtEngine.removePresence(
-                principal.orgId,
-                principal.workspaceId,
-                roomDocId,
-                meta.clientId,
-              );
-              this.broadcastToRoom(
-                principal.orgId,
-                principal.workspaceId,
-                roomDocId,
-                {
-                  type: "presence",
-                  docId: roomDocId,
-                  presence: remaining,
-                },
-              );
-            }
+          for (const presenceDocId of meta.presenceDocs) {
+            const remaining = this.crdtEngine.removePresence(
+              principal.orgId,
+              principal.workspaceId,
+              presenceDocId,
+              meta.clientId,
+            );
+            this.broadcastToRoom(
+              principal.orgId,
+              principal.workspaceId,
+              presenceDocId,
+              {
+                type: "presence",
+                docId: presenceDocId,
+                presence: remaining,
+              },
+            );
           }
+          meta.presenceDocs.clear();
+          meta.rooms.clear();
         });
       });
     } catch {
-      socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        }
+      } catch {
+        // ignore
+      }
       socket.destroy();
     }
   }
@@ -608,7 +669,7 @@ export class PstashSyncServer {
         return;
       }
 
-      if (type === "subscribe" && typeof msg.docId === "string") {
+      if (type === "subscribe" && typeof msg.docId === "string" && msg.docId.length > 0) {
         const key = this.roomKey(orgId, workspaceId, msg.docId);
         if (!meta.rooms.has(key) && meta.rooms.size >= MAX_ROOMS_PER_WS_CLIENT) {
           meta.ws.send(
@@ -629,10 +690,42 @@ export class PstashSyncServer {
 
       if (type === "unsubscribe" && typeof msg.docId === "string") {
         meta.rooms.delete(this.roomKey(orgId, workspaceId, msg.docId));
+        if (meta.presenceDocs.delete(msg.docId)) {
+          const remaining = this.crdtEngine.removePresence(
+            orgId,
+            workspaceId,
+            msg.docId,
+            meta.clientId,
+          );
+          this.broadcastToRoom(orgId, workspaceId, msg.docId, {
+            type: "presence",
+            docId: msg.docId,
+            presence: remaining,
+          });
+        }
         return;
       }
 
-      if (type === "presence_update" && typeof msg.docId === "string") {
+      if (
+        type === "presence_update" &&
+        typeof msg.docId === "string" &&
+        msg.docId.length > 0 &&
+        msg.docId !== "*"
+      ) {
+        if (
+          !meta.presenceDocs.has(msg.docId) &&
+          meta.presenceDocs.size >= MAX_ROOMS_PER_WS_CLIENT
+        ) {
+          meta.ws.send(
+            JSON.stringify({
+              type: "error",
+              code: "room_limit_exceeded",
+              maxRooms: MAX_ROOMS_PER_WS_CLIENT,
+            }),
+          );
+          return;
+        }
+        meta.presenceDocs.add(msg.docId);
         const presenceList = this.crdtEngine.updatePresence(
           orgId,
           workspaceId,
@@ -704,7 +797,16 @@ export class PstashSyncServer {
         const workspaceId = data.workspaceId ?? principal.workspaceId;
         assertTenantAccess(principal, orgId, workspaceId);
 
-        if (this.signatureService.isLocked(orgId, workspaceId, data.docId)) {
+        const currentLockState = this.signatureService.getState(
+          orgId,
+          workspaceId,
+          data.docId,
+        );
+        if (
+          currentLockState === "in_review" ||
+          currentLockState === "witnessed" ||
+          currentLockState === "locked"
+        ) {
           this.auditStore.append({
             orgId,
             workspaceId,
@@ -712,15 +814,25 @@ export class PstashSyncServer {
             actorName: principal.displayName,
             entityType: "crdt_document",
             entityId: data.docId,
-            action: "mutation_blocked_locked",
-            before: { lockState: "locked" },
+            action:
+              currentLockState === "locked"
+                ? "mutation_blocked_locked"
+                : `mutation_blocked_${currentLockState}`,
+            before: { lockState: currentLockState },
             after: { attemptedOperations: data.operations.length },
-            reasonForChange: "Attempted write to 21 CFR Part 11 locked record",
+            reasonForChange:
+              currentLockState === "locked"
+                ? "Attempted write to 21 CFR Part 11 locked record"
+                : `Attempted write to record in '${currentLockState}' signature workflow state`,
           });
           throw new HttpError(
             423,
-            "document_locked",
-            `Document '${data.docId}' is locked and immutable`,
+            currentLockState === "locked"
+              ? "document_locked"
+              : `document_${currentLockState}`,
+            currentLockState === "locked"
+              ? `Document '${data.docId}' is locked and immutable`
+              : `Document '${data.docId}' is in '${currentLockState}' state and immutable`,
           );
         }
 
@@ -1080,25 +1192,37 @@ export class PstashSyncServer {
         const workspaceId = data.workspaceId ?? principal.workspaceId;
         assertTenantAccess(principal, orgId, workspaceId);
 
-        const doc = this.crdtEngine.getDocument(orgId, workspaceId, data.docId);
-        if (!doc) {
-          throw new HttpError(
-            404,
-            "document_not_found",
-            `Document '${data.docId}' not found`,
-          );
-        }
-
-        const materialized: MaterializedDocument = materializeDocument(doc);
-        const result = await this.signatureService.signAndTransition({
-          principal,
-          document: materialized,
-          targetState: data.targetState as RecordLockState,
-          meaning: data.meaning as SignatureMeaning,
-          stepUp: data.stepUp,
-          reasonForChange: data.reasonForChange,
-          includeTsaTimestamp: data.includeTsaTimestamp,
-        });
+        const result = await this.withSignatureDocLock(
+          this.roomKey(orgId, workspaceId, data.docId),
+          async () => {
+            const resolveLatestDocument = (): MaterializedDocument => {
+              const latestDoc = this.crdtEngine.getDocument(
+                orgId,
+                workspaceId,
+                data.docId,
+              );
+              if (!latestDoc) {
+                throw new HttpError(
+                  404,
+                  "document_not_found",
+                  `Document '${data.docId}' not found`,
+                );
+              }
+              return materializeDocument(latestDoc);
+            };
+            const initialMaterialized = resolveLatestDocument();
+            return this.signatureService.signAndTransition({
+              principal,
+              document: initialMaterialized,
+              resolveDocument: resolveLatestDocument,
+              targetState: data.targetState as RecordLockState,
+              meaning: data.meaning as SignatureMeaning,
+              stepUp: data.stepUp,
+              reasonForChange: data.reasonForChange,
+              includeTsaTimestamp: data.includeTsaTimestamp,
+            });
+          },
+        );
 
         this.broadcastToRoom(orgId, workspaceId, data.docId, {
           type: "signature_transition",
@@ -1206,10 +1330,13 @@ export function createSyncServerFromEnv(): PstashSyncServer {
   const envJwtSecret = process.env.PSTASH_JWT_SECRET?.trim();
   const envTsaSecret = process.env.PSTASH_TSA_SECRET?.trim();
   const jwksUri = process.env.PSTASH_JWKS_URI?.trim() || undefined;
+  const jwtPublicKeyPem =
+    process.env.PSTASH_JWT_PUBLIC_KEY_PEM?.trim() || undefined;
 
   assertStartupJwtSecurity(host, envJwtSecret, jwksUri, {
     requireTsaSecret: true,
     tsaSigningSecret: envTsaSecret,
+    jwtPublicKeyPem,
   });
 
   const blobStore: BlobStore =
@@ -1235,8 +1362,11 @@ export function createSyncServerFromEnv(): PstashSyncServer {
       jwtHmacSecret:
         envJwtSecret && envJwtSecret.length > 0
           ? envJwtSecret
-          : generateEphemeralSecret(),
+          : jwksUri || jwtPublicKeyPem
+            ? undefined
+            : generateEphemeralSecret(),
       jwksUri,
+      jwtPublicKeyPem,
       issuer: process.env.PSTASH_JWT_ISSUER,
       audience: process.env.PSTASH_JWT_AUDIENCE,
       apiTokenStore: new ScopedApiTokenStore(),

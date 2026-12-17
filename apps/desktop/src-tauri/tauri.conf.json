@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev --workspace=@pstash/web",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm run build --workspace=@pstash/web",
+    "beforeBuildCommand": "npm run build --workspace=@pstash/web && npm run build:desktop-resources --workspace=@pstash/desktop",
     "frontendDist": "../../web/dist"
   },
   "app": {
@@ -36,7 +36,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "^https?://"
+      "open": "https?://.+"
     }
   },
   "bundle": {
@@ -45,6 +45,10 @@
     "category": "DeveloperTool",
     "shortDescription": "Native Molecular Biology & Plasmid Cloning IDE",
     "longDescription": "pStash is a local-first native molecular biology IDE with SnapGene/GenBank/ApE/Geneious compatibility, virtual cloning, Sanger verification, and live CLI/MCP sync.",
+    "resources": [
+      "resources/cli/index.mjs",
+      "resources/mcp/index.mjs"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

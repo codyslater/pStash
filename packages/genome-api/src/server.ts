@@ -95,6 +95,13 @@ function extractHostHeaderHostname(rawHostHeader: string): string | null {
   return trimmed;
 }
 
+function formatHostForUrl(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.includes(":") && !trimmed.startsWith("[")
+    ? `[${trimmed}]`
+    : trimmed;
+}
+
 function isAllowedHostHeader(
   rawHostHeader: string | undefined,
   bindHost: string,
@@ -106,11 +113,39 @@ function isAllowedHostHeader(
   if (LOOPBACK_HOSTS.has(hostname)) return true;
   if (allowedHosts.has(hostname)) return true;
   const normalizedBind = bindHost.trim().toLowerCase();
-  return (
-    normalizedBind !== "0.0.0.0" &&
-    normalizedBind !== "::" &&
-    hostname === normalizedBind
-  );
+  if (normalizedBind !== "0.0.0.0" && normalizedBind !== "::") {
+    const bindWithBrackets =
+      normalizedBind.includes(":") && !normalizedBind.startsWith("[")
+        ? `[${normalizedBind}]`
+        : normalizedBind;
+    if (hostname === normalizedBind || hostname === bindWithBrackets) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function redactServerErrorMessage(
+  err: unknown,
+  knownPaths: readonly (string | null | undefined)[],
+): string {
+  const raw = err instanceof Error ? err.message : "Off-target query failed";
+  if (/^Command failed:/i.test(raw)) {
+    return "Off-target binary query execution failed";
+  }
+  let sanitized = raw;
+  for (const p of knownPaths) {
+    if (!p) continue;
+    for (const variant of [p, path.resolve(p)]) {
+      if (variant) {
+        sanitized = sanitized.split(variant).join("[redacted-path]");
+      }
+    }
+  }
+  sanitized = sanitized
+    .replace(/(^|[\s'":=(])(\/[^\s'":)]+)/g, "$1[redacted-path]")
+    .replace(/[A-Za-z]:\\[^\s'":)]+/g, "[redacted-path]");
+  return sanitized;
 }
 
 function constantTimeTokenMatch(headerVal: string | undefined, expectedToken: string): boolean {
@@ -393,6 +428,9 @@ function validateOffTargetPayload(
         `Guide at index ${idx} has invalid spacer (expected 15-35 ACGTU bases)`,
       );
     }
+    if (obj.casEnzyme !== undefined && typeof obj.casEnzyme !== "string") {
+      throw new Error(`Guide at index ${idx} has invalid 'casEnzyme' field`);
+    }
     return {
       ...(typeof obj.id === "string" ? { id: obj.id } : {}),
       spacer,
@@ -402,6 +440,36 @@ function validateOffTargetPayload(
     };
   });
 
+  if (raw.casEnzyme !== undefined && typeof raw.casEnzyme !== "string") {
+    throw new Error("Field 'casEnzyme' must be a string");
+  }
+
+  let maxMismatches = 4;
+  if (raw.maxMismatches !== undefined) {
+    if (
+      typeof raw.maxMismatches !== "number" ||
+      !Number.isInteger(raw.maxMismatches) ||
+      raw.maxMismatches < 0 ||
+      raw.maxMismatches > 4
+    ) {
+      throw new Error("Field 'maxMismatches' must be an integer between 0 and 4");
+    }
+    maxMismatches = raw.maxMismatches;
+  }
+
+  let maxHits = 200;
+  if (raw.maxHits !== undefined) {
+    if (
+      typeof raw.maxHits !== "number" ||
+      !Number.isInteger(raw.maxHits) ||
+      raw.maxHits < 1 ||
+      raw.maxHits > 2000
+    ) {
+      throw new Error("Field 'maxHits' must be an integer between 1 and 2000");
+    }
+    maxHits = raw.maxHits;
+  }
+
   return {
     genomeId,
     guides,
@@ -409,11 +477,10 @@ function validateOffTargetPayload(
       typeof raw.casEnzyme === "string"
         ? (raw.casEnzyme as CasEnzymeType)
         : undefined,
-    maxMismatches:
-      typeof raw.maxMismatches === "number" ? raw.maxMismatches : 4,
+    maxMismatches,
     includeNag: typeof raw.includeNag === "boolean" ? raw.includeNag : true,
     allowBulge: typeof raw.allowBulge === "boolean" ? raw.allowBulge : false,
-    maxHits: typeof raw.maxHits === "number" ? raw.maxHits : 200,
+    maxHits,
     fastaText: typeof raw.fastaText === "string" ? raw.fastaText : undefined,
     gtfText: typeof raw.gtfText === "string" ? raw.gtfText : undefined,
   };
@@ -474,9 +541,15 @@ export async function createGenomeApiServer(
   const binaryPath = resolveOfftargetBinary(options.binaryPath);
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const configuredCorsOrigin = options.corsOrigin;
-  const allowedHosts = new Set<string>(
-    (options.allowedHosts ?? []).map((h) => h.trim().toLowerCase()).filter(Boolean),
-  );
+  const allowedHosts = new Set<string>();
+  for (const rawAllowed of options.allowedHosts ?? []) {
+    const norm = rawAllowed.trim().toLowerCase();
+    if (!norm) continue;
+    allowedHosts.add(norm);
+    if (norm.includes(":") && !norm.startsWith("[")) {
+      allowedHosts.add(`[${norm}]`);
+    }
+  }
   const authToken =
     options.token !== undefined
       ? options.token.trim() || undefined
@@ -671,26 +744,53 @@ export async function createGenomeApiServer(
             g.source === "binary" &&
             (g.id === payload.genomeId || g.id === cleanId),
         );
-        if (binaryMatch && binaryPath) {
-          const reports = await runBinaryQuery(
-            binaryPath,
-            binaryMatch.path,
-            payload,
-          );
-          sendJson(
-            res,
-            200,
-            { ok: true, genomeId: payload.genomeId, reports },
-            corsOrigin,
-          );
-          return;
-        }
-
         const fastaMatch = genomes.find(
           (g) =>
             g.source === "fasta" &&
             (g.id === payload.genomeId || g.id === cleanId),
         );
+
+        const requestedEnzymes = new Set<string>();
+        if (payload.casEnzyme) requestedEnzymes.add(payload.casEnzyme);
+        for (const g of payload.guides) {
+          if (g.casEnzyme) requestedEnzymes.add(g.casEnzyme);
+        }
+
+        if (binaryMatch && binaryPath) {
+          const indexEnzyme = binaryMatch.enzyme;
+          const binaryCompatible =
+            requestedEnzymes.size === 0 ||
+            (Boolean(indexEnzyme) &&
+              [...requestedEnzymes].every((e) => e === indexEnzyme));
+
+          if (binaryCompatible) {
+            const reports = await runBinaryQuery(
+              binaryPath,
+              binaryMatch.path,
+              payload,
+            );
+            sendJson(
+              res,
+              200,
+              { ok: true, genomeId: payload.genomeId, reports },
+              corsOrigin,
+            );
+            return;
+          }
+          if (!fastaMatch) {
+            sendJson(
+              res,
+              400,
+              {
+                ok: false,
+                error: `Genome '${payload.genomeId}' binary index is built for '${indexEnzyme ?? "unknown"}' and cannot serve requested casEnzyme (${[...requestedEnzymes].join(", ")}) without a FASTA fallback.`,
+              },
+              corsOrigin,
+            );
+            return;
+          }
+        }
+
         if (fastaMatch) {
           const fastaText = fs.readFileSync(fastaMatch.path, "utf8");
           const stemPath = fastaMatch.path.replace(/\.(fa|fasta|fna)$/i, "");
@@ -735,8 +835,7 @@ export async function createGenomeApiServer(
           500,
           {
             ok: false,
-            error:
-              err instanceof Error ? err.message : "Off-target query failed",
+            error: redactServerErrorMessage(err, [binaryPath, genomesDir]),
           },
           corsOrigin,
         );
@@ -764,7 +863,7 @@ export async function createGenomeApiServer(
 
   const addr = server.address() as AddressInfo;
   const boundPort = addr.port;
-  const url = `http://${host}:${boundPort}`;
+  const url = `http://${formatHostForUrl(host)}:${boundPort}`;
 
   return {
     url,

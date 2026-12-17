@@ -23,7 +23,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  GoogleWorkspaceClient,
   NotionClient,
   buildColonyTriageSheetRows,
   buildConstructNotionPayload,
@@ -45,7 +44,9 @@ import {
 } from "@pstash/bio-core";
 import {
   AI_PROVIDER_DEFAULTS,
+  createGoogleWorkspaceClient,
   createIntegrationTransport,
+  loadGoogleOAuthSession,
   runCopilotTurn,
 } from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
@@ -444,7 +445,7 @@ export const AiCopilotSidebar: React.FC = () => {
     kind: "drive_upload" | "sheet_plasmids" | "sheet_oligos" | "doc_construct" | "slides_construct" | "doc_pull" | "sheet_pull",
   ) => {
     // Zero-auth instant fallbacks for Sheets / Docs
-    if (!googleConfig.accessToken) {
+    if (!googleConfig.accessToken && !loadGoogleOAuthSession().refreshToken) {
       if (kind === "sheet_plasmids") {
         await copyToClipboard(
           rowsToGoogleSheetsTsv(buildPlasmidSheetRows(constructs, verificationReports)),
@@ -476,10 +477,13 @@ export const AiCopilotSidebar: React.FC = () => {
 
     setSyncBusy(kind);
     try {
-      const client = new GoogleWorkspaceClient(
-        googleConfig.accessToken,
-        createIntegrationTransport(),
-      );
+      const client = createGoogleWorkspaceClient(googleConfig.accessToken, {
+        onTokenRefreshed: (accessToken, expiresAt) =>
+          setGoogleConfig({
+            accessToken,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          }),
+      });
       if (kind === "drive_upload" && activeConstruct) {
         const uploaded = await client.uploadConstructToDrive(activeConstruct, {
           format: "dna",
@@ -1257,12 +1261,14 @@ export const AiCopilotSidebar: React.FC = () => {
               </div>
               <span
                 className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                  googleConfig.accessToken
+                  googleConfig.accessToken || loadGoogleOAuthSession().refreshToken
                     ? "bg-emerald-500/15 text-emerald-400"
                     : "bg-slate-500/15 text-slate-400"
                 }`}
               >
-                {googleConfig.accessToken ? "Cloud Live" : "TSV / Local"}
+                {googleConfig.accessToken || loadGoogleOAuthSession().refreshToken
+                  ? "Cloud Live"
+                  : "TSV / Local"}
               </span>
             </div>
 

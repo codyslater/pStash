@@ -401,8 +401,9 @@ export function exportCircularMapSvg(
     .map((f) => {
       const s = f.segments[0].start;
       const e = f.segments[f.segments.length - 1].end;
-      const linearEnd = e > s ? e : seqLen + e;
-      return { feature: f, start: s, end: linearEnd };
+      const isCaret = e === s;
+      const linearEnd = isCaret ? s + 1 : e > s ? e : seqLen + e;
+      return { feature: f, start: s, end: linearEnd, isCaret };
     });
 
   const tracks = packTracks(featureSpans.map((fs) => ({ start: fs.start, end: fs.end })));
@@ -429,14 +430,31 @@ export function exportCircularMapSvg(
     const outerR = innerR + trackHeight;
     const startAng = bpToAngle(fs.start, seqLen);
     const endAng = bpToAngle(fs.end, seqLen);
-    const pathD = buildCircularArrowPath(cx, cy, innerR, outerR, startAng, endAng, f.strand);
     const fill = f.color || "#6366F1";
 
-    svg.push(
-      `    <path d="${pathD}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start + 1}..${fs.end > seqLen ? fs.end - seqLen : fs.end})</title></path>`,
-    );
+    if (fs.isCaret) {
+      const tip = polarToCartesian(cx, cy, innerR, startAng);
+      const outCenter = polarToCartesian(cx, cy, outerR, startAng);
+      const tx = -Math.sin(startAng);
+      const ty = Math.cos(startAng);
+      const hw = 3.5;
+      const leftX = outCenter.x - tx * hw;
+      const leftY = outCenter.y - ty * hw;
+      const rightX = outCenter.x + tx * hw;
+      const rightY = outCenter.y + ty * hw;
+      const caretPath = `M ${tip.x.toFixed(2)} ${tip.y.toFixed(2)} L ${leftX.toFixed(2)} ${leftY.toFixed(2)} L ${rightX.toFixed(2)} ${rightY.toFixed(2)} Z`;
 
-    const midAng = (startAng + endAng) / 2;
+      svg.push(
+        `    <path d="${caretPath}" data-caret="true" fill="${escapeXml(fill)}" fill-opacity="0.92" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start}^${fs.start + 1})</title></path>`,
+      );
+    } else {
+      const pathD = buildCircularArrowPath(cx, cy, innerR, outerR, startAng, endAng, f.strand);
+      svg.push(
+        `    <path d="${pathD}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start + 1}..${fs.end > seqLen ? fs.end - seqLen : fs.end})</title></path>`,
+      );
+    }
+
+    const midAng = fs.isCaret ? startAng : (startAng + endAng) / 2;
     const side: "left" | "right" = Math.cos(midAng) >= 0 ? "right" : "left";
     const pt = polarToCartesian(cx, cy, outerR + 28, midAng);
     labelCandidates.push({

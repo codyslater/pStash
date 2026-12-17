@@ -15,14 +15,17 @@ import {
   X,
 } from "lucide-react";
 import {
-  GoogleWorkspaceClient,
   NotionClient,
   buildCloningPlanNotionPayload,
   buildGoogleDocHtml,
   buildOligoSheetRows,
   rowsToGoogleSheetsTsv,
 } from "@pstash/bio-core";
-import { createIntegrationTransport } from "../../lib/ai-client";
+import {
+  createGoogleWorkspaceClient,
+  createIntegrationTransport,
+  loadGoogleOAuthSession,
+} from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { useModalFocusTrap } from "../common";
 
@@ -32,6 +35,7 @@ export const BioProposalDrawer: React.FC = () => {
   const theme = useWorkbenchStore((s) => s.theme);
   const notionConfig = useWorkbenchStore((s) => s.notionConfig);
   const googleConfig = useWorkbenchStore((s) => s.googleConfig);
+  const setGoogleConfig = useWorkbenchStore((s) => s.setGoogleConfig);
 
   const setActiveProposalId = useWorkbenchStore((s) => s.setActiveProposalId);
   const acceptBioProposal = useWorkbenchStore((s) => s.acceptBioProposal);
@@ -96,7 +100,7 @@ export const BioProposalDrawer: React.FC = () => {
       proposal,
       markdownBody: proposal.protocolMarkdown,
     });
-    if (!googleConfig.accessToken) {
+    if (!googleConfig.accessToken && !loadGoogleOAuthSession().refreshToken) {
       await copyToClipboard(
         proposal.protocolMarkdown ?? proposal.rationale,
         "Protocol text (add Google token in Settings for direct Google Docs sync)",
@@ -105,10 +109,13 @@ export const BioProposalDrawer: React.FC = () => {
     }
     setExporting("gdoc");
     try {
-      const client = new GoogleWorkspaceClient(
-        googleConfig.accessToken,
-        createIntegrationTransport(),
-      );
+      const client = createGoogleWorkspaceClient(googleConfig.accessToken, {
+        onTokenRefreshed: (accessToken, expiresAt) =>
+          setGoogleConfig({
+            accessToken,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          }),
+      });
       const doc = await client.createGoogleDoc({
         title: proposal.title,
         html,

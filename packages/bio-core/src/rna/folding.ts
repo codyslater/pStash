@@ -115,6 +115,11 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
   const choice = new Int16Array(n * n);
   // V-table choice: 0 hairpin (empty interior), 1 stacked on V[i+1,j-1], 2 enclosed non-empty W[i+1,j-1]
   const vChoice = new Int8Array(n * n);
+  // Track interior branch topology & unpaired gaps for accurate bulge / internal / multiloop penalties
+  const wBranches = new Uint8Array(n * n);
+  const wLeftGap = new Int16Array(n * n);
+  const wRightGap = new Int16Array(n * n);
+  const wUnpaired = new Int16Array(n * n);
 
   const idx = (i: number, j: number) => i * n + j;
 
@@ -145,12 +150,70 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
         }
 
         // Bulge / internal loop or multiloop enclosed by (i,j) — ONLY valid when interior has enclosed pairs (innerW < 0)
-        const innerW = W[idx(i + 1, j - 1)];
+        const innerCell = idx(i + 1, j - 1);
+        const innerW = W[innerCell];
         if (innerW < 0) {
-          const enclose = innerW + (PAIR_INIT_ENERGY[pKey] ?? -0.5) + 1.4;
-          if (enclose < bestV) {
-            bestV = enclose;
-            bestVc = 2;
+          const branches = wBranches[innerCell];
+          const leftGap = wLeftGap[innerCell];
+          const rightGap = wRightGap[innerCell];
+          const loopSize = leftGap + rightGap;
+          const closePenalty =
+            pKey === "AU" || pKey === "UA" || pKey === "GU" || pKey === "UG"
+              ? 0.7
+              : 0;
+          let loopPenalty = Infinity;
+
+          if (branches >= 2) {
+            loopPenalty =
+              4.6 + 0.4 * (branches + 1) + 0.2 * Math.min(20, wUnpaired[innerCell]) + closePenalty;
+          } else if (branches === 1 && loopSize > 0) {
+            if (leftGap === 0 || rightGap === 0) {
+              if (loopSize === 1) {
+                const innerKey =
+                  leftGap === 1
+                    ? seq[i + 2] + seq[j - 1]
+                    : seq[i + 1] + seq[j - 2];
+                const bulgeStack = STACK_ENERGY[`${pKey}:${innerKey}`] ?? -1.0;
+                loopPenalty = Math.max(0.4, 3.8 + bulgeStack);
+              } else {
+                const bulgeInit =
+                  loopSize === 2
+                    ? 2.8
+                    : loopSize === 3
+                      ? 3.2
+                      : loopSize === 4
+                        ? 3.6
+                        : loopSize === 5
+                          ? 4.0
+                          : loopSize === 6
+                            ? 4.4
+                            : 4.4 + 1.05 * Math.log(loopSize / 6);
+                loopPenalty = bulgeInit + closePenalty;
+              }
+            } else {
+              const intInit =
+                loopSize === 2
+                  ? 1.1
+                  : loopSize === 3
+                    ? 2.0
+                    : loopSize === 4
+                      ? 1.7
+                      : loopSize === 5
+                        ? 1.8
+                        : loopSize === 6
+                          ? 2.0
+                          : 2.0 + 1.05 * Math.log(loopSize / 6);
+              const asym = Math.min(3.0, 0.6 * Math.abs(leftGap - rightGap));
+              loopPenalty = intInit + asym + closePenalty;
+            }
+          }
+
+          if (Number.isFinite(loopPenalty)) {
+            const enclose = innerW + loopPenalty;
+            if (enclose < bestV) {
+              bestV = enclose;
+              bestVc = 2;
+            }
           }
         }
 
@@ -179,8 +242,58 @@ export function foldRnaMfe(rawSeq: string, maxLen = 320): RnaFoldResult {
         }
       }
 
-      W[idx(i, j)] = bestW;
-      choice[idx(i, j)] = bestChoice;
+      const cell = idx(i, j);
+      W[cell] = bestW;
+      choice[cell] = bestChoice;
+
+      if (bestW >= 0) {
+        wBranches[cell] = 0;
+        wLeftGap[cell] = 0;
+        wRightGap[cell] = 0;
+        wUnpaired[cell] = j - i + 1;
+      } else if (bestChoice === -3) {
+        wBranches[cell] = 1;
+        wLeftGap[cell] = 0;
+        wRightGap[cell] = 0;
+        wUnpaired[cell] = 0;
+      } else if (bestChoice === -1) {
+        const sub = idx(i + 1, j);
+        const br = wBranches[sub];
+        wBranches[cell] = br;
+        wLeftGap[cell] = br === 1 ? wLeftGap[sub] + 1 : 0;
+        wRightGap[cell] = br === 1 ? wRightGap[sub] : 0;
+        wUnpaired[cell] = wUnpaired[sub] + 1;
+      } else if (bestChoice === -2) {
+        const sub = idx(i, j - 1);
+        const br = wBranches[sub];
+        wBranches[cell] = br;
+        wLeftGap[cell] = br === 1 ? wLeftGap[sub] : 0;
+        wRightGap[cell] = br === 1 ? wRightGap[sub] + 1 : 0;
+        wUnpaired[cell] = wUnpaired[sub] + 1;
+      } else {
+        const cL = idx(i, bestChoice);
+        const cR = idx(bestChoice + 1, j);
+        const bL = wBranches[cL];
+        const bR = wBranches[cR];
+        if (bL === 0 && bR === 1) {
+          wBranches[cell] = 1;
+          wLeftGap[cell] = bestChoice - i + 1 + wLeftGap[cR];
+          wRightGap[cell] = wRightGap[cR];
+          wUnpaired[cell] = bestChoice - i + 1 + wUnpaired[cR];
+        } else if (bL === 1 && bR === 0) {
+          wBranches[cell] = 1;
+          wLeftGap[cell] = wLeftGap[cL];
+          wRightGap[cell] = wRightGap[cL] + (j - bestChoice);
+          wUnpaired[cell] = wUnpaired[cL] + (j - bestChoice);
+        } else {
+          wBranches[cell] = Math.min(255, bL + bR);
+          wLeftGap[cell] = 0;
+          wRightGap[cell] = 0;
+          wUnpaired[cell] =
+            (bL === 0 ? bestChoice - i + 1 : wUnpaired[cL]) +
+            (bR === 0 ? j - bestChoice : wUnpaired[cR]);
+        }
+      }
     }
   }
 

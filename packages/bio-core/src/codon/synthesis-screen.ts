@@ -16,9 +16,12 @@
 import type { Construct, Feature, TargetOrganism } from "../types/index";
 import { findRestrictionSites } from "../enzymes/digest";
 import { gcContent, reverseComplement } from "../sequence/iupac";
-import { replaceRange, sliceCircular } from "../sequence/operations";
 import { analyzeHairpin } from "../thermodynamics/secondary-structure";
-import { optimizeCodons } from "./optimizer";
+import {
+  extractConstructCds,
+  optimizeCodons,
+  spliceOptimizedCdsIntoConstruct,
+} from "./optimizer";
 import { createBioProposal, type BioProposal } from "../ai/bio-compiler";
 
 export type SynthesisIssueKind =
@@ -306,16 +309,20 @@ export function makeSynthesizable(
     throw new Error("No coding feature (CDS/reporter) found to optimize for synthesis.");
   }
 
-  const seg = targetFeat.segments[0];
-  const isOriginWrapping = construct.topology === "circular" && seg.start > seg.end;
-  const rawSlice = isOriginWrapping
-    ? sliceCircular(construct.sequence, seg.start, seg.end, construct.topology)
-    : construct.sequence.slice(seg.start, seg.end);
-  if (rawSlice.length < 3) {
+  const extracted = extractConstructCds(
+    construct,
+    undefined,
+    undefined,
+    targetFeat.strand === -1 ? -1 : 1,
+    targetFeat.name,
+    targetFeat.id || undefined,
+  );
+  const codingDna = extracted.cdsSeq;
+  if (codingDna.length < 3) {
     throw new Error(`Coding feature ${targetFeat.name} has an invalid or empty sequence span.`);
   }
-  const codingDna = targetFeat.strand === -1 ? reverseComplement(rawSlice) : rawSlice;
   const beforeReport = screenForSynthesis(codingDna, { forbiddenEnzymes: forbidden });
+  const translationTable = targetFeat.translationTable ?? 1;
 
   // Try deterministic seeds and keep the highest manufacturability score with 100% protein identity
   let bestOpt = optimizeCodons(codingDna, {
@@ -324,6 +331,7 @@ export function makeSynthesizable(
     minGcPercent: 38,
     maxGcPercent: 62,
     maxHomopolymer: 4,
+    translationTable,
     seed: 101,
   });
   let bestReport = screenForSynthesis(bestOpt.optimizedSequence, { forbiddenEnzymes: forbidden });
@@ -335,6 +343,7 @@ export function makeSynthesizable(
       minGcPercent: 38,
       maxGcPercent: 62,
       maxHomopolymer: 4,
+      translationTable,
       seed,
     });
     const rep = screenForSynthesis(candidate.optimizedSequence, { forbiddenEnzymes: forbidden });
@@ -345,29 +354,16 @@ export function makeSynthesizable(
     if (bestReport.manufacturabilityScore >= 95) break;
   }
 
-  const replacement =
-    targetFeat.strand === -1
-      ? reverseComplement(bestOpt.optimizedSequence)
-      : bestOpt.optimizedSequence;
-  let updatedConstruct: Construct;
-  if (isOriginWrapping) {
-    // Preserve exact circular length & all feature/primer coordinates by replacing tail [seg.start, n) and head [0, seg.end)
-    const seqLen = construct.sequence.length;
-    const tailLen = seqLen - seg.start;
-    const expectedLen = tailLen + seg.end;
-    const padded =
-      replacement.length === expectedLen
-        ? replacement
-        : replacement.slice(0, expectedLen).padEnd(expectedLen, "A");
-    const tailPart = padded.slice(0, tailLen);
-    const headPart = padded.slice(tailLen);
-    updatedConstruct = {
-      ...construct,
-      sequence: headPart + construct.sequence.slice(seg.end, seg.start) + tailPart,
-    };
-  } else {
-    updatedConstruct = replaceRange(construct, seg.start, seg.end, replacement);
-  }
+  const updatedConstruct = spliceOptimizedCdsIntoConstruct(
+    construct,
+    bestOpt.optimizedSequence,
+    extracted.start,
+    extracted.end,
+    extracted.strand,
+    extracted.segments,
+    organism,
+    bestOpt.codonsChanged,
+  );
 
   const proposal = createBioProposal({
     title: `Make ${targetFeat.name} Twist/IDT-Synthesizable (${beforeReport.manufacturabilityScore} → ${bestReport.manufacturabilityScore}/100)`,

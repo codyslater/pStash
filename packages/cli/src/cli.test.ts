@@ -1166,4 +1166,69 @@ describe("@pstash/cli E2E", () => {
     expect(mismatchJson.referenceComparison.status).toBe("mismatches");
     expect(mismatchJson.referenceComparison.variants.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("L2.14: preserves rawEntries & deduplicates colliding filenames in migrate --keep-original, and enforces strict --port in install-agent", () => {
+    // 1. migrate --keep-original preserves raw .plist bytes (even bplist00) and deduplicates colliding filenames
+    const dirA = path.join(tmpDir, "mig_dir_a");
+    const dirB = path.join(tmpDir, "mig_dir_b");
+    const origVault = path.join(tmpDir, "mig_keep_orig_vault");
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+
+    const seqA = writeGenBank({ ...PUC19_CONSTRUCT, id: "dup-a", name: "DupA" });
+    const seqB = writeGenBank({ ...PET28A_EGFP_CONSTRUCT, id: "dup-b", name: "DupB" });
+    const fileA = path.join(dirA, "shared_vector.gb");
+    const fileB = path.join(dirB, "shared_vector.gb");
+    fs.writeFileSync(fileA, seqA, "utf8");
+    fs.writeFileSync(fileB, seqB, "utf8");
+
+    // Also include a binary-prefixed .plist file (on macOS plutil converts it for parsing, while originals/ must retain raw bplist00 bytes)
+    const rawPlistBytes = Buffer.from("bplist00_synthetic_raw_bytes", "utf8");
+    const plistFile = path.join(dirA, "com.snapgene.prefs.plist");
+    fs.writeFileSync(plistFile, rawPlistBytes);
+
+    const migRes = runCliJson<{
+      ok: boolean;
+      counts: { constructs: { imported: number } };
+    }>([
+      "migrate",
+      "--from",
+      "snapgene",
+      fileA,
+      fileB,
+      plistFile,
+      "--vault",
+      origVault,
+      "--keep-original",
+      "--json",
+    ]);
+    expect(migRes.counts.constructs.imported).toBe(2);
+
+    const origDir = path.join(origVault, "originals");
+    expect(fs.existsSync(path.join(origDir, "shared_vector.gb"))).toBe(true);
+    expect(fs.existsSync(path.join(origDir, "shared_vector-1.gb"))).toBe(true);
+    expect(fs.readFileSync(path.join(origDir, "shared_vector.gb"), "utf8")).toBe(seqA);
+    expect(fs.readFileSync(path.join(origDir, "shared_vector-1.gb"), "utf8")).toBe(seqB);
+    expect(
+      fs.readFileSync(path.join(origDir, "com.snapgene.prefs.plist")).equals(rawPlistBytes),
+    ).toBe(true);
+
+    // 2. install-agent rejects non-numeric --port suffixes like 47822abc and 0abc
+    for (const badPort of ["47822abc", "0abc", "3.14", "0", "70000", ""]) {
+      const badPortRes = runCliCmd([
+        "install-agent",
+        "claude-code",
+        "--config-dir",
+        path.join(tmpDir, "agent_cfg"),
+        "--port",
+        badPort,
+        "--dry-run",
+        "--json",
+      ]);
+      expect(badPortRes.status).toBe(1);
+      const parsedErr = JSON.parse(badPortRes.stdout) as { ok: boolean; error: string };
+      expect(parsedErr.ok).toBe(false);
+      expect(parsedErr.error).toMatch(/Invalid --port/i);
+    }
+  });
 });

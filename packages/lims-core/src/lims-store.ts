@@ -1292,20 +1292,21 @@ export class LimsDatabase {
     return candidate;
   }
 
-  placeContainer(input: {
+  private validateContainerPlacement(input: {
     boxId: string;
     well: string;
     entityId?: string | null;
     volumeUl: number;
-    lowStockThresholdUl?: number;
-    concentrationNgUl?: number;
-    concentrationUnit?: Container["concentrationUnit"];
     barcode?: string;
-    lotNumber?: string;
-    freezeThawCount?: number;
-    actor?: string;
-    notes?: string;
-  }): Container {
+  }): {
+    box: BoxOrPlate;
+    coords: { rowIndex: number; colIndex: number; well: string };
+    resolvedEntityId: string | null;
+    explicitBarcode: string | undefined;
+  } {
+    if (!Number.isFinite(input.volumeUl) || input.volumeUl < 0) {
+      throw new Error("Container volume must be a finite non-negative number.");
+    }
     const box = this.boxes.get(input.boxId);
     if (!box) throw new Error(`Box/Plate "${input.boxId}" not found.`);
     const coords = parseWellCoordinate(input.well, box.rows, box.cols);
@@ -1325,12 +1326,38 @@ export class LimsDatabase {
       resolvedEntityId = ent.id;
     }
 
-    const barcode = input.barcode?.trim() || this.allocateBarcode();
-    if (this.getContainer(barcode)) {
-      throw new Error(`Container barcode "${barcode}" already exists.`);
+    const trimmedBarcode = input.barcode?.trim();
+    if (trimmedBarcode && this.getContainer(trimmedBarcode)) {
+      throw new Error(`Container barcode "${trimmedBarcode}" already exists.`);
     }
 
-    const volumeUl = Math.max(0, input.volumeUl);
+    return {
+      box,
+      coords,
+      resolvedEntityId,
+      explicitBarcode: trimmedBarcode || undefined,
+    };
+  }
+
+  placeContainer(input: {
+    boxId: string;
+    well: string;
+    entityId?: string | null;
+    volumeUl: number;
+    lowStockThresholdUl?: number;
+    concentrationNgUl?: number;
+    concentrationUnit?: Container["concentrationUnit"];
+    barcode?: string;
+    lotNumber?: string;
+    freezeThawCount?: number;
+    actor?: string;
+    notes?: string;
+  }): Container {
+    const { box, coords, resolvedEntityId, explicitBarcode } =
+      this.validateContainerPlacement(input);
+    const barcode = explicitBarcode ?? this.allocateBarcode();
+
+    const volumeUl = input.volumeUl === 0 ? 0 : input.volumeUl;
     const ts = nowIso();
     const container: Container = {
       id: makeId("cnt"),
@@ -1371,19 +1398,55 @@ export class LimsDatabase {
     source: Container;
     destination: Container | null;
   } {
+    if (!Number.isFinite(input.volumeUl) || input.volumeUl <= 0) {
+      throw new Error("Transfer volume must be greater than 0 uL.");
+    }
+
     const sourceFound = this.getContainer(input.sourceContainerId);
     if (!sourceFound) {
       throw new Error(`Source container "${input.sourceContainerId}" not found.`);
     }
     const source = this.containers.get(sourceFound.id)!;
-
-    if (input.volumeUl <= 0) {
-      throw new Error("Transfer volume must be greater than 0 uL.");
+    if (source.status === "discarded") {
+      throw new Error(
+        `Source container "${source.barcode}" is discarded and cannot be transferred from.`
+      );
     }
     if (source.volumeUl < input.volumeUl) {
       throw new Error(
         `Insufficient volume in ${source.barcode} (${source.well}): requested ${input.volumeUl} uL, available ${source.volumeUl} uL.`
       );
+    }
+
+    // Validate and resolve destination completely before mutating source inventory
+    let targetDest: Container | null = null;
+    let createTargetPlacement = false;
+
+    if (input.targetContainerId) {
+      const destFound = this.getContainer(input.targetContainerId);
+      if (!destFound) {
+        throw new Error(`Target container "${input.targetContainerId}" not found.`);
+      }
+      targetDest = this.containers.get(destFound.id)!;
+      if (targetDest.status === "discarded") {
+        throw new Error(
+          `Target container "${targetDest.barcode}" is discarded and cannot receive volume.`
+        );
+      }
+      if (targetDest.id === source.id) {
+        throw new Error(
+          `Cannot transfer volume from container "${source.barcode}" to itself.`
+        );
+      }
+    } else if (input.targetBoxId && input.targetWell) {
+      this.validateContainerPlacement({
+        boxId: input.targetBoxId,
+        well: input.targetWell,
+        entityId: source.entityId,
+        volumeUl: input.volumeUl,
+        barcode: input.targetBarcode,
+      });
+      createTargetPlacement = true;
     }
 
     const ftDelta = input.incrementFreezeThaw === false ? 0 : 1;
@@ -1396,31 +1459,26 @@ export class LimsDatabase {
 
     let destination: Container | null = null;
 
-    if (input.targetContainerId) {
-      const destFound = this.getContainer(input.targetContainerId);
-      if (!destFound) {
-        throw new Error(`Target container "${input.targetContainerId}" not found.`);
-      }
-      const dest = this.containers.get(destFound.id)!;
-      dest.volumeUl = Number((dest.volumeUl + input.volumeUl).toFixed(3));
-      dest.status = dest.volumeUl > 0 ? "available" : dest.status;
-      dest.updatedAt = nowIso();
-      destination = dest;
+    if (targetDest) {
+      targetDest.volumeUl = Number((targetDest.volumeUl + input.volumeUl).toFixed(3));
+      targetDest.status = targetDest.volumeUl > 0 ? "available" : targetDest.status;
+      targetDest.updatedAt = nowIso();
+      destination = targetDest;
 
       this.recordLedger({
-        containerId: dest.id,
+        containerId: targetDest.id,
         action: "deposit",
         deltaVolumeUl: input.volumeUl,
-        volumeAfterUl: dest.volumeUl,
+        volumeAfterUl: targetDest.volumeUl,
         freezeThawDelta: 0,
         relatedContainerId: source.id,
         actor: input.actor ?? "Lab User",
         notes: input.notes ?? `Received ${input.volumeUl} uL from ${source.barcode}`,
       });
-    } else if (input.targetBoxId && input.targetWell) {
+    } else if (createTargetPlacement) {
       const created = this.placeContainer({
-        boxId: input.targetBoxId,
-        well: input.targetWell,
+        boxId: input.targetBoxId!,
+        well: input.targetWell!,
         entityId: source.entityId,
         volumeUl: input.volumeUl,
         lowStockThresholdUl: source.lowStockThresholdUl,
@@ -1464,6 +1522,11 @@ export class LimsDatabase {
     const found = this.getContainer(containerIdOrBarcode);
     if (!found) throw new Error(`Container "${containerIdOrBarcode}" not found.`);
     const container = this.containers.get(found.id)!;
+    if (container.status === "discarded") {
+      throw new Error(
+        `Container "${container.barcode}" is discarded and cannot be checked out.`
+      );
+    }
     container.status = "checked_out";
     container.checkedOutBy = actor;
     container.updatedAt = nowIso();
@@ -1493,7 +1556,16 @@ export class LimsDatabase {
     const found = this.getContainer(containerIdOrBarcode);
     if (!found) throw new Error(`Container "${containerIdOrBarcode}" not found.`);
     const container = this.containers.get(found.id)!;
-    const used = Math.max(0, options?.volumeUsedUl ?? 0);
+    if (container.status === "discarded") {
+      throw new Error(
+        `Container "${container.barcode}" is discarded and cannot be checked in.`
+      );
+    }
+    const rawUsed = options?.volumeUsedUl ?? 0;
+    if (!Number.isFinite(rawUsed) || rawUsed < 0) {
+      throw new Error("Volume used must be a finite non-negative number.");
+    }
+    const used = rawUsed === 0 ? 0 : rawUsed;
     if (used > container.volumeUl) {
       throw new Error(
         `Cannot deduct ${used} uL from ${container.barcode}; only ${container.volumeUl} uL remaining.`
@@ -1590,7 +1662,7 @@ export class LimsDatabase {
   extractMentionsFromText(text: string): ElnMentionRef[] {
     const refs: ElnMentionRef[] = [];
     const seen = new Set<string>();
-    const regex = /@([A-Z]{2,6}-\d{1,6})\b/g;
+    const regex = /@([A-Z]{2,6}-\d{1,6})\b/gi;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(text)) !== null) {
       const entity = this.getEntity(match[1]);
@@ -1704,6 +1776,9 @@ export class LimsDatabase {
     if (existing.status === "signed" && patch.blocks !== undefined) {
       throw new Error("Signed ELN entries are locked and cannot have blocks modified.");
     }
+    if (existing.status === "archived" && patch.blocks !== undefined) {
+      throw new Error("Archived ELN entries are locked and cannot have blocks modified.");
+    }
 
     const hydrated =
       patch.blocks !== undefined
@@ -1757,6 +1832,12 @@ export class LimsDatabase {
   } {
     const entry = this.elnEntries.get(entryId);
     if (!entry) throw new Error(`ELN entry "${entryId}" not found.`);
+    if (entry.status === "signed") {
+      throw new Error("Signed ELN entries are locked and cannot have blocks modified.");
+    }
+    if (entry.status === "archived") {
+      throw new Error("Archived ELN entries are locked and cannot have blocks modified.");
+    }
 
     const blockIdx = entry.blocks.findIndex((b) => b.id === blockId);
     if (blockIdx === -1) {
@@ -1867,6 +1948,12 @@ export class LimsDatabase {
   } {
     const entry = this.elnEntries.get(entryId);
     if (!entry) throw new Error(`ELN entry "${entryId}" not found.`);
+    if (entry.status === "signed") {
+      throw new Error("Signed ELN entries are locked and cannot have blocks modified.");
+    }
+    if (entry.status === "archived") {
+      throw new Error("Archived ELN entries are locked and cannot have blocks modified.");
+    }
     const blockIdx = entry.blocks.findIndex((b) => b.id === blockId);
     if (blockIdx === -1) throw new Error(`Block "${blockId}" not found.`);
     const block = entry.blocks[blockIdx];

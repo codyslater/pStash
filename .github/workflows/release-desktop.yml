@@ -112,6 +112,7 @@ jobs:
           npm run build:web
           npm run build:cli
           npm run build:mcp
+          npm run build:desktop-resources
 
       - name: Import Apple Developer signing certificate & verify notary credentials
         if: matrix.platform_key == 'macos'

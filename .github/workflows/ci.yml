@@ -86,5 +86,8 @@ jobs:
       - name: Build web dist for Tauri asset check
         run: npm run build:web
 
+      - name: Build bundled desktop CLI/MCP resources
+        run: npm run build:desktop-resources
+
       - name: Cargo check desktop crate
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml

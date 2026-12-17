@@ -114,11 +114,14 @@ export interface RemapFlipOptions {
   origSpanLen?: number;
   /** Coordinate shift added after reversal (`-leftTrimForFlip` for inverted sticky-end fragments). */
   flipCoordOffset?: number;
+  /** When true and mapping a full circular construct at childOffset 0, re-wrap [tail..spanLen] + [0..head] into { start: tail, end: head }. */
+  isCircular?: boolean;
 }
 
 /**
  * Intersect a parent linear segment `[s, e)` against a parent span (which may wrap origin)
- * and project the surviving sub-interval(s) into the child construct starting at `childOffset`.
+ * and project the surviving sub-interval(s) into the child construct starting at `childOffset`,
+ * preserving biological 5'->3' order along the segment (or reversed order when `reversed` is true).
  */
 function projectSegment(
   seg: FeatureSegment,
@@ -144,6 +147,7 @@ function projectSegment(
   const flipCoordOffset = flipOptions?.flipCoordOffset ?? 0;
 
   for (const piece of expandLinearSegments(seg, parentLen)) {
+    const pieceHits: Array<{ ovStart: number; mapped: FeatureSegment }> = [];
     for (const iv of spanIntervals) {
       const ovStart = Math.max(piece.start, iv.start);
       const ovEnd = Math.min(piece.end, iv.end);
@@ -158,22 +162,40 @@ function projectSegment(
         const revStart = Math.max(0, Math.min(spanLen, rawRevStart));
         const revEnd = Math.max(0, Math.min(spanLen, rawRevEnd));
         if (revEnd > revStart) {
-          projected.push({
-            start: childOffset + revStart,
-            end: childOffset + revEnd,
+          pieceHits.push({
+            ovStart,
+            mapped: {
+              start: childOffset + revStart,
+              end: childOffset + revEnd,
+            },
           });
         }
       } else {
-        projected.push({
-          start: childOffset + localStart,
-          end: childOffset + localEnd,
+        pieceHits.push({
+          ovStart,
+          mapped: {
+            start: childOffset + localStart,
+            end: childOffset + localEnd,
+          },
         });
       }
     }
+
+    // Order hits within a single linear piece by parent coordinate (5'->3' along piece)
+    if (pieceHits.length > 1) {
+      pieceHits.sort((a, b) => a.ovStart - b.ovStart);
+    }
+    for (const hit of pieceHits) {
+      projected.push(hit.mapped);
+    }
   }
 
-  // Merge adjacent segments created by un-wrapping across origin
-  projected.sort((a, b) => a.start - b.start);
+  // Flip segment order when reverse-complementing so -1/+1 feature extraction preserves 5'->3' coding order
+  if (reversed) {
+    projected.reverse();
+  }
+
+  // Merge adjacent contiguous pieces in biological order without sorting by start coordinate
   const merged: FeatureSegment[] = [];
   for (const s of projected) {
     const prev = merged[merged.length - 1];
@@ -199,13 +221,16 @@ export function remapFeaturesFromSpan(
   childOffset: number,
   idSuffix = "",
   flipOptions?: RemapFlipOptions,
+  isCircular = false,
 ): Feature[] {
   const parentLen = parent.sequence.length;
   const remapped: Feature[] = [];
+  const circularChild = isCircular || Boolean(flipOptions?.isCircular);
 
   for (const f of parent.features) {
+    const orderedSourceSegments = reversed ? [...f.segments].reverse() : f.segments;
     const newSegments: FeatureSegment[] = [];
-    for (const seg of f.segments) {
+    for (const seg of orderedSourceSegments) {
       newSegments.push(
         ...projectSegment(
           seg,
@@ -223,16 +248,30 @@ export function remapFeaturesFromSpan(
 
     if (newSegments.length === 0) continue;
 
-    // Sort and merge contiguous pieces
-    newSegments.sort((a, b) => a.start - b.start);
+    // Merge contiguous pieces in biological 5'->3' order (never sort by start, which scrambles origin-wrapping features)
     const merged: FeatureSegment[] = [];
     for (const seg of newSegments) {
       const prev = merged[merged.length - 1];
       if (prev && prev.end === seg.start) {
         prev.end = seg.end;
       } else {
-        merged.push(seg);
+        merged.push({ ...seg });
       }
+    }
+
+    // Re-wrap [tail..spanLen] followed by [0..head] back into a circular wrapping segment when projecting a standalone circular construct
+    if (circularChild && childOffset === 0 && merged.length >= 2) {
+      const rewrapped: FeatureSegment[] = [];
+      for (const seg of merged) {
+        const prev = rewrapped[rewrapped.length - 1];
+        if (prev && prev.start <= prev.end && seg.start <= seg.end && prev.end === spanLen && seg.start === 0) {
+          prev.end = seg.end;
+        } else {
+          rewrapped.push(seg);
+        }
+      }
+      merged.length = 0;
+      merged.push(...rewrapped);
     }
 
     const newStrand: Strand = reversed

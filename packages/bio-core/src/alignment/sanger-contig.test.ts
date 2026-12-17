@@ -671,4 +671,109 @@ describe("Sanger .ab1 Contig Assembly Engine", () => {
     expect(totalFeatureMismatches).toBe(1);
     expect(rcConstruct.alignments.some((a) => !a.passed && a.variants.length > 0)).toBe(true);
   });
+
+  it("11. H4.5: avoids duplicate variants on 100%-covering origin-wrapping reads and preserves indels & deletion readPos in contigToConstruct", () => {
+    // 11a. 52 bp circular plasmid covered 100% by a single origin-wrapping read carrying 1 SNP at refPos 5
+    const seq52 = deterministicSeq(52, 4501);
+    const mutated52 = seq52.slice(0, 5) + flipBase(seq52[5]) + seq52.slice(6);
+    const wrapReadSeq = mutated52.slice(30) + mutated52.slice(0, 30); // wraps across origin and covers 100%
+    const ref52 = makeConstruct({ name: "Mini52", topology: "circular", sequence: seq52 });
+
+    const wrapRep = assembleSangerContig(
+      [makeTrace(wrapReadSeq, { fileName: "wrap52.ab1" })],
+      { mode: "reference_guided", reference: ref52 },
+    );
+    const wrapContig = wrapRep.primaryContig!;
+    expect(wrapContig.reads[0].wrapsOrigin).toBe(false);
+    expect(wrapContig.reads[0].contigStart).toBe(0);
+    expect(wrapContig.reads[0].contigEnd).toBe(52);
+
+    const wrapConstruct = contigToConstruct(wrapContig);
+    // Single SNP at refPos 5 must be emitted ONCE (not duplicated!)
+    const pos5Vars = wrapConstruct.alignments[0].variants.filter((v) => v.refPos === 5);
+    expect(pos5Vars).toHaveLength(0); // consensus matches the single read
+    // Check with 2 reads where 1 has SNP at pos 5 and 1 wraps 100% with WT
+    const wtWrapRead = makeTrace(seq52.slice(25) + seq52.slice(0, 25), {
+      fileName: "wt_wrap52.ab1",
+      qualities: new Array<number>(52).fill(45),
+    });
+    const snpWrapRead = makeTrace(mutated52.slice(25) + mutated52.slice(0, 25), {
+      fileName: "mut_wrap52.ab1",
+      qualities: new Array<number>(52).fill(20),
+    });
+    const twoWrapRep = assembleSangerContig([wtWrapRead, snpWrapRead], {
+      mode: "reference_guided",
+      reference: ref52,
+    });
+    expect(twoWrapRep.primaryContig!.reads[1].wrapsOrigin).toBe(false);
+    const twoWrapConstruct = contigToConstruct(twoWrapRep.primaryContig!);
+    const mutAln = twoWrapConstruct.alignments.find((a) => a.readName === "mut_wrap52")!;
+    expect(mutAln.variants).toHaveLength(1);
+    expect(mutAln.variants[0].refPos).toBe(5);
+
+    // 11b. contigToConstruct with options.reference preserves +3/-2 bp contig-vs-reference indels AND 1-bp read deletions with adjacent readPos
+    const baseRefSeq = deterministicSeq(260, 4502);
+    const ref260 = makeConstruct({ name: "IndelRef260", topology: "linear", sequence: baseRefSeq });
+    // Contig has +3 bp insertion ("ACG" or non-homopolymer) at 70 and -2 bp deletion at 160
+    const ins3 = baseRefSeq[70] === "A" ? "CGT" : "ATG";
+    const contigSeqWithIndels =
+      baseRefSeq.slice(0, 70) +
+      ins3 +
+      baseRefSeq.slice(70, 160) +
+      baseRefSeq.slice(162);
+
+    const wtContigTrace = makeTrace(contigSeqWithIndels, {
+      fileName: "wt_contig.ab1",
+      qualities: new Array<number>(contigSeqWithIndels.length).fill(48),
+    });
+    // Second read also carries a 1-bp deletion at contig pos 120 (raw read pos ~119/120, definitely > 0!)
+    const minorDelSeq = contigSeqWithIndels.slice(0, 120) + contigSeqWithIndels.slice(121);
+    const minorDelTrace = makeTrace(minorDelSeq, {
+      fileName: "minor_del.ab1",
+      qualities: new Array<number>(minorDelSeq.length).fill(22),
+    });
+
+    const indelContigRep = assembleSangerContig([wtContigTrace, minorDelTrace], {
+      mode: "de_novo",
+      circular: false,
+    });
+    const indelConstruct = contigToConstruct(indelContigRep.primaryContig!, {
+      reference: ref260,
+    });
+
+    const wtAln = indelConstruct.alignments.find((a) => a.readName === "wt_contig")!;
+    expect(wtAln.variants.some((v) => v.type === "insertion" && v.readBase === ins3)).toBe(true);
+    expect(wtAln.variants.some((v) => v.type === "deletion" && v.refBase.length === 2)).toBe(true);
+
+    const minorAln = indelConstruct.alignments.find((a) => a.readName === "minor_del")!;
+    expect(minorAln.variants.some((v) => v.type === "insertion" && v.readBase === ins3)).toBe(true);
+    expect(minorAln.variants.some((v) => v.type === "deletion" && v.refBase.length === 2)).toBe(true);
+    const readDelVar = minorAln.variants.find(
+      (v) => v.type === "deletion" && v.refBase.length === 1,
+    );
+    expect(readDelVar).toBeDefined();
+    expect(readDelVar!.readPos).toBeGreaterThan(100);
+
+    // Also verify buildReadVariantsAgainstContig (without options.reference) resolves deletion readPos > 0
+    const noRefConstruct = contigToConstruct(indelContigRep.primaryContig!);
+    const noRefMinorAln = noRefConstruct.alignments.find((a) => a.readName === "minor_del")!;
+    expect(noRefMinorAln.variants).toHaveLength(1);
+    expect(noRefMinorAln.variants[0].type).toBe("deletion");
+    expect(noRefMinorAln.variants[0].readPos).toBeGreaterThan(100);
+
+    // 11c. Reverse-complement contig vs options.reference preserves +3/-2 indels accurately
+    const rcIndelContigTrace = makeTrace(reverseComplement(contigSeqWithIndels, false), {
+      fileName: "rc_indel.ab1",
+    });
+    const rcIndelRep = assembleSangerContig([rcIndelContigTrace], {
+      mode: "de_novo",
+      circular: false,
+    });
+    const rcIndelConstruct = contigToConstruct(rcIndelRep.primaryContig!, {
+      reference: ref260,
+    });
+    const rcAln = rcIndelConstruct.alignments[0];
+    expect(rcAln.variants.some((v) => v.type === "insertion" && v.readBase.length === 3)).toBe(true);
+    expect(rcAln.variants.some((v) => v.type === "deletion" && v.refBase.length === 2)).toBe(true);
+  });
 });

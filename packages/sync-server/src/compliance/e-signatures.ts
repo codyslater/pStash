@@ -294,6 +294,7 @@ export class ElectronicSignatureService {
   private readonly states = new Map<string, RecordLockState>();
   private readonly signatures = new Map<string, ElectronicSignatureRecord[]>();
   private readonly manifests = new Map<string, ArchivalSignatureManifest>();
+  private readonly docLocks = new Map<string, Promise<void>>();
   private readonly stepUpVerifier: StepUpVerifier;
   private readonly auditStore: AuditChainStore;
   private readonly tsaSigner?: TsaSigner;
@@ -312,7 +313,28 @@ export class ElectronicSignatureService {
   }
 
   private key(orgId: string, workspaceId: string, docId: string): string {
-    return `${orgId}:${workspaceId}:${docId}`;
+    return JSON.stringify([orgId, workspaceId, docId]);
+  }
+
+  private async withDocumentLock<T>(
+    key: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.docLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.docLocks.set(key, current);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      if (this.docLocks.get(key) === current) {
+        this.docLocks.delete(key);
+      }
+      release();
+    }
   }
 
   getState(orgId: string, workspaceId: string, docId: string): RecordLockState {
@@ -345,6 +367,7 @@ export class ElectronicSignatureService {
   async signAndTransition(params: {
     principal: AuthPrincipal;
     document: MaterializedDocument;
+    resolveDocument?: () => MaterializedDocument;
     targetState: RecordLockState;
     meaning: SignatureMeaning;
     stepUp: StepUpProof;
@@ -355,197 +378,236 @@ export class ElectronicSignatureService {
     manifest: ArchivalSignatureManifest;
     state: RecordLockState;
   }> {
-    const { principal, document, targetState, meaning, stepUp, reasonForChange } =
-      params;
+    const {
+      principal,
+      document,
+      resolveDocument,
+      targetState,
+      meaning,
+      stepUp,
+      reasonForChange,
+    } = params;
     const { orgId, workspaceId, docId } = document;
     const k = this.key(orgId, workspaceId, docId);
-    const currentState = this.getState(orgId, workspaceId, docId);
 
-    if (currentState === "locked") {
-      throw new SignatureWorkflowError(
-        423,
-        "document_locked",
-        `Document '${docId}' is locked and cannot accept new signatures or transitions`,
-      );
-    }
+    return this.withDocumentLock(k, async () => {
+      const validateTransitionPreconditions = (
+        docSnapshot: MaterializedDocument,
+      ): {
+        currentState: RecordLockState;
+        existingSigs: ElectronicSignatureRecord[];
+        contentSha256: string;
+      } => {
+        const currentState = this.getState(orgId, workspaceId, docId);
 
-    const spec = ALLOWED_TRANSITIONS.find(
-      (t) => t.from === currentState && t.to === targetState,
-    );
-    if (!spec) {
-      throw new SignatureWorkflowError(
-        409,
-        "invalid_state_transition",
-        `Invalid signature transition '${currentState}' -> '${targetState}'`,
-      );
-    }
+        if (currentState === "locked") {
+          throw new SignatureWorkflowError(
+            423,
+            "document_locked",
+            `Document '${docId}' is locked and cannot accept new signatures or transitions`,
+          );
+        }
 
-    if (spec.requiredMeaning !== meaning) {
-      throw new SignatureWorkflowError(
-        422,
-        "invalid_signature_meaning",
-        `Transition '${currentState}' -> '${targetState}' requires meaning '${spec.requiredMeaning}', got '${meaning}'`,
-      );
-    }
+        const spec = ALLOWED_TRANSITIONS.find(
+          (t) => t.from === currentState && t.to === targetState,
+        );
+        if (!spec) {
+          throw new SignatureWorkflowError(
+            409,
+            "invalid_state_transition",
+            `Invalid signature transition '${currentState}' -> '${targetState}'`,
+          );
+        }
 
-    assertPermission(principal, spec.requiredPermission);
+        if (spec.requiredMeaning !== meaning) {
+          throw new SignatureWorkflowError(
+            422,
+            "invalid_signature_meaning",
+            `Transition '${currentState}' -> '${targetState}' requires meaning '${spec.requiredMeaning}', got '${meaning}'`,
+          );
+        }
 
-    const existingSigs = this.signatures.get(k) ?? [];
-    if (
-      this.enforceDistinctWitness &&
-      targetState === "witnessed" &&
-      existingSigs.some(
-        (s) => s.meaning === "Author" && s.signerId === principal.userId,
-      )
-    ) {
-      throw new SignatureWorkflowError(
-        403,
-        "witness_separation_of_duty",
-        "21 CFR Part 11 separation of duty: Author cannot witness their own record",
-      );
-    }
+        assertPermission(principal, spec.requiredPermission);
 
-    if (!reasonForChange || !reasonForChange.trim()) {
-      throw new SignatureWorkflowError(
-        422,
-        "missing_reason_for_change",
-        "reasonForChange is required for electronic signature execution",
-      );
-    }
+        const existingSigs = this.signatures.get(k) ?? [];
+        if (
+          this.enforceDistinctWitness &&
+          targetState === "witnessed" &&
+          existingSigs.some(
+            (s) => s.meaning === "Author" && s.signerId === principal.userId,
+          )
+        ) {
+          throw new SignatureWorkflowError(
+            403,
+            "witness_separation_of_duty",
+            "21 CFR Part 11 separation of duty: Author cannot witness their own record",
+          );
+        }
 
-    const stepUpOk = await this.stepUpVerifier.verify(principal.userId, stepUp);
-    if (!stepUpOk) {
-      throw new SignatureWorkflowError(
-        401,
-        "step_up_failed",
-        "Step-up re-authentication verification failed",
-      );
-    }
+        if (!reasonForChange || !reasonForChange.trim()) {
+          throw new SignatureWorkflowError(
+            422,
+            "missing_reason_for_change",
+            "reasonForChange is required for electronic signature execution",
+          );
+        }
 
-    const signedAt = new Date().toISOString();
-    const contentSha256 = computeDocumentContentDigest(document);
-    const prevSigHash =
-      existingSigs.length === 0
-        ? "0".repeat(64)
-        : existingSigs[existingSigs.length - 1].sigHash;
+        const contentSha256 = computeDocumentContentDigest(docSnapshot);
+        if (
+          existingSigs.length > 0 &&
+          existingSigs.some((sig) => sig.contentSha256 !== contentSha256)
+        ) {
+          throw new SignatureWorkflowError(
+            409,
+            "document_digest_mismatch",
+            `Document '${docId}' was modified after prior signature; content digest does not match existing signature chain`,
+          );
+        }
 
-    const tsaToken =
-      params.includeTsaTimestamp !== false && this.tsaSigner
-        ? this.tsaSigner.stamp(contentSha256)
-        : undefined;
+        return { currentState, existingSigs, contentSha256 };
+      };
 
-    const sigPreimage = canonicalizeJson({
-      orgId,
-      workspaceId,
-      docId,
-      fromState: currentState,
-      toState: targetState,
-      meaning,
-      signerId: principal.userId,
-      signerEmail: principal.email,
-      stepUpMethod: stepUp.method,
-      contentSha256,
-      prevSigHash,
-      signedAt,
-    });
-    const sigHash = crypto
-      .createHash("sha256")
-      .update(sigPreimage, "utf8")
-      .digest("hex");
+      const initialDoc = resolveDocument ? resolveDocument() : document;
+      validateTransitionPreconditions(initialDoc);
 
-    const preliminaryRecord: ElectronicSignatureRecord = {
-      id: crypto.randomUUID(),
-      orgId,
-      workspaceId,
-      docId,
-      fromState: currentState,
-      toState: targetState,
-      meaning,
-      signerId: principal.userId,
-      signerName: principal.displayName,
-      signerEmail: principal.email,
-      stepUpMethod: stepUp.method,
-      stepUpVerifiedAt: signedAt,
-      contentSha256,
-      manifestSha256: "",
-      prevSigHash,
-      sigHash,
-      ...(tsaToken ? { tsaToken } : {}),
-      signedAt,
-    };
+      const stepUpOk = await this.stepUpVerifier.verify(principal.userId, stepUp);
+      if (!stepUpOk) {
+        throw new SignatureWorkflowError(
+          401,
+          "step_up_failed",
+          "Step-up re-authentication verification failed",
+        );
+      }
 
-    const nextSigs = [...existingSigs, preliminaryRecord];
-    const manifestBody = {
-      manifestVersion: "1.0" as const,
-      orgId,
-      workspaceId,
-      docId,
-      currentState: targetState,
-      contentSha256,
-      signatures: nextSigs.map((s) => ({
-        id: s.id,
-        fromState: s.fromState,
-        toState: s.toState,
-        meaning: s.meaning,
-        signerId: s.signerId,
-        signerName: s.signerName,
-        signerEmail: s.signerEmail,
-        stepUpMethod: s.stepUpMethod,
-        contentSha256: s.contentSha256,
-        prevSigHash: s.prevSigHash,
-        sigHash: s.sigHash,
-        tsaToken: s.tsaToken ?? null,
-        signedAt: s.signedAt,
-      })),
-      generatedAt: signedAt,
-    };
-    const manifestSha256 = crypto
-      .createHash("sha256")
-      .update(canonicalizeJson(manifestBody), "utf8")
-      .digest("hex");
+      // Re-read state, signature chain, and document digest after async step-up verification
+      const latestDoc = resolveDocument ? resolveDocument() : document;
+      const { currentState, existingSigs, contentSha256 } =
+        validateTransitionPreconditions(latestDoc);
 
-    preliminaryRecord.manifestSha256 = manifestSha256;
+      const signedAt = new Date().toISOString();
+      const prevSigHash =
+        existingSigs.length === 0
+          ? "0".repeat(64)
+          : existingSigs[existingSigs.length - 1].sigHash;
 
-    const manifest: ArchivalSignatureManifest = {
-      manifestVersion: "1.0",
-      orgId,
-      workspaceId,
-      docId,
-      currentState: targetState,
-      contentSha256,
-      signatures: nextSigs,
-      manifestSha256,
-      generatedAt: signedAt,
-    };
+      const tsaToken =
+        params.includeTsaTimestamp !== false && this.tsaSigner
+          ? this.tsaSigner.stamp(contentSha256)
+          : undefined;
 
-    this.states.set(k, targetState);
-    this.signatures.set(k, nextSigs);
-    this.manifests.set(k, manifest);
-
-    this.auditStore.append({
-      orgId,
-      workspaceId,
-      actorId: principal.userId,
-      actorName: principal.displayName,
-      timestamp: signedAt,
-      entityType: "electronic_signature",
-      entityId: docId,
-      action: `signature_transition_${currentState}_to_${targetState}`,
-      before: { state: currentState },
-      after: {
-        state: targetState,
+      const sigPreimage = canonicalizeJson({
+        orgId,
+        workspaceId,
+        docId,
+        fromState: currentState,
+        toState: targetState,
         meaning,
+        signerId: principal.userId,
+        signerEmail: principal.email,
+        stepUpMethod: stepUp.method,
         contentSha256,
-        manifestSha256,
-        sigHash,
-      },
-      reasonForChange: reasonForChange.trim(),
-    });
+        prevSigHash,
+        signedAt,
+      });
+      const sigHash = crypto
+        .createHash("sha256")
+        .update(sigPreimage, "utf8")
+        .digest("hex");
 
-    return {
-      signature: structuredClone(preliminaryRecord),
-      manifest: structuredClone(manifest),
-      state: targetState,
-    };
+      const preliminaryRecord: ElectronicSignatureRecord = {
+        id: crypto.randomUUID(),
+        orgId,
+        workspaceId,
+        docId,
+        fromState: currentState,
+        toState: targetState,
+        meaning,
+        signerId: principal.userId,
+        signerName: principal.displayName,
+        signerEmail: principal.email,
+        stepUpMethod: stepUp.method,
+        stepUpVerifiedAt: signedAt,
+        contentSha256,
+        manifestSha256: "",
+        prevSigHash,
+        sigHash,
+        ...(tsaToken ? { tsaToken } : {}),
+        signedAt,
+      };
+
+      const nextSigs = [...existingSigs, preliminaryRecord];
+      const manifestBody = {
+        manifestVersion: "1.0" as const,
+        orgId,
+        workspaceId,
+        docId,
+        currentState: targetState,
+        contentSha256,
+        signatures: nextSigs.map((s) => ({
+          id: s.id,
+          fromState: s.fromState,
+          toState: s.toState,
+          meaning: s.meaning,
+          signerId: s.signerId,
+          signerName: s.signerName,
+          signerEmail: s.signerEmail,
+          stepUpMethod: s.stepUpMethod,
+          contentSha256: s.contentSha256,
+          prevSigHash: s.prevSigHash,
+          sigHash: s.sigHash,
+          tsaToken: s.tsaToken ?? null,
+          signedAt: s.signedAt,
+        })),
+        generatedAt: signedAt,
+      };
+      const manifestSha256 = crypto
+        .createHash("sha256")
+        .update(canonicalizeJson(manifestBody), "utf8")
+        .digest("hex");
+
+      preliminaryRecord.manifestSha256 = manifestSha256;
+
+      const manifest: ArchivalSignatureManifest = {
+        manifestVersion: "1.0",
+        orgId,
+        workspaceId,
+        docId,
+        currentState: targetState,
+        contentSha256,
+        signatures: nextSigs,
+        manifestSha256,
+        generatedAt: signedAt,
+      };
+
+      this.states.set(k, targetState);
+      this.signatures.set(k, nextSigs);
+      this.manifests.set(k, manifest);
+
+      this.auditStore.append({
+        orgId,
+        workspaceId,
+        actorId: principal.userId,
+        actorName: principal.displayName,
+        timestamp: signedAt,
+        entityType: "electronic_signature",
+        entityId: docId,
+        action: `signature_transition_${currentState}_to_${targetState}`,
+        before: { state: currentState },
+        after: {
+          state: targetState,
+          meaning,
+          contentSha256,
+          manifestSha256,
+          sigHash,
+        },
+        reasonForChange: reasonForChange.trim(),
+      });
+
+      return {
+        signature: structuredClone(preliminaryRecord),
+        manifest: structuredClone(manifest),
+        state: targetState,
+      };
+    });
   }
 }

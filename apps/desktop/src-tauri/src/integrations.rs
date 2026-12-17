@@ -484,6 +484,31 @@ fn is_safe_filename(name: &str) -> bool {
 }
 
 fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(format!(
+                    "Refusing to overwrite directory '{}' via file write",
+                    target.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symlink '{}' via file write",
+                    target.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect target '{}': {}",
+                target.display(),
+                e
+            ));
+        }
+    }
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -569,11 +594,26 @@ pub fn write_local_drive_files(
             return Err(format!("Unsafe file name '{}'", file.file_name));
         }
         let out_path = target_dir.join(&file.file_name);
-        if let Ok(meta) = fs::symlink_metadata(&out_path) {
-            if meta.file_type().is_symlink() {
+        match fs::symlink_metadata(&out_path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!(
+                        "Refusing to overwrite directory '{}'",
+                        file.file_name
+                    ));
+                }
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to overwrite symlink '{}'",
+                        file.file_name
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
                 return Err(format!(
-                    "Refusing to overwrite symlink '{}'",
-                    file.file_name
+                    "Failed to inspect target '{}': {}",
+                    file.file_name, e
                 ));
             }
         }
@@ -684,5 +724,48 @@ mod tests {
         assert!(!is_safe_filename("bad:name.dna"));
         assert!(!is_safe_filename("trailingdot."));
         assert!(!is_safe_filename("bad|file?.gb"));
+    }
+
+    #[test]
+    fn write_bytes_atomically_refuses_directories_and_symlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let parent = std::env::temp_dir().join(format!(
+            "pstash_integrations_atomic_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        let existing_dir = parent.join("ExportedFolder");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let marker = existing_dir.join("keep.txt");
+        fs::write(&marker, "INTACT").unwrap();
+
+        let dir_err = write_bytes_atomically(&existing_dir, b"OVERWRITE")
+            .expect_err("must refuse overwriting directory");
+        assert!(dir_err.contains("directory"));
+        assert!(existing_dir.is_dir());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "INTACT");
+
+        let parent_names: Vec<String> = fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.file_name().to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(parent_names, vec!["ExportedFolder".to_string()]);
+
+        #[cfg(unix)]
+        {
+            let link_target = parent.join("real_target.txt");
+            let link_path = parent.join("link.txt");
+            std::os::unix::fs::symlink(&link_target, &link_path).unwrap();
+            let link_err = write_bytes_atomically(&link_path, b"VIA_LINK")
+                .expect_err("must refuse overwriting symlink");
+            assert!(link_err.contains("symlink"));
+            assert!(!link_target.exists());
+        }
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }

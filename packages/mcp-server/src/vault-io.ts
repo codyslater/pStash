@@ -241,12 +241,34 @@ interface LoadedVaultConstruct {
   sourceRecordCount: number;
 }
 
-function canonicalizePath(targetPath: string): string {
+const MAX_SYMLINK_DEPTH = 40;
+
+function canonicalizePath(targetPath: string, seen = new Set<string>()): string {
   const resolved = path.resolve(targetPath);
   try {
     return fs.realpathSync(resolved);
   } catch {
-    // Target does not exist yet: canonicalize nearest existing ancestor to catch symlinked parent dirs.
+    // Handle dangling symlinks explicitly so they cannot escape vault containment.
+    try {
+      const st = fs.lstatSync(resolved);
+      if (st.isSymbolicLink()) {
+        if (seen.has(resolved) || seen.size >= MAX_SYMLINK_DEPTH) {
+          throw new Error(`Symlink cycle detected while resolving "${resolved}".`);
+        }
+        seen.add(resolved);
+        const linkTarget = fs.readlinkSync(resolved);
+        const nextTarget = path.isAbsolute(linkTarget)
+          ? linkTarget
+          : path.resolve(path.dirname(resolved), linkTarget);
+        return canonicalizePath(nextTarget, seen);
+      }
+    } catch (err) {
+      if (err instanceof Error && /Symlink cycle/i.test(err.message)) {
+        throw err;
+      }
+    }
+
+    // Target does not exist yet: canonicalize nearest existing/symlink ancestor.
     const missingSegments: string[] = [];
     let current = resolved;
     while (true) {
@@ -260,7 +282,17 @@ function canonicalizePath(targetPath: string): string {
         const realParent = fs.realpathSync(current);
         return path.join(realParent, ...missingSegments);
       } catch {
-        // Keep walking up
+        try {
+          const st = fs.lstatSync(current);
+          if (st.isSymbolicLink()) {
+            const realCurrent = canonicalizePath(current, seen);
+            return path.join(realCurrent, ...missingSegments);
+          }
+        } catch (err) {
+          if (err instanceof Error && /Symlink cycle/i.test(err.message)) {
+            throw err;
+          }
+        }
       }
     }
   }
@@ -320,10 +352,14 @@ export class VaultManager {
   }
 
   isInsideVault(absPath: string): boolean {
-    const canonicalRoot = canonicalizePath(this.rootDir);
-    const canonicalTarget = canonicalizePath(absPath);
-    const rel = path.relative(canonicalRoot, canonicalTarget);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    try {
+      const canonicalRoot = canonicalizePath(this.rootDir);
+      const canonicalTarget = canonicalizePath(absPath);
+      const rel = path.relative(canonicalRoot, canonicalTarget);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    } catch {
+      return false;
+    }
   }
 
   /** List all parseable construct files in the vault. */
@@ -877,14 +913,15 @@ export class VaultManager {
 
   listNotes(): VaultNoteSummary[] {
     const notesDir = path.join(this.rootDir, "notes");
-    if (!fs.existsSync(notesDir)) return [];
+    if (!fs.existsSync(notesDir) || !this.isInsideVault(notesDir)) return [];
     const results: VaultNoteSummary[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
+        if (!this.isInsideVault(full)) continue;
         if (entry.isDirectory()) {
           walk(full);
-        } else if (entry.name.endsWith(".md")) {
+        } else if (entry.isFile() && entry.name.endsWith(".md")) {
           const rel = path.relative(this.rootDir, full).split(path.sep).join("/");
           results.push({
             id: rel,
@@ -901,20 +938,22 @@ export class VaultManager {
 
   readNotes(): ImportedLabNote[] {
     const notesDir = path.join(this.rootDir, "notes");
-    if (!fs.existsSync(notesDir)) return [];
-    return this.listNotes().map((n) => {
-      const markdown = fs.readFileSync(n.absolutePath, "utf8");
-      const folder = path.dirname(path.relative(notesDir, n.absolutePath));
-      return {
-        id: n.id,
-        title: n.title,
-        folder: folder === "." ? "" : folder.split(path.sep).join("/"),
-        markdown,
-        linkedConstructNames: [],
-        attachments: [],
-        sourceFile: n.relativePath,
-      };
-    });
+    if (!fs.existsSync(notesDir) || !this.isInsideVault(notesDir)) return [];
+    return this.listNotes()
+      .filter((n) => this.isInsideVault(n.absolutePath))
+      .map((n) => {
+        const markdown = fs.readFileSync(n.absolutePath, "utf8");
+        const folder = path.dirname(path.relative(notesDir, n.absolutePath));
+        return {
+          id: n.id,
+          title: n.title,
+          folder: folder === "." ? "" : folder.split(path.sep).join("/"),
+          markdown,
+          linkedConstructNames: [],
+          attachments: [],
+          sourceFile: n.relativePath,
+        };
+      });
   }
 
   writeNote(note: ImportedLabNote): string {

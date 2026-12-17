@@ -504,88 +504,143 @@ fn system_cli_bin_path() -> PathBuf {
     }
 }
 
-fn find_workspace_dist(rel_path: &str) -> Option<PathBuf> {
+const CLI_BUNDLE_REL_PATHS: &[&str] = &[
+    "resources/cli/index.mjs",
+    "cli/index.mjs",
+    "packages/cli/dist/index.js",
+];
+
+const CLI_DEV_REL_PATHS: &[&str] = &[
+    "apps/desktop/src-tauri/resources/cli/index.mjs",
+    "resources/cli/index.mjs",
+    "packages/cli/dist/index.js",
+];
+
+const MCP_BUNDLE_REL_PATHS: &[&str] = &[
+    "resources/mcp/index.mjs",
+    "mcp/index.mjs",
+    "packages/mcp-server/dist/index.js",
+];
+
+const MCP_DEV_REL_PATHS: &[&str] = &[
+    "apps/desktop/src-tauri/resources/mcp/index.mjs",
+    "resources/mcp/index.mjs",
+    "packages/mcp-server/dist/index.js",
+];
+
+fn collect_bundle_resource_roots(exe_path: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            roots.push(exe_dir.to_path_buf());
-            roots.push(exe_dir.join("resources"));
-            #[cfg(target_os = "macos")]
-            if let Some(contents_dir) = exe_dir.parent() {
-                roots.push(contents_dir.join("Resources"));
-            }
-            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-            if let Some(prefix_dir) = exe_dir.parent() {
-                roots.push(prefix_dir.join("lib").join("pStash"));
-            }
-            #[cfg(debug_assertions)]
-            {
-                let mut cur = Some(exe_dir.to_path_buf());
-                for _ in 0..9 {
-                    if let Some(dir) = cur {
-                        roots.push(dir.clone());
-                        cur = dir.parent().map(|p| p.to_path_buf());
-                    } else {
-                        break;
-                    }
-                }
-            }
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        roots.push(exe_dir.to_path_buf());
+        roots.push(exe_dir.join("resources"));
+        #[cfg(target_os = "macos")]
+        if let Some(contents_dir) = exe_dir.parent() {
+            roots.push(contents_dir.join("Resources"));
+        }
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        if let Some(prefix_dir) = exe_dir.parent() {
+            roots.push(prefix_dir.join("lib").join("pStash"));
         }
     }
-
-    #[cfg(debug_assertions)]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        if let Ok(cwd) = std::env::current_dir() {
-            let mut cur = Some(cwd);
-            for _ in 0..6 {
-                if let Some(dir) = cur {
-                    roots.push(dir.clone());
-                    cur = dir.parent().map(|p| p.to_path_buf());
-                } else {
-                    break;
-                }
+        if let Ok(appdir) = std::env::var("APPDIR") {
+            let trimmed = appdir.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed).join("usr/lib/pStash"));
             }
         }
+        roots.push(PathBuf::from("/usr/lib/pStash"));
+    }
+    roots
+}
 
-        // Compile-time manifest dir (apps/desktop/src-tauri) -> repo root is 3 parents up
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        if let Some(repo_root) = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-        {
-            roots.push(repo_root.to_path_buf());
+#[cfg(debug_assertions)]
+fn collect_dev_workspace_roots(exe_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        let mut cur = Some(exe_dir.to_path_buf());
+        for _ in 0..9 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
         }
     }
 
-    for root in roots {
-        let candidate = root.join(rel_path);
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd);
+        for _ in 0..6 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Compile-time manifest dir (apps/desktop/src-tauri) and repo root (3 parents up)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    roots.push(manifest_dir.clone());
+    if let Some(repo_root) = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
+        roots.push(repo_root.to_path_buf());
+    }
+    roots
+}
+
+#[cfg(not(debug_assertions))]
+fn collect_dev_workspace_roots(_exe_path: Option<&Path>) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn find_entrypoint_in_roots(roots: &[PathBuf], rel_paths: &[&str]) -> Option<PathBuf> {
+    for rel_path in rel_paths {
+        for root in roots {
+            let candidate = root.join(rel_path);
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
         }
     }
     None
+}
+
+fn find_workspace_dist(bundle_rel_paths: &[&str], dev_rel_paths: &[&str]) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let bundle_roots = collect_bundle_resource_roots(exe_path.as_deref());
+    if let Some(found) = find_entrypoint_in_roots(&bundle_roots, bundle_rel_paths) {
+        return Some(found);
+    }
+
+    let dev_roots = collect_dev_workspace_roots(exe_path.as_deref());
+    find_entrypoint_in_roots(&dev_roots, dev_rel_paths)
 }
 
 fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("PSTASH_CLI_PATH") {
         let p = expand_tilde(override_path.trim());
         if p.is_file() {
-            return Some(p);
+            return Some(p.canonicalize().unwrap_or(p));
         }
     }
-    find_workspace_dist("packages/cli/dist/index.js")
+    find_workspace_dist(CLI_BUNDLE_REL_PATHS, CLI_DEV_REL_PATHS)
 }
 
 fn resolve_local_mcp_entrypoint() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("PSTASH_MCP_PATH") {
         let p = expand_tilde(override_path.trim());
         if p.is_file() {
-            return Some(p);
+            return Some(p.canonicalize().unwrap_or(p));
         }
     }
-    find_workspace_dist("packages/mcp-server/dist/index.js")
+    find_workspace_dist(MCP_BUNDLE_REL_PATHS, MCP_DEV_REL_PATHS)
 }
 
 fn find_in_path(executable: &str) -> Option<PathBuf> {
@@ -778,7 +833,7 @@ fn resolve_http_mcp_spawn(
     }
 
     Err(
-        "Could not locate pStash MCP server or CLI binary. Build @pstash/mcp-server (`npm run build:mcp`) or install `pstash` in PATH first."
+        "Could not locate pStash MCP server or CLI bundle. Build desktop resources (`npm run build:desktop-resources`) or install `pstash` in PATH first."
             .to_string(),
     )
 }
@@ -1359,6 +1414,12 @@ fn install_cli_shim_at(
     node_bin: &str,
     cli_entrypoint: Option<&Path>,
 ) -> Result<InstallCliResult, String> {
+    if let Some(entry) = cli_entrypoint {
+        let raw = entry.to_string_lossy();
+        if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+            return Err("CLI entrypoint path contains invalid control characters".to_string());
+        }
+    }
     let parent = bin_path
         .parent()
         .ok_or_else(|| format!("Invalid CLI bin path: {}", bin_path.display()))?;
@@ -2013,5 +2074,90 @@ command = "other"
         let ephem = pick_free_loopback_port().expect("ephemeral port");
         assert_ne!(ephem, 0);
         drop(occupied);
+    }
+
+    #[test]
+    fn resolves_bundled_mjs_resources_and_installs_mjs_cli_shim() {
+        let tmp = temp_test_dir("bundled_resources");
+
+        // 1. Direct exe_dir layout (Windows & Cargo target dir): <exe_dir>/resources/{cli,mcp}/index.mjs
+        let exe_dir = tmp.join("win_bundle");
+        let exe_path = exe_dir.join("pstash-desktop.exe");
+        let win_cli = exe_dir.join("resources/cli/index.mjs");
+        let win_mcp = exe_dir.join("resources/mcp/index.mjs");
+        fs::create_dir_all(win_cli.parent().unwrap()).unwrap();
+        fs::create_dir_all(win_mcp.parent().unwrap()).unwrap();
+        fs::write(&win_cli, "// cli").unwrap();
+        fs::write(&win_mcp, "// mcp").unwrap();
+
+        let win_roots = collect_bundle_resource_roots(Some(&exe_path));
+        assert_eq!(
+            find_entrypoint_in_roots(&win_roots, CLI_BUNDLE_REL_PATHS),
+            Some(win_cli.canonicalize().unwrap())
+        );
+        assert_eq!(
+            find_entrypoint_in_roots(&win_roots, MCP_BUNDLE_REL_PATHS),
+            Some(win_mcp.canonicalize().unwrap())
+        );
+
+        // 2. macOS .app bundle layout: Contents/MacOS/pstash-desktop -> Contents/Resources/resources/{cli,mcp}/index.mjs
+        let mac_exe = tmp.join("pStash.app/Contents/MacOS/pstash-desktop");
+        let mac_res = tmp.join("pStash.app/Contents/Resources");
+        let mac_cli = mac_res.join("resources/cli/index.mjs");
+        let mac_mcp = mac_res.join("resources/mcp/index.mjs");
+        fs::create_dir_all(mac_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(mac_cli.parent().unwrap()).unwrap();
+        fs::create_dir_all(mac_mcp.parent().unwrap()).unwrap();
+        fs::write(&mac_cli, "// mac cli").unwrap();
+        fs::write(&mac_mcp, "// mac mcp").unwrap();
+
+        let mac_roots = vec![
+            mac_exe.parent().unwrap().to_path_buf(),
+            mac_exe.parent().unwrap().join("resources"),
+            mac_res.clone(),
+        ];
+        assert_eq!(
+            find_entrypoint_in_roots(&mac_roots, CLI_BUNDLE_REL_PATHS),
+            Some(mac_cli.canonicalize().unwrap())
+        );
+        assert_eq!(
+            find_entrypoint_in_roots(&mac_roots, MCP_BUNDLE_REL_PATHS),
+            Some(mac_mcp.canonicalize().unwrap())
+        );
+
+        // 3. Linux FHS bundle layout: usr/bin/pstash-desktop -> usr/lib/pStash/resources/{cli,mcp}/index.mjs
+        let linux_lib = tmp.join("usr/lib/pStash");
+        let linux_cli = linux_lib.join("resources/cli/index.mjs");
+        let linux_mcp = linux_lib.join("resources/mcp/index.mjs");
+        fs::create_dir_all(linux_cli.parent().unwrap()).unwrap();
+        fs::create_dir_all(linux_mcp.parent().unwrap()).unwrap();
+        fs::write(&linux_cli, "// linux cli").unwrap();
+        fs::write(&linux_mcp, "// linux mcp").unwrap();
+
+        let linux_roots = vec![linux_lib];
+        assert_eq!(
+            find_entrypoint_in_roots(&linux_roots, CLI_BUNDLE_REL_PATHS),
+            Some(linux_cli.canonicalize().unwrap())
+        );
+        assert_eq!(
+            find_entrypoint_in_roots(&linux_roots, MCP_BUNDLE_REL_PATHS),
+            Some(linux_mcp.canonicalize().unwrap())
+        );
+
+        // 4. install_cli_shim_at accepts .mjs bundled entrypoint cleanly
+        let bin_path = tmp.join(".local/bin/pstash");
+        let shim_res = install_cli_shim_at(&bin_path, "/opt/homebrew/bin/node", Some(&mac_cli))
+            .expect("CLI shim install for .mjs should succeed");
+        assert!(shim_res.ok);
+        let shim_body = fs::read_to_string(&bin_path).unwrap();
+        assert!(shim_body.contains("resources/cli/index.mjs"));
+
+        // 5. Real repo desktop resources resolve via resolve_local_{cli,mcp}_entrypoint
+        let resolved_cli = resolve_local_cli_entrypoint().expect("CLI entrypoint should resolve");
+        let resolved_mcp = resolve_local_mcp_entrypoint().expect("MCP entrypoint should resolve");
+        assert!(resolved_cli.ends_with("cli/index.mjs") || resolved_cli.ends_with("dist/index.js"));
+        assert!(resolved_mcp.ends_with("mcp/index.mjs") || resolved_mcp.ends_with("dist/index.js"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

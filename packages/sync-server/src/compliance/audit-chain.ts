@@ -169,7 +169,7 @@ export class InMemoryAuditBackingStore implements AuditBackingStore {
   private readonly chains = new Map<string, AuditEvent[]>();
 
   private key(orgId: string, workspaceId: string): string {
-    return `${orgId}:${workspaceId}`;
+    return JSON.stringify([orgId, workspaceId]);
   }
 
   getChain(orgId: string, workspaceId: string): AuditEvent[] {

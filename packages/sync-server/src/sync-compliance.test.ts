@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
@@ -14,13 +16,16 @@ import {
   sha256Hex,
 } from "./blobs/blob-store";
 import {
+  AuditChainStore,
   InMemoryAuditBackingStore,
   verifyAuditChain,
 } from "./compliance/audit-chain";
 import {
+  ElectronicSignatureService,
   generateTotpCode,
   InMemoryStepUpVerifier,
   LocalTsaSigner,
+  type StepUpVerifier,
 } from "./compliance/e-signatures";
 import {
   applyCrdtOperations,
@@ -789,5 +794,502 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
         wsLegacy.once("unexpected-response", () => reject(new Error("rejected")));
       }),
     ).rejects.toThrow();
+  });
+
+  it("C2.1 & M2.12: survives oversized WebSocket frames without crashing and accepts pstash.auth.*-only handshakes", async () => {
+    // M2.12: handshake offering ONLY pstash.auth.<token> (without pstash.v1) must succeed
+    const authOnlyWs = new WebSocket(`${wsUrl}?docId=proto-only-doc`, [
+      `pstash.auth.${viewerToken}`,
+    ]);
+    const connectedMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      authOnlyWs.once("error", reject);
+      authOnlyWs.once("message", (buf) => {
+        resolve(JSON.parse(buf.toString()) as Record<string, unknown>);
+      });
+    });
+    expect(connectedMsg.type).toBe("connected");
+    expect(authOnlyWs.protocol).toBe(`pstash.auth.${viewerToken}`);
+    authOnlyWs.close();
+
+    // C2.1: oversized WS payload (> 4 MiB) must terminate client cleanly without crashing sync-server
+    const attackerWs = new WebSocket(`${wsUrl}?docId=oversize-test`, [
+      "pstash.v1",
+      `pstash.auth.${viewerToken}`,
+    ]);
+    await new Promise<void>((resolve, reject) => {
+      attackerWs.once("open", () => resolve());
+      attackerWs.once("error", reject);
+    });
+    const closedPromise = new Promise<number>((resolve) => {
+      attackerWs.once("close", (code) => resolve(code));
+      attackerWs.once("error", () => resolve(1006));
+    });
+    attackerWs.send(Buffer.alloc(5 * 1024 * 1024, "A"));
+    const closeCode = await closedPromise;
+    expect(closeCode).toBeGreaterThanOrEqual(1000);
+
+    // Server remains healthy and responsive after oversized WS frame
+    const healthAfter = await fetch(`${baseUrl}/health`);
+    expect(healthAfter.status).toBe(200);
+  });
+
+  it("H2.3 & H2.4: serializes concurrent signAndTransition calls, blocks mutations in in_review/witnessed, and rejects mid-review digest drift", async () => {
+    // 1. Direct service concurrency serialization test with delayed async StepUpVerifier
+    const localAudit = new AuditChainStore(new InMemoryAuditBackingStore());
+    const delayedVerifier: StepUpVerifier = {
+      async verify() {
+        await new Promise((r) => setTimeout(r, 35));
+        return true;
+      },
+    };
+    const sigSvc = new ElectronicSignatureService({
+      stepUpVerifier: delayedVerifier,
+      auditStore: localAudit,
+      tsaSigner: new LocalTsaSigner("urn:test:tsa", "tsa-test-secret-32-characters-min!"),
+    });
+
+    const doc = materializeDocument(
+      applyCrdtOperations(
+        createEmptyDocument({
+          docId: "concurrent-sig-doc",
+          orgId: ORG_A,
+          workspaceId: WS_A,
+          docType: "construct_sequence",
+        }),
+        [
+          {
+            type: "set_field",
+            key: "sequence",
+            value: "ATGGCTAGCTAGCTAG",
+            stamp: { lamport: 1, wallTimeMs: 1000, clientId: "c1" },
+          },
+        ],
+      ),
+    );
+    const author1 = {
+      userId: "user-a1",
+      email: "a1@orgA.bio",
+      displayName: "Author 1",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      role: "scientist" as const,
+      authMethod: "jwt" as const,
+    };
+    const author2 = {
+      userId: "user-a2",
+      email: "a2@orgA.bio",
+      displayName: "Author 2",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      role: "scientist" as const,
+      authMethod: "jwt" as const,
+    };
+
+    const [r1, r2] = await Promise.allSettled([
+      sigSvc.signAndTransition({
+        principal: author1,
+        document: doc,
+        targetState: "in_review",
+        meaning: "Author",
+        stepUp: { method: "password", credential: "ok" },
+        reasonForChange: "Submit 1",
+      }),
+      sigSvc.signAndTransition({
+        principal: author2,
+        document: doc,
+        targetState: "in_review",
+        meaning: "Author",
+        stepUp: { method: "password", credential: "ok" },
+        reasonForChange: "Submit 2",
+      }),
+    ]);
+
+    expect(r1.status).toBe("fulfilled");
+    expect(r2.status).toBe("rejected");
+    if (r2.status === "rejected") {
+      expect((r2.reason as { statusCode?: number }).statusCode).toBe(409);
+    }
+    const sigs = sigSvc.getSignatures(ORG_A, WS_A, "concurrent-sig-doc");
+    expect(sigs).toHaveLength(1);
+    expect(sigs[0].signerId).toBe("user-a1");
+    expect(localAudit.list(ORG_A, WS_A)).toHaveLength(1);
+
+    // H2.4: digest mismatch mid-review returns 409
+    const modifiedDoc = {
+      ...doc,
+      fields: { ...doc.fields, sequence: "TTTTTTTTTTTTTTTT" },
+    };
+    await expect(
+      sigSvc.signAndTransition({
+        principal: {
+          userId: "user-rev",
+          email: "rev@orgA.bio",
+          displayName: "Reviewer",
+          orgId: ORG_A,
+          workspaceId: WS_A,
+          role: "reviewer",
+          authMethod: "jwt",
+        },
+        document: modifiedDoc,
+        targetState: "witnessed",
+        meaning: "Reviewer",
+        stepUp: { method: "password", credential: "ok" },
+        reasonForChange: "Witness tampered doc",
+      }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    // 2. HTTP workflow: create doc -> concurrent /v1/signatures/sign -> push blocked in in_review & witnessed (423)
+    const httpDocId = "http-h23-h24-doc";
+    const initPush = await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${scientistToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: httpDocId,
+        docType: "construct_sequence",
+        clientId: "c-http",
+        operations: [
+          {
+            type: "set_field",
+            key: "sequence",
+            value: "ATGAAACGCATTAGCACCACCATTACCACCACCTGA",
+            stamp: { lamport: 1, wallTimeMs: 1000, clientId: "c-http" },
+          },
+        ],
+        reasonForChange: "Initial draft",
+      }),
+    });
+    expect(initPush.status).toBe(200);
+
+    const [signResA, signResB] = await Promise.all([
+      fetch(`${baseUrl}/v1/signatures/sign`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: httpDocId,
+          targetState: "in_review",
+          meaning: "Author",
+          stepUp: { method: "password", credential: "sci-pass-2026!" },
+          reasonForChange: "Concurrent sign A",
+        }),
+      }),
+      fetch(`${baseUrl}/v1/signatures/sign`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: httpDocId,
+          targetState: "in_review",
+          meaning: "Author",
+          stepUp: { method: "password", credential: "sci-pass-2026!" },
+          reasonForChange: "Concurrent sign B",
+        }),
+      }),
+    ]);
+    const statuses = [signResA.status, signResB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    // Push during in_review -> HTTP 423
+    const pushInReview = await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${scientistToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: httpDocId,
+        clientId: "c-http",
+        operations: [
+          {
+            type: "set_field",
+            key: "sequence",
+            value: "GGGGGGGGGGGGGGGG",
+            stamp: { lamport: 99, wallTimeMs: 9999, clientId: "c-http" },
+          },
+        ],
+        reasonForChange: "Attempt mutation in review",
+      }),
+    });
+    expect(pushInReview.status).toBe(423);
+
+    // Witness transition succeeds with intact digest
+    const witnessRes = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${reviewerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: httpDocId,
+        targetState: "witnessed",
+        meaning: "Reviewer",
+        stepUp: { method: "password", credential: "rev-pass-2026!" },
+        reasonForChange: "Independent witness",
+      }),
+    });
+    expect(witnessRes.status).toBe(200);
+
+    // Push during witnessed -> HTTP 423
+    const pushWitnessed = await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${scientistToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: httpDocId,
+        clientId: "c-http",
+        operations: [
+          {
+            type: "set_field",
+            key: "sequence",
+            value: "CCCCCCCCCCCCCCCC",
+            stamp: { lamport: 100, wallTimeMs: 10000, clientId: "c-http" },
+          },
+        ],
+        reasonForChange: "Attempt mutation while witnessed",
+      }),
+    });
+    expect(pushWitnessed.status).toBe(423);
+
+    // Also verify HTTP materialization happens after stepUpVerifier.verify()
+    const slowTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pstash-slow-sig-"));
+    const slowVerifier: StepUpVerifier = {
+      async verify() {
+        await new Promise((r) => setTimeout(r, 40));
+        return true;
+      },
+    };
+    const slowSrv = new PstashSyncServer({
+      host: "127.0.0.1",
+      port: 0,
+      authConfig: { jwtHmacSecret: JWT_SECRET, issuer: "https://auth.pstash.test", audience: "pstash-sync" },
+      blobStore: new LocalFsBlobStore(slowTmpDir),
+      stepUpVerifier: slowVerifier,
+    });
+    try {
+      const slowInfo = await slowSrv.start();
+      const docRace = "race-materialize-doc";
+      await fetch(`${slowInfo.url}/v1/sync/push`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: docRace,
+          docType: "construct_sequence",
+          clientId: "c-race",
+          operations: [
+            {
+              type: "set_field",
+              key: "sequence",
+              value: "AAAA",
+              stamp: { lamport: 1, wallTimeMs: 1000, clientId: "c-race" },
+            },
+          ],
+          reasonForChange: "v1",
+        }),
+      });
+      // Kick off sign, then immediately push v2 while stepUpVerifier.verify() is awaiting
+      const signPromise = fetch(`${slowInfo.url}/v1/signatures/sign`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: docRace,
+          targetState: "in_review",
+          meaning: "Author",
+          stepUp: { method: "password", credential: "ignored" },
+          reasonForChange: "Sign latest",
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const pushV2 = await fetch(`${slowInfo.url}/v1/sync/push`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: docRace,
+          docType: "construct_sequence",
+          clientId: "c-race",
+          operations: [
+            {
+              type: "set_field",
+              key: "sequence",
+              value: "TTTTTTTT",
+              stamp: { lamport: 2, wallTimeMs: 2000, clientId: "c-race" },
+            },
+          ],
+          reasonForChange: "v2",
+        }),
+      });
+      expect(pushV2.status).toBe(200);
+      const signRes = await signPromise;
+      expect(signRes.status).toBe(200);
+      const signJson = (await signRes.json()) as {
+        signature: { contentSha256: string };
+      };
+      // Signed digest must match v2 ("TTTTTTTT"), not stale pre-verify v1 ("AAAA")
+      const latestDocRes = await fetch(`${slowInfo.url}/v1/crdt/${docRace}`, {
+        headers: { authorization: `Bearer ${scientistToken}` },
+      });
+      const latestDocJson = (await latestDocRes.json()) as {
+        document: ReturnType<typeof materializeDocument>;
+      };
+      expect(latestDocJson.document.fields.sequence).toBe("TTTTTTTT");
+      const { computeDocumentContentDigest } = await import("./compliance/e-signatures");
+      expect(signJson.signature.contentSha256).toBe(
+        computeDocumentContentDigest(latestDocJson.document),
+      );
+    } finally {
+      await slowSrv.close();
+      await fs.rm(slowTmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("M2.7, M2.8, & L2.14: cleans up unsubscribed WS presence, caps presenceDocs, isolates ':' tenant keys, validates compose, and exempts jwtPublicKeyPem", async () => {
+    // M2.8a: WS ghost presence cleanup for unsubscribed docId + presenceDocs cap
+    const wsPresence = new WebSocket(`${wsUrl}`, [
+      "pstash.v1",
+      `pstash.auth.${viewerToken}`,
+    ]);
+    await new Promise<void>((resolve, reject) => {
+      wsPresence.once("open", () => resolve());
+      wsPresence.once("error", reject);
+    });
+
+    // Send presence_update on an unsubscribed docId
+    const ghostDocId = "unsubscribed-presence-doc";
+    wsPresence.send(
+      JSON.stringify({
+        type: "presence_update",
+        docId: ghostDocId,
+        cursor: { positionBp: 42 },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(server.crdtEngine.getPresence(ORG_A, WS_A, ghostDocId)).toHaveLength(1);
+
+    // Enforce MAX_ROOMS_PER_WS_CLIENT (100) on presenceDocs too
+    const errorMsgs: Array<Record<string, unknown>> = [];
+    wsPresence.on("message", (buf) => {
+      const m = JSON.parse(buf.toString()) as Record<string, unknown>;
+      if (m.type === "error") errorMsgs.push(m);
+    });
+    for (let i = 1; i <= 101; i++) {
+      wsPresence.send(
+        JSON.stringify({
+          type: "presence_update",
+          docId: `cap-doc-${i}`,
+          cursor: { positionBp: i },
+        }),
+      );
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    expect(errorMsgs.some((m) => m.code === "room_limit_exceeded")).toBe(true);
+
+    // Close socket -> all tracked presenceDocs (including unsubscribed ghostDocId) must be removed
+    await new Promise<void>((resolve) => {
+      wsPresence.once("close", () => resolve());
+      wsPresence.close();
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(server.crdtEngine.getPresence(ORG_A, WS_A, ghostDocId)).toHaveLength(0);
+    expect(server.crdtEngine.getPresence(ORG_A, WS_A, "cap-doc-50")).toHaveLength(0);
+
+    // M2.8b: ':' delimiter collision isolation in audit-chain, crdtEngine, and e-signatures
+    const colonAudit = new AuditChainStore(new InMemoryAuditBackingStore());
+    colonAudit.append({
+      orgId: "org:a",
+      workspaceId: "ws",
+      actorId: "u1",
+      entityType: "doc",
+      entityId: "d1",
+      action: "create",
+      reasonForChange: "tenant1",
+    });
+    colonAudit.append({
+      orgId: "org",
+      workspaceId: "a:ws",
+      actorId: "u2",
+      entityType: "doc",
+      entityId: "d1",
+      action: "create",
+      reasonForChange: "tenant2",
+    });
+    expect(colonAudit.list("org:a", "ws")).toHaveLength(1);
+    expect(colonAudit.list("org", "a:ws")).toHaveLength(1);
+    expect(colonAudit.list("org:a", "ws")[0].actorId).toBe("u1");
+    expect(colonAudit.list("org", "a:ws")[0].actorId).toBe("u2");
+
+    // M2.7: docker-compose.yml requires PSTASH_TSA_SECRET and defaults container host to 0.0.0.0 while binding 127.0.0.1 port
+    const composePath = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname),
+      "../docker-compose.yml",
+    );
+    const composeYaml = fsSync.readFileSync(composePath, "utf8");
+    expect(composeYaml).toContain("PSTASH_SYNC_HOST: ${PSTASH_SYNC_HOST:-0.0.0.0}");
+    expect(composeYaml).toContain(
+      "PSTASH_TSA_SECRET: ${PSTASH_TSA_SECRET:?Set PSTASH_TSA_SECRET to at least 32 characters}",
+    );
+    expect(composeYaml).toContain('"127.0.0.1:8787:8787"');
+
+    // L2.14: assertStartupJwtSecurity exempts authConfig.jwtPublicKeyPem deployments without jwtHmacSecret
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const spkiPem = await exportSPKI(publicKey);
+    const asymTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pstash-asym-"));
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    let asymSrv: PstashSyncServer | undefined;
+    try {
+      asymSrv = new PstashSyncServer({
+        host: "0.0.0.0",
+        port: 0,
+        tsaSigningSecret: "c".repeat(32),
+        blobStore: new LocalFsBlobStore(asymTmpDir),
+        authConfig: {
+          jwtPublicKeyPem: spkiPem,
+          jwtPublicKeyAlg: "RS256",
+          issuer: "https://auth.pstash.test",
+          audience: "pstash-sync",
+        },
+      });
+      const asymInfo = await asymSrv.start();
+      const rsToken = await new SignJWT({
+        email: "asym@orgA.bio",
+        name: "Asym User",
+        org_id: ORG_A,
+        workspace_id: WS_A,
+        role: "viewer",
+      })
+        .setProtectedHeader({ alg: "RS256" })
+        .setSubject("user-asym")
+        .setIssuer("https://auth.pstash.test")
+        .setAudience("pstash-sync")
+        .setExpirationTime("1h")
+        .sign(privateKey);
+
+      const pullRes = await fetch(`${asymInfo.url}/v1/sync/pull`, {
+        headers: { authorization: `Bearer ${rsToken}` },
+      });
+      expect(pullRes.status).toBe(200);
+    } finally {
+      if (asymSrv) await asymSrv.close();
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+      await fs.rm(asymTmpDir, { recursive: true, force: true });
+    }
   });
 });

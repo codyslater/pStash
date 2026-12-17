@@ -17,6 +17,7 @@ import { simulateSeamlessHomology } from "./in-fusion";
 import { designMutagenesis, simulatePcr } from "./pcr-sdm";
 import { cloneRestrictionLigation } from "./restriction-ligation";
 import { simulateTopoTaCloning } from "./topo-ta";
+import { remapFeaturesFromSpan } from "./utils";
 
 function makeConstruct(
   name: string,
@@ -844,5 +845,184 @@ describe("Hardening Fix 8 — CRISPR Vectors & Cas13 Edge Cases (crispr-models.t
     expect(wrapRes.targetEnd).toBe(40);
     // At least one guide must actually span across the circular origin (start >= n - 40 && end <= 40)
     expect(wrapRes.guides.some((g) => g.start >= n - 40 && g.end <= 40)).toBe(true);
+  });
+});
+
+describe("Phase A Fix H3.1 — Origin-wrapping feature segment order (cloning/utils.ts)", () => {
+  it("preserves 5'->3' biological segment order for origin-wrapping CDS across remapFeaturesFromSpan, Golden Gate, and Gibson", () => {
+    // 36-bp CDS translating to MASEFLKPLAS* split equally across circular origin: 18 bp tail [258..276) + 18 bp head [0..18)
+    const cdsTail = "ATGGCTAGCGAATTTCTG"; // MASEFL
+    const cdsHead = "AAACCTCTGGCCTCCTAA"; // KPLAS*
+    const seqLen = 276;
+    const mid = "CGATCGATCGATCGATCGAT".repeat(12); // 240 bp
+    const parentSeq = cdsHead + mid + cdsTail;
+    expect(parentSeq.length).toBe(seqLen);
+
+    const wrapFeat: Feature = {
+      id: "f-wrap-cds",
+      name: "WrapCDS",
+      type: "CDS",
+      segments: [{ start: 258, end: 18 }],
+      strand: 1,
+      color: "#10B981",
+    };
+    const parent = makeConstruct("pWrapParent", parentSeq, {
+      topology: "circular",
+      features: [wrapFeat],
+    });
+    expect(translateFeature(parent, wrapFeat)).toBe("MASEFLKPLAS*");
+
+    // 1. Direct full-span projection preserves [258..276] before [0..18] (never sorts [0..18] ahead!)
+    const linProjected = remapFeaturesFromSpan(parent, 0, seqLen, seqLen, false, false, 0);
+    expect(linProjected).toHaveLength(1);
+    expect(linProjected[0].segments).toEqual([
+      { start: 258, end: 276 },
+      { start: 0, end: 18 },
+    ]);
+    const linChild = makeConstruct("LinChild", parentSeq, {
+      topology: "linear",
+      features: linProjected,
+    });
+    expect(translateFeature(linChild, linProjected[0])).toBe("MASEFLKPLAS*");
+
+    // 2. When isCircular=true on standalone construct, [258..276] + [0..18] re-wraps cleanly into [{ start: 258, end: 18 }]
+    const circProjected = remapFeaturesFromSpan(
+      parent,
+      0,
+      seqLen,
+      seqLen,
+      false,
+      false,
+      0,
+      "",
+      undefined,
+      true,
+    );
+    expect(circProjected[0].segments).toEqual([{ start: 258, end: 18 }]);
+    expect(
+      translateFeature(
+        makeConstruct("CircChild", parentSeq, { topology: "circular", features: circProjected }),
+        circProjected[0],
+      ),
+    ).toBe("MASEFLKPLAS*");
+
+    // 3. Reversed full-span projection flips strand to -1 while keeping 5'->3' translation intact
+    const revProjected = remapFeaturesFromSpan(parent, 0, seqLen, seqLen, false, true, 0);
+    const revChild = makeConstruct("RevChild", reverseComplement(parentSeq, false), {
+      topology: "linear",
+      features: revProjected,
+    });
+    expect(revProjected[0].strand).toBe(-1);
+    expect(translateFeature(revChild, revProjected[0])).toBe("MASEFLKPLAS*");
+
+    // 4. Wrapping span [200..100) un-wrapping WrapCDS merges [58..76] + [76..94] -> [{ start: 58, end: 94 }]
+    const wrapSpanSeq = parentSeq.slice(200) + parentSeq.slice(0, 100);
+    const unwrappedFwd = remapFeaturesFromSpan(parent, 200, 100, 176, true, false, 0);
+    expect(unwrappedFwd[0].segments).toEqual([{ start: 58, end: 94 }]);
+    expect(
+      translateFeature(
+        makeConstruct("UnwrapFwd", wrapSpanSeq, { topology: "linear", features: unwrappedFwd }),
+        unwrappedFwd[0],
+      ),
+    ).toBe("MASEFLKPLAS*");
+
+    const unwrappedRev = remapFeaturesFromSpan(parent, 200, 100, 176, true, true, 0);
+    expect(unwrappedRev[0].segments).toEqual([{ start: 82, end: 118 }]);
+    expect(
+      translateFeature(
+        makeConstruct("UnwrapRev", reverseComplement(wrapSpanSeq, false), {
+          topology: "linear",
+          features: unwrappedRev,
+        }),
+        unwrappedRev[0],
+      ),
+    ).toBe("MASEFLKPLAS*");
+
+    // 5. Multi-exon feature with exon 1 wrapping origin + exon 2 downstream preserves biological order (fwd & rev)
+    const multiExonParent = makeConstruct("pMultiWrap", parentSeq, {
+      topology: "circular",
+      features: [
+        {
+          id: "f-multi-wrap",
+          name: "MultiWrap",
+          type: "CDS",
+          segments: [
+            { start: 258, end: 18 },
+            { start: 50, end: 68 },
+          ],
+          strand: 1,
+          color: "#3B82F6",
+        },
+      ],
+    });
+    const origMultiProt = translateFeature(multiExonParent, multiExonParent.features[0]);
+    const multiFwd = remapFeaturesFromSpan(multiExonParent, 0, seqLen, seqLen, false, false, 0);
+    expect(multiFwd[0].segments).toEqual([
+      { start: 258, end: 276 },
+      { start: 0, end: 18 },
+      { start: 50, end: 68 },
+    ]);
+    expect(
+      translateFeature(
+        makeConstruct("MultiFwd", parentSeq, { topology: "linear", features: multiFwd }),
+        multiFwd[0],
+      ),
+    ).toBe(origMultiProt);
+
+    const multiRev = remapFeaturesFromSpan(multiExonParent, 0, seqLen, seqLen, false, true, 0);
+    expect(
+      translateFeature(
+        makeConstruct("MultiRev", reverseComplement(parentSeq, false), {
+          topology: "linear",
+          features: multiRev,
+        }),
+        multiRev[0],
+      ),
+    ).toBe(origMultiProt);
+
+    // 6. Non-wrapping segment [50..250) sliced by wrapping span [200..100) keeps [50..100) before [200..250)
+    const splitParent = makeConstruct("pSplitMid", parentSeq, {
+      topology: "circular",
+      features: [
+        {
+          id: "f-mid",
+          name: "MidSpan",
+          type: "CDS",
+          segments: [{ start: 50, end: 250 }],
+          strand: 1,
+          color: "#A855F7",
+        },
+      ],
+    });
+    const splitProjected = remapFeaturesFromSpan(splitParent, 200, 100, 176, true, false, 0);
+    expect(splitProjected[0].segments).toEqual([
+      { start: 126, end: 176 },
+      { start: 0, end: 50 },
+    ]);
+
+    // 7. End-to-end cloneGoldenGate and cloneGibsonAssembly keep MASEFLKPLAS* translation intact
+    const bb = makeConstruct("BB_Wrap", PUC19_CONSTRUCT.sequence.slice(700, 1000), {
+      topology: "linear",
+    });
+    const gg = cloneGoldenGate({
+      backbone: { construct: bb, label: "BB" },
+      inserts: [{ construct: parent, label: "WrapPart" }],
+      enzyme: "BsaI",
+      autoDomesticate: false,
+    });
+    const ggWrap = gg.construct.features.find((f) => f.name === "WrapCDS")!;
+    expect(ggWrap).toBeDefined();
+    expect(translateFeature(gg.construct, ggWrap)).toBe("MASEFLKPLAS*");
+
+    const gib = cloneGibsonAssembly({
+      parts: [
+        { construct: parent, label: "WrapPart" },
+        { construct: bb, label: "BB" },
+      ],
+      outputTopology: "circular",
+    });
+    const gibWrap = gib.construct.features.find((f) => f.name === "WrapCDS")!;
+    expect(gibWrap).toBeDefined();
+    expect(translateFeature(gib.construct, gibWrap)).toBe("MASEFLKPLAS*");
   });
 });

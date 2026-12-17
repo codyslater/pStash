@@ -178,6 +178,45 @@ function resolveSenseTarget(
               : reqStart >= s.start || reqEnd <= s.end,
           ),
       );
+    } else if (circular && n > 0) {
+      const s0 = ((reqStart % n) + n) % n;
+      const e0 = ((reqEnd % n) + n) % n;
+      targetFeat = construct.features.find((f) => {
+        if (f.type !== "CDS" && f.type !== "reporter" && f.type !== "gene") {
+          return false;
+        }
+        if (s0 <= e0) {
+          return f.segments.some((s) =>
+            s.start <= s.end
+              ? s.start <= s0 && s.end >= e0
+              : s0 >= s.start || e0 <= s.end,
+          );
+        }
+        if (
+          f.segments.some((s) =>
+            s.start <= s.end
+              ? s.start <= 0 && s.end >= n
+              : s.start <= s0 && e0 <= s.end,
+          )
+        ) {
+          return true;
+        }
+        // Also support multi-segment features explicitly split at the origin boundary
+        const covered = new Uint8Array(n);
+        for (const s of f.segments) {
+          if (s.start <= s.end) {
+            const lo = Math.max(0, s.start);
+            const hi = Math.min(n, s.end);
+            for (let i = lo; i < hi; i++) covered[i] = 1;
+          } else {
+            for (let i = Math.max(0, s.start); i < n; i++) covered[i] = 1;
+            for (let i = 0; i < Math.min(n, s.end); i++) covered[i] = 1;
+          }
+        }
+        for (let i = s0; i < n; i++) if (!covered[i]) return false;
+        for (let i = 0; i < e0; i++) if (!covered[i]) return false;
+        return true;
+      });
     }
   } else {
     targetFeat = construct.features.find(

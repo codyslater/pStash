@@ -3,7 +3,12 @@ import { PET28A_EGFP_CONSTRUCT } from "../fixtures/starter-plasmids";
 import { iupacMatches, reverseComplement } from "../sequence/iupac";
 import type { Construct } from "../types/construct";
 import type { CasEnzymeType } from "../types/crispr";
-import { computeSelfComplementarityScore, designCrisprGuides } from "./index";
+import {
+  computeSelfComplementarityScore,
+  designCas13Guides,
+  designCrisprGuides,
+  quantifyAmpliconNgs,
+} from "./index";
 
 describe("CRISPR guide RNA designer", () => {
   it("designs and ranks SpCas9 (NGG) guides targeting eGFP on pET28a-eGFP", () => {
@@ -276,5 +281,162 @@ describe("CRISPR guide RNA designer", () => {
     expect(wrapping!.end).toBe(5);
     expect(wrapping!.pam).toBe("AGG");
     expect(wrapping!.spacer).toBe("GACGATCGTACGTAGGCTAT");
+  });
+});
+
+describe("Phase A Fixes H3.4 & H3.5 — Amplicon NGS HDR Repetitive Flank / winStart Insertion & Cas13 Wrap -1 CDS", () => {
+  it("H3.4: avoids premature rightAnchor truncation on C*20 flanks and captures insertions at refCursor === winStart", () => {
+    const upstream = "AGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTCAGTC"; // 76 bp
+    const spacer = "GAGTCCGAGCAGAAGAACAA"; // 20 bp -> placed at [76..96), cut = 93, win = [83..103)
+    // Tail of [83..103) ends with "CCCCCCC" (7 C's at [96..103)) followed immediately by C*20 downstream flank
+    const winTailC = "CCCCCCC";
+    const polyCFlank = "C".repeat(20);
+    const tailUnique = "TTGGCCAATTGGCCAATTGGCCAA";
+
+    // Case 1: C*20 followed by unique downstream bases
+    const refWithTail = upstream + spacer + winTailC + polyCFlank + tailUnique;
+    // HDR edits bases inside [83..96) (at index 90..94: "GAAC" -> "TTGG")
+    const hdrWithTail =
+      refWithTail.slice(0, 90) + "TTGG" + refWithTail.slice(94);
+
+    const resTail = quantifyAmpliconNgs([refWithTail, hdrWithTail], {
+      referenceAmplicon: refWithTail,
+      guideSpacer: spacer,
+      hdrAmplicon: hdrWithTail,
+    });
+    expect(resTail.alignedReads).toBe(2);
+    expect(resTail.unmodifiedPct).toBeCloseTo(50, 0);
+    expect(resTail.hdrPct).toBeCloseTo(50, 0);
+    expect(resTail.nhejPct).toBe(0);
+
+    // Case 2: Reference ends right after C*20 (pure homopolymer downstream tail)
+    const refPureC = upstream + spacer + winTailC + polyCFlank;
+    const hdrPureC = refPureC.slice(0, 90) + "TTGG" + refPureC.slice(94);
+    const resPureC = quantifyAmpliconNgs([hdrPureC, hdrPureC], {
+      referenceAmplicon: refPureC,
+      guideSpacer: spacer,
+      hdrAmplicon: hdrPureC,
+    });
+    expect(resPureC.alignedReads).toBe(2);
+    expect(resPureC.hdrPct).toBe(100);
+    expect(resPureC.nhejPct).toBe(0);
+
+    // Case 3: 4-bp insertion right at refCursor === winStart (index 83)
+    const refStd = PET28A_EGFP_CONSTRUCT.sequence.slice(200, 380); // 180 bp
+    const stdSpacer = refStd.slice(70, 90); // cut = 87, winStart = 77, winEnd = 97
+    const insAtWinStart = refStd.slice(0, 77) + "ACGT" + refStd.slice(77);
+
+    // As NHEJ indel
+    const resNhej = quantifyAmpliconNgs([insAtWinStart], {
+      referenceAmplicon: refStd,
+      guideSpacer: stdSpacer,
+    });
+    expect(resNhej.alignedReads).toBe(1);
+    expect(resNhej.unmodifiedPct).toBe(0);
+    expect(resNhej.nhejPct).toBe(100);
+    expect(resNhej.frameshiftPct).toBe(100);
+    expect(resNhej.topAlleles[0].classification).toBe("nhej_indel");
+
+    // As HDR template insertion at winStart
+    const resHdrWinStart = quantifyAmpliconNgs([refStd, insAtWinStart], {
+      referenceAmplicon: refStd,
+      guideSpacer: stdSpacer,
+      hdrAmplicon: insAtWinStart,
+    });
+    expect(resHdrWinStart.alignedReads).toBe(2);
+    expect(resHdrWinStart.unmodifiedPct).toBeCloseTo(50, 0);
+    expect(resHdrWinStart.hdrPct).toBeCloseTo(50, 0);
+    expect(resHdrWinStart.nhejPct).toBe(0);
+  });
+
+  it("H3.5: resolves circular origin-wrapping targetStart > targetEnd onto -1 strand CDS features in designCas13Guides", () => {
+    // 80-bp circular construct with -1 strand origin-wrapping CDS [51..21) (50 bp)
+    const senseCoding50 = "ATGGCTAGCGAGTTCCTGAAGCCCTAGATCTACCGATTCAAGGCTGGTAA";
+    expect(senseCoding50.length).toBe(50);
+    const revWrap50 = reverseComplement(senseCoding50, false); // [51..80) = 29 bp + [0..21) = 21 bp
+    const head21 = revWrap50.slice(29);
+    const tail29 = revWrap50.slice(0, 29);
+    const mid30 = "ACGTACGTACGTACGTACGTACGTACGTAC";
+    const circSeq = head21 + mid30 + tail29;
+    expect(circSeq.length).toBe(80);
+
+    const circWrapConstruct: Construct = {
+      ...PET28A_EGFP_CONSTRUCT,
+      id: "cas13-wrap-rev",
+      name: "Cas13WrapRev",
+      topology: "circular",
+      sequence: circSeq,
+      features: [
+        {
+          id: "f-wrap-rev",
+          name: "WrapRev",
+          type: "CDS",
+          strand: -1,
+          segments: [{ start: 51, end: 21 }],
+          color: "#EF4444",
+        },
+      ],
+    };
+
+    const byName = designCas13Guides(circWrapConstruct, {
+      casEnzyme: "RfxCas13d",
+      targetFeatureName: "WrapRev",
+      maxGuides: 50,
+    });
+    const byRange = designCas13Guides(circWrapConstruct, {
+      casEnzyme: "RfxCas13d",
+      targetStart: 51,
+      targetEnd: 21,
+      maxGuides: 50,
+    });
+
+    expect(byName.guides.length).toBeGreaterThan(0);
+    expect(byRange.guides.length).toBe(byName.guides.length);
+    expect(byRange.guides[0].strand).toBe(-1);
+    expect(byRange.guides[0].spacer).toBe(byName.guides[0].spacer);
+    // Antisense crRNA spacer must match reverse complement of sense mRNA target
+    expect(senseCoding50.replace(/T/g, "U")).toContain(byRange.guides[0].cas13.targetMrna);
+
+    // Sub-range wrapping origin inside WrapRev ([55..15)) must also stay on -1 strand
+    const bySubRange = designCas13Guides(circWrapConstruct, {
+      casEnzyme: "RfxCas13d",
+      targetStart: 55,
+      targetEnd: 15,
+      maxGuides: 50,
+    });
+    expect(bySubRange.guides.length).toBeGreaterThan(0);
+    expect(bySubRange.guides.every((g) => g.strand === -1)).toBe(true);
+    expect(
+      bySubRange.guides.every((g) =>
+        senseCoding50.replace(/T/g, "U").includes(g.cas13.targetMrna),
+      ),
+    ).toBe(true);
+
+    // Multi-segment origin-split -1 CDS [{ start: 51, end: 80 }, { start: 0, end: 21 }]
+    const splitConstruct: Construct = {
+      ...circWrapConstruct,
+      features: [
+        {
+          id: "f-split-rev",
+          name: "SplitWrapRev",
+          type: "CDS",
+          strand: -1,
+          segments: [
+            { start: 51, end: 80 },
+            { start: 0, end: 21 },
+          ],
+          color: "#EF4444",
+        },
+      ],
+    };
+    const bySplitRange = designCas13Guides(splitConstruct, {
+      casEnzyme: "RfxCas13d",
+      targetStart: 51,
+      targetEnd: 21,
+      maxGuides: 50,
+    });
+    expect(bySplitRange.guides.length).toBe(byName.guides.length);
+    expect(bySplitRange.guides[0].strand).toBe(-1);
+    expect(bySplitRange.guides[0].spacer).toBe(byName.guides[0].spacer);
   });
 });

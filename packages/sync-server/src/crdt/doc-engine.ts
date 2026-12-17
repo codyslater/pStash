@@ -626,7 +626,7 @@ export class CrdtDocumentEngine {
   private readonly presence = new Map<string, Map<string, PresenceEntry>>();
 
   private key(orgId: string, workspaceId: string, docId: string): string {
-    return `${orgId}:${workspaceId}:${docId}`;
+    return JSON.stringify([orgId, workspaceId, docId]);
   }
 
   getDocument(

@@ -433,3 +433,294 @@ describe("Structured ELN, @Mentions, Bulk Registration, Assay Linking & Snapshot
     expect(restored.listAssayResultsForEntity("PLM-0002")).toHaveLength(1);
   });
 });
+
+describe("v0.1.6 Adversarial Hardening Regressions (H4.1, H4.4, M4.6, L4.8)", () => {
+  it("H4.1: keeps transferVolume atomic on target failure, rejects NaN/<=0/negative volumes, and blocks discarded containers", () => {
+    const db = new LimsDatabase();
+    const plm = db.registerConstruct(PUC19_CONSTRUCT);
+    const room = db.createLocation({ name: "Lab 1", kind: "room" });
+    const box = db.createBoxOrPlate({ locationId: room.id, name: "Cryo 1", format: "9x9" });
+
+    const src = db.placeContainer({
+      boxId: box.id,
+      well: "A1",
+      entityId: plm.id,
+      volumeUl: 100,
+      barcode: "SRC-01",
+    });
+    const occupied = db.placeContainer({
+      boxId: box.id,
+      well: "A2",
+      entityId: plm.id,
+      volumeUl: 25,
+      barcode: "OCC-02",
+    });
+
+    // Reject NaN / Infinity / <= 0 in transferVolume
+    for (const badVol of [NaN, Infinity, -Infinity, 0, -10]) {
+      expect(() =>
+        db.transferVolume({
+          sourceContainerId: src.id,
+          volumeUl: badVol,
+          targetBoxId: box.id,
+          targetWell: "B1",
+        })
+      ).toThrow();
+    }
+
+    // Reject NaN / Infinity / negative in placeContainer and checkinContainer
+    for (const badVol of [NaN, Infinity, -1]) {
+      expect(() =>
+        db.placeContainer({ boxId: box.id, well: "B1", volumeUl: badVol })
+      ).toThrow();
+      expect(() =>
+        db.checkinContainer(src.id, { volumeUsedUl: badVol })
+      ).toThrow();
+    }
+
+    // Non-atomic target failures must NOT deplete source or increment freezeThawCount or add ledger rows
+    const ledgerCountBefore = db.getLedger(src.id).length;
+    expect(() =>
+      db.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 50,
+        targetContainerId: "missing-id",
+      })
+    ).toThrow(/not found/);
+    expect(() =>
+      db.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 50,
+        targetBoxId: box.id,
+        targetWell: "A2",
+      })
+    ).toThrow(/already occupied/);
+    expect(() =>
+      db.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 50,
+        targetBoxId: "missing-box",
+        targetWell: "B1",
+      })
+    ).toThrow(/not found/);
+    expect(() =>
+      db.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 50,
+        targetBoxId: box.id,
+        targetWell: "Z99",
+      })
+    ).toThrow(/out of bounds/);
+    expect(() =>
+      db.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 50,
+        targetBoxId: box.id,
+        targetWell: "B1",
+        targetBarcode: occupied.barcode,
+      })
+    ).toThrow(/already exists/);
+
+    const srcAfterFailures = db.getContainer(src.id)!;
+    expect(srcAfterFailures.volumeUl).toBe(100);
+    expect(srcAfterFailures.freezeThawCount).toBe(0);
+    expect(srcAfterFailures.status).toBe("available");
+    expect(db.getLedger(src.id)).toHaveLength(ledgerCountBefore);
+
+    // Discarded source/target containers rejected in transferVolume and checkoutContainer
+    const snap = db.toSnapshot();
+    const discardedSrc = snap.containers.find((c) => c.id === src.id)!;
+    discardedSrc.status = "discarded";
+    const dbWithDiscarded = LimsDatabase.fromSnapshot(snap);
+
+    expect(() =>
+      dbWithDiscarded.transferVolume({
+        sourceContainerId: src.id,
+        volumeUl: 10,
+        targetBoxId: box.id,
+        targetWell: "B1",
+      })
+    ).toThrow(/discarded/i);
+    expect(() =>
+      dbWithDiscarded.transferVolume({
+        sourceContainerId: occupied.id,
+        volumeUl: 10,
+        targetContainerId: src.id,
+      })
+    ).toThrow(/discarded/i);
+    expect(() => dbWithDiscarded.checkoutContainer(src.id)).toThrow(/discarded/i);
+    expect(() => dbWithDiscarded.checkinContainer(src.id)).toThrow(/discarded/i);
+    expect(dbWithDiscarded.getContainer(occupied.id)!.volumeUl).toBe(25);
+  });
+
+  it("H4.4: blocks bulkRegisterFromElnTable and syncAssayTableFromEln on signed and archived ELN entries before any mutations", () => {
+    const db = new LimsDatabase();
+    const existingPlm = db.registerConstruct(PUC19_CONSTRUCT);
+    const room = db.createLocation({ name: "Lab 1", kind: "room" });
+    const box = db.createBoxOrPlate({ locationId: room.id, name: "Box 1", format: "9x9" });
+    const nb = db.createNotebook({ title: "Locked NB" });
+
+    const makeLockedEntry = (status: "signed" | "archived") => {
+      const entry = db.createElnEntry({
+        notebookId: nb.id,
+        title: `Entry ${status}`,
+        blocks: [
+          {
+            id: "reg_1",
+            type: "registration_table",
+            title: "Reg",
+            schemaPrefix: "PLM",
+            columns: ["resistance"],
+            targetBoxId: box.id,
+            rows: [
+              {
+                id: "r1",
+                name: "LeakedPlasmid",
+                sequence: "ATGCGTACGTACGTACGTACGTACGTACGTAC",
+                topology: "circular",
+                moleculeType: "dsDNA",
+                fields: { resistance: "Kanamycin" },
+              },
+            ],
+          },
+          {
+            id: "asy_1",
+            type: "assay_table",
+            title: "Assays",
+            rows: [
+              {
+                id: "a1",
+                entityRef: existingPlm.registryId,
+                assayName: "Leaked Assay",
+                assayType: "sanger_qc",
+                passed: true,
+                metrics: { identity_pct: 100 },
+              },
+            ],
+          },
+        ],
+      });
+      if (status === "signed") {
+        db.signElnEntry(entry.id, "QA");
+      } else {
+        db.updateElnEntry(entry.id, { status: "archived" });
+      }
+      return entry.id;
+    };
+
+    const signedId = makeLockedEntry("signed");
+    const archivedId = makeLockedEntry("archived");
+
+    const entitiesBefore = db.listEntities().length;
+    const containersBefore = db.listContainers().length;
+    const ledgerBefore = db.getLedger().length;
+    const assaysBefore = db.listAllAssayResults().length;
+
+    expect(() => db.bulkRegisterFromElnTable(signedId, "reg_1")).toThrow(
+      "Signed ELN entries are locked and cannot have blocks modified."
+    );
+    expect(() => db.syncAssayTableFromEln(signedId, "asy_1")).toThrow(
+      "Signed ELN entries are locked and cannot have blocks modified."
+    );
+    expect(() => db.bulkRegisterFromElnTable(archivedId, "reg_1")).toThrow(/archived/i);
+    expect(() => db.syncAssayTableFromEln(archivedId, "asy_1")).toThrow(/archived/i);
+
+    expect(db.listEntities()).toHaveLength(entitiesBefore);
+    expect(db.listContainers()).toHaveLength(containersBefore);
+    expect(db.getLedger()).toHaveLength(ledgerBefore);
+    expect(db.listAllAssayResults()).toHaveLength(assaysBefore);
+    expect(db.listEntities().some((e) => e.name === "LeakedPlasmid")).toBe(false);
+  });
+
+  it("M4.6: neutralizes CSV formula triggers and rejects NaN or <= 0 transfer volumes across liquid-handler exporters", () => {
+    const db = createDefaultLimsDatabase([PUC19_CONSTRUCT]);
+    const evilEntity = db.registerEntity({
+      schemaIdOrPrefix: "PLM",
+      name: "=CMD|'/C calc'!A0",
+      sequence: "ATGCATGCATGCATGCATGCATGC",
+      fields: { resistance: "Ampicillin" },
+    });
+    const box = db.listBoxes()[0];
+    const evilContainer = db.placeContainer({
+      boxId: box.id,
+      well: "H9",
+      entityId: evilEntity.id,
+      volumeUl: 42.5,
+      concentrationNgUl: 150,
+      lotNumber: "+SUM(1,2)",
+      barcode: "@EVIL-BC",
+    });
+
+    const invCsv = exportInventoryCsv([evilContainer], () => ({
+      box,
+      locationPath: "\t=HYPERLINK(\"http://evil\")",
+      entity: evilEntity,
+    }));
+    const invRow = invCsv.split("\n")[1];
+    expect(invRow).toContain("'@EVIL-BC");
+    expect(invRow).toContain("'=CMD|'/C calc'!A0");
+    expect(invRow).toContain("'\t=HYPERLINK");
+    expect(invRow).toContain("'+SUM(1,2)");
+    // Numeric fields remain raw numbers without leading apostrophe
+    expect(invRow).toContain(",42.5,42.5,150,");
+
+    const evilTasks = [
+      {
+        sourcePlateName: "-1+1",
+        sourceBarcode: "@SRC",
+        sourceWell: "A1",
+        destinationPlateName: "\r=1+1",
+        destinationBarcode: "=DST",
+        destinationWell: "B2",
+        volumeUl: 1.5,
+        registryId: "PLM-0001",
+        sampleName: "+CMD()",
+      },
+    ];
+    const echoCsv = exportEchoWorklistCsv(evilTasks);
+    expect(echoCsv).toContain("'-1+1");
+    expect(echoCsv).toContain("'@SRC");
+    expect(echoCsv).toContain("'\r=1+1");
+    expect(echoCsv).toContain("'=DST");
+    expect(echoCsv).toContain("'+CMD()");
+    expect(echoCsv).toContain(",1500,");
+
+    const hamCsv = exportHamiltonWorklistCsv(evilTasks);
+    expect(hamCsv).toContain("'-1+1");
+    expect(hamCsv).toContain("'+CMD()");
+    expect(hamCsv).toContain(",1.5,");
+
+    for (const badVol of [NaN, Infinity, -Infinity, 0, -5]) {
+      const badTasks = [{ sourceWell: "A1", destinationWell: "B1", volumeUl: badVol }];
+      expect(() => exportEchoWorklistCsv(badTasks)).toThrow(/Invalid transfer volume/);
+      expect(() => exportHamiltonWorklistCsv(badTasks)).toThrow(/Invalid transfer volume/);
+      expect(() => exportOpentronsPython(badTasks)).toThrow(/Invalid transfer volume/);
+    }
+  });
+
+  it("L4.8: extracts lowercase and mixed-case @mentions and [[@...]] wiki mentions", () => {
+    const db = new LimsDatabase();
+    db.createSchema({ name: "Guide RNA", prefix: "GRN", fields: [] });
+    const grn = db.registerEntity({ schemaIdOrPrefix: "GRN", name: "sgRosa26" });
+    const plm = db.registerConstruct(PUC19_CONSTRUCT);
+
+    const refs = db.extractMentionsFromText(
+      `Tested @${grn.registryId.toLowerCase()} and [[@${plm.registryId.toLowerCase()}]] in HEK293T.`
+    );
+    expect(refs.map((r) => r.registryId)).toEqual([grn.registryId, plm.registryId]);
+
+    const nb = db.createNotebook({ title: "Mentions NB" });
+    const entry = db.createElnEntry({
+      notebookId: nb.id,
+      title: "Lowercase mention check",
+      blocks: [
+        {
+          id: "p1",
+          type: "paragraph",
+          text: "Cloned @grn-0001 into @plm-0001.",
+        },
+      ],
+    });
+    expect(entry.mentionedEntityIds).toEqual([grn.id, plm.id]);
+  });
+});

@@ -1000,9 +1000,30 @@ function alignSingleStrand(
       );
       cand = buildAlignmentResult(raw, winStart, refLen, circularReference, strand, readName);
 
+      const maxAllowedBand = Math.min(1024, Math.max(refLen, qLen));
       const lenDiff = Math.abs(refLen - qLen);
+      const minClusterHits = Math.max(6, clusters[0].hits * 0.08);
+      const hasFlankingClusters =
+        clusters.length >= 2 && clusters[1].hits >= minClusterHits;
+      let clusterGapHint = 0;
+      if (hasFlankingClusters) {
+        for (const other of clusters) {
+          if (other === cluster || other.hits < minClusterHits) continue;
+          const rawDiff = circularReference
+            ? mod(cluster.diagonal - other.diagonal, refLen)
+            : Math.abs(cluster.diagonal - other.diagonal);
+          const sep = circularReference ? Math.min(rawDiff, refLen - rawDiff) : rawDiff;
+          if (sep <= maxAllowedBand && sep > clusterGapHint) {
+            clusterGapHint = sep;
+          }
+        }
+      }
       const lenDiffHint =
-        lenDiff <= Math.min(1024, Math.max(refLen, qLen) * 0.25) ? lenDiff : 0;
+        lenDiff <= Math.min(1024, Math.max(refLen, qLen) * 0.25) ||
+        (hasFlankingClusters && lenDiff <= maxAllowedBand)
+          ? Math.min(maxAllowedBand, lenDiff)
+          : 0;
+      const effectiveBandHint = Math.max(lenDiffHint, clusterGapHint);
       const isWeakSecondaryCluster =
         bestResult !== null &&
         bestResult.identityPercent >= 95 &&
@@ -1012,13 +1033,12 @@ function alignSingleStrand(
         !isWeakSecondaryCluster &&
         (raw.hitBandBoundary ||
           cand.identityPercent < 90 ||
-          (lenDiffHint > baseBand && cand.variants.length > 0 && cand.identityPercent < 99.5));
+          (effectiveBandHint > baseBand && cand.variants.length > 0 && cand.identityPercent < 99.5));
 
       if (shouldWiden) {
-        const maxAllowedBand = Math.min(1024, Math.max(refLen, qLen));
         let widerBand = Math.min(
           maxAllowedBand,
-          Math.max(baseBand * 8, lenDiffHint + 128),
+          Math.max(baseBand * 8, effectiveBandHint + 128),
         );
 
         const runWide = (bandToUse: number) => {
@@ -1054,6 +1074,7 @@ function alignSingleStrand(
         };
 
         const baseIdentity = cand.identityPercent;
+        const prevScore = cand.score;
         const { wRaw, wCand } = runWide(widerBand);
         if (wCand.score > cand.score) {
           cand = wCand;
@@ -1061,7 +1082,7 @@ function alignSingleStrand(
         if (
           wRaw.hitBandBoundary &&
           widerBand < maxAllowedBand &&
-          (wCand.identityPercent > baseIdentity + 2 || wCand.score > cand.score)
+          (wCand.identityPercent > baseIdentity + 2 || wCand.score > prevScore)
         ) {
           widerBand = Math.min(maxAllowedBand, widerBand * 3);
           const second = runWide(widerBand);

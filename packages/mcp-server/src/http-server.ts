@@ -172,23 +172,55 @@ function isAuthorized(req: IncomingMessage, expectedToken: string | undefined): 
   return timingSafeEqual(providedBuf, expectedBuf);
 }
 
+class PayloadTooLargeError extends Error {
+  constructor(message = "Request body exceeds maximum allowed size (16 MiB).") {
+    super(message);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const rawContentLength = req.headers["content-length"];
+  const contentLength =
+    typeof rawContentLength === "string"
+      ? Number(rawContentLength)
+      : Array.isArray(rawContentLength)
+        ? Number(rawContentLength[0])
+        : Number.NaN;
+  if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+    req.pause();
+    throw new PayloadTooLargeError();
+  }
+
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
+    let settled = false;
 
-    req.on("data", (chunk: Buffer | string) => {
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       totalBytes += buf.length;
       if (totalBytes > MAX_JSON_BODY_BYTES) {
-        reject(new Error("Request body exceeds maximum allowed size (16 MiB)."));
-        req.destroy();
+        settled = true;
+        cleanup();
+        req.pause();
+        reject(new PayloadTooLargeError());
         return;
       }
       chunks.push(buf);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
         resolve(undefined);
@@ -199,9 +231,18 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
       } catch {
         reject(new Error("Invalid JSON request body."));
       }
-    });
+    };
 
-    req.on("error", (err) => reject(err));
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
   });
 }
 
@@ -687,6 +728,18 @@ export async function startPStashHttpMcpServer(
           try {
             parsedBody = await readJsonBody(req);
           } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              res.setHeader("Connection", "close");
+              sendJson(res, 413, {
+                jsonrpc: "2.0",
+                error: {
+                  code: -32000,
+                  message: err.message,
+                },
+                id: null,
+              });
+              return;
+            }
             sendJson(res, 400, {
               jsonrpc: "2.0",
               error: {

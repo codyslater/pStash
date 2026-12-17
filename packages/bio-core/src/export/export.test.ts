@@ -219,3 +219,108 @@ describe("Wet-Lab Bench Protocol Generator (protocol.ts)", () => {
     expect(html).toContain("16°C");
   });
 });
+
+describe("v0.1.6 Hardening Regressions (M4.6, M4.7)", () => {
+  it("M4.6: neutralizes leading formula triggers across CSV and TSV primer exports while keeping numeric columns clean", () => {
+    const evilPrimers: PrimerOrderEntry[] = [
+      {
+        name: "=CMD|'/C calc'!A0",
+        sequence: "ATGGTGAGCAAGGGCGAG",
+        length: 18,
+        scale: "25nm",
+        purification: "STD",
+        tm: 60.0,
+        gcPercent: 61.1,
+        notes: "-1+1, @SUM(A1)",
+      },
+      {
+        name: "+1+1",
+        sequence: "CGTACGTACGTACGTACG",
+        length: 18,
+        scale: "25nm",
+        purification: "STD",
+        notes: "\t=2+2",
+      },
+      {
+        name: "@HYPERLINK",
+        sequence: "GTAAAACGACGGCCAGT",
+        length: 17,
+        scale: "25nm",
+        purification: "STD",
+        notes: "\r=3+3",
+      },
+    ];
+
+    const tsv = exportPrimerOrder(evilPrimers, "idt_bulk_tsv");
+    const tsvLines = tsv.split("\n");
+    expect(tsvLines[1].startsWith("'=CMD|'/C calc'!A0\t")).toBe(true);
+    expect(tsvLines[2].startsWith("'+1+1\t")).toBe(true);
+    expect(tsvLines[3].startsWith("'@HYPERLINK\t")).toBe(true);
+
+    const idtCsv = exportPrimerOrder(evilPrimers, "idt_bulk_csv");
+    expect(idtCsv).toContain("'=CMD|'/C calc'!A0,");
+    expect(idtCsv).toContain("'+1+1,");
+    expect(idtCsv).toContain("'@HYPERLINK,");
+
+    const twistCsv = exportPrimerOrder(evilPrimers, "twist_csv");
+    expect(twistCsv).toContain('"-1+1, @SUM(A1)"'.replace("-1+1", "'-1+1"));
+    expect(twistCsv).toContain(",18,25 nmol,STD,");
+    expect(twistCsv).toContain("'\t=2+2");
+    expect(twistCsv).toContain("'\r=3+3");
+
+    const gsCsv = exportPrimerOrder(evilPrimers, "genscript_csv");
+    expect(gsCsv).toContain("'=CMD|'/C calc'!A0,ATGGTGAGCAAGGGCGAG,18,25 nmol,Desalted,60.0,61.1");
+  });
+
+  it("M4.7: renders zero-length caret features (start === end) as crisp radial carets occupying 1 bp without 360-degree track hogging", () => {
+    const construct = {
+      ...PUC19_CONSTRUCT,
+      features: [
+        {
+          id: "f-left",
+          name: "LeftRegion",
+          type: "misc_feature" as const,
+          segments: [{ start: 100, end: 400 }],
+          strand: 1 as const,
+          color: "#10B981",
+        },
+        {
+          id: "f-caret",
+          name: "Cas9Cut",
+          type: "misc_feature" as const,
+          segments: [{ start: 500, end: 500 }],
+          strand: 0 as const,
+          color: "#EF4444",
+        },
+        {
+          id: "f-right",
+          name: "RightRegion",
+          type: "misc_feature" as const,
+          segments: [{ start: 600, end: 900 }],
+          strand: 1 as const,
+          color: "#3B82F6",
+        },
+      ],
+    };
+
+    const svg = exportCircularMapSvg(construct, { showEnzymes: false });
+    expect(svg).toContain('data-caret="true"');
+    expect(svg).toContain("Cas9Cut (500^501)");
+    expect(svg).not.toContain("(501..500)");
+
+    // Non-overlapping LeftRegion, Cas9Cut caret [500, 501), and RightRegion all fit on track 0 -> same radial arc path radius
+    const featurePaths = svg.match(/<path d="[^"]+"/g) ?? [];
+    expect(featurePaths).toHaveLength(3);
+    // Caret path is a closed triangle (M ... L ... L ... Z), never a degenerate empty path or 360-deg arc
+    const caretMatch = svg.match(/<path d="([^"]+)" data-caret="true"/);
+    expect(caretMatch).not.toBeNull();
+    expect(caretMatch![1]).toMatch(/^M .+ L .+ L .+ Z$/);
+    // All 3 non-overlapping features share track 0, so LeftRegion and RightRegion keep the inner track radius (no unnecessary track 1 bump)
+    expect(svg).toContain("LeftRegion (101..400)");
+    expect(svg).toContain("RightRegion (601..900)");
+    // Extract outer radius on LeftRegion and RightRegion arcs to confirm both sit on track 0
+    const leftArc = svg.match(/<path d="M [^"]+ A ([\d.]+) [\d.]+[^"]+"[^>]*><title>LeftRegion/);
+    const rightArc = svg.match(/<path d="M [^"]+ A ([\d.]+) [\d.]+[^"]+"[^>]*><title>RightRegion/);
+    expect(leftArc?.[1]).toBe(rightArc?.[1]);
+  });
+});

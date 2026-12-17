@@ -679,12 +679,13 @@ function getGenomicFlanks(
 }
 
 /** Extract CDS and flanking context from a Construct (handling reverse strand, multi-segment exons, and circular wrap-around). */
-function extractConstructCds(
+export function extractConstructCds(
   construct: Construct,
   cdsStart?: number,
   cdsEnd?: number,
   cdsStrand?: 1 | -1,
   featureName?: string,
+  featureId?: string,
 ): {
   cdsSeq: string;
   start: number;
@@ -704,7 +705,20 @@ function extractConstructCds(
   let matchedFeature: Feature | undefined;
   let segments: FeatureSegment[];
 
-  if (featureName !== undefined && (start === undefined || end === undefined)) {
+  if (featureId !== undefined && (start === undefined || end === undefined)) {
+    const feat = construct.features.find(
+      (f) => f.id === featureId && f.segments.length > 0,
+    );
+    if (!feat) {
+      throw new Error(
+        `Feature "${featureId}" not found on construct "${construct.name}".`,
+      );
+    }
+    matchedFeature = feat;
+    segments = feat.segments.map((s) => ({ start: s.start, end: s.end }));
+    start = feat.segments[0].start;
+    end = feat.segments[feat.segments.length - 1].end;
+  } else if (featureName !== undefined && (start === undefined || end === undefined)) {
     const feat = findFeatureByNameForOptimization(construct, featureName, cdsStrand);
     if (!feat) {
       throw new Error(
@@ -741,8 +755,13 @@ function extractConstructCds(
       start = feat.segments[0].start;
       end = feat.segments[feat.segments.length - 1].end;
     } else {
-      start = 0;
-      end = Math.floor(n / 3) * 3;
+      if (cdsStrand === -1) {
+        start = n % 3;
+        end = n;
+      } else {
+        start = 0;
+        end = Math.floor(n / 3) * 3;
+      }
       segments = [{ start, end }];
     }
   } else {
@@ -841,7 +860,7 @@ function extractConstructCds(
 }
 
 /** Splice an equal-length optimized CDS back into a Construct cleanly with history tracking. */
-function spliceOptimizedCdsIntoConstruct(
+export function spliceOptimizedCdsIntoConstruct(
   construct: Construct,
   optimizedCds: string,
   start: number,
@@ -876,7 +895,9 @@ function spliceOptimizedCdsIntoConstruct(
       }
     }
   }
-  const newSeq = chars.join("");
+  const rawSeq = chars.join("");
+  const newSeq =
+    construct.moleculeType === "RNA" ? rawSeq.replace(/T/g, "U") : rawSeq;
 
   const now = new Date().toISOString();
   const historyNode: CloningHistoryNode = {

@@ -69,6 +69,7 @@ export interface GoogleOAuthSessionSecrets {
   refreshToken?: string;
   expiresAt?: number;
   clientId?: string;
+  clientSecret?: string;
 }
 
 /** Persist ephemeral Google OAuth session secrets in sessionStorage only (never localStorage). */
@@ -80,10 +81,15 @@ export function saveGoogleOAuthSession(secrets: GoogleOAuthSessionSecrets): void
       ...(prev.refreshToken ? { refreshToken: prev.refreshToken } : {}),
       ...(prev.expiresAt !== undefined ? { expiresAt: prev.expiresAt } : {}),
       ...(prev.clientId ? { clientId: prev.clientId } : {}),
+      ...(prev.clientSecret ? { clientSecret: prev.clientSecret } : {}),
       ...(secrets.refreshToken !== undefined ? { refreshToken: secrets.refreshToken } : {}),
       ...(secrets.expiresAt !== undefined ? { expiresAt: secrets.expiresAt } : {}),
       ...(secrets.clientId !== undefined ? { clientId: secrets.clientId } : {}),
+      ...(secrets.clientSecret !== undefined ? { clientSecret: secrets.clientSecret } : {}),
     };
+    if (!merged.refreshToken) delete merged.refreshToken;
+    if (!merged.clientId) delete merged.clientId;
+    if (!merged.clientSecret) delete merged.clientSecret;
     window.sessionStorage.setItem(GOOGLE_OAUTH_SESSION_KEY, JSON.stringify(merged));
   } catch {
     // ignore storage quota/privacy-mode errors
@@ -104,6 +110,9 @@ export function loadGoogleOAuthSession(): GoogleOAuthSessionSecrets {
       ...(typeof parsed.expiresAt === "number" ? { expiresAt: parsed.expiresAt } : {}),
       ...(typeof parsed.clientId === "string" && parsed.clientId
         ? { clientId: parsed.clientId }
+        : {}),
+      ...(typeof parsed.clientSecret === "string" && parsed.clientSecret
+        ? { clientSecret: parsed.clientSecret }
         : {}),
     };
   } catch {
@@ -236,13 +245,14 @@ export function createGoogleWorkspaceClient(
       const session = loadGoogleOAuthSession();
       const refreshToken = session.refreshToken;
       const clientId = options.clientId?.trim() || session.clientId;
+      const clientSecret = options.clientSecret?.trim() || session.clientSecret;
       if (!refreshToken || !clientId) {
         return null;
       }
       const refreshed = await refreshGoogleAccessToken({
         clientId,
         refreshToken,
-        clientSecret: options.clientSecret,
+        ...(clientSecret ? { clientSecret } : {}),
         transport,
       });
       saveGoogleOAuthSession({

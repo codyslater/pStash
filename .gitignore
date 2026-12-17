@@ -11,6 +11,7 @@ out/
 
 # Tauri / Rust
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/resources/
 packages/crispr-index/target/
 *.dmg
 

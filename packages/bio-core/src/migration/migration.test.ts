@@ -451,3 +451,58 @@ describe("Idempotent mergeMigrationBundle (skip, rename, overwrite, dryRun)", ()
     expect(overwritten.mergedState.constructs).toHaveLength(1);
   });
 });
+
+describe("v0.1.6 Hardening Regressions (H4.2)", () => {
+  it("H4.2: handles <array><dict> and nested <dict> null-prototype objects in .plist without crashing and blocks dotted prototype pollution", () => {
+    const complexPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>DefaultEnzymeSet</key>
+  <string>Lab Core</string>
+  <key>NestedPrefs</key>
+  <dict>
+    <key>NestedDict</key>
+    <dict>
+      <key>ShowSites</key>
+      <true/>
+      <key>MinLen</key>
+      <integer>6</integer>
+    </dict>
+    <key>RuleList</key>
+    <array>
+      <dict>
+        <key>enzyme</key>
+        <string>EcoRI</string>
+      </dict>
+      <dict>
+        <key>enzyme</key>
+        <string>BamHI</string>
+      </dict>
+    </array>
+  </dict>
+  <key>__proto__.pollutedFromPlist</key>
+  <string>pwned</string>
+  <key>Safe.__proto__</key>
+  <string>pwned2</string>
+  <key>constructor.pollutedCtor</key>
+  <string>pwned3</string>
+  <key>Preferences.prototype</key>
+  <string>pwned4</string>
+  <key>Preferences.UniqueCuttersOnly</key>
+  <true/>
+</dict>
+</plist>`;
+
+    const bundle = migrateFromFiles(
+      [{ relativePath: "com.gslbiotech.SnapGene.plist", bytes: encodeUtf8(complexPlist) }],
+      { source: "snapgene" }
+    );
+
+    expect(bundle.diagnostics.filter((d) => d.level === "error")).toHaveLength(0);
+    expect(bundle.preferences?.defaultEnzymeSet).toBe("Lab Core");
+    expect(bundle.preferences?.uniqueCuttersOnly).toBe(true);
+    expect((({} as Record<string, unknown>).pollutedFromPlist)).toBeUndefined();
+    expect((({} as Record<string, unknown>).pollutedCtor)).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>).pollutedFromPlist).toBeUndefined();
+  });
+});

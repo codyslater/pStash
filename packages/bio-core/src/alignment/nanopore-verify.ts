@@ -286,9 +286,17 @@ function verifyAssembledConsensus(
     }
   } else {
     // Full-length linear consensus uses global alignment with generous band so >96 bp indels align cleanly;
-    // partial contigs use semi-global circular-aware alignment.
+    // large circular/linear structural indels (>128 bp, <=50% length difference) receive an explicit band hint.
+    const lenDiff = Math.abs(rawQuery.length - refLen);
     const isFullLinearLength =
-      !circular && Math.abs(rawQuery.length - refLen) <= Math.max(250, refLen * 0.25);
+      !circular && lenDiff <= Math.max(250, refLen * 0.25);
+    const explicitBandHint =
+      options.bandWidth ??
+      (isFullLinearLength
+        ? Math.max(128, lenDiff + 128)
+        : lenDiff > 128 && lenDiff <= Math.max(refLen, rawQuery.length) * 0.5
+          ? Math.min(1024, lenDiff + 128)
+          : undefined);
     const aln = alignPairwise(refSeq, rawQuery, {
       ...options,
       mode: isFullLinearLength ? "global" : "semi_global",
@@ -296,13 +304,7 @@ function verifyAssembledConsensus(
       circularReference: circular,
       readName: read.id,
       referenceIndex: refIndex,
-      ...(isFullLinearLength
-        ? {
-            bandWidth:
-              options.bandWidth ??
-              Math.max(128, Math.abs(rawQuery.length - refLen) + 128),
-          }
-        : {}),
+      ...(explicitBandHint !== undefined ? { bandWidth: explicitBandHint } : {}),
     });
 
     strand = aln.strand;

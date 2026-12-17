@@ -300,4 +300,140 @@ describe("@pstash/genome-api HTTP microservice", () => {
     expect(r2.status).toBe(200);
     expect(r3.status).toBe(429);
   });
+
+  it("M2.10 & L2.13: rejects non-integer bounds with 400, redacts 500 paths, validates casEnzyme against .pvgenome (with FASTA fallback), and brackets IPv6 hosts", async () => {
+    const genomesDir = makeTempDir("pstash-genomes-m210-");
+
+    // Helper to build a minimal valid PVGENOM1 header for SpCas9 (enzymeId = 0)
+    const buildPvgenomeHeader = (genomeId: string, enzymeId = 0): Buffer => {
+      const gidBuf = Buffer.from(genomeId, "utf8");
+      const buf = Buffer.alloc(36 + gidBuf.length);
+      buf.write("PVGENOM1", 0, "ascii");
+      buf.writeUInt32LE(1, 8); // version = 1
+      buf.writeUInt8(enzymeId, 12); // 0 = SpCas9
+      buf.writeUInt32LE(1, 16); // numChroms
+      buf.writeBigUInt64LE(10n, 24); // numSites
+      buf.writeUInt32LE(gidBuf.length, 32);
+      gidBuf.copy(buf, 36);
+      return buf;
+    };
+
+    // Write a binary-only SpCas9 .pvgenome AND a fake failing binary executable
+    const failingBin = path.join(genomesDir, "fake-fail-bin.sh");
+    fs.writeFileSync(failingBin, "#!/bin/sh\necho 'boom /secret/path' >&2\nexit 2\n", {
+      mode: 0o755,
+    });
+    fs.writeFileSync(
+      path.join(genomesDir, "spcas9_only.pvgenome"),
+      buildPvgenomeHeader("spcas9_only", 0),
+    );
+    // Write another SpCas9 .pvgenome paired with a FASTA fallback
+    fs.writeFileSync(
+      path.join(genomesDir, "spcas9_with_fa.pvgenome"),
+      buildPvgenomeHeader("spcas9_with_fa", 0),
+    );
+    const cas12aSpacer = "GAGTCCGAGCAGAAGAAGAAGTG"; // 23-nt Cas12a spacer
+    const cas12aFasta = `>chr1\n${"C".repeat(15)}TTTA${cas12aSpacer}${"G".repeat(15)}TTTC${"A"}${cas12aSpacer.slice(1)}${"G".repeat(15)}\n`;
+    fs.writeFileSync(path.join(genomesDir, "spcas9_with_fa.fa"), cas12aFasta, "utf8");
+
+    const srv = await createGenomeApiServer({
+      port: 0,
+      genomesDir,
+      binaryPath: failingBin,
+    });
+    activeServers.push(srv);
+
+    // 1. Non-integer / out-of-range maxMismatches and maxHits rejected with HTTP 400
+    for (const badParams of [
+      { maxMismatches: 1.5 },
+      { maxMismatches: -1 },
+      { maxMismatches: 5 },
+      { maxHits: 2.5 },
+      { maxHits: 0 },
+      { maxHits: 2001 },
+    ]) {
+      const badRes = await fetch(`${srv.url}/v1/offtargets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          genomeId: "inline",
+          fastaText: fasta,
+          guides: [{ spacer }],
+          ...badParams,
+        }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. Failing binary returns 500 with internal binaryPath & genomesDir redacted
+    const failRes = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        genomeId: "spcas9_only",
+        casEnzyme: "SpCas9",
+        guides: [{ spacer }],
+      }),
+    });
+    expect(failRes.status).toBe(500);
+    const failJson = (await failRes.json()) as { ok: boolean; error: string };
+    expect(failJson.ok).toBe(false);
+    expect(failJson.error).not.toContain(failingBin);
+    expect(failJson.error).not.toContain(genomesDir);
+    expect(failJson.error).not.toContain(".pvgenome");
+
+    // 3. Mismatched casEnzyme against .pvgenome without FASTA returns HTTP 400
+    const mismatchRes = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        genomeId: "spcas9_only",
+        casEnzyme: "Cas12a",
+        guides: [{ spacer }],
+      }),
+    });
+    expect(mismatchRes.status).toBe(400);
+    const mismatchJson = (await mismatchRes.json()) as { ok: boolean; error: string };
+    expect(mismatchJson.error).toMatch(/SpCas9/i);
+
+    // 4. Mismatched casEnzyme against .pvgenome WITH FASTA falls back to FASTA (200)
+    const fallbackRes = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        genomeId: "spcas9_with_fa",
+        casEnzyme: "Cas12a",
+        guides: [{ spacer: cas12aSpacer }],
+      }),
+    });
+    expect(fallbackRes.status).toBe(200);
+    const fallbackJson = (await fallbackRes.json()) as {
+      ok: boolean;
+      reports: Array<{ source: string; totalOffTargets: number }>;
+    };
+    expect(fallbackJson.ok).toBe(true);
+    expect(fallbackJson.reports[0].source).toBe("genome_api");
+    expect(fallbackJson.reports[0].totalOffTargets).toBeGreaterThanOrEqual(1);
+
+    // 5. L2.13: Raw IPv6 host (::1) is bracketed in srv.url and allowed in Host header
+    try {
+      const ipv6Srv = await createGenomeApiServer({
+        host: "::1",
+        port: 0,
+        genomesDir,
+        binaryPath: null,
+      });
+      activeServers.push(ipv6Srv);
+      expect(ipv6Srv.url).toBe(`http://[::1]:${ipv6Srv.port}`);
+      const ipv6Health = await fetch(`${ipv6Srv.url}/health`, {
+        headers: { Host: `[::1]:${ipv6Srv.port}` },
+      });
+      expect(ipv6Health.status).toBe(200);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EADDRNOTSUPP" && code !== "EACCES") {
+        throw err;
+      }
+    }
+  });
 });

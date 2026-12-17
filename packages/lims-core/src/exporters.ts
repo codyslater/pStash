@@ -29,13 +29,32 @@ export type ContainerContextResolver = (
   container: Container
 ) => ContainerExportContext;
 
+const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+
 function csvEscape(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return "";
-  const str = String(value);
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
   }
-  return str;
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  const safe = FORMULA_TRIGGER_RE.test(value) ? `'${value}` : value;
+  if (/[",\n\r]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function assertValidTransferTasks(tasks: LiquidTransferTask[]): void {
+  for (let i = 0; i < tasks.length; i++) {
+    const vol = tasks[i].volumeUl;
+    if (!Number.isFinite(vol) || vol <= 0) {
+      throw new Error(
+        `Invalid transfer volume at task ${i + 1} (${vol} uL): volumeUl must be a finite number greater than 0.`
+      );
+    }
+  }
 }
 
 function zplSanitize(value: string): string {
@@ -169,6 +188,7 @@ export function exportEchoWorklistCsv(
   tasks: LiquidTransferTask[],
   options: EchoWorklistOptions = {}
 ): string {
+  assertValidTransferTasks(tasks);
   const srcType = options.sourcePlateType ?? "384PP_AQ_BP";
   const dstType = options.destinationPlateType ?? "384LDV_Plus";
   const defaultSrcName = options.defaultSourcePlateName ?? "Source_Plate_1";
@@ -189,12 +209,12 @@ export function exportEchoWorklistCsv(
   ];
 
   const rows = tasks.map((task) => {
-    const rawNl = Math.max(0, task.volumeUl) * 1000;
+    const rawNl = task.volumeUl * 1000;
     // Echo acoustic droplets are multiples of 2.5 nL
     const quantizedNl = Math.round(rawNl / 2.5) * 2.5;
-    const volText = Number.isInteger(quantizedNl)
-      ? String(quantizedNl)
-      : quantizedNl.toFixed(1);
+    const volNum = Number.isInteger(quantizedNl)
+      ? quantizedNl
+      : Number(quantizedNl.toFixed(1));
 
     return [
       csvEscape(task.sourcePlateName ?? defaultSrcName),
@@ -205,7 +225,7 @@ export function exportEchoWorklistCsv(
       csvEscape(task.destinationBarcode ?? ""),
       csvEscape(dstType),
       csvEscape(task.destinationWell),
-      csvEscape(volText),
+      csvEscape(volNum),
       csvEscape(task.sampleName ?? ""),
       csvEscape(task.registryId ?? ""),
     ].join(",");
@@ -221,6 +241,7 @@ export function exportOpentronsPython(
   tasks: LiquidTransferTask[],
   options: OpentronsExportOptions = {}
 ): string {
+  assertValidTransferTasks(tasks);
   const robotType = options.robotType ?? "OT-2";
   const apiLevel = options.apiLevel ?? (robotType === "Flex" ? "2.19" : "2.16");
   const protocolName = options.protocolName ?? "pStash LIMS Cherry-Pick & Normalization";
@@ -307,6 +328,7 @@ export function exportHamiltonWorklistCsv(
   tasks: LiquidTransferTask[],
   options: HamiltonWorklistOptions = {}
 ): string {
+  assertValidTransferTasks(tasks);
   const liquidClass = options.liquidClass ?? "HighVolumeFilter_Water_DispenseSurface";
   const defaultSrcRack = options.defaultSourceRack ?? "SrcPlate_01";
   const defaultDstRack = options.defaultDestinationRack ?? "DstPlate_01";

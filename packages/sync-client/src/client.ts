@@ -106,11 +106,19 @@ interface InternalLwwDoc {
       createdAt: { lamport: number; wallTimeMs: number; clientId: string };
       deleted: boolean;
       deletedAt?: { lamport: number; wallTimeMs: number; clientId: string };
+      isPlaceholder?: boolean;
       fieldStamps: Record<string, { lamport: number; wallTimeMs: number; clientId: string }>;
       fields: Record<string, unknown>;
     }
   >;
   lockState: "draft" | "in_review" | "witnessed" | "locked";
+}
+
+const FORBIDDEN_CRDT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RFC6455_SUBPROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function isSafeCrdtKey(key: string): boolean {
+  return !FORBIDDEN_CRDT_KEYS.has(key);
 }
 
 function compareStamp(
@@ -171,7 +179,14 @@ function detectThreeWayConflictSimple(
     rTargetEnd--;
   }
 
-  const overlaps = lPrefix < rBaseEnd && rPrefix < lBaseEnd;
+  const overlaps =
+    lPrefix === lBaseEnd && rPrefix === rBaseEnd
+      ? lPrefix === rPrefix
+      : lPrefix === lBaseEnd
+        ? lPrefix >= rPrefix && lPrefix <= rBaseEnd
+        : rPrefix === rBaseEnd
+          ? rPrefix >= lPrefix && rPrefix <= lBaseEnd
+          : lPrefix < rBaseEnd && rPrefix < lBaseEnd;
   if (!overlaps) {
     // Non-overlapping edits: apply right-most first
     const hunks = [
@@ -221,6 +236,7 @@ export class PstashSyncClient {
 
   private readonly docs = new Map<string, InternalLwwDoc>();
   private readonly baseSequences = new Map<string, string>();
+  private readonly appliedDeltaIds = new Set<string>();
   private readonly conflicts: SequenceConflict[] = [];
   private readonly presenceByDoc = new Map<string, PresenceEntry[]>();
   private readonly subscribedDocs = new Set<string>();
@@ -275,11 +291,11 @@ export class PstashSyncClient {
         orgId: this.orgId,
         workspaceId: this.workspaceId,
         docType,
-        vectorClock: {},
+        vectorClock: Object.create(null) as VectorClock,
         maxLamport: 0,
-        fieldStamps: {},
-        fields: {},
-        blocks: {},
+        fieldStamps: Object.create(null) as InternalLwwDoc["fieldStamps"],
+        fields: Object.create(null) as Record<string, unknown>,
+        blocks: Object.create(null) as InternalLwwDoc["blocks"],
         lockState: "draft",
       };
       this.docs.set(docId, doc);
@@ -293,6 +309,7 @@ export class PstashSyncClient {
     incomingClock?: VectorClock,
   ): void {
     for (const op of operations) {
+      if (!isSafeCrdtKey(op.stamp.clientId)) continue;
       doc.maxLamport = Math.max(doc.maxLamport, op.stamp.lamport);
       doc.vectorClock[op.stamp.clientId] = Math.max(
         doc.vectorClock[op.stamp.clientId] ?? 0,
@@ -300,13 +317,20 @@ export class PstashSyncClient {
       );
 
       if (op.type === "set_field") {
-        const cur = doc.fieldStamps[op.key];
+        if (!isSafeCrdtKey(op.key)) continue;
+        const cur = Object.prototype.hasOwnProperty.call(doc.fieldStamps, op.key)
+          ? doc.fieldStamps[op.key]
+          : undefined;
         if (!cur || compareStamp(op.stamp, cur) > 0) {
           doc.fieldStamps[op.key] = { ...op.stamp };
           doc.fields[op.key] = structuredClone(op.value);
         }
       } else if (op.type === "insert_block") {
-        let blk = doc.blocks[op.blockId];
+        if (!isSafeCrdtKey(op.blockId)) continue;
+        if (op.afterId !== null && !isSafeCrdtKey(op.afterId)) continue;
+        let blk = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
         if (!blk) {
           blk = {
             blockId: op.blockId,
@@ -314,20 +338,32 @@ export class PstashSyncClient {
             kind: op.kind,
             createdAt: { ...op.stamp },
             deleted: false,
-            fieldStamps: {},
-            fields: {},
+            isPlaceholder: false,
+            fieldStamps: Object.create(null) as InternalLwwDoc["blocks"][string]["fieldStamps"],
+            fields: Object.create(null) as Record<string, unknown>,
           };
           doc.blocks[op.blockId] = blk;
+        } else if (blk.isPlaceholder || compareStamp(op.stamp, blk.createdAt) < 0) {
+          blk.createdAt = { ...op.stamp };
+          blk.afterId = op.afterId;
+          blk.kind = op.kind;
+          blk.isPlaceholder = false;
         }
         for (const [k, v] of Object.entries(op.fields)) {
-          const cur = blk.fieldStamps[k];
+          if (!isSafeCrdtKey(k)) continue;
+          const cur = Object.prototype.hasOwnProperty.call(blk.fieldStamps, k)
+            ? blk.fieldStamps[k]
+            : undefined;
           if (!cur || compareStamp(op.stamp, cur) > 0) {
             blk.fieldStamps[k] = { ...op.stamp };
             blk.fields[k] = structuredClone(v);
           }
         }
       } else if (op.type === "update_block_field") {
-        let blk = doc.blocks[op.blockId];
+        if (!isSafeCrdtKey(op.blockId) || !isSafeCrdtKey(op.key)) continue;
+        let blk = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
         if (!blk) {
           blk = {
             blockId: op.blockId,
@@ -335,19 +371,38 @@ export class PstashSyncClient {
             kind: "unknown",
             createdAt: { ...op.stamp },
             deleted: false,
-            fieldStamps: {},
-            fields: {},
+            isPlaceholder: true,
+            fieldStamps: Object.create(null) as InternalLwwDoc["blocks"][string]["fieldStamps"],
+            fields: Object.create(null) as Record<string, unknown>,
           };
           doc.blocks[op.blockId] = blk;
         }
-        const cur = blk.fieldStamps[op.key];
+        const cur = Object.prototype.hasOwnProperty.call(blk.fieldStamps, op.key)
+          ? blk.fieldStamps[op.key]
+          : undefined;
         if (!cur || compareStamp(op.stamp, cur) > 0) {
           blk.fieldStamps[kOrKey(op.key)] = { ...op.stamp };
           blk.fields[op.key] = structuredClone(op.value);
         }
       } else if (op.type === "delete_block") {
-        const blk = doc.blocks[op.blockId];
-        if (blk && (!blk.deleted || !blk.deletedAt || compareStamp(op.stamp, blk.deletedAt) > 0)) {
+        if (!isSafeCrdtKey(op.blockId)) continue;
+        let blk = Object.prototype.hasOwnProperty.call(doc.blocks, op.blockId)
+          ? doc.blocks[op.blockId]
+          : undefined;
+        if (!blk) {
+          blk = {
+            blockId: op.blockId,
+            afterId: null,
+            kind: "unknown",
+            createdAt: { ...op.stamp },
+            deleted: true,
+            deletedAt: { ...op.stamp },
+            isPlaceholder: true,
+            fieldStamps: Object.create(null) as InternalLwwDoc["blocks"][string]["fieldStamps"],
+            fields: Object.create(null) as Record<string, unknown>,
+          };
+          doc.blocks[op.blockId] = blk;
+        } else if (!blk.deleted || !blk.deletedAt || compareStamp(op.stamp, blk.deletedAt) > 0) {
           blk.deleted = true;
           blk.deletedAt = { ...op.stamp };
         }
@@ -355,6 +410,7 @@ export class PstashSyncClient {
     }
     if (incomingClock) {
       for (const [cid, count] of Object.entries(incomingClock)) {
+        if (!isSafeCrdtKey(cid)) continue;
         doc.vectorClock[cid] = Math.max(doc.vectorClock[cid] ?? 0, count);
       }
     }
@@ -364,23 +420,73 @@ export class PstashSyncClient {
     const doc = this.docs.get(docId);
     if (!doc) return null;
 
-    const blocks = Object.values(doc.blocks)
-      .filter((b) => !b.deleted)
-      .sort((a, b) => compareStamp(b.createdAt, a.createdAt))
-      .map((b) => ({
-        blockId: b.blockId,
-        afterId: b.afterId,
-        kind: b.kind,
-        fields: structuredClone(b.fields),
-      }));
+    const fields: Record<string, unknown> = {};
+    for (const key of Object.keys(doc.fields).sort()) {
+      if (!isSafeCrdtKey(key)) continue;
+      fields[key] = structuredClone(doc.fields[key]);
+    }
+
+    const allBlocks = Object.values(doc.blocks);
+    const childrenByParent = new Map<string, InternalLwwDoc["blocks"][string][]>();
+    const rootKey = "__ROOT__";
+
+    for (const blk of allBlocks) {
+      const parentKey =
+        blk.afterId && Object.prototype.hasOwnProperty.call(doc.blocks, blk.afterId)
+          ? blk.afterId
+          : rootKey;
+      const list = childrenByParent.get(parentKey) ?? [];
+      list.push(blk);
+      childrenByParent.set(parentKey, list);
+    }
+
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => {
+        const cmp = compareStamp(b.createdAt, a.createdAt);
+        if (cmp !== 0) return cmp;
+        return a.blockId.localeCompare(b.blockId);
+      });
+    }
+
+    const blocks: LocalDocumentSnapshot["blocks"] = [];
+    const visited = new Set<string>();
+    const dfs = (parentKey: string): void => {
+      const children = childrenByParent.get(parentKey);
+      if (!children) return;
+      for (const child of children) {
+        if (visited.has(child.blockId)) continue;
+        visited.add(child.blockId);
+        if (!child.deleted) {
+          const blkFields: Record<string, unknown> = {};
+          for (const k of Object.keys(child.fields).sort()) {
+            if (!isSafeCrdtKey(k)) continue;
+            blkFields[k] = structuredClone(child.fields[k]);
+          }
+          blocks.push({
+            blockId: child.blockId,
+            afterId: child.afterId,
+            kind: child.kind,
+            fields: blkFields,
+          });
+        }
+        dfs(child.blockId);
+      }
+    };
+    dfs(rootKey);
+
+    const vectorClock: VectorClock = {};
+    for (const k of Object.keys(doc.vectorClock)) {
+      if (!isSafeCrdtKey(k)) continue;
+      vectorClock[k] = doc.vectorClock[k];
+    }
 
     return {
       docId: doc.docId,
       orgId: doc.orgId,
       workspaceId: doc.workspaceId,
       docType: doc.docType,
-      vectorClock: { ...doc.vectorClock },
-      fields: structuredClone(doc.fields),
+      vectorClock,
+      fields,
       blocks,
       lockState: doc.lockState,
     };
@@ -524,6 +630,112 @@ export class PstashSyncClient {
     };
   }
 
+  private applyIncomingDelta(delta: {
+    id?: string;
+    seq: number;
+    docId: string;
+    docType: SyncDocType;
+    clientId?: string;
+    vectorClock: VectorClock;
+    operations: CrdtOperation[];
+  }): Omit<OutboxEntry, "id" | "createdAt" | "attempts"> | null {
+    if (delta.id) {
+      if (this.appliedDeltaIds.has(delta.id)) {
+        return null;
+      }
+      this.appliedDeltaIds.add(delta.id);
+    }
+
+    const doc = this.getOrCreateLocalDoc(delta.docId, delta.docType);
+    const localSeq =
+      typeof doc.fields.sequence === "string" ? doc.fields.sequence : null;
+    const remoteSeqOp = [...delta.operations]
+      .reverse()
+      .find(
+        (op): op is Extract<CrdtOperation, { type: "set_field" }> =>
+          op.type === "set_field" &&
+          op.key === "sequence" &&
+          typeof op.value === "string",
+      );
+
+    let mergedSequenceToWrite: string | null = null;
+
+    if (remoteSeqOp && typeof remoteSeqOp.value === "string") {
+      if (delta.clientId !== this.clientId && localSeq !== null) {
+        const baseSeq = this.baseSequences.get(delta.docId) ?? localSeq;
+        const check = detectThreeWayConflictSimple(
+          delta.docId,
+          baseSeq,
+          localSeq,
+          remoteSeqOp.value,
+        );
+        if (check.conflict) {
+          this.conflicts.push(check.conflict);
+          this.onConflict?.(check.conflict);
+        } else if (check.merged !== null) {
+          this.baseSequences.set(delta.docId, check.merged);
+          if (check.merged !== remoteSeqOp.value) {
+            mergedSequenceToWrite = check.merged;
+          }
+        }
+      } else if (localSeq === null || !this.baseSequences.has(delta.docId)) {
+        this.baseSequences.set(delta.docId, remoteSeqOp.value);
+      }
+    }
+
+    this.applyOpsLocally(doc, delta.operations, delta.vectorClock);
+
+    let localDeltaToEnqueue: Omit<
+      OutboxEntry,
+      "id" | "createdAt" | "attempts"
+    > | null = null;
+
+    if (mergedSequenceToWrite !== null) {
+      doc.maxLamport =
+        Math.max(
+          doc.maxLamport,
+          doc.fieldStamps["sequence"]?.lamport ?? 0,
+        ) + 1;
+      const mergedStamp = {
+        lamport: doc.maxLamport,
+        wallTimeMs: Date.now(),
+        clientId: this.clientId,
+      };
+      doc.vectorClock[this.clientId] = Math.max(
+        doc.vectorClock[this.clientId] ?? 0,
+        doc.maxLamport,
+      );
+      doc.fieldStamps["sequence"] = mergedStamp;
+      doc.fields["sequence"] = mergedSequenceToWrite;
+
+      if (doc.lockState === "draft") {
+        localDeltaToEnqueue = {
+          orgId: this.orgId,
+          workspaceId: this.workspaceId,
+          docId: delta.docId,
+          docType: doc.docType,
+          clientId: this.clientId,
+          vectorClock: { ...doc.vectorClock },
+          operations: [
+            {
+              type: "set_field",
+              key: "sequence",
+              value: mergedSequenceToWrite,
+              stamp: mergedStamp,
+            },
+          ],
+          reasonForChange: "3-way sequence auto-merge",
+        };
+      }
+    }
+
+    this.lastPulledSeq = Math.max(this.lastPulledSeq, delta.seq);
+    const snapshot = this.getDocumentSnapshot(delta.docId);
+    if (snapshot) this.onDocumentUpdated?.(snapshot);
+
+    return localDeltaToEnqueue;
+  }
+
   /**
    * Pulls remote deltas since `lastPulledSeq`, checks 3-way sequence conflicts,
    * and updates local materialized state.
@@ -549,6 +761,7 @@ export class PstashSyncClient {
     const payload = (await resp.json()) as {
       headSeq: number;
       deltas: Array<{
+        id?: string;
         seq: number;
         docId: string;
         docType: SyncDocType;
@@ -559,39 +772,10 @@ export class PstashSyncClient {
     };
 
     for (const delta of payload.deltas) {
-      const doc = this.getOrCreateLocalDoc(delta.docId, delta.docType);
-      const localSeq =
-        typeof doc.fields.sequence === "string" ? doc.fields.sequence : null;
-      const remoteSeqOp = [...delta.operations]
-        .reverse()
-        .find((op) => op.type === "set_field" && op.key === "sequence");
-
-      if (
-        delta.clientId !== this.clientId &&
-        localSeq !== null &&
-        remoteSeqOp &&
-        remoteSeqOp.type === "set_field" &&
-        typeof remoteSeqOp.value === "string"
-      ) {
-        const baseSeq = this.baseSequences.get(delta.docId) ?? localSeq;
-        const check = detectThreeWayConflictSimple(
-          delta.docId,
-          baseSeq,
-          localSeq,
-          remoteSeqOp.value,
-        );
-        if (check.conflict) {
-          this.conflicts.push(check.conflict);
-          this.onConflict?.(check.conflict);
-        } else if (check.merged !== null) {
-          this.baseSequences.set(delta.docId, check.merged);
-        }
+      const mergedDelta = this.applyIncomingDelta(delta);
+      if (mergedDelta) {
+        await this.outbox.enqueue(mergedDelta);
       }
-
-      this.applyOpsLocally(doc, delta.operations, delta.vectorClock);
-      this.lastPulledSeq = Math.max(this.lastPulledSeq, delta.seq);
-      const snapshot = this.getDocumentSnapshot(delta.docId);
-      if (snapshot) this.onDocumentUpdated?.(snapshot);
     }
 
     return payload.deltas.length;
@@ -601,6 +785,25 @@ export class PstashSyncClient {
     this.manualDisconnect = false;
     if (docId) this.subscribedDocs.add(docId);
 
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      prev.onopen = null;
+      prev.onmessage = null;
+      prev.onclose = null;
+      prev.onerror = null;
+      try {
+        prev.close(1000, "reconnect");
+      } catch {
+        // Ignore close errors on stale socket
+      }
+    }
+
     const url = new URL(this.wsUrl);
     url.searchParams.set("clientId", this.clientId);
     if (docId) url.searchParams.set("docId", docId);
@@ -609,13 +812,16 @@ export class PstashSyncClient {
       this.reconnectAttempt > 0 ? "reconnecting" : "connecting",
     );
 
-    const protocols = this.token
+    const hasValidSubprotocolToken =
+      this.token.length > 0 && RFC6455_SUBPROTOCOL_TOKEN_RE.test(this.token);
+    const protocols = hasValidSubprotocolToken
       ? ["pstash.v1", `pstash.auth.${this.token}`]
       : ["pstash.v1"];
     const ws = this.wsFactory(url.toString(), protocols);
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.reconnectAttempt = 0;
       this.onConnectionStateChange?.("connected");
       for (const roomDocId of this.subscribedDocs) {
@@ -624,6 +830,7 @@ export class PstashSyncClient {
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
         if (msg.type === "presence" && typeof msg.docId === "string") {
@@ -634,17 +841,18 @@ export class PstashSyncClient {
           this.onPresenceUpdated?.(msg.docId, list);
         } else if (msg.type === "sync_delta" && msg.delta && typeof msg.delta === "object") {
           const d = msg.delta as {
+            id?: string;
             seq: number;
             docId: string;
             docType: SyncDocType;
+            clientId?: string;
             vectorClock: VectorClock;
             operations: CrdtOperation[];
           };
-          const doc = this.getOrCreateLocalDoc(d.docId, d.docType);
-          this.applyOpsLocally(doc, d.operations, d.vectorClock);
-          this.lastPulledSeq = Math.max(this.lastPulledSeq, d.seq);
-          const snap = this.getDocumentSnapshot(d.docId);
-          if (snap) this.onDocumentUpdated?.(snap);
+          const mergedDelta = this.applyIncomingDelta(d);
+          if (mergedDelta) {
+            void this.outbox.enqueue(mergedDelta).catch(() => undefined);
+          }
         } else if (
           msg.type === "signature_transition" &&
           typeof msg.docId === "string" &&
@@ -663,6 +871,7 @@ export class PstashSyncClient {
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.ws = null;
       if (this.manualDisconnect) {
         this.onConnectionStateChange?.("disconnected");
@@ -696,7 +905,18 @@ export class PstashSyncClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.manualDisconnect) {
-        this.connectWebSocket();
+        try {
+          this.connectWebSocket();
+        } catch {
+          if (
+            this.reconnectOpts.enabled &&
+            this.reconnectAttempt < this.reconnectOpts.maxAttempts
+          ) {
+            this.scheduleReconnect();
+          } else {
+            this.onConnectionStateChange?.("disconnected");
+          }
+        }
       }
     }, expDelay + jitter);
   }

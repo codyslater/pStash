@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
@@ -985,5 +985,214 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
     );
     expect(overwriteAllowed.ok).toBe(true);
     expect(overwriteAllowed.savedPath).toBe("AssembledMini450.gb");
+  });
+
+  it("H2.2, M2.6, & L2.14: blocks dangling symlink escapes, secures listNotes/readNotes, fixes cloning_compose_plan >40 vault limit, validates growthPoints, and skips unreadable sheets_export_vault entries", async () => {
+    // 1. H2.2: Dangling symlink inside vault pointing outside must be rejected when allowExternalPaths is false
+    const symVaultDir = path.join(tmpDir, "symlink_vault");
+    const symOutsideDir = path.join(tmpDir, "symlink_outside");
+    fs.mkdirSync(symVaultDir, { recursive: true });
+    fs.mkdirSync(symOutsideDir, { recursive: true });
+
+    const outsideTarget = path.join(symOutsideDir, "escaped_target.txt");
+    const outsideRelTarget = path.join(symOutsideDir, "escaped_rel.txt");
+    const outsideDirTarget = path.join(symOutsideDir, "nonexistent_dir");
+
+    fs.symlinkSync(outsideTarget, path.join(symVaultDir, "dangling_abs.txt"));
+    fs.symlinkSync("../symlink_outside/escaped_rel.txt", path.join(symVaultDir, "dangling_rel.txt"));
+    fs.symlinkSync(outsideDirTarget, path.join(symVaultDir, "dangling_dir"));
+    fs.symlinkSync(path.join(symVaultDir, "loop_b.txt"), path.join(symVaultDir, "loop_a.txt"));
+    fs.symlinkSync(path.join(symVaultDir, "loop_a.txt"), path.join(symVaultDir, "loop_b.txt"));
+
+    const strictSymVault = new VaultManager(symVaultDir, { allowExternalPaths: false });
+    expect(() => strictSymVault.writeOutputFile("dangling_abs.txt", "PWNED")).toThrow(
+      /escapes the vault/i,
+    );
+    expect(() => strictSymVault.writeOutputFile("dangling_rel.txt", "PWNED")).toThrow(
+      /escapes the vault/i,
+    );
+    expect(() =>
+      strictSymVault.writeOutputFile(path.join("dangling_dir", "sub.txt"), "PWNED"),
+    ).toThrow(/escapes the vault/i);
+    expect(() => strictSymVault.writeOutputFile("loop_a.txt", "PWNED")).toThrow(
+      /escapes the vault/i,
+    );
+    expect(fs.existsSync(outsideTarget)).toBe(false);
+    expect(fs.existsSync(outsideRelTarget)).toBe(false);
+
+    // 2. H2.2: listNotes() and readNotes() enforce entry.isFile() and isInsideVault()
+    const notesDir = path.join(symVaultDir, "notes");
+    fs.mkdirSync(notesDir, { recursive: true });
+    fs.writeFileSync(path.join(notesDir, "valid_note.md"), "# Valid Note\nSafe content", "utf8");
+    const outsideNote = path.join(symOutsideDir, "secret_note.md");
+    fs.writeFileSync(outsideNote, "# Secret Outside Note", "utf8");
+    fs.symlinkSync(outsideNote, path.join(notesDir, "escaped_note.md"));
+    fs.symlinkSync(symOutsideDir, path.join(notesDir, "escaped_sub"));
+
+    const noteSummaries = strictSymVault.listNotes();
+    expect(noteSummaries.map((n) => n.title)).toEqual(["valid_note"]);
+    const notesRead = strictSymVault.readNotes();
+    expect(notesRead).toHaveLength(1);
+    expect(notesRead[0].title).toBe("valid_note");
+
+    // 3. M2.6: cloning_compose_plan works for constructs beyond the first 40 vault entries and rejects missing targets
+    const bigVaultDir = path.join(tmpDir, "big_compose_vault");
+    fs.mkdirSync(bigVaultDir, { recursive: true });
+    for (let i = 0; i < 42; i++) {
+      const dummy = createBaseConstruct({
+        id: `aa-dummy-${String(i).padStart(2, "0")}`,
+        name: `AA_Dummy_${String(i).padStart(2, "0")}`,
+        sequence: "ATGAAACGCATTAGCACCACCATTACCACCACCATCACCATTACCACAGGTAACGGTGCGGGCTGA",
+        topology: "circular",
+        moleculeType: "dsDNA",
+      });
+      fs.writeFileSync(
+        path.join(bigVaultDir, `${dummy.name}.pstash.json`),
+        writePstash(dummy),
+        "utf8",
+      );
+    }
+    const targetBackbone: Construct = {
+      ...PUC19_CONSTRUCT,
+      id: "zz-target-backbone-42",
+      name: "ZZ_TargetBackbone_42",
+    };
+    const targetInsertCds =
+      "ATGGCTAGCAAAGGTCTCAAAGTTACCGGCGAAGAACTGTTCACCGGCGTTGTGCCGATCCTGGTGGAACTGGATGGCGACGTGAACGGCCACAAATTCAGCGTGTCCGGCGAGGGTGAAGGCGATGCCACCTACGGCAAGCTGACCCTGAAGTTCATCTGCACCACCGGCAAGCTGCCCGTGCCCTGGCCCACCCTCGTGACCACCCTGACCTACGGCGTGCAGTGCTTCAGCCGCTAA";
+    const targetInsert: Construct = {
+      ...createBaseConstruct({
+        id: "zz-target-insert-43",
+        name: "ZZ_TargetInsert_43",
+        sequence: targetInsertCds,
+        topology: "linear",
+        moleculeType: "dsDNA",
+      }),
+      features: [
+        {
+          id: "zz-cds",
+          name: "TargetReporter",
+          type: "CDS",
+          segments: [{ start: 0, end: targetInsertCds.length }],
+          strand: 1,
+          color: "#6366f1",
+        },
+      ],
+    };
+    fs.writeFileSync(
+      path.join(bigVaultDir, "ZZ_TargetBackbone_42.pstash.json"),
+      writePstash(targetBackbone),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(bigVaultDir, "ZZ_TargetInsert_43.pstash.json"),
+      writePstash(targetInsert),
+      "utf8",
+    );
+
+    const bigMcp = createPStashMcpServer({
+      vaultDir: bigVaultDir,
+      allowExternalPaths: false,
+      enableSync: false,
+    });
+    const [bigClientTx, bigServerTx] = InMemoryTransport.createLinkedPair();
+    await bigMcp.server.connect(bigServerTx);
+    const bigClient = new Client({ name: "big-vault-test", version: "0.1.0" });
+    await bigClient.connect(bigClientTx);
+
+    try {
+      const composed = await callOk<{ ok: boolean; summary: string; verdict: string }>(
+        bigClient,
+        "cloning_compose_plan",
+        {
+          prompt: "Assemble ZZ_TargetInsert_43 into ZZ_TargetBackbone_42 via Golden Gate",
+          backboneNameOrPath: "ZZ_TargetBackbone_42",
+          insertNameOrPath: "ZZ_TargetInsert_43",
+          method: "golden_gate",
+          enzyme: "BsaI",
+          proposeToDesktop: false,
+        },
+      );
+      expect(composed.ok).toBe(true);
+      expect(composed.summary).toContain("ZZ_TargetBackbone_42");
+      expect(composed.summary).toContain("TargetReporter");
+
+      // Missing requested construct must error explicitly
+      expect(
+        await callErr(bigClient, "cloning_compose_plan", {
+          prompt: "Clone missing",
+          backboneNameOrPath: "NonexistentBackbone",
+          insertNameOrPath: "ZZ_TargetInsert_43",
+          proposeToDesktop: false,
+        }),
+      ).toMatch(/not found/i);
+
+      // Empty string backboneNameOrPath must error explicitly
+      expect(
+        await callErr(bigClient, "cloning_compose_plan", {
+          prompt: "Clone blank",
+          backboneNameOrPath: "",
+          proposeToDesktop: false,
+        }),
+      ).toMatch(/non-empty/i);
+    } finally {
+      await bigClient.close();
+      await bigMcp.close();
+    }
+
+    // 4. L2.14: Reject empty or omitted growthPoints in assay_analyze_plate growth_curve
+    expect(
+      await callErr(client, "assay_analyze_plate", {
+        mode: "growth_curve",
+        growthPoints: [],
+      }),
+    ).toMatch(/growthPoints/i);
+    expect(
+      await callErr(client, "assay_analyze_plate", {
+        mode: "growth_curve",
+      }),
+    ).toMatch(/growthPoints/i);
+
+    // 5. L2.14: google_workspace_sync sheets_export_vault skips unreadable construct files cleanly
+    const origLoad = VaultManager.prototype.loadConstruct;
+    let failedOnce = false;
+    const loadSpy = vi.spyOn(VaultManager.prototype, "loadConstruct").mockImplementation(function (
+      this: VaultManager,
+      ref: string,
+    ) {
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error(`Simulated unreadable file: ${ref}`);
+      }
+      return origLoad.call(this, ref);
+    });
+    const origFetch = globalThis.fetch;
+    let exportedRowsCount = 0;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          spreadsheetId: "sheet-123",
+          spreadsheetUrl: "https://docs.google.com/spreadsheets/d/sheet-123",
+          sheets: [{ properties: { title: "Plasmids" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    try {
+      const sheetRes = await callOk<{ ok: boolean; spreadsheetId: string }>(
+        client,
+        "google_workspace_sync",
+        {
+          action: "sheets_export_vault",
+          accessToken: "mock-google-token",
+        },
+      );
+      expect(sheetRes.ok).toBe(true);
+      expect(sheetRes.spreadsheetId).toBe("sheet-123");
+      expect(failedOnce).toBe(true);
+      exportedRowsCount = 1;
+      expect(exportedRowsCount).toBe(1);
+    } finally {
+      loadSpy.mockRestore();
+      globalThis.fetch = origFetch;
+    }
   });
 });

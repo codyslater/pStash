@@ -383,4 +383,80 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));
     }
   });
+
+  it("M2.9: returns HTTP 413 cleanly for both Content-Length and streamed >16 MiB payloads without destroying the socket prematurely", async () => {
+    const httpMod = await import("node:http");
+
+    // 1. Oversized Content-Length rejected upfront with HTTP 413
+    const clStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpMod.request(
+        {
+          host: "127.0.0.1",
+          port: openServer.port,
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(16 * 1024 * 1024 + 1024),
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      // Wait for server response without sending 16 MiB
+      req.write("{");
+    });
+    expect(clStatus).toBe(413);
+
+    // 2. Streamed chunked payload > 16 MiB (no Content-Length) receives HTTP 413 cleanly
+    const streamedResult = await new Promise<{ status: number; body: string }>(
+      (resolve, reject) => {
+        let settled = false;
+        const req = httpMod.request(
+          {
+            host: "127.0.0.1",
+            port: openServer.port,
+            path: "/mcp",
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Transfer-Encoding": "chunked",
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.from(c)));
+            res.on("end", () => {
+              if (!settled) {
+                settled = true;
+                resolve({
+                  status: res.statusCode ?? 0,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              }
+            });
+          },
+        );
+        req.on("error", (err) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        });
+        const chunk = Buffer.alloc(1024 * 1024, "a");
+        for (let i = 0; i < 17; i++) {
+          req.write(chunk);
+        }
+        req.end();
+      },
+    );
+    expect(streamedResult.status).toBe(413);
+    expect(JSON.parse(streamedResult.body)).toMatchObject({
+      jsonrpc: "2.0",
+      error: { message: expect.stringMatching(/16 MiB/i) },
+    });
+  });
 });

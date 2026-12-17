@@ -196,23 +196,95 @@ function extractSnapGeneConfig(
   return { enzymeSets, preferences: prefs, diagnostics };
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function hasForbiddenProtoSegment(key: string): boolean {
+  if (!key || FORBIDDEN_PROTO_KEYS.has(key)) return true;
+  if (key.includes(".")) {
+    return key.split(".").some((seg) => FORBIDDEN_PROTO_KEYS.has(seg));
+  }
+  return false;
+}
+
+function safeJsonStringify(val: unknown): string {
+  try {
+    return (
+      JSON.stringify(val, (_key, item) => {
+        if (typeof item === "bigint") return item.toString();
+        if (item instanceof Uint8Array) return Array.from(item);
+        return item;
+      }) ?? ""
+    );
+  } catch {
+    return "";
+  }
+}
+
+function formatPlistValue(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+    return String(val);
+  }
+  if (typeof val === "bigint") {
+    return val.toString();
+  }
+  if (val instanceof Uint8Array) {
+    return Array.from(val).join(",");
+  }
+  if (Array.isArray(val)) {
+    const allPrimitives = val.every(
+      (item) =>
+        item === null ||
+        item === undefined ||
+        typeof item === "string" ||
+        typeof item === "number" ||
+        typeof item === "boolean"
+    );
+    if (allPrimitives) {
+      return val
+        .map((item) => (item === null || item === undefined ? "" : String(item)))
+        .join(",");
+    }
+    return safeJsonStringify(val);
+  }
+  if (typeof val === "object") {
+    return safeJsonStringify(val);
+  }
+  return "";
+}
+
 function plistToIniSections(
   plist: Record<string, unknown>
 ): Record<string, Record<string, string>> {
-  const sections: Record<string, Record<string, string>> = {};
+  const sections = Object.create(null) as Record<string, Record<string, string>>;
   for (const [k, v] of Object.entries(plist)) {
+    if (!k || FORBIDDEN_PROTO_KEYS.has(k)) continue;
+
     if (v && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array)) {
-      const sub: Record<string, string> = {};
+      if (hasForbiddenProtoSegment(k)) continue;
+      const sub = sections[k] ?? (Object.create(null) as Record<string, string>);
       for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) {
-        sub[sk] = Array.isArray(sv) ? sv.map(String).join(",") : String(sv);
+        if (!sk || FORBIDDEN_PROTO_KEYS.has(sk)) continue;
+        sub[sk] = formatPlistValue(sv);
       }
       sections[k] = sub;
     } else {
-      const slashIdx = k.indexOf(".");
-      const sec = slashIdx > 0 ? k.slice(0, slashIdx) : "Preferences";
-      const key = slashIdx > 0 ? k.slice(slashIdx + 1) : k;
-      if (!sections[sec]) sections[sec] = {};
-      sections[sec][key] = Array.isArray(v) ? v.map(String).join(",") : String(v);
+      const dotIdx = k.indexOf(".");
+      const sec = dotIdx > 0 ? k.slice(0, dotIdx) : "Preferences";
+      const key = dotIdx > 0 ? k.slice(dotIdx + 1) : k;
+      if (
+        !sec ||
+        !key ||
+        FORBIDDEN_PROTO_KEYS.has(sec) ||
+        FORBIDDEN_PROTO_KEYS.has(key) ||
+        hasForbiddenProtoSegment(k)
+      ) {
+        continue;
+      }
+      if (!sections[sec]) {
+        sections[sec] = Object.create(null) as Record<string, string>;
+      }
+      sections[sec][key] = formatPlistValue(v);
     }
   }
   return sections;

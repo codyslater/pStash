@@ -27,6 +27,7 @@ import type {
   CutSite,
   Feature,
   Primer,
+  Strand,
   VerificationReport,
 } from "@pstash/bio-core";
 import {
@@ -52,6 +53,7 @@ import {
   type PositionedRadialLabel,
   type RadialLabelInput,
   type SequenceSelection,
+  HALF_PI,
   TWO_PI,
   angleToBp,
   bpToAngle,
@@ -78,6 +80,73 @@ import {
   prefersReducedMotion,
   stepSpring,
 } from "./motion";
+
+export interface RevealedCircularArcSegment {
+  startAngle: number;
+  endAngle: number;
+  hasStart: boolean;
+  hasEnd: boolean;
+}
+
+/**
+ * Resolves visible canvas arc segments for a feature or primer under the entrance
+ * reveal sweep. Once `arcReveal >= 0.999`, returns the unbroken full arc (extending
+ * past 3*PI/2 for origin-wrapping items). During animation (`arcReveal < 0.999`),
+ * items extending past 3*PI/2 are split into a pre-origin `[startAngle, 3*PI/2]`
+ * slice and a post-origin `[-PI/2, postOriginEnd]` slice clipped to `revealEndAngle`.
+ */
+export function resolveRevealedCircularArcSegments(
+  startBp: number,
+  lengthBp: number,
+  seqLength: number,
+  minSweepRad: number,
+  arcReveal: number,
+): RevealedCircularArcSegment[] {
+  if (seqLength <= 0 || lengthBp <= 0) return [];
+  const startAngle = bpToAngle(startBp, seqLength);
+  const rawSweep = (Math.min(lengthBp, seqLength) / seqLength) * TWO_PI;
+  const effectiveSweep = Math.min(TWO_PI, Math.max(rawSweep, minSweepRad));
+  const fullEnd = startAngle + effectiveSweep;
+
+  if (arcReveal >= 0.999) {
+    return [{ startAngle, endAngle: fullEnd, hasStart: true, hasEnd: true }];
+  }
+
+  const originEndAngle = -HALF_PI + TWO_PI;
+  const revealEndAngle = -HALF_PI + TWO_PI * Math.max(0, arcReveal);
+
+  if (fullEnd <= originEndAngle + 1e-6) {
+    if (startAngle > revealEndAngle) return [];
+    const endAngle = Math.min(fullEnd, revealEndAngle);
+    if (endAngle <= startAngle + 0.001) return [];
+    return [{ startAngle, endAngle, hasStart: true, hasEnd: true }];
+  }
+
+  const segments: RevealedCircularArcSegment[] = [];
+  const postOriginEnd = fullEnd - TWO_PI;
+
+  const preEnd = Math.min(originEndAngle, revealEndAngle);
+  if (preEnd > startAngle + 0.001) {
+    segments.push({
+      startAngle,
+      endAngle: preEnd,
+      hasStart: true,
+      hasEnd: false,
+    });
+  }
+
+  const postEnd = Math.min(postOriginEnd, revealEndAngle);
+  if (postEnd > -HALF_PI + 0.001) {
+    segments.push({
+      startAngle: -HALF_PI,
+      endAngle: postEnd,
+      hasStart: false,
+      hasEnd: true,
+    });
+  }
+
+  return segments;
+}
 
 export type CircularCanvasHit =
   | { kind: "feature"; feature: Feature; x: number; y: number }
@@ -585,7 +654,10 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const lod = computeCircularLod(len, opts.zoom, unzoomedR);
         const trackThickness = Math.max(6.5, Math.min(14.5, baseRadius * 0.072));
         const trackGap = Math.max(2, trackThickness * 0.26);
-        const revealEndAngle = -Math.PI / 2 + TWO_PI * opts.arcReveal;
+        const revealComplete = opts.arcReveal >= 0.999;
+        const revealEndAngle = revealComplete
+          ? -HALF_PI + TWO_PI
+          : -HALF_PI + TWO_PI * opts.arcReveal;
 
         // Reset hit-test caches
         const featureHits: CircularArcHitTarget<Feature>[] = [];
@@ -875,11 +947,14 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             const sweep = (item.length / len) * TWO_PI;
             if (sweep < lod.minFeatureArcRad && feat.id !== p.selectedFeatureId) continue;
 
-            const startAngle = bpToAngle(item.start, len);
-            if (startAngle > revealEndAngle) continue;
-            const fullEnd = startAngle + Math.max(sweep, 0.014);
-            const endAngle = Math.min(fullEnd, revealEndAngle);
-            if (endAngle <= startAngle + 0.001) continue;
+            const segments = resolveRevealedCircularArcSegments(
+              item.start,
+              item.length,
+              len,
+              0.014,
+              opts.arcReveal,
+            );
+            if (segments.length === 0) continue;
 
             activeFeatureIds.add(feat.id);
 
@@ -919,35 +994,60 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             const innerR = Math.max(22, baseInnerR + liftPx);
             const outerR = Math.max(innerR + 4, baseOuterR + liftPx);
 
-            traceCurvedArrowArc(ctx, cx, cy, innerR, outerR, startAngle, endAngle, feat.strand);
-
             const glowBlur = isSelected ? Math.max(14, 13 * hoverProgress) : 13 * hoverProgress;
-            if (glowBlur > 0.2) {
-              ctx.shadowColor = withAlpha(color, 0.45 + 0.25 * Math.min(1, hoverProgress));
-              ctx.shadowBlur = glowBlur;
-            }
-
             const baseAlpha = pub ? 0.94 : t.mode === "dark" ? 0.85 : 0.89;
             const fillAlpha = isSelected
               ? 0.98
               : baseAlpha + (0.98 - baseAlpha) * Math.min(1, hoverProgress);
-            ctx.fillStyle = withAlpha(color, fillAlpha);
-            ctx.fill();
-
-            if (glowBlur > 0.2) {
-              ctx.shadowColor = "transparent";
-              ctx.shadowBlur = 0;
-            }
-
-            ctx.strokeStyle = isSelected
+            const strokeColor = isSelected
               ? t.mode === "dark"
                 ? "#FFFFFF"
                 : "#0F172A"
               : hoverProgress > 0.15
                 ? t.hoverGlow
                 : withAlpha(color, 1);
-            ctx.lineWidth = isSelected ? 2 : 0.9 + 0.65 * Math.min(1, hoverProgress);
-            ctx.stroke();
+            const strokeW = isSelected ? 2 : 0.9 + 0.65 * Math.min(1, hoverProgress);
+
+            for (const seg of segments) {
+              const segStrand: Strand =
+                feat.strand === 0
+                  ? 0
+                  : feat.strand === 1
+                    ? seg.hasEnd
+                      ? 1
+                      : 0
+                    : seg.hasStart
+                      ? -1
+                      : 0;
+
+              traceCurvedArrowArc(
+                ctx,
+                cx,
+                cy,
+                innerR,
+                outerR,
+                seg.startAngle,
+                seg.endAngle,
+                segStrand,
+              );
+
+              if (glowBlur > 0.2) {
+                ctx.shadowColor = withAlpha(color, 0.45 + 0.25 * Math.min(1, hoverProgress));
+                ctx.shadowBlur = glowBlur;
+              }
+
+              ctx.fillStyle = withAlpha(color, fillAlpha);
+              ctx.fill();
+
+              if (glowBlur > 0.2) {
+                ctx.shadowColor = "transparent";
+                ctx.shadowBlur = 0;
+              }
+
+              ctx.strokeStyle = strokeColor;
+              ctx.lineWidth = strokeW;
+              ctx.stroke();
+            }
 
             featureHits.push({
               id: feat.id,
@@ -996,50 +1096,67 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           for (const item of p.packedPrimers.items) {
             const primer = item.data;
             const r = primerBaseR + item.lane * primerStep;
-            const startA = bpToAngle(item.start, len);
-            if (startA > revealEndAngle) continue;
-            const sweep = Math.max((item.length / len) * TWO_PI, 0.032);
-            const endA = Math.min(startA + sweep, revealEndAngle);
+            const segments = resolveRevealedCircularArcSegments(
+              item.start,
+              item.length,
+              len,
+              0.032,
+              opts.arcReveal,
+            );
+            if (segments.length === 0) continue;
+
             const color = primer.color || t.primerDefault;
             const isHovered =
               !opts.isExport && hover?.kind === "primer" && hover.primer.id === primer.id;
 
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(cx, cy, r, startA, endA, false);
-            ctx.strokeStyle = color;
-            ctx.lineWidth = isHovered ? 3.2 : 2.1;
-            ctx.lineCap = "round";
-            ctx.stroke();
-
-            const tipAngle = primer.strand === 1 ? endA : startA;
-            const backAngle = primer.strand === 1 ? endA - 0.035 : startA + 0.035;
-            const tipPt = polarToCartesian(cx, cy, r, tipAngle);
-            const leftWing = polarToCartesian(cx, cy, r + 3.6, backAngle);
-            const rightWing = polarToCartesian(cx, cy, r - 3.6, backAngle);
-            ctx.beginPath();
-            ctx.moveTo(tipPt.x, tipPt.y);
-            ctx.lineTo(leftWing.x, leftWing.y);
-            ctx.lineTo(rightWing.x, rightWing.y);
-            ctx.closePath();
-            ctx.fillStyle = color;
-            ctx.fill();
-
-            if (primer.tailLength && primer.tailLength > 0) {
-              const fivePrimeAngle = primer.strand === 1 ? startA : endA;
-              const flapDir = primer.strand === 1 ? -0.055 : 0.055;
-              const flapStart = polarToCartesian(cx, cy, r, fivePrimeAngle);
-              const flapEnd = polarToCartesian(cx, cy, r + 9, fivePrimeAngle + flapDir);
+            for (const seg of segments) {
+              const segSweep = seg.endAngle - seg.startAngle;
+              ctx.save();
               ctx.beginPath();
-              ctx.moveTo(flapStart.x, flapStart.y);
-              ctx.lineTo(flapEnd.x, flapEnd.y);
-              ctx.strokeStyle = t.primerFlap;
-              ctx.lineWidth = 1.6;
-              ctx.setLineDash([2, 2]);
+              ctx.arc(cx, cy, r, seg.startAngle, seg.endAngle, false);
+              ctx.strokeStyle = color;
+              ctx.lineWidth = isHovered ? 3.2 : 2.1;
+              ctx.lineCap = "round";
               ctx.stroke();
-              ctx.setLineDash([]);
+
+              const drawTipAtEnd = primer.strand === 1 && seg.hasEnd;
+              const drawTipAtStart = primer.strand === -1 && seg.hasStart;
+              if ((drawTipAtEnd || drawTipAtStart) && ((seg.hasStart && seg.hasEnd) || segSweep >= 0.012)) {
+                const arrowSpan = seg.hasStart && seg.hasEnd ? 0.035 : Math.min(0.035, segSweep);
+                const tipAngle = drawTipAtEnd ? seg.endAngle : seg.startAngle;
+                const backAngle = drawTipAtEnd
+                  ? seg.endAngle - arrowSpan
+                  : seg.startAngle + arrowSpan;
+                const tipPt = polarToCartesian(cx, cy, r, tipAngle);
+                const leftWing = polarToCartesian(cx, cy, r + 3.6, backAngle);
+                const rightWing = polarToCartesian(cx, cy, r - 3.6, backAngle);
+                ctx.beginPath();
+                ctx.moveTo(tipPt.x, tipPt.y);
+                ctx.lineTo(leftWing.x, leftWing.y);
+                ctx.lineTo(rightWing.x, rightWing.y);
+                ctx.closePath();
+                ctx.fillStyle = color;
+                ctx.fill();
+              }
+
+              const drawFlapAtStart = primer.strand === 1 && seg.hasStart;
+              const drawFlapAtEnd = primer.strand === -1 && seg.hasEnd;
+              if (primer.tailLength && primer.tailLength > 0 && (drawFlapAtStart || drawFlapAtEnd)) {
+                const fivePrimeAngle = drawFlapAtStart ? seg.startAngle : seg.endAngle;
+                const flapDir = primer.strand === 1 ? -0.055 : 0.055;
+                const flapStart = polarToCartesian(cx, cy, r, fivePrimeAngle);
+                const flapEnd = polarToCartesian(cx, cy, r + 9, fivePrimeAngle + flapDir);
+                ctx.beginPath();
+                ctx.moveTo(flapStart.x, flapStart.y);
+                ctx.lineTo(flapEnd.x, flapEnd.y);
+                ctx.strokeStyle = t.primerFlap;
+                ctx.lineWidth = 1.6;
+                ctx.setLineDash([2, 2]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+              }
+              ctx.restore();
             }
-            ctx.restore();
 
             primerHits.push({
               id: primer.id,

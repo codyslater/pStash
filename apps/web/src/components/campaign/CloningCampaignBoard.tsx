@@ -21,14 +21,17 @@ import {
   X,
 } from "lucide-react";
 import {
-  GoogleWorkspaceClient,
   NotionClient,
   buildElnNotionPayload,
   rowsToGoogleSheetsTsv,
   type Construct,
   type VerificationReport,
 } from "@pstash/bio-core";
-import { createIntegrationTransport } from "../../lib/ai-client";
+import {
+  createGoogleWorkspaceClient,
+  createIntegrationTransport,
+  loadGoogleOAuthSession,
+} from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { useModalFocusTrap } from "../common";
 
@@ -378,6 +381,7 @@ export const CloningCampaignBoard: React.FC<CloningCampaignBoardProps> = ({
   const verificationReports = useWorkbenchStore((s) => s.verificationReports);
   const notionConfig = useWorkbenchStore((s) => s.notionConfig);
   const googleConfig = useWorkbenchStore((s) => s.googleConfig);
+  const setGoogleConfig = useWorkbenchStore((s) => s.setGoogleConfig);
   const selectConstruct = useWorkbenchStore((s) => s.selectConstruct);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const addToast = useWorkbenchStore((s) => s.addToast);
@@ -629,7 +633,7 @@ export const CloningCampaignBoard: React.FC<CloningCampaignBoardProps> = ({
 
   const handleSyncGoogleSheets = async () => {
     const rows = buildCampaignRows(cards, constructMap, verificationReports);
-    if (!googleConfig.accessToken) {
+    if (!googleConfig.accessToken && !loadGoogleOAuthSession().refreshToken) {
       await copyToClipboard(
         rowsToGoogleSheetsTsv(rows),
         "Cloning Campaign TSV (add Google OAuth token in Settings for direct Google Sheets sync)",
@@ -639,10 +643,13 @@ export const CloningCampaignBoard: React.FC<CloningCampaignBoardProps> = ({
 
     setSyncBusy("sheets");
     try {
-      const client = new GoogleWorkspaceClient(
-        googleConfig.accessToken,
-        createIntegrationTransport(),
-      );
+      const client = createGoogleWorkspaceClient(googleConfig.accessToken, {
+        onTokenRefreshed: (accessToken, expiresAt) =>
+          setGoogleConfig({
+            accessToken,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          }),
+      });
       const res = googleConfig.defaultSpreadsheetId
         ? await client.appendGoogleSheetRows(
             googleConfig.defaultSpreadsheetId,
@@ -804,7 +811,7 @@ export const CloningCampaignBoard: React.FC<CloningCampaignBoardProps> = ({
               disabled={syncBusy !== null}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${secondaryBtn}`}
               title={
-                googleConfig.accessToken
+                googleConfig.accessToken || loadGoogleOAuthSession().refreshToken
                   ? "Create or append campaign rows directly in Google Sheets"
                   : "Copy Sheets TSV (configure Google OAuth token in Settings for direct API sync)"
               }

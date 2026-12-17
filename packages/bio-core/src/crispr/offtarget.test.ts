@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { reverseComplement } from "../sequence/iupac";
 import {
   computeCfdHitScore,
   computeCfdSpecificityScore,
@@ -309,5 +310,170 @@ describe("Multi-Contig FASTA + GTF Off-Target Screener", () => {
         fetchImpl: failingFetch as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/No local "ecoli_k12\.pvgenome" index/);
+  });
+
+  it("H3.3: detects 1-bp DNA and RNA bulges for 5'-PAM Cas12a on both strands with accurate aligned CFD scoring", () => {
+    // 23-nt Cas12a spacer (diverse non-repetitive bases)
+    const cas12aGuide = "GCTAGCTAGGCAATCGTACGATC";
+    // 1. +1 strand 0-MM 1-bp RNA bulge at b = 6 (guide[6] = 'A' bulges out; target shifts left by 1 after b=6 + extra distal base 'T')
+    const rnaBulgeTarget = `${cas12aGuide.slice(0, 6)}${cas12aGuide.slice(7)}T`;
+    // 2. +1 strand 0-MM 1-bp DNA bulge at b = 6 (extra 'A' inserted in DNA target at index 6; guide[6..21] follows)
+    const dnaBulgeTarget = `${cas12aGuide.slice(0, 6)}A${cas12aGuide.slice(6, 22)}`;
+    // 3. -1 strand 0-MM 1-bp DNA bulge at b = 2 (seed bulge: extra 'A' at index 2 on -1 protospacer, followed by guide[2..21])
+    const revDnaBulgeProto = `${cas12aGuide.slice(0, 2)}A${cas12aGuide.slice(2, 22)}`;
+    const revDnaBulgeGenomic = `${reverseComplement(revDnaBulgeProto, false)}${reverseComplement("TTTA", false)}`;
+
+    const cas12aFasta = [
+      ">chr_cas12a_rna",
+      `${"C".repeat(15)}TTTA${rnaBulgeTarget}${"G".repeat(15)}`,
+      ">chr_cas12a_dna",
+      `${"C".repeat(15)}TTTC${dnaBulgeTarget}${"G".repeat(15)}`,
+      ">chr_cas12a_rev_dna",
+      `${"G".repeat(15)}${revDnaBulgeGenomic}${"C".repeat(15)}`,
+    ].join("\n");
+
+    const [rep] = screenOffTargetsInFasta(
+      cas12aFasta,
+      [{ id: "g-cas12a", spacer: cas12aGuide, casEnzyme: "Cas12a" }],
+      { casEnzyme: "Cas12a", maxMismatches: 2, allowBulge: true },
+    );
+
+    expect(rep.totalOffTargets).toBe(3);
+    const rnaHit = rep.hits.find((h) => h.chromosome === "chr_cas12a_rna");
+    const dnaHit = rep.hits.find((h) => h.chromosome === "chr_cas12a_dna");
+    const revDnaHit = rep.hits.find((h) => h.chromosome === "chr_cas12a_rev_dna");
+
+    expect(rnaHit).toBeDefined();
+    expect(rnaHit!.bulgeType).toBe("rna");
+    expect(rnaHit!.mismatches).toBe(0);
+    expect(rnaHit!.bulgePosition).toBe(6);
+    expect(rnaHit!.cfdScore).toBeCloseTo(0.25, 4);
+
+    expect(dnaHit).toBeDefined();
+    expect(dnaHit!.bulgeType).toBe("dna");
+    expect(dnaHit!.mismatches).toBe(0);
+    expect(dnaHit!.bulgePosition).toBe(6);
+    expect(dnaHit!.cfdScore).toBeCloseTo(0.25, 4);
+
+    expect(revDnaHit).toBeDefined();
+    expect(revDnaHit!.strand).toBe(-1);
+    expect(revDnaHit!.bulgeType).toBe("dna");
+    expect(revDnaHit!.mismatches).toBe(0);
+    expect(revDnaHit!.bulgePosition).toBe(2);
+    expect(revDnaHit!.cfdScore).toBeCloseTo(0.25, 4);
+
+    // 1-bp DNA bulge at b=6 + 1 mismatch in 5' seed (pos 1) must score lower CFD than 3' distal mismatch (pos 20)
+    const seedMmTarget = `${cas12aGuide[0]}A${cas12aGuide.slice(2, 6)}A${cas12aGuide.slice(6, 22)}`;
+    const distalMmTarget = `${cas12aGuide.slice(0, 6)}A${cas12aGuide.slice(6, 20)}G${cas12aGuide[21]}`;
+    const mmFasta = [
+      ">chr_seed_mm",
+      `${"C".repeat(15)}TTTA${seedMmTarget}${"G".repeat(15)}`,
+      ">chr_distal_mm",
+      `${"C".repeat(15)}TTTA${distalMmTarget}${"G".repeat(15)}`,
+    ].join("\n");
+    const [mmRep] = screenOffTargetsInFasta(
+      mmFasta,
+      [{ id: "g-cas12a-mm", spacer: cas12aGuide, casEnzyme: "Cas12a" }],
+      { casEnzyme: "Cas12a", maxMismatches: 2, allowBulge: true },
+    );
+    const seedHit = mmRep.hits.find((h) => h.chromosome === "chr_seed_mm")!;
+    const distalHit = mmRep.hits.find((h) => h.chromosome === "chr_distal_mm")!;
+    expect(seedHit.mismatches).toBe(1);
+    expect(distalHit.mismatches).toBe(1);
+    expect(seedHit.cfdScore).toBeLessThan(distalHit.cfdScore);
+  });
+
+  it("M3.8: extracts Cas13 3' PFS with correct genomic strand orientation on DNA databases (!isTranscriptomeDb)", async () => {
+    // 28-nt LwaCas13a antisense crRNA spacer (requires 3'-H mRNA PFS -> excludes G)
+    const spacer28 = "GAGTCCGAGCAGAAGAAGAAGAGTCGTA";
+    const senseTarget28 = reverseComplement(spacer28, false);
+    // Introduce 1 mismatch so hits are not auto-subtracted as exact 0-MM on-target
+    const plusMismatch = `${spacer28.slice(0, 10)}T${spacer28.slice(11)}`;
+    const minusMismatch = `${senseTarget28.slice(0, 10)}A${senseTarget28.slice(11)}`;
+
+    // 1) "+" genomic hit (sense mRNA is on "-" strand -> 3' PFS = RC(snippet[matchStart - 1])):
+    //    - upstream 'C' -> RC='G' (must be FILTERED for LwaCas13a even though downstream is 'A')
+    //    - upstream 'T' -> RC='A' (must be KEPT with pam='A' even though downstream is 'G')
+    // 2) "-" genomic hit (sense mRNA is on "+" strand -> 3' PFS = snippet[matchEnd]):
+    //    - downstream 'G' (must be FILTERED for LwaCas13a even though upstream is 'T')
+    //    - downstream 'A' (must be KEPT with pam='A' even though upstream is 'C')
+    const mockTransport = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      text: JSON.stringify({
+        database: "sacCer3",
+        error: "none",
+        results: [
+          {
+            name: "chrI_plus_filter_G",
+            strand: "+",
+            position: 6,
+            position_end: 33,
+            query: spacer28,
+            sbjct: plusMismatch,
+            snippet: `AAAAC${plusMismatch}ACCCC`,
+            snippet_pos: 1,
+            snippet_end: 38,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+          {
+            name: "chrII_plus_keep_A",
+            strand: "+",
+            position: 6,
+            position_end: 33,
+            query: spacer28,
+            sbjct: plusMismatch,
+            snippet: `AAAAT${plusMismatch}GCCCC`,
+            snippet_pos: 1,
+            snippet_end: 38,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+          {
+            name: "chrIII_minus_filter_G",
+            strand: "-",
+            position: 6,
+            position_end: 33,
+            query: senseTarget28,
+            sbjct: minusMismatch,
+            snippet: `AAAAT${minusMismatch}GCCCC`,
+            snippet_pos: 1,
+            snippet_end: 38,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+          {
+            name: "chrIV_minus_keep_A",
+            strand: "-",
+            position: 6,
+            position_end: 33,
+            query: senseTarget28,
+            sbjct: minusMismatch,
+            snippet: `AAAAC${minusMismatch}ACCCC`,
+            snippet_pos: 1,
+            snippet_end: 38,
+            mis: 1,
+            ins: 0,
+            del: 0,
+          },
+        ],
+      }),
+    });
+
+    const [rep] = await screenOffTargetsWithGGGenome(
+      "sacCer3",
+      [{ id: "g-lwa-genomic", spacer: spacer28 }],
+      { casEnzyme: "LwaCas13a", httpTransport: mockTransport },
+    );
+
+    expect(rep.hits.map((h) => h.chromosome).sort()).toEqual([
+      "chrII_plus_keep_A",
+      "chrIV_minus_keep_A",
+    ]);
+    expect(rep.hits.every((h) => h.pam === "A")).toBe(true);
   });
 });

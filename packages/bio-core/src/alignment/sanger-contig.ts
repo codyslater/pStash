@@ -862,7 +862,7 @@ function computeReadSpanOnContig(
     return {
       contigStart: 0,
       contigEnd: contigLen,
-      wrapsOrigin: alignmentWrappedOrigin,
+      wrapsOrigin: false,
     };
   }
 
@@ -890,7 +890,7 @@ function computeReadSpanOnContig(
   }
 
   if (bestGapStart < 0) {
-    return { contigStart: 0, contigEnd: contigLen, wrapsOrigin: alignmentWrappedOrigin };
+    return { contigStart: 0, contigEnd: contigLen, wrapsOrigin: false };
   }
 
   const gapEnd = mod(bestGapStart + bestGapLen, contigLen);
@@ -2734,6 +2734,49 @@ function transferReferenceFeatures(
   return transferred;
 }
 
+function getReadContigPositions(
+  read: ContigReadPlacement,
+  contigLen: number,
+): number[] {
+  const positions: number[] = [];
+  if (contigLen === 0) return positions;
+  if (!read.wrapsOrigin) {
+    for (let p = read.contigStart; p < read.contigEnd && p < contigLen; p++) {
+      positions.push(p);
+    }
+  } else {
+    for (let p = read.contigStart; p < contigLen; p++) positions.push(p);
+    for (let p = 0; p < read.contigEnd && p < contigLen; p++) positions.push(p);
+  }
+  return positions;
+}
+
+function resolveAdjacentReadPos(
+  read: ContigReadPlacement,
+  positions: readonly number[],
+  startIdx: number,
+  endIdx = startIdx + 1,
+): number {
+  for (let i = startIdx; i < endIdx && i < positions.length; i++) {
+    const raw = read.rawReadPosByContigPos[positions[i]];
+    if (raw !== undefined && raw >= 0) return raw;
+  }
+  const maxSteps = Math.max(startIdx, positions.length - endIdx);
+  for (let d = 1; d <= maxSteps; d++) {
+    const nextIdx = endIdx - 1 + d;
+    if (nextIdx < positions.length) {
+      const nextRaw = read.rawReadPosByContigPos[positions[nextIdx]];
+      if (nextRaw !== undefined && nextRaw >= 0) return nextRaw;
+    }
+    const prevIdx = startIdx - d;
+    if (prevIdx >= 0) {
+      const prevRaw = read.rawReadPosByContigPos[positions[prevIdx]];
+      if (prevRaw !== undefined && prevRaw >= 0) return prevRaw;
+    }
+  }
+  return Math.max(0, read.trimStart);
+}
+
 function buildReadVariantsAgainstContig(
   read: ContigReadPlacement,
   contigSeq: string,
@@ -2743,15 +2786,7 @@ function buildReadVariantsAgainstContig(
   const len = contigSeq.length;
   if (len === 0) return [];
 
-  const positions: number[] = [];
-  if (!read.wrapsOrigin) {
-    for (let p = read.contigStart; p < read.contigEnd && p < len; p++) {
-      positions.push(p);
-    }
-  } else {
-    for (let p = read.contigStart; p < len; p++) positions.push(p);
-    for (let p = 0; p < read.contigEnd && p < len; p++) positions.push(p);
-  }
+  const positions = getReadContigPositions(read, len);
 
   const variants: AlignmentVariant[] = [];
   let vIdx = 0;
@@ -2768,6 +2803,7 @@ function buildReadVariantsAgainstContig(
     }
 
     if (rCh === "-") {
+      const startIdx = i;
       const startPos = cPos;
       let delSeq = "";
       while (i < positions.length && (read.alignedSequence[positions[i]] ?? "-") === "-") {
@@ -2780,7 +2816,7 @@ function buildReadVariantsAgainstContig(
         id: `${read.readName}-v-${++vIdx}`,
         refPos: startPos,
         refEnd: normEnd,
-        readPos: Math.max(0, read.rawReadPosByContigPos[startPos] ?? 0),
+        readPos: resolveAdjacentReadPos(read, positions, startIdx, i),
         refBase: delSeq,
         readBase: "",
         type: "deletion",
@@ -2793,7 +2829,7 @@ function buildReadVariantsAgainstContig(
         id: `${read.readName}-v-${++vIdx}`,
         refPos: cPos,
         refEnd: cPos + 1,
-        readPos: Math.max(0, read.rawReadPosByContigPos[cPos] ?? 0),
+        readPos: resolveAdjacentReadPos(read, positions, i),
         refBase: cCh,
         readBase: rCh,
         type: isAmbig ? "ambiguous" : "substitution",
@@ -2876,6 +2912,7 @@ export function contigToConstruct(
 
   // Optional reference-base mapping onto contig coordinates if options.reference is provided
   let refBaseByContigPos: string[] | null = null;
+  let refDeletionsAtContigPos: Map<number, string> | null = null;
   if (options.reference && options.reference.sequence.length > 0 && contigSeq.length > 0) {
     const refSeq = normalizeDna(options.reference.sequence);
     const refCircular = options.reference.topology === "circular";
@@ -2886,8 +2923,10 @@ export function contigToConstruct(
     });
     if (aln.alignedRead.length > 0 && aln.identityPercent >= 65) {
       refBaseByContigPos = new Array<string>(contigSeq.length).fill("");
+      refDeletionsAtContigPos = new Map<number, string>();
       let qPos = aln.readStart;
-      for (let k = 0; k < aln.alignedRead.length; k++) {
+      let k = 0;
+      while (k < aln.alignedRead.length) {
         const rCh = aln.alignedRef[k];
         const cCh = aln.alignedRead[k];
         if (cCh !== "-") {
@@ -2898,6 +2937,26 @@ export function contigToConstruct(
             refBaseByContigPos[cIdx] = mappedRefBase;
           }
           qPos++;
+          k++;
+        } else {
+          let delSeq = "";
+          while (k < aln.alignedRead.length && aln.alignedRead[k] === "-") {
+            const refBase = aln.alignedRef[k];
+            if (refBase !== "-") {
+              delSeq += aln.strand === 1 ? refBase : complement(refBase, false);
+            }
+            k++;
+          }
+          if (delSeq.length > 0) {
+            if (aln.strand === -1) {
+              delSeq = delSeq.split("").reverse().join("");
+            }
+            const junctionPos = aln.strand === 1 ? qPos : contigSeq.length - qPos;
+            if (junctionPos >= 0 && junctionPos <= contigSeq.length) {
+              const prev = refDeletionsAtContigPos.get(junctionPos) ?? "";
+              refDeletionsAtContigPos.set(junctionPos, prev + delSeq);
+            }
+          }
         }
       }
     }
@@ -2909,23 +2968,137 @@ export function contigToConstruct(
     if (refBaseByContigPos) {
       rawVars = [];
       let vIdx = 0;
-      for (let c = 0; c < contigSeq.length; c++) {
-        const rCh = r.alignedSequence[c];
+      const positions = getReadContigPositions(r, contigSeq.length);
+      let i = 0;
+
+      while (i < positions.length) {
+        const c = positions[i];
+
+        // 1. Check reference bases deleted in contig immediately before `c` (when `r` spans the junction)
+        if (i > 0 && refDeletionsAtContigPos) {
+          const prevC = positions[i - 1];
+          const prevCovered = !(contigSeq[prevC] === "N" && (r.alignedSequence[prevC] ?? "-") === "-");
+          const currCovered = !(contigSeq[c] === "N" && (r.alignedSequence[c] ?? "-") === "-");
+          const spansJunction =
+            (prevC === c - 1 || (circular && c === 0 && prevC === contigSeq.length - 1)) &&
+            prevCovered &&
+            currCovered;
+          if (spansJunction) {
+            const refDelSeq =
+              refDeletionsAtContigPos.get(c) ??
+              (circular && c === 0 ? refDeletionsAtContigPos.get(contigSeq.length) : undefined);
+            if (refDelSeq) {
+              rawVars.push({
+                id: `${r.readName}-refv-${++vIdx}`,
+                refPos: c,
+                refEnd: c,
+                readPos: resolveAdjacentReadPos(r, positions, i),
+                refBase: refDelSeq,
+                readBase: "",
+                type: "deletion",
+                impact: "non_coding",
+                quality: contig.consensusQualities[c],
+              });
+            }
+          }
+        }
+
+        const rCh = r.alignedSequence[c] ?? "-";
         const refCh = refBaseByContigPos[c];
-        if (!rCh || rCh === "-" || !refCh || refCh === "-") continue;
-        if (rCh !== refCh) {
+
+        if (!refCh) {
+          i++;
+          continue;
+        }
+
+        if (contigSeq[c] === "N" && rCh === "-") {
+          i++;
+          continue;
+        }
+
+        if (refCh === "-") {
+          // Read-vs-reference insertion run across contig positions lacking a reference base
+          const startIdx = i;
+          const startPos = c;
+          let insSeq = "";
+          let insReadPos = -1;
+          while (i < positions.length && refBaseByContigPos[positions[i]] === "-") {
+            const p = positions[i];
+            const b = r.alignedSequence[p] ?? "-";
+            if (b !== "-") {
+              if (insReadPos < 0) {
+                const rawP = r.rawReadPosByContigPos[p];
+                if (rawP !== undefined && rawP >= 0) insReadPos = rawP;
+              }
+              insSeq += b;
+            }
+            i++;
+          }
+          if (insSeq.length > 0) {
+            rawVars.push({
+              id: `${r.readName}-refv-${++vIdx}`,
+              refPos: startPos,
+              refEnd: startPos,
+              readPos:
+                insReadPos >= 0
+                  ? insReadPos
+                  : resolveAdjacentReadPos(r, positions, startIdx, i),
+              refBase: "",
+              readBase: insSeq,
+              type: "insertion",
+              impact: "non_coding",
+              quality: contig.consensusQualities[startPos],
+            });
+          }
+        } else if (rCh === "-") {
+          // Read deletion relative to reference (coalesce consecutive deleted reference bases)
+          const startIdx = i;
+          const startPos = c;
+          let delSeq = "";
+          while (
+            i < positions.length &&
+            (r.alignedSequence[positions[i]] ?? "-") === "-" &&
+            contigSeq[positions[i]] !== "N" &&
+            Boolean(refBaseByContigPos[positions[i]]) &&
+            refBaseByContigPos[positions[i]] !== "-"
+          ) {
+            delSeq += refBaseByContigPos[positions[i]];
+            i++;
+          }
+          if (delSeq.length > 0) {
+            const rawEnd = startPos + delSeq.length;
+            const normEnd =
+              circular && rawEnd > contigSeq.length
+                ? mod(rawEnd, contigSeq.length)
+                : rawEnd;
+            rawVars.push({
+              id: `${r.readName}-refv-${++vIdx}`,
+              refPos: startPos,
+              refEnd: normEnd,
+              readPos: resolveAdjacentReadPos(r, positions, startIdx, i),
+              refBase: delSeq,
+              readBase: "",
+              type: "deletion",
+              impact: "non_coding",
+              quality: contig.consensusQualities[startPos],
+            });
+          }
+        } else if (rCh !== refCh) {
           const isAmbig = !/^[ACGT]$/.test(rCh) || !/^[ACGT]$/.test(refCh);
           rawVars.push({
             id: `${r.readName}-refv-${++vIdx}`,
             refPos: c,
             refEnd: c + 1,
-            readPos: Math.max(0, r.rawReadPosByContigPos[c] ?? 0),
+            readPos: resolveAdjacentReadPos(r, positions, i),
             refBase: refCh,
             readBase: rCh,
             type: isAmbig ? "ambiguous" : "substitution",
             impact: "non_coding",
             quality: contig.consensusQualities[c],
           });
+          i++;
+        } else {
+          i++;
         }
       }
     } else {

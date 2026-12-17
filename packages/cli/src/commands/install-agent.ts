@@ -473,9 +473,16 @@ export function registerInstallAgentCommand(program: Command): void {
             );
           }
 
-          const port = opts.port ? Number.parseInt(opts.port, 10) : DEFAULT_HTTP_MCP_PORT;
-          if (!Number.isFinite(port) || port < 1 || port > 65535) {
-            throw new Error(`Invalid --port "${opts.port}". Expected an integer between 1 and 65535.`);
+          let port = DEFAULT_HTTP_MCP_PORT;
+          if (opts.port !== undefined) {
+            const trimmedPort = opts.port.trim();
+            if (!/^\d+$/.test(trimmedPort)) {
+              throw new Error(`Invalid --port "${opts.port}". Expected an integer between 1 and 65535.`);
+            }
+            port = Number(trimmedPort);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+              throw new Error(`Invalid --port "${opts.port}". Expected an integer between 1 and 65535.`);
+            }
           }
 
           const payload = runInstallAgent(rawTarget as InstallAgentTarget, {

@@ -34,4 +34,62 @@ describe("@pstash/plugin-sdk", () => {
     expect(reg.unregister("lee-lab.custom-pack")).toBe(true);
     expect(reg.list()).toHaveLength(0);
   });
+
+  it("L2.14: rejects missing/empty name, missing/empty version, and duplicate exporter IDs in definePStashPlugin", () => {
+    expect(() =>
+      definePStashPlugin({
+        id: "valid.id",
+        name: "   ",
+        version: "1.0.0",
+      }),
+    ).toThrow(/non-empty name/i);
+
+    expect(() =>
+      definePStashPlugin({
+        id: "valid.id",
+        name: undefined as unknown as string,
+        version: "1.0.0",
+      }),
+    ).toThrow(/non-empty name/i);
+
+    expect(() =>
+      definePStashPlugin({
+        id: "valid.id",
+        name: "Valid Name",
+        version: "   ",
+      }),
+    ).toThrow(/non-empty version/i);
+
+    expect(() =>
+      definePStashPlugin({
+        id: "valid.id",
+        name: "Valid Name",
+        version: undefined as unknown as string,
+      }),
+    ).toThrow(/non-empty version/i);
+
+    expect(() =>
+      definePStashPlugin({
+        id: "valid.id",
+        name: "Valid Name",
+        version: "1.0.0",
+        exporters: [
+          {
+            id: "dup-exp",
+            label: "One",
+            extension: "txt",
+            mimeType: "text/plain",
+            serialize: (c) => c.sequence,
+          },
+          {
+            id: "dup-exp",
+            label: "Two",
+            extension: "txt",
+            mimeType: "text/plain",
+            serialize: (c) => c.sequence,
+          },
+        ],
+      }),
+    ).toThrow(/Duplicate pStash plugin exporter id/i);
+  });
 });

@@ -45,11 +45,29 @@ export interface RegisteredPluginSummary {
  * Type-safe helper for authoring a pStash plugin manifest.
  */
 export function definePStashPlugin(manifest: PStashPluginManifest): PStashPluginManifest {
-  if (!manifest.id || !/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(manifest.id)) {
-    throw new Error(`Invalid pStash plugin id "${manifest.id}"`);
+  if (!manifest || typeof manifest !== "object") {
+    throw new Error("pStash plugin manifest must be an object");
   }
-  if (!manifest.name.trim()) {
+  if (!manifest.id || typeof manifest.id !== "string" || !/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(manifest.id)) {
+    throw new Error(`Invalid pStash plugin id "${manifest?.id}"`);
+  }
+  if (typeof manifest.name !== "string" || !manifest.name.trim()) {
     throw new Error("pStash plugin requires a non-empty name");
+  }
+  if (typeof manifest.version !== "string" || !manifest.version.trim()) {
+    throw new Error("pStash plugin requires a non-empty version");
+  }
+  if (manifest.exporters) {
+    const seenExporterIds = new Set<string>();
+    for (const exporter of manifest.exporters) {
+      if (!exporter || typeof exporter.id !== "string" || !exporter.id.trim()) {
+        throw new Error("pStash plugin exporter requires a non-empty id");
+      }
+      if (seenExporterIds.has(exporter.id)) {
+        throw new Error(`Duplicate pStash plugin exporter id "${exporter.id}"`);
+      }
+      seenExporterIds.add(exporter.id);
+    }
   }
   return Object.freeze({ ...manifest });
 }

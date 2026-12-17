@@ -8,6 +8,9 @@
  * - Configurable via `PSTASH_WS_URL` env var or constructor option.
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import WebSocket from "ws";
 import type {
   BioProposal,
@@ -21,6 +24,112 @@ import type {
 } from "@pstash/bio-core";
 
 export const DEFAULT_WS_URL = "ws://127.0.0.1:47821";
+
+export interface WsBridgeRuntimeInfo {
+  port: number;
+  token: string;
+  pid?: number;
+}
+
+export interface WsBridgeConnectionConfig {
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export function getDefaultWsBridgeFilePath(): string {
+  return path.join(os.homedir(), ".pstash", "ws-bridge.json");
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === "127.0.0.1" ||
+    lower === "localhost" ||
+    lower === "::1" ||
+    lower === "[::1]"
+  );
+}
+
+export function readWsBridgeRuntimeInfo(
+  bridgeFilePath = process.env.PSTASH_WS_BRIDGE_FILE ?? getDefaultWsBridgeFilePath(),
+): WsBridgeRuntimeInfo | null {
+  try {
+    const stat = fs.lstatSync(bridgeFilePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    const raw = fs.readFileSync(bridgeFilePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const port = record.port;
+    const token = record.token;
+    const pid = record.pid;
+    if (
+      typeof port !== "number" ||
+      !Number.isInteger(port) ||
+      port < 1 ||
+      port > 65535 ||
+      typeof token !== "string" ||
+      token.trim().length === 0
+    ) {
+      return null;
+    }
+    return {
+      port,
+      token: token.trim(),
+      pid: typeof pid === "number" && Number.isInteger(pid) ? pid : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWsBridgeConnection(
+  options: {
+    wsUrl?: string;
+    token?: string;
+    bridgeFilePath?: string;
+  } = {},
+): WsBridgeConnectionConfig {
+  const explicitWsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL;
+  const runtimeInfo = readWsBridgeRuntimeInfo(options.bridgeFilePath);
+  const url =
+    explicitWsUrl ??
+    (runtimeInfo ? `ws://127.0.0.1:${runtimeInfo.port}` : DEFAULT_WS_URL);
+
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(url);
+  } catch {
+    parsed = null;
+  }
+
+  const hasQueryToken = Boolean(parsed?.searchParams.get("token")?.trim());
+  const explicitToken = options.token?.trim() || process.env.PSTASH_WS_TOKEN?.trim() || "";
+
+  let bearerToken: string | null = null;
+  if (!hasQueryToken) {
+    if (explicitToken.length > 0) {
+      bearerToken = explicitToken;
+    } else if (runtimeInfo && parsed && isLoopbackHost(parsed.hostname)) {
+      const targetPort = parsed.port
+        ? Number(parsed.port)
+        : parsed.protocol === "wss:"
+          ? 443
+          : 80;
+      if (targetPort === runtimeInfo.port) {
+        bearerToken = runtimeInfo.token;
+      }
+    }
+  }
+
+  return bearerToken
+    ? { url, headers: { Authorization: `Bearer ${bearerToken}` } }
+    : { url };
+}
 
 export interface MigrationCompletedSyncEvent {
   type: "migration.completed";
@@ -37,6 +146,8 @@ export type ExtendedSyncEvent = SyncEvent | MigrationCompletedSyncEvent;
 
 export interface SyncBridgeOptions {
   wsUrl?: string;
+  token?: string;
+  bridgeFilePath?: string;
   source?: SyncSourceClient;
   enabled?: boolean;
   connectTimeoutMs?: number;
@@ -47,10 +158,20 @@ export class SyncBridge {
   readonly source: SyncSourceClient;
   readonly enabled: boolean;
   readonly connectTimeoutMs: number;
+  private readonly explicitWsUrl: string | undefined;
+  private readonly explicitToken: string | undefined;
+  private readonly bridgeFilePath: string | undefined;
   private readonly emittedEvents: ExtendedSyncEvent[] = [];
 
   constructor(options: SyncBridgeOptions = {}) {
-    this.wsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL ?? DEFAULT_WS_URL;
+    this.explicitWsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL;
+    this.explicitToken = options.token;
+    this.bridgeFilePath = options.bridgeFilePath;
+    this.wsUrl = resolveWsBridgeConnection({
+      wsUrl: this.explicitWsUrl,
+      token: this.explicitToken,
+      bridgeFilePath: this.bridgeFilePath,
+    }).url;
     this.source = options.source ?? "mcp";
     this.enabled = options.enabled ?? process.env.PSTASH_DISABLE_SYNC !== "1";
     this.connectTimeoutMs = options.connectTimeoutMs ?? 500;
@@ -111,8 +232,14 @@ export class SyncBridge {
       }
 
       try {
-        ws = new WebSocket(this.wsUrl, {
+        const conn = resolveWsBridgeConnection({
+          wsUrl: this.explicitWsUrl,
+          token: this.explicitToken,
+          bridgeFilePath: this.bridgeFilePath,
+        });
+        ws = new WebSocket(conn.url, {
           handshakeTimeout: this.connectTimeoutMs,
+          ...(conn.headers ? { headers: conn.headers } : {}),
         });
 
         ws.once("open", () => {
@@ -245,7 +372,15 @@ export class SyncBridge {
       if (typeof timer.unref === "function") timer.unref();
 
       try {
-        ws = new WebSocket(this.wsUrl, { handshakeTimeout: Math.min(timeoutMs, 400) });
+        const conn = resolveWsBridgeConnection({
+          wsUrl: this.explicitWsUrl,
+          token: this.explicitToken,
+          bridgeFilePath: this.bridgeFilePath,
+        });
+        ws = new WebSocket(conn.url, {
+          handshakeTimeout: Math.min(timeoutMs, 400),
+          ...(conn.headers ? { headers: conn.headers } : {}),
+        });
         ws.once("open", () => {
           const reqEvent: SyncEvent = {
             type: "ui.state.request",

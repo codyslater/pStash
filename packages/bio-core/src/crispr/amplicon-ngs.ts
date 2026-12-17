@@ -50,6 +50,30 @@ export interface AmpliconNgsResult {
   topAlleles: TopAlleleEntry[];
 }
 
+function findAllOccurrences(haystack: string, needle: string, fromIndex = 0): number[] {
+  const out: number[] = [];
+  let pos = haystack.indexOf(needle, fromIndex);
+  while (pos !== -1) {
+    out.push(pos);
+    pos = haystack.indexOf(needle, pos + 1);
+  }
+  return out;
+}
+
+function commonPrefixLength(a: string, b: string): number {
+  const lim = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < lim && a[i] === b[i]) i++;
+  return i;
+}
+
+function commonSuffixLength(a: string, b: string): number {
+  const lim = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < lim && a[a.length - 1 - i] === b[b.length - 1 - i]) i++;
+  return i;
+}
+
 function extractHdrWindow(
   ref: string,
   hdr: string | undefined,
@@ -58,18 +82,58 @@ function extractHdrWindow(
 ): string | null {
   if (!hdr || hdr.length < 10) return null;
   const candidates = [hdr, reverseComplement(hdr)];
+  const leftContext = ref.slice(Math.max(0, winStart - 64), winStart);
+  const rightContext = ref.slice(winEnd, Math.min(ref.length, winEnd + 64));
 
-  // 1. Anchor upstream/downstream flanks around [winStart, winEnd) so arbitrary HDR insertions & deletions match
+  // 1. Anchor upstream/downstream flanks around [winStart, winEnd) so arbitrary HDR insertions & deletions match,
+  //    disambiguating repetitive/homopolymer anchors with extended flank comparison before returning.
   for (const cand of candidates) {
     for (const k of [14, 12, 10, 8]) {
       if (winStart < k || ref.length - winEnd < k) continue;
       const leftAnchor = ref.slice(winStart - k, winStart);
       const rightAnchor = ref.slice(winEnd, winEnd + k);
-      const lIdx = cand.indexOf(leftAnchor);
-      if (lIdx === -1) continue;
+      const lMatches = findAllOccurrences(cand, leftAnchor);
+      if (lMatches.length === 0) continue;
+
+      let lIdx = lMatches[0];
+      if (lMatches.length > 1) {
+        let bestScore = -1;
+        let tie = false;
+        for (const pos of lMatches) {
+          const score = commonSuffixLength(cand.slice(Math.max(0, pos + k - 64), pos + k), leftContext);
+          if (score > bestScore) {
+            bestScore = score;
+            lIdx = pos;
+            tie = false;
+          } else if (score === bestScore) {
+            tie = true;
+          }
+        }
+        if (tie) continue;
+      }
+
       const hdrWinStart = lIdx + k;
-      const rIdx = cand.indexOf(rightAnchor, hdrWinStart);
-      if (rIdx !== -1 && rIdx >= hdrWinStart) {
+      const rMatches = findAllOccurrences(cand, rightAnchor, hdrWinStart);
+      if (rMatches.length === 0) continue;
+
+      let rIdx = rMatches[0];
+      if (rMatches.length > 1) {
+        let bestScore = -1;
+        let tie = false;
+        for (const pos of rMatches) {
+          const score = commonPrefixLength(cand.slice(pos, pos + 64), rightContext);
+          if (score > bestScore) {
+            bestScore = score;
+            rIdx = pos;
+            tie = false;
+          } else if (score === bestScore) {
+            tie = true;
+          }
+        }
+        if (tie) continue;
+      }
+
+      if (rIdx >= hdrWinStart) {
         return cand.slice(hdrWinStart, rIdx);
       }
     }
@@ -93,7 +157,7 @@ function extractHdrWindow(
           out += qCh;
         }
         refCursor++;
-      } else if (refCursor > winStart && refCursor < winEnd && qCh !== "-") {
+      } else if (refCursor >= winStart && refCursor < winEnd && qCh !== "-") {
         out += qCh;
       }
     }
@@ -256,7 +320,7 @@ export function quantifyAmpliconNgs(
           else if (qCh !== rCh && qCh !== "N") subInWin++;
         }
         refCursor++;
-      } else if (refCursor > winStart && refCursor < winEnd) {
+      } else if (refCursor >= winStart && refCursor < winEnd) {
         winReadChars += qCh;
         insInWin++;
       }

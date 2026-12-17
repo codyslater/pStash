@@ -186,6 +186,7 @@ export interface StoredVerificationEvidence {
 interface UndoEntry {
   constructId: string;
   previous: Construct;
+  previousVerificationReport?: VerificationReport | null;
   summary: string;
   approxBytes: number;
 }
@@ -225,12 +226,115 @@ function cloneConstruct(c: Construct): Construct {
   return JSON.parse(JSON.stringify(c)) as Construct;
 }
 
-function estimateBytes(c: Construct): number {
+function cloneVerificationReport(
+  report: VerificationReport | null | undefined,
+): VerificationReport | null {
+  return report ? (JSON.parse(JSON.stringify(report)) as VerificationReport) : null;
+}
+
+function applyVerificationReportSnapshot(
+  reports: Record<string, VerificationReport>,
+  constructId: string,
+  snapshot: VerificationReport | null | undefined,
+): Record<string, VerificationReport> {
+  if (snapshot === undefined) {
+    return reports;
+  }
+  if (snapshot === null) {
+    if (!(constructId in reports)) return reports;
+    const { [constructId]: _removed, ...rest } = reports;
+    return rest;
+  }
+  return {
+    ...reports,
+    [constructId]: snapshot,
+  };
+}
+
+function estimateBytes(c: Construct, report?: VerificationReport | null): number {
   try {
-    return JSON.stringify(c).length * 2;
+    return (JSON.stringify(c).length + (report ? JSON.stringify(report).length : 0)) * 2;
   } catch {
     return (c.sequence?.length ?? 0) * 4 + 2048;
   }
+}
+
+function applyHistoryTransition(
+  direction: "undo" | "redo",
+  get: () => WorkbenchState,
+  set: (partial: Partial<WorkbenchState>) => void,
+): void {
+  const state = get();
+  const sourceStack = direction === "undo" ? [...state.undoStack] : [...state.redoStack];
+  let entry: UndoEntry | undefined;
+  let current: Construct | undefined;
+
+  // Pop any orphaned entries cleanly so Undo/Redo is never obstructed
+  while (sourceStack.length > 0) {
+    const candidate = sourceStack.pop()!;
+    const found = state.constructs.find((c) => c.id === candidate.constructId);
+    if (found) {
+      entry = candidate;
+      current = found;
+      break;
+    }
+  }
+
+  const sourceKey = direction === "undo" ? "undoStack" : "redoStack";
+  const targetKey = direction === "undo" ? "redoStack" : "undoStack";
+  const origSourceLen =
+    direction === "undo" ? state.undoStack.length : state.redoStack.length;
+
+  if (!entry || !current) {
+    if (sourceStack.length !== origSourceLen) {
+      set({ [sourceKey]: sourceStack } as Partial<WorkbenchState>);
+    }
+    return;
+  }
+
+  const clonedCurrent = cloneConstruct(current);
+  const currentReportSnapshot = cloneVerificationReport(
+    state.verificationReports[current.id],
+  );
+  const nextReports = applyVerificationReportSnapshot(
+    state.verificationReports,
+    current.id,
+    entry.previousVerificationReport,
+  );
+  const nextRev = (state.constructRevisions[current.id] ?? 1) + 1;
+  const openTabIds = state.openTabIds.includes(current.id)
+    ? state.openTabIds
+    : [...state.openTabIds, current.id];
+  const existingTargetStack =
+    direction === "undo" ? state.redoStack : state.undoStack;
+
+  set({
+    constructs: state.constructs.map((c) =>
+      c.id === entry!.constructId ? entry!.previous : c,
+    ),
+    constructRevisions: {
+      ...state.constructRevisions,
+      [current.id]: nextRev,
+    },
+    verificationReports: nextReports,
+    activeConstructId: current.id,
+    openTabIds,
+    [sourceKey]: sourceStack,
+    [targetKey]: trimHistoryToBudget([
+      ...existingTargetStack,
+      {
+        constructId: current.id,
+        previous: clonedCurrent,
+        previousVerificationReport: currentReportSnapshot,
+        summary: entry.summary,
+        approxBytes: estimateBytes(clonedCurrent, currentReportSnapshot),
+      },
+    ]),
+  } as Partial<WorkbenchState>);
+
+  const verb = direction === "undo" ? "Undid" : "Redid";
+  get().addToast({ kind: "info", title: `${verb}: ${entry.summary}` });
+  schedulePersistDocs(get, set);
 }
 
 function trimHistoryToBudget(entries: UndoEntry[]): UndoEntry[] {
@@ -1938,23 +2042,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       };
       const nextRev = (state.constructRevisions[prev.id] ?? 1) + 1;
       const clonedPrev = cloneConstruct(prev);
+      const prevReportSnapshot = cloneVerificationReport(
+        state.verificationReports[prev.id],
+      );
       const nextUndo = trimHistoryToBudget([
         ...state.undoStack,
         {
           constructId: prev.id,
           previous: clonedPrev,
+          previousVerificationReport: prevReportSnapshot,
           summary,
-          approxBytes: estimateBytes(clonedPrev),
+          approxBytes: estimateBytes(clonedPrev, prevReportSnapshot),
         },
       ]);
       const dirtyConstructIds = state.dirtyConstructIds.includes(clean.id)
         ? state.dirtyConstructIds
         : [...state.dirtyConstructIds, clean.id];
 
-      // Invalidate bound verification reports & traces on substantive edits
+      // Invalidate bound verification reports & traces on substantive edits or explicit clearing
+      const clearedVerification =
+        prev.alignments.length > 0 &&
+        clean.alignments.length === 0 &&
+        nextMeta.inventory?.sequenceVerified === "unverified";
       let nextReports = state.verificationReports;
       let nextTraces = state.loadedTracesByConstruct;
-      if (seqChanged) {
+      if (seqChanged || clearedVerification) {
         if (prev.id in state.verificationReports) {
           const { [prev.id]: _removedRep, ...restRep } = state.verificationReports;
           nextReports = restRep;
@@ -2352,112 +2464,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   undo: () => {
-    const state = get();
-    const stack = [...state.undoStack];
-    let entry: UndoEntry | undefined;
-    let current: Construct | undefined;
-
-    // Pop any orphaned entries cleanly so Undo is never obstructed
-    while (stack.length > 0) {
-      const candidate = stack.pop()!;
-      const found = state.constructs.find((c) => c.id === candidate.constructId);
-      if (found) {
-        entry = candidate;
-        current = found;
-        break;
-      }
-    }
-
-    if (!entry || !current) {
-      if (stack.length !== state.undoStack.length) {
-        set({ undoStack: stack });
-      }
-      return;
-    }
-
-    const clonedCurrent = cloneConstruct(current);
-    const nextRev = (state.constructRevisions[current.id] ?? 1) + 1;
-    const openTabIds = state.openTabIds.includes(current.id)
-      ? state.openTabIds
-      : [...state.openTabIds, current.id];
-
-    set({
-      constructs: state.constructs.map((c) =>
-        c.id === entry!.constructId ? entry!.previous : c,
-      ),
-      constructRevisions: {
-        ...state.constructRevisions,
-        [current.id]: nextRev,
-      },
-      activeConstructId: current.id,
-      openTabIds,
-      undoStack: stack,
-      redoStack: trimHistoryToBudget([
-        ...state.redoStack,
-        {
-          constructId: current.id,
-          previous: clonedCurrent,
-          summary: entry.summary,
-          approxBytes: estimateBytes(clonedCurrent),
-        },
-      ]),
-    });
-    get().addToast({ kind: "info", title: `Undid: ${entry.summary}` });
-    schedulePersistDocs(get, set);
+    applyHistoryTransition("undo", get, set);
   },
 
   redo: () => {
-    const state = get();
-    const stack = [...state.redoStack];
-    let entry: UndoEntry | undefined;
-    let current: Construct | undefined;
-
-    while (stack.length > 0) {
-      const candidate = stack.pop()!;
-      const found = state.constructs.find((c) => c.id === candidate.constructId);
-      if (found) {
-        entry = candidate;
-        current = found;
-        break;
-      }
-    }
-
-    if (!entry || !current) {
-      if (stack.length !== state.redoStack.length) {
-        set({ redoStack: stack });
-      }
-      return;
-    }
-
-    const clonedCurrent = cloneConstruct(current);
-    const nextRev = (state.constructRevisions[current.id] ?? 1) + 1;
-    const openTabIds = state.openTabIds.includes(current.id)
-      ? state.openTabIds
-      : [...state.openTabIds, current.id];
-
-    set({
-      constructs: state.constructs.map((c) =>
-        c.id === entry!.constructId ? entry!.previous : c,
-      ),
-      constructRevisions: {
-        ...state.constructRevisions,
-        [current.id]: nextRev,
-      },
-      activeConstructId: current.id,
-      openTabIds,
-      redoStack: stack,
-      undoStack: trimHistoryToBudget([
-        ...state.undoStack,
-        {
-          constructId: current.id,
-          previous: clonedCurrent,
-          summary: entry.summary,
-          approxBytes: estimateBytes(clonedCurrent),
-        },
-      ]),
-    });
-    get().addToast({ kind: "info", title: `Redid: ${entry.summary}` });
-    schedulePersistDocs(get, set);
+    applyHistoryTransition("redo", get, set);
   },
 
   addPrimerToActive: (primer) => {

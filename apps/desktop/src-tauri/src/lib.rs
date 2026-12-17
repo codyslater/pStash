@@ -309,6 +309,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             app_handle.state::<PtyManager>().kill_all();
             app_handle.state::<HttpMcpManager>().stop();
+            mcp_bridge::remove_own_ws_bridge_file();
         }
         _ => {}
     });

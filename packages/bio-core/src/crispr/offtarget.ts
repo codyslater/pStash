@@ -878,6 +878,7 @@ function detect1bpBulgeTs(
   guide: string,
   target: string,
   maxMmWithBulge: number,
+  pamSide: "3_prime" | "5_prime" = "3_prime",
 ): {
   mismatches: number;
   bulgeType: "dna" | "rna";
@@ -895,6 +896,73 @@ function detect1bpBulgeTs(
     alignedGuide: string;
     alignedTarget: string;
   } | null = null;
+
+  if (pamSide === "5_prime") {
+    // 5'-PAM (e.g. Cas12a): anchor PAM-proximal 0..b-1 and shift PAM-distal b+1..L-1
+    for (let b = 1; b < L - 1; b++) {
+      let mm = 0;
+      const mmPos: number[] = [];
+      for (let i = 0; i < b; i++) {
+        if (guide[i] !== target[i]) {
+          mm++;
+          if (mm > maxMmWithBulge) break;
+          mmPos.push(i);
+        }
+      }
+      if (mm <= maxMmWithBulge) {
+        for (let i = b + 1; i < L; i++) {
+          if (guide[i] !== target[i - 1]) {
+            mm++;
+            if (mm > maxMmWithBulge) break;
+            mmPos.push(i);
+          }
+        }
+      }
+      if (mm <= maxMmWithBulge && (!best || mm < best.mismatches)) {
+        best = {
+          mismatches: mm,
+          bulgeType: "rna",
+          bulgePos: b,
+          mmPositions: mmPos,
+          alignedGuide: guide,
+          alignedTarget: `${target.slice(0, b)}-${target.slice(b, L - 1)}`,
+        };
+      }
+    }
+
+    for (let b = 1; b < L - 1; b++) {
+      let mm = 0;
+      const mmPos: number[] = [];
+      for (let i = 0; i < b; i++) {
+        if (guide[i] !== target[i]) {
+          mm++;
+          if (mm > maxMmWithBulge) break;
+          mmPos.push(i);
+        }
+      }
+      if (mm <= maxMmWithBulge) {
+        for (let i = b + 1; i < L; i++) {
+          if (guide[i - 1] !== target[i]) {
+            mm++;
+            if (mm > maxMmWithBulge) break;
+            mmPos.push(i - 1);
+          }
+        }
+      }
+      if (mm <= maxMmWithBulge && (!best || mm < best.mismatches)) {
+        best = {
+          mismatches: mm,
+          bulgeType: "dna",
+          bulgePos: b,
+          mmPositions: mmPos,
+          alignedGuide: `${guide.slice(0, b)}-${guide.slice(b)}`,
+          alignedTarget: `${target}-`,
+        };
+      }
+    }
+
+    return best;
+  }
 
   for (let b = 1; b < L - 1; b++) {
     let mm = 0;
@@ -1079,6 +1147,7 @@ function screenSitesWithSeedIndex(
         }
       }
 
+      const casSpec = CAS_ENZYMES[cas] ?? spec;
       let finalMm = mm;
       let finalMmPos = mmPositions;
       let bulgeType: "none" | "dna" | "rna" = "none";
@@ -1088,7 +1157,12 @@ function screenSitesWithSeedIndex(
 
       if (mm > maxMm) {
         if (!allowBulge) continue;
-        const bulge = detect1bpBulgeTs(guideSpacer, site.spacer, Math.min(2, maxMm));
+        const bulge = detect1bpBulgeTs(
+          guideSpacer,
+          site.spacer,
+          Math.min(2, maxMm),
+          casSpec.pamSide,
+        );
         if (!bulge) continue;
         finalMm = bulge.mismatches;
         finalMmPos = bulge.mmPositions;
@@ -1103,7 +1177,6 @@ function screenSitesWithSeedIndex(
         if (exactCanonicalSeen === 1) continue;
       }
 
-      const casSpec = CAS_ENZYMES[cas] ?? spec;
       const mitScore = computeMitHitScore(finalMmPos, L, site.pamClass, bulgeType, casSpec.pamSide);
       const cfdScore = computeAlignedCfdHitScore(
         alignedGuide,
@@ -1470,9 +1543,13 @@ function parseGGGenomeGuideReport(
         // and the target mRNA's 3' PFS lies immediately downstream at snippet[matchEnd].
         if (strand !== -1) continue;
         pam = snippet.slice(matchEnd, matchEnd + 1) || "N";
-      } else if (strand === 1) {
+      } else if (strand === -1) {
+        // Against genomic DNA, a "-" strand match aligns RC(crRNA) to the forward genomic strand (sense mRNA 5'->3'),
+        // so its 3' PFS lies immediately downstream at snippet[matchEnd].
         pam = snippet.slice(matchEnd, matchEnd + 1) || "N";
       } else {
+        // Against genomic DNA, a "+" strand match aligns the antisense crRNA to the forward genomic strand,
+        // so an antisense-strand sense mRNA target has its 3' PFS upstream of matchStart (reverse-complemented).
         const up = snippet.slice(Math.max(0, matchStart - 1), matchStart);
         pam = up ? reverseComplement(up, false) : "N";
       }

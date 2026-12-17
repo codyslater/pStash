@@ -25,17 +25,36 @@ export interface PrimerOrderExportOptions {
 
 const WELL_ROWS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
 
+const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+
+function neutralizeSpreadsheetFormula(str: string): string {
+  return FORMULA_TRIGGER_RE.test(str) ? `'${str}` : str;
+}
+
 function escapeCsvCell(value: string | number | undefined): string {
-  const str = value === undefined ? "" : String(value);
-  if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
-    return `"${str.replace(/"/g, '""')}"`;
+  if (value === undefined) return "";
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
   }
-  return str;
+  const safe = neutralizeSpreadsheetFormula(value);
+  if (safe.includes(",") || safe.includes('"') || safe.includes("\n") || safe.includes("\r")) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
 }
 
 function escapeTsvCell(value: string | number | undefined): string {
-  const str = value === undefined ? "" : String(value);
-  return str.replace(/[\t\r\n]+/g, " ");
+  if (value === undefined) return "";
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
+  }
+  const safe = neutralizeSpreadsheetFormula(value);
+  return safe.replace(/[\t\r\n]+/g, " ");
+}
+
+function formatCsvFixedNumber(value: number | undefined, decimals = 1): string {
+  if (value === undefined || !Number.isFinite(value)) return "";
+  return value.toFixed(decimals);
 }
 
 /**
@@ -238,8 +257,8 @@ export function exportPrimerOrder(
         escapeCsvCell(e.length || e.sequence.length),
         escapeCsvCell(mapScaleForVendor(e.scale, "genscript")),
         escapeCsvCell(mapGenScriptPurification(e.purification)),
-        escapeCsvCell(e.tm !== undefined ? e.tm.toFixed(1) : ""),
-        escapeCsvCell(e.gcPercent !== undefined ? e.gcPercent.toFixed(1) : ""),
+        formatCsvFixedNumber(e.tm, 1),
+        formatCsvFixedNumber(e.gcPercent, 1),
       ].join(","),
     );
   }

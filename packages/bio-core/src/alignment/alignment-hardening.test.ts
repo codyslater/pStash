@@ -655,6 +655,120 @@ describe("Hardening regressions — 3. pairwise.ts", () => {
     });
     expect(nAln.score).toBeLessThanOrEqual(0);
   });
+
+  it("H4.3: bridges >25% (600 bp in 2,000 bp) deletions & insertions in circular and linear verifyWholePlasmid and direct alignPairwise", () => {
+    const refSeq = deterministicSeq(2000, 3030);
+    const delStart = 700;
+    const delLen = 600;
+    const delSeq = refSeq.slice(0, delStart) + refSeq.slice(delStart + delLen); // 1,400 bp (30% deleted)
+
+    // 1. Circular 2,000 bp plasmid with 600 bp internal deletion (rotated & RC)
+    const circularConstruct = makeConstruct({
+      name: "Circ2kDel600",
+      topology: "circular",
+      sequence: refSeq,
+    });
+    const rotatedDel = delSeq.slice(400) + delSeq.slice(0, 400);
+    const rcRotatedDel = reverseComplement(rotatedDel, false);
+
+    const circReport = verifyWholePlasmid(
+      circularConstruct,
+      [{ id: "circ-del-600", sequence: rcRotatedDel }],
+      { verificationMode: "consensus" },
+    );
+    expect(circReport.status).toBe("mismatches");
+    expect(circReport.coveragePercent).toBe(100);
+    expect(circReport.variants).toHaveLength(1);
+    expect(circReport.variants[0].type).toBe("deletion");
+    expect(circReport.variants[0].refBase.length).toBe(600);
+
+    // 2. Linear 2,000 bp plasmid with 600 bp internal deletion
+    const linearConstruct = makeConstruct({
+      name: "Lin2kDel600",
+      topology: "linear",
+      sequence: refSeq,
+    });
+    const linReport = verifyWholePlasmid(
+      linearConstruct,
+      [{ id: "lin-del-600", sequence: delSeq }],
+      { verificationMode: "consensus" },
+    );
+    expect(linReport.status).toBe("mismatches");
+    expect(linReport.coveragePercent).toBe(100);
+    expect(linReport.variants).toHaveLength(1);
+    expect(linReport.variants[0].type).toBe("deletion");
+    expect(linReport.variants[0].refBase.length).toBe(600);
+
+    // 3. Circular 2,000 bp plasmid with 600 bp internal insertion
+    const insPayload = deterministicSeq(600, 3031);
+    const insSeq = refSeq.slice(0, 1000) + insPayload + refSeq.slice(1000);
+    const insReport = verifyWholePlasmid(
+      circularConstruct,
+      [{ id: "circ-ins-600", sequence: insSeq.slice(500) + insSeq.slice(0, 500) }],
+      { verificationMode: "consensus" },
+    );
+    expect(insReport.status).toBe("mismatches");
+    expect(insReport.coveragePercent).toBe(100);
+    expect(insReport.variants).toHaveLength(1);
+    expect(insReport.variants[0].type).toBe("insertion");
+    expect(insReport.variants[0].readBase.length).toBe(600);
+
+    // 4. Direct alignPairwise without explicit bandWidth on >25% deletion (verifies flanking-cluster lenDiffHint + prevScore escalation)
+    const directCircular = alignPairwise(refSeq, rotatedDel, {
+      mode: "semi_global",
+      autoOrient: true,
+      circularReference: true,
+    });
+    expect(directCircular.mismatches).toBe(0);
+    expect(directCircular.variants).toHaveLength(1);
+    expect(directCircular.variants[0].type).toBe("deletion");
+    expect(directCircular.variants[0].refBase.length).toBe(600);
+
+    const directLinear = alignPairwise(refSeq, delSeq, {
+      mode: "semi_global",
+      autoOrient: false,
+      circularReference: false,
+    });
+    expect(directLinear.mismatches).toBe(0);
+    expect(directLinear.variants).toHaveLength(1);
+    expect(directLinear.variants[0].type).toBe("deletion");
+    expect(directLinear.variants[0].refBase.length).toBe(600);
+
+    // 5. Semi-global alignment bridges a 400 bp deletion with 220 bp left flank in 2,000 bp linear ref
+    const shortFlankDel = refSeq.slice(0, 220) + refSeq.slice(620);
+    const escalated = alignPairwise(refSeq, shortFlankDel, {
+      mode: "semi_global",
+      autoOrient: false,
+      circularReference: false,
+    });
+    expect(escalated.mismatches).toBe(0);
+    expect(escalated.variants).toHaveLength(1);
+    expect(escalated.variants[0].refBase.length).toBe(400);
+
+    // 6. Two-stage widerBand*3 escalation when flanking clusters are absent (lenDiff > 25% of 1,400 bp)
+    const ref1400 = deterministicSeq(1400, 3032);
+    const blkA = ref1400.slice(0, 320); // diag 0 (only 11-mer cluster)
+    const blkB = ref1400
+      .slice(512, 760)
+      .split("")
+      .map((b, idx, arr) => (idx >= 10 && idx < arr.length - 10 && idx % 10 === 0 ? flipBase(b) : b))
+      .join(""); // +192 del (touches stage-1 band edge, no 11-mers)
+    const blkC = ref1400
+      .slice(928, 1400)
+      .split("")
+      .map((b, idx, arr) => (idx >= 10 && idx < arr.length - 10 && idx % 10 === 0 ? flipBase(b) : b))
+      .join(""); // +168 del -> diag +360 (bridged by stage-2 192*3=576)
+    const twoStage = alignPairwise(ref1400, blkA + blkB + blkC, {
+      mode: "semi_global",
+      autoOrient: false,
+      circularReference: false,
+    });
+    expect(twoStage.deletions).toBe(360);
+    expect(
+      twoStage.variants.filter((v) => v.type === "deletion" && v.refBase.length >= 160),
+    ).toHaveLength(2);
+    expect(twoStage.identityPercent).toBeGreaterThan(68);
+  });
 });
 
 describe("Hardening regressions — 4. variant-classifier.ts", () => {

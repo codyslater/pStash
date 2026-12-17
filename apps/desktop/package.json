@@ -14,13 +14,14 @@
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "dev": "tauri dev",
-    "build": "tauri build",
-    "build:mac": "tauri build --bundles app,dmg",
-    "build:mac:universal": "tauri build --target universal-apple-darwin --bundles app,dmg",
-    "build:win": "tauri build --bundles msi,nsis",
-    "build:linux": "tauri build --bundles deb,appimage",
-    "check": "cargo check --manifest-path src-tauri/Cargo.toml"
+    "build:desktop-resources": "npm --prefix ../.. run build:desktop-resources",
+    "dev": "npm run build:desktop-resources && tauri dev",
+    "build": "npm run build:desktop-resources && tauri build",
+    "build:mac": "npm run build:desktop-resources && tauri build --bundles app,dmg",
+    "build:mac:universal": "npm run build:desktop-resources && tauri build --target universal-apple-darwin --bundles app,dmg",
+    "build:win": "npm run build:desktop-resources && tauri build --bundles msi,nsis",
+    "build:linux": "npm run build:desktop-resources && tauri build --bundles deb,appimage",
+    "check": "npm run build:desktop-resources && cargo check --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

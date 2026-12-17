@@ -2958,21 +2958,57 @@ export function registerAllTools(
       try {
         const list = vault.listConstructs();
         const constructs: Construct[] = [];
+        const seenIds = new Set<string>();
+        const addConstruct = (c: Construct) => {
+          if (!seenIds.has(c.id)) {
+            seenIds.add(c.id);
+            constructs.push(c);
+          }
+        };
+
+        const backbone =
+          args.backboneNameOrPath !== undefined
+            ? vault.loadConstruct(args.backboneNameOrPath).construct
+            : undefined;
+        const insert =
+          args.insertNameOrPath !== undefined
+            ? vault.loadConstruct(args.insertNameOrPath).construct
+            : undefined;
+
+        if (args.backboneNameOrPath !== undefined && !backbone) {
+          throw new Error(`Backbone construct "${args.backboneNameOrPath}" could not be loaded.`);
+        }
+        if (args.insertNameOrPath !== undefined && !insert) {
+          throw new Error(`Insert construct "${args.insertNameOrPath}" could not be loaded.`);
+        }
+
+        if (backbone) addConstruct(backbone);
+        if (insert) addConstruct(insert);
+
+        const lowerPrompt = args.prompt.toLowerCase();
         for (const item of list.slice(0, 40)) {
           try {
             const ref =
               item.recordCount > 1 ? `${item.relativePath}#${item.recordIndex}` : item.relativePath;
-            constructs.push(vault.loadConstruct(ref).construct);
+            addConstruct(vault.loadConstruct(ref).construct);
           } catch {
             // skip
           }
         }
-        const backbone = args.backboneNameOrPath
-          ? vault.loadConstruct(args.backboneNameOrPath).construct
-          : undefined;
-        const insert = args.insertNameOrPath
-          ? vault.loadConstruct(args.insertNameOrPath).construct
-          : undefined;
+        for (const item of list.slice(40)) {
+          if (
+            lowerPrompt.includes(item.name.toLowerCase()) ||
+            lowerPrompt.includes(item.id.toLowerCase())
+          ) {
+            try {
+              const ref =
+                item.recordCount > 1 ? `${item.relativePath}#${item.recordIndex}` : item.relativePath;
+              addConstruct(vault.loadConstruct(ref).construct);
+            } catch {
+              // skip
+            }
+          }
+        }
         const oligos = vault.readOligos();
 
         const composed = composeCloningPlan({
@@ -3146,16 +3182,18 @@ export function registerAllTools(
           return okResult({ ok: true, ...pulled });
         }
         if (args.action === "sheets_export_vault") {
-          const constructs = vault
-            .listConstructs()
-            .slice(0, 100)
-            .map((item) => {
+          const constructs: Construct[] = [];
+          for (const item of vault.listConstructs().slice(0, 100)) {
+            try {
               const ref =
                 item.recordCount > 1
                   ? `${item.relativePath}#${item.recordIndex}`
                   : item.relativePath;
-              return vault.loadConstruct(ref).construct;
-            });
+              constructs.push(vault.loadConstruct(ref).construct);
+            } catch {
+              // Skip unreadable or malformed construct files cleanly
+            }
+          }
           const rows = buildPlasmidSheetRows(constructs);
           const sheet = args.spreadsheetId
             ? await client.appendGoogleSheetRows(args.spreadsheetId, args.range, rows.slice(1))
@@ -3446,7 +3484,12 @@ export function registerAllTools(
           }
           return okResult({ ok: true, ...fitDoseResponse4PL(args.dosePoints) });
         }
-        return okResult({ ok: true, ...analyzeGrowthCurve(args.growthPoints ?? []) });
+        if (!args.growthPoints || args.growthPoints.length === 0) {
+          throw new Error(
+            "growth_curve requires a non-empty `growthPoints` array (provide timeHours/od600 points).",
+          );
+        }
+        return okResult({ ok: true, ...analyzeGrowthCurve(args.growthPoints) });
       } catch (err) {
         return errResult(err);
       }
