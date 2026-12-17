@@ -7,9 +7,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const DEFAULT_WS_BRIDGE_PORT: u16 = 47821;
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns `true` only for loopback browser origins (`localhost`, `127.0.0.1`, `[::1]`)
 /// and Tauri WebView origins (`tauri://localhost`, `https://tauri.localhost`).
@@ -66,7 +69,18 @@ pub fn is_allowed_ws_origin(origin: &str) -> bool {
 #[derive(Debug, Clone)]
 struct BroadcastEnvelope {
     sender_id: u64,
+    target_client_id: Option<u64>,
     payload: String,
+}
+
+struct ConnectedClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectedClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,20 +150,40 @@ impl BridgeState {
         self.tx
             .send(BroadcastEnvelope {
                 sender_id: 0,
+                target_client_id: None,
                 payload,
             })
             .unwrap_or(0)
     }
 }
 
-/// Starts the local loopback WebSocket hub (`ws://127.0.0.1:47821`) that relays
-/// `SyncEvent` payloads between `pstash` CLI, MCP servers, and the Desktop WebView,
+async fn bind_ws_listener_with_fallback(requested_port: u16) -> Result<TcpListener, std::io::Error> {
+    if requested_port == 0 {
+        return TcpListener::bind("127.0.0.1:0").await;
+    }
+    let mut last_err = None;
+    for offset in 0..=10u16 {
+        if let Some(p) = requested_port.checked_add(offset) {
+            let addr = format!("127.0.0.1:{}", p);
+            match TcpListener::bind(&addr).await {
+                Ok(l) => return Ok(l),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+    match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => Ok(l),
+        Err(e) => Err(last_err.unwrap_or(e)),
+    }
+}
+
+/// Starts the local loopback WebSocket hub (`ws://127.0.0.1:47821` with fallback on collision)
+/// that relays `SyncEvent` payloads between `pstash` CLI, MCP servers, and the Desktop WebView,
 /// while also emitting Tauri `"pstash://sync"` events.
 pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
     let port = state.port;
     tauri::async_runtime::spawn(async move {
-        let addr = format!("127.0.0.1:{}", port);
-        let listener = match TcpListener::bind(&addr).await {
+        let listener = match bind_ws_listener_with_fallback(port).await {
             Ok(l) => {
                 if let Ok(local_addr) = l.local_addr() {
                     state.set_bound_port(local_addr.port());
@@ -159,8 +193,8 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
             }
             Err(err) => {
                 eprintln!(
-                    "[pstash-ws-bridge] Could not bind {} (another instance may be running): {}",
-                    addr, err
+                    "[pstash-ws-bridge] Could not bind loopback WS listener starting at port {}: {}",
+                    port, err
                 );
                 return;
             }
@@ -188,22 +222,30 @@ pub fn start_ws_bridge(app: AppHandle, state: Arc<BridgeState>) {
 async fn accept_checked_ws(
     stream: TcpStream,
 ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
-    tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
-        if let Some(origin_val) = req.headers().get("origin") {
-            let allowed = origin_val
-                .to_str()
-                .map(is_allowed_ws_origin)
-                .unwrap_or(false);
-            if !allowed {
-                let mut err_resp = ErrorResponse::new(Some(
-                    "Forbidden: non-localhost WebSocket Origin rejected".to_string(),
-                ));
-                *err_resp.status_mut() = StatusCode::FORBIDDEN;
-                return Err(err_resp);
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_FRAME_BYTES);
+
+    tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        |req: &Request, resp: Response| {
+            if let Some(origin_val) = req.headers().get("origin") {
+                let allowed = origin_val
+                    .to_str()
+                    .map(is_allowed_ws_origin)
+                    .unwrap_or(false);
+                if !allowed {
+                    let mut err_resp = ErrorResponse::new(Some(
+                        "Forbidden: non-localhost WebSocket Origin rejected".to_string(),
+                    ));
+                    *err_resp.status_mut() = StatusCode::FORBIDDEN;
+                    return Err(err_resp);
+                }
             }
-        }
-        Ok(resp)
-    })
+            Ok(resp)
+        },
+        Some(cfg),
+    )
     .await
 }
 
@@ -219,15 +261,22 @@ async fn handle_client_connection(
     };
 
     state.connected_clients.fetch_add(1, Ordering::Relaxed);
+    let _client_guard = ConnectedClientGuard {
+        counter: Arc::clone(&state.connected_clients),
+    };
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut rx = state.tx.subscribe();
 
-    // Forward broadcast messages from other clients to this WebSocket connection
+    // Forward broadcast messages from other clients (or targeted replies) to this WebSocket connection
     let send_task = tauri::async_runtime::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(env) => {
-                    if env.sender_id == client_id {
+                    if let Some(target_id) = env.target_client_id {
+                        if target_id != client_id {
+                            continue;
+                        }
+                    } else if env.sender_id == client_id {
                         continue;
                     }
                     if ws_sender.send(Message::Text(env.payload.into())).await.is_err() {
@@ -260,11 +309,12 @@ async fn handle_client_connection(
                         state.cache_ui_snapshot(text.clone());
                     }
 
-                    // If an MCP/CLI client requests live UI state, immediately send cached snapshot
+                    // If an MCP/CLI client requests live UI state, route cached snapshot ONLY to requesting client
                     if ev_type == "ui.state.request" {
                         if let Some(cached) = state.get_cached_ui_snapshot() {
                             let _ = state.tx.send(BroadcastEnvelope {
                                 sender_id: 0,
+                                target_client_id: Some(client_id),
                                 payload: cached,
                             });
                         }
@@ -273,6 +323,7 @@ async fn handle_client_connection(
                     // Relay to all other connected WebSocket clients (including apps/web App.tsx)
                     let _ = state.tx.send(BroadcastEnvelope {
                         sender_id: client_id,
+                        target_client_id: None,
                         payload: text.clone(),
                     });
 
@@ -303,7 +354,6 @@ async fn handle_client_connection(
     }
 
     send_task.abort();
-    state.connected_clients.fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Returns live status (actual bound port, URL, and counters) of the local WebSocket sync hub.
@@ -388,5 +438,27 @@ mod tests {
         let status = state.status();
         assert_eq!(status.port, 49123);
         assert_eq!(status.url, "ws://127.0.0.1:49123");
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_falls_back_when_port_is_occupied_and_raii_guard_decrements() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied");
+        let port = occupied.local_addr().unwrap().port();
+        let fallback = bind_ws_listener_with_fallback(port)
+            .await
+            .expect("fallback bind should succeed");
+        let fallback_port = fallback.local_addr().unwrap().port();
+        assert_ne!(fallback_port, port);
+        drop(fallback);
+        drop(occupied);
+
+        let counter = Arc::new(AtomicUsize::new(1));
+        {
+            let _g = ConnectedClientGuard {
+                counter: Arc::clone(&counter),
+            };
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

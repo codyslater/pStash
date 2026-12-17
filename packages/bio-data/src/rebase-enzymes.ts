@@ -22,6 +22,8 @@ export interface RestrictionEnzyme {
   recognitionSeq: string;
   topCutOffset: number;
   bottomCutOffset: number;
+  upstreamTopCutOffset?: number;
+  upstreamBottomCutOffset?: number;
   overhangType: OverhangType;
   enzymeClass: EnzymeClass;
   isPalindromic: boolean;
@@ -489,7 +491,7 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["BspDI", "ATCGAT", 2, 4, "TypeII", "B-B", "rCutSmart", 37, 65, "N", true],
   ["Bsa29I", "ATCGAT", 2, 4, "TypeII", "B-B", "rCutSmart", 37, 65, "S", false],
   ["Bsp68I", "TCGCGA", 3, 3, "TypeII", "B-B", "rCutSmart", 37, 65, "T", false],
-  ["RruI", "AGTACT", 3, 3, "TypeII", "---", "rCutSmart", 37, 80, "S", false],
+  ["RruI", "TCGCGA", 3, 3, "TypeII", "B-B", "rCutSmart", 37, 80, "S", false],
   ["Cfr9I", "CCCGGG", 1, 5, "TypeII", "--I", "rCutSmart", 37, 65, "T", false],
   ["TspMI", "CCCGGG", 1, 5, "TypeII", "--I", "rCutSmart", 75, undefined, "N", false],
   ["Ecl136II", "GAGCTC", 3, 3, "TypeII", "---", "rCutSmart", 37, 65, "T", false],
@@ -745,7 +747,7 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["RgaI", "GCGATCGC", 5, 3, "TypeII", "--B", "rCutSmart", 37, 80, "S", false],
   ["RigI", "GGCCGGCC", 6, 2, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["RseI", "CAYNNNNRTG", 5, 5, "TypeII", "---", "rCutSmart", 37, 80, "S", false],
-  ["SgeI", "CNNG", 13, 17, "TypeIIS", "---", "rCutSmart", 37, 65, "S", false],
+  ["SgeI", "CNNG", 13, 17, "TypeIIS", "--R", "rCutSmart", 37, 65, "S", false],
   ["Sse8647I", "AGGWCCT", 2, 5, "TypeII", "-B-", "rCutSmart", 37, 65, "K", false],
   ["SsiI", "CCGC", 1, 3, "TypeII", "--B", "rCutSmart", 37, 65, "T", false],
   ["SspMI", "CTAG", 1, 3, "TypeII", "---", "rCutSmart", 37, 65, "S", false],
@@ -755,6 +757,12 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["VneI", "GTGCAC", 1, 5, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["ZrmI", "AGTACT", 3, 3, "TypeII", "---", "rCutSmart", 37, 80, "S", false],
 ];
+
+const TYPE_IIB_UPSTREAM_CUTS: Readonly<Record<string, readonly [number, number]>> = {
+  AjuI: [-7, -12],
+  AloI: [-7, -12],
+  BplI: [-8, -13],
+};
 
 /**
  * Build canonical RestrictionEnzyme[] with exact derived `isPalindromic`,
@@ -816,6 +824,11 @@ export const REBASE_ENZYMES: RestrictionEnzyme[] = (() => {
     }
     if (nickingStrand !== undefined) {
       enzyme.nickingStrand = nickingStrand;
+    }
+    const upstream = TYPE_IIB_UPSTREAM_CUTS[name];
+    if (upstream) {
+      enzyme.upstreamTopCutOffset = upstream[0];
+      enzyme.upstreamBottomCutOffset = upstream[1];
     }
 
     return enzyme;

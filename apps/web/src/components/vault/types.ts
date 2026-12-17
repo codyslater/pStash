@@ -7,7 +7,15 @@ import type {
 
 export type SidebarTab = "vault" | "oligos" | "notes";
 
-export type ConstructExportFormat = "dna" | "gb" | "ape" | "fasta" | "pstash" | "svg";
+export type ConstructExportFormat =
+  | "dna"
+  | "gb"
+  | "ape"
+  | "fasta"
+  | "embl"
+  | "gff3"
+  | "pstash"
+  | "svg";
 
 export interface LabNote {
   id: string;
@@ -43,6 +51,10 @@ export interface LeftSidebarRailProps {
   onToggleTopology?: (id: string) => void;
   onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
   onOpenMigrationWizard: () => void;
+  vaultFolderPath?: string | null;
+  diskSourcesByConstructId?: Record<string, { path: string; format: string; recordIndex: number; recordName: string }>;
+  onOpenVaultFolder?: () => void;
+  onSaveConstructToDisk?: (constructId: string) => void;
   onAddOligo: (oligo: Primer) => void;
   onDeleteOligo: (id: string) => void;
   onSelectNote: (id: string) => void;
@@ -71,6 +83,10 @@ export interface VaultExplorerProps {
   onToggleTopology?: (id: string) => void;
   onExportConstruct: (construct: Construct, format: ConstructExportFormat) => void;
   onOpenMigrationWizard: () => void;
+  vaultFolderPath?: string | null;
+  diskSourcesByConstructId?: Record<string, { path: string; format: string; recordIndex: number; recordName: string }>;
+  onOpenVaultFolder?: () => void;
+  onSaveConstructToDisk?: (constructId: string) => void;
 }
 
 export interface OligoLibraryPanelProps {

@@ -1,19 +1,25 @@
 //! Ephemeral Loopback OAuth 2.0 PKCE Callback Listener for Google Workspace & Notion.
 //!
-//! Spawns a temporary `127.0.0.1:0` HTTP listener that captures the OAuth redirect code
-//! returned by the user's system browser, validates the CSRF `state` token, and exchanges
-//! the code + PKCE `code_verifier` for an access token via `reqwest`.
+//! Spawns a temporary `127.0.0.1:0` (or caller-specified `redirectPort`) HTTP listener that
+//! captures the OAuth redirect code returned by the user's system browser, validates the
+//! CSRF `state` token, and exchanges the code + PKCE `code_verifier` for an access token.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
-const MAX_CALLBACK_CONNECTIONS: usize = 15;
+const MAX_CALLBACK_CONNECTIONS: usize = 30;
 const OAUTH_TIMEOUT_SECS: u64 = 180;
+
+static OAUTH_GENERATION: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_OAUTH_CANCEL: Mutex<Option<(u64, watch::Sender<bool>)>> = Mutex::new(None);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +28,7 @@ pub struct OAuthPkceStartRequest {
     pub client_id: String,
     pub client_secret: Option<String>,
     pub scopes: Option<String>,
+    pub redirect_port: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +39,46 @@ pub struct OAuthPkceResult {
     pub refresh_token: Option<String>,
     pub expires_in: Option<u64>,
     pub redirect_uri: String,
+}
+
+struct OAuthRegistrationGuard {
+    generation: u64,
+}
+
+impl Drop for OAuthRegistrationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_OAUTH_CANCEL.lock() {
+            if let Some((gen, _)) = guard.as_ref() {
+                if *gen == self.generation {
+                    *guard = None;
+                }
+            }
+        }
+    }
+}
+
+/// Cancels any currently waiting loopback OAuth listener so its port is released immediately.
+#[tauri::command]
+pub fn oauth_pkce_cancel() -> bool {
+    if let Ok(mut guard) = ACTIVE_OAUTH_CANCEL.lock() {
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(true);
+            return true;
+        }
+    }
+    false
+}
+
+fn register_active_oauth_listener() -> (watch::Receiver<bool>, OAuthRegistrationGuard) {
+    let gen = OAUTH_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(false);
+    if let Ok(mut guard) = ACTIVE_OAUTH_CANCEL.lock() {
+        if let Some((_, prev_tx)) = guard.take() {
+            let _ = prev_tx.send(true);
+        }
+        *guard = Some((gen, tx));
+    }
+    (rx, OAuthRegistrationGuard { generation: gen })
 }
 
 fn generate_random_urlsafe(byte_len: usize) -> Result<String, String> {
@@ -95,6 +142,25 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn extract_request_method(request_line: &str) -> &str {
+    request_line.split_whitespace().next().unwrap_or("")
+}
+
 fn extract_request_path(request_line: &str) -> &str {
     let raw_target = request_line.split_whitespace().nth(1).unwrap_or("");
     raw_target
@@ -122,17 +188,62 @@ fn parse_query_params(request_line: &str) -> HashMap<String, String> {
 }
 
 fn build_callback_html_response(status_line: &str, heading: &str, detail: &str) -> String {
+    let clean_status: String = status_line
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+    let safe_heading = escape_html(heading);
+    let safe_detail = escape_html(detail);
     format!(
         "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style='font-family:system-ui;background:#0b0d12;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0'><div style='text-align:center'><h2>{}</h2><p>{}</p></div></body></html>",
-        status_line, heading, detail
+        clean_status, safe_heading, safe_detail
     )
 }
 
-/// Start an ephemeral loopback OAuth 2.0 listener, open system browser,
+async fn write_and_close(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
+    let _ = stream.write_all(payload).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+fn launch_system_browser(auth_url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg(auth_url)
+            .status()
+            .map_err(|e| format!("Failed to launch macOS browser via 'open': {}", e))?;
+        if !status.success() {
+            return Err(format!("macOS 'open' exited with status {}", status));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", auth_url])
+            .spawn()
+            .map_err(|e| format!("Failed to launch Windows browser via rundll32: {}", e))?;
+        Ok(())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(auth_url)
+            .spawn()
+            .map_err(|e| format!("Failed to launch Linux browser via xdg-open: {}", e))?;
+        Ok(())
+    }
+}
+
+/// Start an ephemeral (or configured `redirectPort`) loopback OAuth 2.0 listener, open system browser,
 /// wait up to 180 seconds for `/oauth/callback`, validate CSRF state, and exchange
 /// the authorization code + PKCE S256 verifier for an access token.
 #[tauri::command]
-pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceResult, String> {
+pub async fn oauth_pkce_login(
+    http_state: tauri::State<'_, crate::integrations::IntegrationHttpClient>,
+    req: OAuthPkceStartRequest,
+) -> Result<OAuthPkceResult, String> {
     let provider = req.provider.trim().to_ascii_lowercase();
     if provider != "google" && provider != "notion" {
         return Err("Unsupported OAuth provider (expected 'google' or 'notion')".to_string());
@@ -141,9 +252,16 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
         return Err("OAuth Client ID is required".to_string());
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0")
+    // Cancel any previous stalled OAuth listener before binding
+    let (mut cancel_rx, _reg_guard) = register_active_oauth_listener();
+    // Yield briefly so a superseded listener task drops its TcpListener if reusing redirectPort
+    tokio::task::yield_now().await;
+
+    let requested_port = req.redirect_port.unwrap_or(0);
+    let bind_addr = format!("127.0.0.1:{}", requested_port);
+    let listener = TcpListener::bind(&bind_addr)
         .await
-        .map_err(|e| format!("Failed to bind loopback OAuth listener: {}", e))?;
+        .map_err(|e| format!("Failed to bind loopback OAuth listener on {}: {}", bind_addr, e))?;
     let port = listener
         .local_addr()
         .map_err(|e| e.to_string())?
@@ -174,23 +292,9 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
         )
     };
 
-    // Open default browser on macOS/Linux/Windows without shell metacharacter splitting
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&auth_url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &auth_url])
-            .spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
-    }
+    launch_system_browser(&auth_url)?;
 
-    // Loop up to MAX_CALLBACK_CONNECTIONS within the 180s deadline, skipping non-callback requests like /favicon.ico
+    // Loop up to MAX_CALLBACK_CONNECTIONS within the 180s deadline, skipping non-GET/preflight/favicon requests
     let deadline = tokio::time::Instant::now() + Duration::from_secs(OAUTH_TIMEOUT_SECS);
     let mut auth_code: Option<String> = None;
 
@@ -201,8 +305,17 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
         }
         let remaining = deadline.saturating_duration_since(now);
 
-        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
-            .await
+        let accept_res = tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_ok() && *cancel_rx.borrow() {
+                    return Err("OAuth sign-in cancelled".to_string());
+                }
+                continue;
+            }
+            res = tokio::time::timeout(remaining, listener.accept()) => res,
+        };
+
+        let (mut stream, _) = accept_res
             .map_err(|_| "Timed out waiting for OAuth browser callback (180s)".to_string())?
             .map_err(|e| format!("OAuth callback accept error: {}", e))?;
 
@@ -215,11 +328,25 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
 
         let req_str = String::from_utf8_lossy(&buf[..n]);
         let first_line = req_str.lines().next().unwrap_or("");
-        let path = extract_request_path(first_line);
+        let method = extract_request_method(first_line);
 
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let preflight = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            write_and_close(&mut stream, preflight.as_bytes()).await;
+            continue;
+        }
+        if !method.eq_ignore_ascii_case("GET") {
+            let method_not_allowed =
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, OPTIONS\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nMethod Not Allowed";
+            write_and_close(&mut stream, method_not_allowed.as_bytes()).await;
+            continue;
+        }
+
+        let path = extract_request_path(first_line);
         if path != "/oauth/callback" {
-            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nNot Found";
-            let _ = stream.write_all(not_found.as_bytes()).await;
+            let not_found =
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nNot Found";
+            write_and_close(&mut stream, not_found.as_bytes()).await;
             continue;
         }
 
@@ -231,7 +358,7 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
                 "Authorization Failed",
                 "OAuth authorization was denied. You can close this tab and return to pStash.",
             );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_and_close(&mut stream, resp.as_bytes()).await;
             return Err(format!("OAuth denied: {}", err));
         }
 
@@ -241,7 +368,7 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
                 "Invalid OAuth State",
                 "State verification failed and this authorization attempt was aborted.",
             );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_and_close(&mut stream, resp.as_bytes()).await;
             return Err("OAuth state mismatch — possible CSRF attempt aborted".to_string());
         }
 
@@ -251,7 +378,7 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
                 "Missing Authorization Code",
                 "The OAuth callback did not include an authorization code.",
             );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            write_and_close(&mut stream, resp.as_bytes()).await;
             return Err("OAuth callback did not contain an authorization code".to_string());
         };
 
@@ -260,19 +387,18 @@ pub async fn oauth_pkce_login(req: OAuthPkceStartRequest) -> Result<OAuthPkceRes
             "Connected to pStash",
             "You can close this tab and return to pStash.",
         );
-        let _ = stream.write_all(ok_html.as_bytes()).await;
+        write_and_close(&mut stream, ok_html.as_bytes()).await;
         auth_code = Some(code);
         break;
     }
+
+    drop(listener);
 
     let code = auth_code.ok_or_else(|| {
         "Did not receive a valid /oauth/callback request before connection limit".to_string()
     })?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_state.client();
 
     let resp = if provider == "google" {
         let mut form = vec![
@@ -382,7 +508,6 @@ mod tests {
 
     #[test]
     fn computes_rfc7636_s256_challenge() {
-        // RFC 7636 Appendix B test vector
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = compute_s256_challenge(verifier);
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
@@ -403,5 +528,26 @@ mod tests {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
             assert!(seen.insert(token), "CSPRNG generated duplicate token");
         }
+    }
+
+    #[test]
+    fn html_escapes_callback_response_and_cancels_prior_listener() {
+        let html = build_callback_html_response(
+            "400 Bad Request\r\nX-Injected: bad",
+            "<script>alert(1)</script>",
+            "Error & \"quote\" 'single'",
+        );
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Error &amp; &quot;quote&quot; &#39;single&#39;"));
+        assert!(html.starts_with("HTTP/1.1 400 Bad RequestX-Injected: bad\r\n"));
+
+        let (rx1, _g1) = register_active_oauth_listener();
+        assert!(!*rx1.borrow());
+        let (rx2, _g2) = register_active_oauth_listener();
+        assert!(*rx1.borrow(), "Prior listener should be cancelled on re-register");
+        assert!(!*rx2.borrow());
+        assert!(oauth_pkce_cancel());
+        assert!(*rx2.borrow());
     }
 }

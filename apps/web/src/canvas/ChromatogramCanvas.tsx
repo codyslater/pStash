@@ -69,6 +69,10 @@ export interface ChromatogramCanvasProps {
   mixedPeaks?: ChromatogramMixedPeak[];
   referenceSequence?: string;
   referenceOffset?: number;
+  /** When explicitly set, skips prefix-matching heuristic (e.g. VerificationPanel pre-flipped RC traces). */
+  isPreOriented?: boolean;
+  /** Optional raw trace trim offset applied when alignment coordinates are relative to trimmed sequence. */
+  alignedOffset?: number;
   theme?: CanvasThemeMode;
   fontPreset?: FontPreset;
   colorBlindSafe?: boolean;
@@ -128,6 +132,8 @@ export const ChromatogramCanvas = forwardRef<
     mixedPeaks = [],
     referenceSequence,
     referenceOffset = 0,
+    isPreOriented,
+    alignedOffset,
     theme: themeMode = "dark",
     fontPreset,
     colorBlindSafe = false,
@@ -161,7 +167,21 @@ export const ChromatogramCanvas = forwardRef<
     return map;
   }, [mixedPeaks]);
 
-  // Compute trace length and true 98th-percentile peak amplitude across trimmed region
+  const resolvedPeaks = useMemo(() => {
+    if (trace.peakLocations && trace.peakLocations.length > 0) {
+      return trace.peakLocations;
+    }
+    const n = trace.sequence.length;
+    if (n === 0) return [];
+    let maxLen = 0;
+    for (const ch of CHANNELS) {
+      maxLen = Math.max(maxLen, trace.traces[ch]?.length ?? 0);
+    }
+    const span = Math.max(1, maxLen - 1);
+    return Array.from({ length: n }, (_, i) => Math.round(((i + 0.5) / n) * span));
+  }, [trace]);
+
+  // Compute trace length, true 2nd/98th percentile intensity bounds (including negative int16 baseline dips!)
   const traceStats = useMemo(() => {
     let maxLen = 0;
     for (const ch of CHANNELS) {
@@ -170,21 +190,25 @@ export const ChromatogramCanvas = forwardRef<
     }
     const totalSamples = Math.max(1, maxLen);
 
-    const peaks = trace.peakLocations;
+    const peaks = resolvedPeaks;
     const trimS = Math.max(0, Math.min(trace.sequence.length, trace.trimStart));
     const trimE = Math.max(trimS, Math.min(trace.sequence.length, trace.trimEnd));
 
     const samples: number[] = [];
+    let minValFound = 0;
     if (peaks.length > 0 && trimE > trimS) {
       // Sample called peak heights across the trimmed high-quality region
       for (let i = trimS; i < trimE && i < peaks.length; i++) {
         const s = peaks[i];
-        let peakMax = 0;
+        let peakMax = -Infinity;
         for (const ch of CHANNELS) {
-          const v = trace.traces[ch]?.[s] ?? 0;
-          if (v > peakMax) peakMax = v;
+          const v = trace.traces[ch]?.[s];
+          if (v !== undefined) {
+            if (v > peakMax) peakMax = v;
+            if (v < minValFound) minValFound = v;
+          }
         }
-        if (peakMax > 0) samples.push(peakMax);
+        if (peakMax > -Infinity) samples.push(peakMax);
       }
     }
 
@@ -192,27 +216,40 @@ export const ChromatogramCanvas = forwardRef<
     if (samples.length < 10) {
       const step = Math.max(1, Math.floor(totalSamples / 400));
       for (let s = 0; s < totalSamples; s += step) {
-        let localMax = 0;
+        let localMax = -Infinity;
         for (const ch of CHANNELS) {
-          const v = trace.traces[ch]?.[s] ?? 0;
-          if (v > localMax) localMax = v;
+          const v = trace.traces[ch]?.[s];
+          if (v !== undefined) {
+            if (v > localMax) localMax = v;
+            if (v < minValFound) minValFound = v;
+          }
         }
-        if (localMax > 0) samples.push(localMax);
+        if (localMax > -Infinity) samples.push(localMax);
+      }
+    } else {
+      const step = Math.max(1, Math.floor(totalSamples / 200));
+      for (let s = 0; s < totalSamples; s += step) {
+        for (const ch of CHANNELS) {
+          const v = trace.traces[ch]?.[s];
+          if (v !== undefined && v < minValFound) minValFound = v;
+        }
       }
     }
 
-    let p98 = 100;
+    let p98 = 1;
     if (samples.length > 0) {
       samples.sort((a, b) => a - b);
       const idx = Math.min(samples.length - 1, Math.floor(samples.length * 0.98));
-      p98 = samples[idx];
+      p98 = Math.max(0, samples[idx]);
     }
+    const minIntensity = Math.min(0, minValFound);
 
     return {
       totalSamples,
-      maxIntensity: Math.max(100, p98),
+      minIntensity,
+      maxIntensity: Math.max(1, p98 - minIntensity),
     };
-  }, [trace]);
+  }, [resolvedPeaks, trace]);
 
   // Build base-index -> reference base, reference coordinate & variant lookup map
   // Properly handles Mott-trimmed bounds, indel-tracking refCursor, and reverse-strand (-1) traces!
@@ -243,49 +280,62 @@ export const ChromatogramCanvas = forwardRef<
       const cleanAlnRead = alignment.alignedRead.replace(/-/g, "").toUpperCase();
       const isReverse = alignment.strand === -1;
 
-      // Detect whether alignment is already oriented in raw trace 5'->3' coordinates
-      // (e.g., forward reads or VerificationPanel-normalized RC alignments) vs raw bio-core RC orientation.
-      const directFullScore = countPrefixMatches(
-        cleanAlnRead,
-        upperTraceSeq.slice(alignment.readStart, alignment.readStart + 24)
-      );
-      const directTrimScore = countPrefixMatches(
-        cleanAlnRead,
-        upperTraceSeq.slice(
-          trimStart + alignment.readStart,
-          trimStart + alignment.readStart + 24
-        )
-      );
+      let needsRcFlip: boolean;
+      let forwardOffset: number;
+      let reverseEndAnchor = seqLen;
 
-      let rcFullScore = -1;
-      let rcTrimScore = -1;
-      if (isReverse) {
-        const fullSliceStart = Math.max(0, seqLen - alignment.readStart - 24);
-        const fullSliceEnd = Math.max(0, seqLen - alignment.readStart);
-        rcFullScore = countPrefixMatches(
+      if (isPreOriented !== undefined) {
+        needsRcFlip = isReverse && !isPreOriented;
+        forwardOffset = alignedOffset ?? 0;
+        reverseEndAnchor = seqLen - (alignedOffset ?? 0);
+      } else {
+        // Detect whether alignment is already oriented in raw trace 5'->3' coordinates vs raw bio-core RC orientation.
+        const directFullScore = countPrefixMatches(
           cleanAlnRead,
-          reverseComplement(upperTraceSeq.slice(fullSliceStart, fullSliceEnd))
+          upperTraceSeq.slice(alignment.readStart, alignment.readStart + 24)
+        );
+        const directTrimScore = countPrefixMatches(
+          cleanAlnRead,
+          upperTraceSeq.slice(
+            trimStart + alignment.readStart,
+            trimStart + alignment.readStart + 24
+          )
         );
 
-        const trimSliceStart = Math.max(0, trimEnd - alignment.readStart - 24);
-        const trimSliceEnd = Math.max(0, trimEnd - alignment.readStart);
-        rcTrimScore = countPrefixMatches(
-          cleanAlnRead,
-          reverseComplement(upperTraceSeq.slice(trimSliceStart, trimSliceEnd))
-        );
+        let rcFullScore = -1;
+        let rcTrimScore = -1;
+        if (isReverse) {
+          const fullSliceStart = Math.max(0, seqLen - alignment.readStart - 24);
+          const fullSliceEnd = Math.max(0, seqLen - alignment.readStart);
+          rcFullScore = countPrefixMatches(
+            cleanAlnRead,
+            reverseComplement(upperTraceSeq.slice(fullSliceStart, fullSliceEnd))
+          );
+
+          const trimSliceStart = Math.max(0, trimEnd - alignment.readStart - 24);
+          const trimSliceEnd = Math.max(0, trimEnd - alignment.readStart);
+          rcTrimScore = countPrefixMatches(
+            cleanAlnRead,
+            reverseComplement(upperTraceSeq.slice(trimSliceStart, trimSliceEnd))
+          );
+        }
+
+        const bestDirect = Math.max(directFullScore, directTrimScore);
+        const bestRc = Math.max(rcFullScore, rcTrimScore);
+        needsRcFlip = isReverse && bestRc > bestDirect;
+        forwardOffset = alignedOffset ?? (directTrimScore > directFullScore ? trimStart : 0);
+        reverseEndAnchor = rcTrimScore >= rcFullScore ? trimEnd : seqLen;
       }
-
-      const bestDirect = Math.max(directFullScore, directTrimScore);
-      const bestRc = Math.max(rcFullScore, rcTrimScore);
-      const needsRcFlip = isReverse && bestRc > bestDirect;
-      const forwardOffset = directTrimScore > directFullScore ? trimStart : 0;
-      const reverseEndAnchor = rcTrimScore >= rcFullScore ? trimEnd : seqLen;
 
       // For pre-oriented reverse alignments (already flipped to trace 5'->3'), refCursor walks backwards from refEnd - 1
       const refStep = isReverse && !needsRcFlip ? -1 : 1;
       let readCursor = alignment.readStart;
       let refCursor =
-        refStep === -1 ? Math.max(0, alignment.refEnd - 1) : alignment.refStart;
+        refStep === -1
+          ? alignment.wrapsOrigin && alignment.refEnd === 0 && refTotalLen > 0
+            ? refTotalLen - 1
+            : Math.max(0, alignment.refEnd - 1)
+          : alignment.refStart;
 
       for (let i = 0; i < alignment.alignedRead.length; i++) {
         const rb = alignment.alignedRead[i].toUpperCase();
@@ -373,6 +423,8 @@ export const ChromatogramCanvas = forwardRef<
     };
   }, [
     alignment,
+    alignedOffset,
+    isPreOriented,
     referenceOffset,
     referenceSequence,
     trace.qualities,
@@ -398,7 +450,7 @@ export const ChromatogramCanvas = forwardRef<
 
   // Initialize view at trimStart when trace changes
   useEffect(() => {
-    const startPeak = trace.peakLocations[Math.max(0, trace.trimStart - 2)] ?? 0;
+    const startPeak = resolvedPeaks[Math.max(0, trace.trimStart - 2)] ?? 0;
     cameraRef.current = {
       sampleStart: startPeak,
       samplesPerPx: 0.75,
@@ -433,6 +485,7 @@ export const ChromatogramCanvas = forwardRef<
 
   const propsRef = useRef({
     trace,
+    resolvedPeaks,
     theme,
     traceStats,
     mismatchList,
@@ -450,6 +503,7 @@ export const ChromatogramCanvas = forwardRef<
 
   propsRef.current = {
     trace,
+    resolvedPeaks,
     theme,
     traceStats,
     mismatchList,
@@ -575,16 +629,16 @@ export const ChromatogramCanvas = forwardRef<
       const visSampleEnd = Math.min(totalSamples - 1, Math.ceil(xToSample(width)) + 4);
 
       // 1. Trimmed low-quality region shading
-      if (p.showTrimRegions && p.trace.peakLocations.length > 0) {
+      if (p.showTrimRegions && p.resolvedPeaks.length > 0) {
         const trimLeftSample =
           p.trace.trimStart > 0
-            ? p.trace.peakLocations[
-                Math.min(p.trace.peakLocations.length - 1, p.trace.trimStart)
+            ? p.resolvedPeaks[
+                Math.min(p.resolvedPeaks.length - 1, p.trace.trimStart)
               ] ?? 0
             : 0;
         const trimRightSample =
           p.trace.trimEnd < p.trace.sequence.length
-            ? p.trace.peakLocations[Math.max(0, p.trace.trimEnd - 1)] ?? totalSamples
+            ? p.resolvedPeaks[Math.max(0, p.trace.trimEnd - 1)] ?? totalSamples
             : totalSamples;
 
         ctx.save();
@@ -622,15 +676,16 @@ export const ChromatogramCanvas = forwardRef<
       }
 
       // 2. Phred Quality Histogram Bars + Q20/Q30 Threshold Guides (behind traces)
-      const peaks = p.trace.peakLocations;
+      const peaks = p.resolvedPeaks;
       const quals = p.trace.qualities;
       const seq = p.trace.sequence;
       const maxQ = 60;
-      const qToY = (q: number) => traceBottom - (Math.min(maxQ, q) / maxQ) * (traceH * 0.92);
+      const qToY = (q: number) =>
+        traceBottom - (Math.max(0, Math.min(maxQ, q)) / maxQ) * (traceH * 0.92);
       const q20Y = qToY(20);
       const q30Y = qToY(30);
 
-      if (p.showQualityBars && peaks.length > 0) {
+      if (p.showQualityBars && peaks.length > 0 && quals.length > 0) {
         ctx.save();
         ctx.setLineDash([3, 4]);
         ctx.lineWidth = 1;
@@ -656,13 +711,13 @@ export const ChromatogramCanvas = forwardRef<
           const prevS = i > 0 ? peaks[i - 1] : s - 10;
           const nextS = i < peaks.length - 1 ? peaks[i + 1] : s + 10;
           const barW = Math.max(2, ((nextS - prevS) * 0.42) / cam.samplesPerPx);
-          const q = quals[i] ?? 0;
+          const q = Math.max(0, quals[i] ?? 0);
           const topY = qToY(q);
           const color =
             q >= 30 ? t.verificationOk : q >= 20 ? "#38BDF8" : t.verificationErr;
 
           ctx.fillStyle = withAlpha(color, t.mode === "dark" ? 0.14 : 0.12);
-          ctx.fillRect(x - barW / 2, topY, barW, traceBottom - topY);
+          ctx.fillRect(x - barW / 2, topY, barW, Math.max(0, traceBottom - topY));
         }
         ctx.restore();
       }
@@ -670,10 +725,11 @@ export const ChromatogramCanvas = forwardRef<
       // 3. 4-Dye Electropherogram Curves (using theme.traceDyes + (min, max) envelope decimation when samplesPerPx > 1.5!)
       const dyeColors = t.traceDyes;
       const yScale = (traceH * 0.88 * cam.gain) / p.traceStats.maxIntensity;
+      const minInt = p.traceStats.minIntensity;
 
       ctx.save();
       ctx.beginPath();
-      ctx.rect(0, traceTop, width, traceH + 2);
+      ctx.rect(0, traceTop - 2, width, traceH + 4);
       ctx.clip();
 
       const useEnvelope = cam.samplesPerPx > 1.5;
@@ -698,8 +754,8 @@ export const ChromatogramCanvas = forwardRef<
               if (v < minV) minV = v;
               if (v > maxV) maxV = v;
             }
-            const yMax = traceBottom - maxV * yScale;
-            const yMin = traceBottom - minV * yScale;
+            const yMax = traceBottom - (maxV - minInt) * yScale;
+            const yMin = traceBottom - (minV - minInt) * yScale;
             if (!started) {
               ctx.moveTo(px, yMax);
               if (yMin !== yMax) ctx.lineTo(px, yMin);
@@ -712,7 +768,7 @@ export const ChromatogramCanvas = forwardRef<
         } else {
           for (let s = visSampleStart; s <= visSampleEnd && s < arr.length; s++) {
             const x = sampleToX(s);
-            const y = traceBottom - arr[s] * yScale;
+            const y = traceBottom - (arr[s] - minInt) * yScale;
             if (!started) {
               ctx.moveTo(x, y);
               started = true;
@@ -979,7 +1035,10 @@ export const ChromatogramCanvas = forwardRef<
       const thumbStartFrac = cam.sampleStart / totalSamples;
       const thumbWidthFrac = Math.min(1, ((width - LEFT_GUTTER_W) * cam.samplesPerPx) / totalSamples);
       const thumbW = Math.max(18, thumbWidthFrac * scrubW);
-      const thumbX = Math.min(12 + scrubW - thumbW, 12 + thumbStartFrac * scrubW);
+      const thumbX = Math.max(
+        12,
+        Math.min(12 + scrubW - thumbW, 12 + thumbStartFrac * scrubW),
+      );
       traceRoundedRect(ctx, thumbX, scrubY, thumbW, 6, 3);
       ctx.fillStyle = scrubActive ? t.selectionHandle : t.selectionStroke;
       ctx.fill();
@@ -1062,7 +1121,7 @@ export const ChromatogramCanvas = forwardRef<
 
   const scrollToBase = useCallback(
     (baseIndex: number) => {
-      const peaks = propsRef.current.trace.peakLocations;
+      const peaks = propsRef.current.resolvedPeaks;
       const clamped = Math.max(0, Math.min(peaks.length - 1, baseIndex));
       const sample = peaks[clamped] ?? 0;
       const cam = cameraRef.current;
@@ -1109,7 +1168,7 @@ export const ChromatogramCanvas = forwardRef<
 
   const resetView = useCallback(() => {
     const startPeak =
-      propsRef.current.trace.peakLocations[
+      propsRef.current.resolvedPeaks[
         Math.max(0, propsRef.current.trace.trimStart - 2)
       ] ?? 0;
     cameraRef.current.targetSampleStart = startPeak;
@@ -1167,7 +1226,7 @@ export const ChromatogramCanvas = forwardRef<
   }, [scheduleRender, zoomBy]);
 
   const findNearestBase = useCallback((sample: number): number | null => {
-    const peaks = propsRef.current.trace.peakLocations;
+    const peaks = propsRef.current.resolvedPeaks;
     if (peaks.length === 0) return null;
     let lo = 0;
     let hi = peaks.length - 1;

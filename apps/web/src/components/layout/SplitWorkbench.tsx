@@ -123,7 +123,14 @@ function searchConstructMatches(
   if (rangeMatch) {
     const s = Math.max(1, Math.min(seqLen, Number(rangeMatch[1])));
     const e = Math.max(1, Math.min(seqLen, Number(rangeMatch[2])));
-    return [{ start: s - 1, end: e, wrapsOrigin: s > e, label: `bp ${s}..${e}` }];
+    return [
+      {
+        start: s - 1,
+        end: e,
+        wrapsOrigin: construct.topology === "circular" && s > e,
+        label: `bp ${s}..${e}`,
+      },
+    ];
   }
 
   const hits: FindMatch[] = [];
@@ -139,13 +146,16 @@ function searchConstructMatches(
         const seg = f.segments[0];
         const endSeg = f.segments[f.segments.length - 1];
         if (!seg || !endSeg) continue;
+        const hasWrappingSeg = f.segments.some((sg) => sg.start > sg.end);
         const key = `f:${seg.start}:${endSeg.end}`;
         if (!seenKeys.has(key)) {
           seenKeys.add(key);
           hits.push({
             start: seg.start,
             end: endSeg.end,
-            wrapsOrigin: f.segments.length > 1 && endSeg.end < seg.start,
+            wrapsOrigin:
+              construct.topology === "circular" &&
+              (hasWrappingSeg || endSeg.end < seg.start),
             label: `${f.name} (${f.type})`,
           });
         }
@@ -378,10 +388,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
     );
   }, [findBarOpen, construct, cutSites, findQuery, findMode, findRevComp, findIupac]);
 
-  // Jump to first match when query changes
+  // Jump to first match when query/matches update
   useEffect(() => {
     setFindIdx(0);
-    if (findMatches.length > 0) {
+    if (findBarOpen && findMatches.length > 0) {
       const first = findMatches[0];
       setSelection({
         start: first.start,
@@ -390,7 +400,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       });
       sequenceRef.current?.scrollToPosition(first.start, "smooth");
     }
-  }, [findQuery, findMode, findRevComp, findIupac, construct?.id]);
+  }, [
+    findBarOpen,
+    findQuery,
+    findMode,
+    findRevComp,
+    findIupac,
+    construct?.id,
+    cutSites,
+  ]);
 
   const jumpToFindMatch = useCallback(
     (nextIdx: number) => {
@@ -540,7 +558,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       const lastSeg = feature.segments[feature.segments.length - 1];
       if (!firstSeg || !lastSeg) return;
       setSelectedFeatureId(feature.id);
-      const wrapsOrigin = feature.segments.length > 1 && lastSeg.end < firstSeg.start;
+      const hasWrappingSeg = feature.segments.some((sg) => sg.start > sg.end);
+      const wrapsOrigin =
+        construct?.topology === "circular" &&
+        (hasWrappingSeg || lastSeg.end < firstSeg.start);
       setSelection({
         start: firstSeg.start,
         end: lastSeg.end,
@@ -548,7 +569,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       });
       sequenceRef.current?.scrollToPosition(firstSeg.start, "smooth");
     },
-    [setSelection, setSelectedFeatureId],
+    [construct?.topology, setSelection, setSelectedFeatureId],
   );
 
   const handleCutSiteClick = useCallback(
@@ -589,45 +610,52 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   const canvasMenuItems = useMemo<ContextMenuItem[]>(() => {
     if (!canvasMenu || !construct) return [];
     const items: ContextMenuItem[] = [];
+    const isProtein = construct.moleculeType === "protein";
+    const isRna = construct.moleculeType === "RNA";
+    const unit = isProtein ? "aa" : isRna ? "nt" : "bp";
 
     const activeRange = selection;
     const selectedSeq = activeRange
-      ? (activeRange.wrapsOrigin ?? activeRange.start > activeRange.end)
+      ? (activeRange.wrapsOrigin ??
+          (construct.topology === "circular" && activeRange.start > activeRange.end))
         ? sliceCircular(construct.sequence, activeRange.start, activeRange.end)
         : construct.sequence.slice(activeRange.start, activeRange.end)
       : "";
 
     if (selectedSeq) {
-      items.push(
-        {
-          id: "copy-sel",
-          label: `Copy Selected DNA (${selectedSeq.length} bp)`,
-          icon: <Copy className="w-3.5 h-3.5" />,
-          onSelect: () => void copyToClipboard(selectedSeq, `${selectedSeq.length} bp DNA`),
-        },
-        {
-          id: "copy-rc",
-          label: "Copy Reverse Complement",
-          icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
-          onSelect: () =>
-            void copyToClipboard(
-              reverseComplement(selectedSeq),
-              `${selectedSeq.length} bp RevComp`,
-            ),
-        },
-        {
-          id: "copy-aa",
-          label: "Copy Translation (Frame +1)",
-          icon: <Sparkles className="w-3.5 h-3.5" />,
-          onSelect: () => {
-            const aa = translateDna(selectedSeq, { frame: 0 });
-            void copyToClipboard(aa, `${aa.length} aa translation`);
+      items.push({
+        id: "copy-sel",
+        label: `Copy Selected ${isProtein ? "Protein" : isRna ? "RNA" : "DNA"} (${selectedSeq.length} ${unit})`,
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () =>
+          void copyToClipboard(selectedSeq, `${selectedSeq.length} ${unit}`),
+      });
+      if (!isProtein) {
+        items.push(
+          {
+            id: "copy-rc",
+            label: "Copy Reverse Complement",
+            icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
+            onSelect: () =>
+              void copyToClipboard(
+                reverseComplement(selectedSeq, isRna),
+                `${selectedSeq.length} ${unit} RevComp`,
+              ),
           },
-        },
-      );
+          {
+            id: "copy-aa",
+            label: "Copy Translation (Frame +1)",
+            icon: <Sparkles className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              const aa = translateDna(selectedSeq, { frame: 0 });
+              void copyToClipboard(aa, `${aa.length} aa translation`);
+            },
+          },
+        );
+      }
     }
 
-    if (construct.topology === "circular") {
+    if (construct.topology === "circular" && !isProtein) {
       const originTarget =
         canvasMenu.hit?.kind === "ring"
           ? canvasMenu.hit.bp
@@ -657,18 +685,21 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
         id: "sdm",
         label: "Site-Directed Mutagenesis (SDM)…",
         icon: <FlaskConical className="w-3.5 h-3.5" />,
+        disabled: isProtein,
         onSelect: () => openWizard("pcr_sdm", "sdm"),
       },
       {
         id: "crispr",
         label: "Design CRISPR gRNAs",
         icon: <Crosshair className="w-3.5 h-3.5" />,
+        disabled: isProtein,
         onSelect: () => setRightInspectorTab("crispr"),
       },
       {
         id: "flip",
         label: "Flip Construct (5'↔3' RevComp)",
         icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
+        disabled: isProtein,
         separatorBefore: true,
         onSelect: () => flipActiveConstruct(),
       },
@@ -679,7 +710,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
             ? "Convert to Linear"
             : "Convert to Circular",
         icon: <Dna className="w-3.5 h-3.5" />,
-        disabled: construct.moleculeType === "protein",
+        disabled: isProtein,
         onSelect: () => toggleTopology(construct.id),
       },
       {
@@ -731,7 +762,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
           type="file"
           multiple
           className="hidden"
-          accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pstash.json,.ab1,.fastq,.zip"
+          accept=".gb,.gbk,.gp,.dna,.rna,.prot,.ape,.fasta,.fa,.fna,.fas,.faa,.embl,.emb,.gff,.gff3,.xdna,.fastq,.fq,.fastq.gz,.fq.gz,.ab1,.abi,.fsa,.scf,.ztr,.json,.pstash.json,.zip"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
               void importFiles(e.target.files);

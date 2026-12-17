@@ -288,19 +288,44 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     }, [construct.features, seqLength]);
 
     const packedPrimers = useMemo(() => {
-      const items = construct.primers.map((p) => ({
-        id: p.id,
-        start: Math.min(p.start, p.end),
-        end: Math.max(p.start, p.end),
-        priority: 1,
-        data: p,
-      }));
+      const items: Array<{
+        id: string;
+        start: number;
+        end: number;
+        priority: number;
+        data: Primer;
+      }> = [];
+      for (const pr of construct.primers) {
+        if (construct.topology === "circular" && pr.start > pr.end) {
+          const spans = getLinearFeatureSpans(
+            { segments: [{ start: pr.start, end: pr.end }] },
+            seqLength
+          );
+          spans.forEach((sp, i) => {
+            items.push({
+              id: `${pr.id}:${i}`,
+              start: sp.start,
+              end: sp.end,
+              priority: 1,
+              data: pr,
+            });
+          });
+        } else {
+          items.push({
+            id: pr.id,
+            start: Math.min(pr.start, pr.end),
+            end: Math.max(pr.start, pr.end),
+            priority: 1,
+            data: pr,
+          });
+        }
+      }
       return packIntervalsIntoLanes(items, seqLength, {
         circular: false,
         minGapBp: 2,
         maxLanes: 3,
       });
-    }, [construct.primers, seqLength]);
+    }, [construct.primers, construct.topology, seqLength]);
 
     const visibleCutSites = useMemo(() => {
       if (!showEnzymes) return [];
@@ -475,13 +500,16 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             sel.wrapsOrigin
           );
           if (norm.length > 0) {
+            const resolvedEnd = norm.end === 0 && norm.length === len ? len : norm.end;
             const ranges: Array<{ s: number; e: number; drawLeftHandle: boolean; drawRightHandle: boolean }> =
               norm.wrapsOrigin
                 ? [
                     { s: norm.start, e: len, drawLeftHandle: true, drawRightHandle: false },
-                    { s: 0, e: norm.end, drawLeftHandle: false, drawRightHandle: true },
+                    ...(resolvedEnd > 0
+                      ? [{ s: 0, e: resolvedEnd, drawLeftHandle: false, drawRightHandle: true }]
+                      : []),
                   ]
-                : [{ s: norm.start, e: norm.end, drawLeftHandle: true, drawRightHandle: true }];
+                : [{ s: norm.start, e: resolvedEnd, drawLeftHandle: true, drawRightHandle: true }];
 
             ctx.save();
             for (const r of ranges) {
@@ -663,8 +691,19 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           const x = snapHairline(rawX, dpr);
           ctx.moveTo(x, backboneY - 7);
           ctx.lineTo(x, backboneY + 1);
-          const label = bp === 0 ? "1" : bp >= 10000 ? `${(bp / 1000).toFixed(1)}k` : `${bp}`;
-          ctx.fillText(label, rawX, backboneY - 8);
+          const label =
+            p.construct.sequence.length === 0
+              ? bp === 0
+                ? "0 bp"
+                : ""
+              : bp === 0
+                ? "1"
+                : bp >= 10000
+                  ? `${(bp / 1000).toFixed(1)}k`
+                  : `${bp}`;
+          if (label) {
+            ctx.fillText(label, rawX, backboneY - 8);
+          }
         }
         ctx.strokeStyle = t.ringTickMajor;
         ctx.lineWidth = 1.25;
@@ -674,7 +713,10 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         // 4. Packed Feature Lanes (arrowhead-offset ellipsized text + WCAG contrast!)
         const lanesTop = backboneY + 10;
         const laneCount = Math.max(1, p.packedFeatures.laneCount);
-        const primerReserve = p.showPrimers && p.packedPrimers.items.length > 0 ? 28 : 10;
+        const primerReserve =
+          !pub && p.showPrimers && p.packedPrimers.items.length > 0
+            ? 14 + Math.max(1, p.packedPrimers.laneCount) * 11
+            : 10;
         const availFeatureH = Math.max(24, height - lanesTop - primerReserve);
         const lanePitch = Math.min(24, Math.max(15, availFeatureH / laneCount));
         const barH = Math.max(11, lanePitch - 5);
@@ -946,8 +988,9 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       (factor: number, anchorBp?: number) => {
         const cam = cameraRef.current;
         const len = propsRef.current.seqLength;
-        const curSpan = Math.max(20, cam.targetEnd - cam.targetStart);
-        const nextSpan = Math.max(Math.min(40, len), Math.min(len, curSpan / factor));
+        const minSpan = Math.min(len, Math.max(1, Math.min(10, len)));
+        const curSpan = Math.max(minSpan, cam.targetEnd - cam.targetStart);
+        const nextSpan = Math.max(minSpan, Math.min(len, curSpan / factor));
         const anchor = anchorBp ?? (cam.targetStart + cam.targetEnd) / 2;
         const ratio = (anchor - cam.targetStart) / curSpan;
         let nextStart = anchor - ratio * nextSpan;
@@ -988,9 +1031,28 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         resetView,
         focusRange: (start: number, end: number) => {
           const len = propsRef.current.seqLength;
-          const pad = Math.max(20, Math.round((end - start) * 0.12));
-          cameraRef.current.targetStart = Math.max(0, start - pad);
-          cameraRef.current.targetEnd = Math.min(len, end + pad);
+          if (start > end && propsRef.current.construct.topology === "circular") {
+            const wrapLen = len - start + end;
+            if (wrapLen >= len * 0.65) {
+              cameraRef.current.targetStart = 0;
+              cameraRef.current.targetEnd = len;
+            } else if (len - start >= end) {
+              const pad = Math.max(20, Math.round((len - start) * 0.15));
+              cameraRef.current.targetStart = Math.max(0, start - pad);
+              cameraRef.current.targetEnd = len;
+            } else {
+              const pad = Math.max(20, Math.round(end * 0.15));
+              cameraRef.current.targetStart = 0;
+              cameraRef.current.targetEnd = Math.min(len, end + pad);
+            }
+            scheduleRender();
+            return;
+          }
+          const lo = Math.min(start, end);
+          const hi = Math.max(start, end);
+          const pad = Math.max(20, Math.round((hi - lo) * 0.12));
+          cameraRef.current.targetStart = Math.max(0, lo - pad);
+          cameraRef.current.targetEnd = Math.min(len, hi + pad);
           scheduleRender();
         },
       }),
@@ -1091,15 +1153,17 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             sel.wrapsOrigin
           );
           if (norm.length > 0) {
+            const len = propsRef.current.seqLength;
+            const resolvedEnd = norm.end === 0 && norm.length === len ? len : norm.end;
             const startX = bpToX(norm.start, width, cam);
-            const endX = bpToX(norm.end, width, cam);
+            const endX = bpToX(resolvedEnd, width, cam);
             if (Math.abs(x - startX) <= 8) {
               dragRef.current = {
                 mode: "resize-left",
                 startX: x,
                 anchorBp: bp,
                 origSelStart: norm.start,
-                origSelEnd: norm.end,
+                origSelEnd: resolvedEnd,
                 origWrapsOrigin: norm.wrapsOrigin,
                 origViewStart: cam.targetStart,
                 origViewEnd: cam.targetEnd,
@@ -1113,7 +1177,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
                 startX: x,
                 anchorBp: bp,
                 origSelStart: norm.start,
-                origSelEnd: norm.end,
+                origSelEnd: resolvedEnd,
                 origWrapsOrigin: norm.wrapsOrigin,
                 origViewStart: cam.targetStart,
                 origViewEnd: cam.targetEnd,
@@ -1127,7 +1191,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
                 startX: x,
                 anchorBp: bp,
                 origSelStart: norm.start,
-                origSelEnd: norm.end,
+                origSelEnd: resolvedEnd,
                 origWrapsOrigin: false,
                 origViewStart: cam.targetStart,
                 origViewEnd: cam.targetEnd,
@@ -1192,16 +1256,57 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             nextSel = { start: s, end: Math.max(s + 1, en), wrapsOrigin: false };
           } else if (drag.mode === "resize-left") {
             if (drag.origWrapsOrigin) {
-              const s = Math.max(drag.origSelEnd + 1, Math.min(len - 1, curBp));
-              nextSel = { start: s, end: drag.origSelEnd, wrapsOrigin: true };
+              if (curBp > drag.origSelEnd) {
+                nextSel = {
+                  start: clampBp(curBp, len),
+                  end: drag.origSelEnd,
+                  wrapsOrigin: true,
+                };
+              } else {
+                const s = Math.min(curBp, Math.max(0, drag.origSelEnd - 1));
+                nextSel = {
+                  start: clampBp(s, len),
+                  end: drag.origSelEnd,
+                  wrapsOrigin: false,
+                };
+              }
+            } else if (
+              propsRef.current.construct.topology === "circular" &&
+              curBp > drag.origSelEnd
+            ) {
+              nextSel = {
+                start: Math.min(len - 1, curBp),
+                end: drag.origSelEnd,
+                wrapsOrigin: true,
+              };
             } else {
               const s = Math.min(curBp, drag.origSelEnd - 1);
               nextSel = { start: clampBp(s, len), end: drag.origSelEnd, wrapsOrigin: false };
             }
           } else if (drag.mode === "resize-right") {
             if (drag.origWrapsOrigin) {
-              const en = Math.max(1, Math.min(drag.origSelStart - 1, curBp));
-              nextSel = { start: drag.origSelStart, end: en, wrapsOrigin: true };
+              if (curBp < drag.origSelStart) {
+                nextSel = {
+                  start: drag.origSelStart,
+                  end: Math.max(1, clampBp(curBp, len)),
+                  wrapsOrigin: true,
+                };
+              } else {
+                nextSel = {
+                  start: drag.origSelStart,
+                  end: Math.max(drag.origSelStart + 1, clampBp(curBp, len)),
+                  wrapsOrigin: false,
+                };
+              }
+            } else if (
+              propsRef.current.construct.topology === "circular" &&
+              curBp < drag.origSelStart
+            ) {
+              nextSel = {
+                start: drag.origSelStart,
+                end: Math.max(1, curBp),
+                wrapsOrigin: true,
+              };
             } else {
               const en = Math.max(curBp, drag.origSelStart + 1);
               nextSel = { start: drag.origSelStart, end: clampBp(en, len), wrapsOrigin: false };
@@ -1256,8 +1361,9 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             propsRef.current.construct.topology === "circular",
             sel.wrapsOrigin
           );
+          const resolvedEnd = norm.end === 0 && norm.length === len ? len : norm.end;
           const lx = bpToX(norm.start, width, cam);
-          const rx = bpToX(norm.end, width, cam);
+          const rx = bpToX(resolvedEnd, width, cam);
           if (Math.abs(x - lx) <= 8 || Math.abs(x - rx) <= 8) {
             canvas.style.cursor = "ew-resize";
           } else if (!norm.wrapsOrigin && x > lx + 8 && x < rx - 8) {

@@ -14,7 +14,7 @@ import { SyncBridge } from "./sync-bridge";
 import { ALL_TOOL_NAMES, registerAllTools } from "./tools/register-tools";
 import { VaultManager } from "./vault-io";
 
-export const MCP_SERVER_VERSION = "0.1.2" as const;
+export const MCP_SERVER_VERSION = "0.1.3" as const;
 
 export interface PStashMcpServerOptions {
   vaultDir?: string;
@@ -34,7 +34,7 @@ export interface PStashMcpServerInstance {
 }
 
 /**
- * Create a fully wired pStash `McpServer` instance with all 50 tools,
+ * Create a fully wired pStash `McpServer` instance with all 51 tools,
  * vault resources, and cloning/verification prompts registered.
  */
 export function createPStashMcpServer(

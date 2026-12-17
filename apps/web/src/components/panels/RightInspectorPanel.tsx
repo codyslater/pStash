@@ -71,7 +71,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
   }, [activeTab]);
 
   const verificationStatus =
-    construct.metadata.inventory?.sequenceVerified ?? "unverified";
+    construct?.metadata.inventory?.sequenceVerified ?? "unverified";
 
   const handleSimulateDigestInGel = (enzymes: string[]) => {
     setPendingGelEnzymes(enzymes);
@@ -113,7 +113,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
   };
 
   const renderBadge = (tabId: InspectorTab) => {
-    if (tabId === "features" && construct.features.length > 0) {
+    if (tabId === "features" && construct && construct.features.length > 0) {
       return (
         <span
           className={`absolute top-1 right-1 rounded-full px-1 py-0 text-[10.5px] leading-tight font-mono tabular-nums ${
@@ -147,7 +147,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
         </span>
       );
     }
-    if (tabId === "primers" && construct.primers.length > 0) {
+    if (tabId === "primers" && construct && construct.primers.length > 0) {
       return (
         <span
           className={`absolute top-1 right-1 rounded-full px-1 py-0 text-[10.5px] leading-tight font-mono tabular-nums ${
@@ -165,6 +165,18 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
       );
     }
     if (tabId === "verify") {
+      if (!construct && (props.pendingContigTraces?.length ?? 0) > 0) {
+        return (
+          <span
+            className={`absolute top-1 right-1 rounded-full px-1 py-0 text-[10.5px] leading-tight font-mono tabular-nums ${
+              p.isDark ? "bg-cyan-500/20 text-cyan-200" : "bg-cyan-100 text-cyan-800"
+            }`}
+            title={`${props.pendingContigTraces?.length} Sanger trace(s) staged for contig assembly`}
+          >
+            {props.pendingContigTraces?.length}
+          </span>
+        );
+      }
       // Color-blind-safe geometric status icon (never color-only dot)
       if (verificationStatus === "verified") {
         return (
@@ -192,7 +204,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
           </span>
         );
       }
-      if (construct.alignments.length > 0) {
+      if (construct && construct.alignments.length > 0) {
         return (
           <span
             className={`absolute top-1 right-1 ${
@@ -217,7 +229,7 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
         </span>
       );
     }
-    if (tabId === "history" && construct.history.length > 0) {
+    if (tabId === "history" && construct && construct.history.length > 0) {
       return (
         <span
           className={`absolute top-1 right-1 rounded-full px-1 py-0 text-[10.5px] leading-tight font-mono tabular-nums ${
@@ -291,17 +303,33 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
 
       {/* Persistent Mounted Tab Panels (visited tabs stay alive via `hidden` CSS) */}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {visitedTabs.has("features") && (
+        {!construct && activeTab !== "verify" && (
+          <div className={`p-4 text-xs ${p.textMuted}`}>
+            <p className="font-medium mb-1">No construct selected</p>
+            <p>
+              Open a plasmid from the Vault, or switch to{" "}
+              <button
+                type="button"
+                onClick={() => onTabChange("verify")}
+                className="underline font-medium cursor-pointer"
+              >
+                Verify → Make Contig
+              </button>{" "}
+              to assemble Sanger <code className="font-mono">.ab1</code> traces de novo.
+            </p>
+          </div>
+        )}
+        {visitedTabs.has("features") && construct && (
           <div
             id="inspector-panel-features"
             role="tabpanel"
             aria-labelledby="inspector-tab-features"
             className={activeTab === "features" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <FeaturesPanel {...props} />
+            <FeaturesPanel {...props} construct={construct} />
           </div>
         )}
-        {visitedTabs.has("enzymes") && (
+        {visitedTabs.has("enzymes") && construct && (
           <div
             id="inspector-panel-enzymes"
             role="tabpanel"
@@ -310,18 +338,19 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
           >
             <EnzymesPanel
               {...props}
+              construct={construct}
               onSimulateDigestInGel={handleSimulateDigestInGel}
             />
           </div>
         )}
-        {visitedTabs.has("primers") && (
+        {visitedTabs.has("primers") && construct && (
           <div
             id="inspector-panel-primers"
             role="tabpanel"
             aria-labelledby="inspector-tab-primers"
             className={activeTab === "primers" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <PrimersPanel {...props} />
+            <PrimersPanel {...props} construct={construct} />
           </div>
         )}
         {visitedTabs.has("verify") && (
@@ -331,30 +360,30 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
             aria-labelledby="inspector-tab-verify"
             className={activeTab === "verify" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <VerificationPanel {...props} />
+            <VerificationPanel {...props} construct={construct} />
           </div>
         )}
-        {visitedTabs.has("crispr") && (
+        {visitedTabs.has("crispr") && construct && (
           <div
             id="inspector-panel-crispr"
             role="tabpanel"
             aria-labelledby="inspector-tab-crispr"
             className={activeTab === "crispr" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <CrisprPanel {...props} />
+            <CrisprPanel {...props} construct={construct} />
           </div>
         )}
-        {visitedTabs.has("codon") && (
+        {visitedTabs.has("codon") && construct && (
           <div
             id="inspector-panel-codon"
             role="tabpanel"
             aria-labelledby="inspector-tab-codon"
             className={activeTab === "codon" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <CodonOptPanel {...props} />
+            <CodonOptPanel {...props} construct={construct} />
           </div>
         )}
-        {visitedTabs.has("gel") && (
+        {visitedTabs.has("gel") && construct && (
           <div
             id="inspector-panel-gel"
             role="tabpanel"
@@ -363,29 +392,30 @@ export const RightInspectorPanel: React.FC<RightInspectorPanelProps> = (
           >
             <AgaroseGelPanel
               {...props}
+              construct={construct}
               pendingGelEnzymes={pendingGelEnzymes}
               onClearPendingGelEnzymes={() => setPendingGelEnzymes(null)}
             />
           </div>
         )}
-        {visitedTabs.has("protein") && (
+        {visitedTabs.has("protein") && construct && (
           <div
             id="inspector-panel-protein"
             role="tabpanel"
             aria-labelledby="inspector-tab-protein"
             className={activeTab === "protein" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <ProteinPanel {...props} />
+            <ProteinPanel {...props} construct={construct} />
           </div>
         )}
-        {visitedTabs.has("history") && (
+        {visitedTabs.has("history") && construct && (
           <div
             id="inspector-panel-history"
             role="tabpanel"
             aria-labelledby="inspector-tab-history"
             className={activeTab === "history" ? "h-full cg-panel-fade" : "hidden"}
           >
-            <HistoryDagPanel {...props} />
+            <HistoryDagPanel {...props} construct={construct} />
           </div>
         )}
       </div>

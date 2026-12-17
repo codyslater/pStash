@@ -5,15 +5,26 @@
 //! - `api_proxy_request` enforces an explicit HTTPS/loopback host allowlist so the WebView can
 //!   make CORS-free requests to Notion, Google APIs, LLM providers, and local Ollama without
 //!   exposing an arbitrary SSRF proxy.
+//! - Blocks HTTPS->HTTP redirect downgrades, strips sensitive credentials on cross-origin
+//!   redirects, rejects hop-by-hop/host headers, and caps response payloads at 64 MiB.
 //! - `write_local_drive_files` validates that the target directory sits inside a detected
-//!   Google Drive mount (`~/Library/CloudStorage/GoogleDrive-*` on macOS, `G:\` on Windows)
-//!   and rejects path traversal components.
+//!   Google Drive mount (`~/Library/CloudStorage/GoogleDrive-*` on macOS, `D..Z:\` on Windows),
+//!   enforces cross-platform safe filenames, and writes atomically.
 
 use base64::Engine;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::State;
+
+const MAX_PROXY_REDIRECTS: usize = 5;
+const MAX_PROXY_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+static DRIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "api.notion.com",
@@ -38,8 +49,56 @@ const ALLOWED_HTTPS_HOSTS: &[&str] = &[
     "gggenome.dbcls.jp",
 ];
 
-const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost"];
+const ALLOWED_LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "[::1]"];
 const ALLOWED_LOOPBACK_PORTS: &[u16] = &[11434, 47822, 47825];
+
+const FORBIDDEN_PROXY_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+];
+
+const SENSITIVE_AUTH_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "cookie",
+    "proxy-authorization",
+];
+
+#[derive(Clone)]
+pub struct IntegrationHttpClient {
+    client: reqwest::Client,
+}
+
+impl Default for IntegrationHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntegrationHttpClient {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+}
 
 fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
     let trimmed = raw_url.trim();
@@ -74,7 +133,7 @@ fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
         "http" => {
             if !ALLOWED_LOOPBACK_HOSTS.contains(&host.as_str()) {
                 return Err(
-                    "Plain HTTP proxy is restricted to localhost / 127.0.0.1".to_string(),
+                    "Plain HTTP proxy is restricted to localhost / 127.0.0.1 / [::1]".to_string(),
                 );
             }
             match parsed.port() {
@@ -93,6 +152,64 @@ fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
     }
 }
 
+fn validate_redirect_hop(current: &url::Url, next: &url::Url) -> Result<bool, String> {
+    is_allowed_proxy_url(next.as_str())
+        .map_err(|reason| format!("Blocked disallowed redirect target: {}", reason))?;
+
+    if current.scheme() == "https" && next.scheme() != "https" {
+        return Err(format!(
+            "Blocked insecure HTTPS-to-{} redirect downgrade to '{}'",
+            next.scheme(),
+            next
+        ));
+    }
+
+    let same_origin = current.scheme() == next.scheme()
+        && current.host_str().map(|h| h.to_ascii_lowercase())
+            == next.host_str().map(|h| h.to_ascii_lowercase())
+        && current.port_or_known_default() == next.port_or_known_default();
+
+    Ok(same_origin)
+}
+
+fn validate_and_collect_headers(
+    headers: Option<HashMap<String, String>>,
+) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
+    let mut out = Vec::new();
+    let Some(map) = headers else {
+        return Ok(out);
+    };
+    for (k, v) in map {
+        let lower = k.trim().to_ascii_lowercase();
+        if FORBIDDEN_PROXY_HEADERS.contains(&lower.as_str()) {
+            return Err(format!(
+                "Forbidden or hop-by-hop request header '{}' is not permitted",
+                k
+            ));
+        }
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|_| format!("Invalid request header name '{}'", k))?;
+        let value = HeaderValue::from_str(&v)
+            .map_err(|_| format!("Invalid request header value for '{}'", k))?;
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+fn is_text_like_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/javascript"
+        || mime == "application/xml"
+        || mime == "application/x-www-form-urlencoded"
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiProxyRequest {
@@ -108,55 +225,142 @@ pub struct ApiProxyResponse {
     pub status: u16,
     pub ok: bool,
     pub text: String,
+    pub headers: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_base64: Option<String>,
 }
 
 /// Allowlisted CORS-free HTTP relay for Notion, Google Workspace, BYOK LLMs, and local Ollama.
 #[tauri::command]
-pub async fn api_proxy_request(req: ApiProxyRequest) -> Result<ApiProxyResponse, String> {
-    let parsed_url = is_allowed_proxy_url(&req.url)?;
+pub async fn api_proxy_request(
+    http_state: State<'_, IntegrationHttpClient>,
+    req: ApiProxyRequest,
+) -> Result<ApiProxyResponse, String> {
+    let mut current_url = is_allowed_proxy_url(&req.url)?;
+    let mut current_method =
+        reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
+            .map_err(|_| format!("Invalid HTTP method '{}'", req.method))?;
+    let mut current_headers = validate_and_collect_headers(req.headers)?;
+    let mut current_body = req.body;
 
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("Too many redirects (maximum 5 allowed)");
+    let client = http_state.client();
+    let mut resp = None;
+
+    for hop in 0..=MAX_PROXY_REDIRECTS {
+        let mut header_map = HeaderMap::new();
+        for (name, val) in &current_headers {
+            header_map.insert(name.clone(), val.clone());
         }
-        if let Err(reason) = is_allowed_proxy_url(attempt.url().as_str()) {
-            return attempt.error(format!("Blocked disallowed redirect target: {}", reason));
+
+        let mut builder = client.request(current_method.clone(), current_url.as_str());
+        builder = builder.headers(header_map);
+        if let Some(ref body_str) = current_body {
+            builder = builder.body(body_str.clone());
         }
-        attempt.follow()
-    });
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+        let candidate = builder
+            .send()
+            .await
+            .map_err(|e| format!("Integration request failed: {}", e))?;
 
-    let method = reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
-        .map_err(|_| format!("Invalid HTTP method '{}'", req.method))?;
+        let status = candidate.status();
+        if status.is_redirection() {
+            if hop >= MAX_PROXY_REDIRECTS {
+                return Err(format!(
+                    "Too many redirects (maximum {} allowed)",
+                    MAX_PROXY_REDIRECTS
+                ));
+            }
+            let Some(loc_header) = candidate.headers().get(reqwest::header::LOCATION) else {
+                resp = Some(candidate);
+                break;
+            };
+            let loc_str = loc_header
+                .to_str()
+                .map_err(|_| "Redirect Location header is not valid ASCII".to_string())?;
+            let next_url = current_url
+                .join(loc_str)
+                .map_err(|e| format!("Invalid redirect Location '{}': {}", loc_str, e))?;
+            let same_origin = validate_redirect_hop(&current_url, &next_url)?;
 
-    let mut builder = client.request(method, parsed_url.as_str());
-    if let Some(headers) = req.headers {
-        for (k, v) in headers {
-            builder = builder.header(k, v);
+            if !same_origin {
+                current_headers.retain(|(name, _)| {
+                    !SENSITIVE_AUTH_HEADERS.contains(&name.as_str())
+                });
+            }
+
+            if matches!(status.as_u16(), 301 | 302 | 303)
+                && current_method != reqwest::Method::GET
+                && current_method != reqwest::Method::HEAD
+            {
+                current_method = reqwest::Method::GET;
+                current_body = None;
+                current_headers.retain(|(name, _)| name.as_str() != "content-type");
+            }
+
+            current_url = next_url;
+            continue;
         }
+
+        resp = Some(candidate);
+        break;
     }
-    if let Some(body) = req.body {
-        builder = builder.body(body);
-    }
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("Integration request failed: {}", e))?;
-
+    let mut resp = resp.ok_or_else(|| "Integration request produced no response".to_string())?;
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
 
-    Ok(ApiProxyResponse { status, ok, text })
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_PROXY_RESPONSE_BYTES as u64 {
+            return Err(format!(
+                "Response size ({} bytes) exceeds {} byte proxy cap",
+                cl, MAX_PROXY_RESPONSE_BYTES
+            ));
+        }
+    }
+
+    let mut resp_headers = HashMap::new();
+    for (k, v) in resp.headers() {
+        if let Ok(val_str) = v.to_str() {
+            resp_headers.insert(k.as_str().to_ascii_lowercase(), val_str.to_string());
+        }
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading response body: {}", e))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
+            return Err(format!(
+                "Response stream exceeded {} byte proxy cap",
+                MAX_PROXY_RESPONSE_BYTES
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let content_type = resp_headers.get("content-type").map(|s| s.as_str());
+    let text_like = is_text_like_content_type(content_type);
+    let utf8_res = std::str::from_utf8(&bytes);
+    let bytes_base64 = if !text_like || utf8_res.is_err() {
+        Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    } else {
+        None
+    };
+    let text = match utf8_res {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+    };
+
+    Ok(ApiProxyResponse {
+        status,
+        ok,
+        text,
+        headers: resp_headers,
+        bytes_base64,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,8 +390,8 @@ fn collect_google_drive_roots() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        for drive in ["G:\\", "H:\\"] {
-            let p = PathBuf::from(drive);
+        for letter in b'D'..=b'Z' {
+            let p = PathBuf::from(format!("{}:\\", letter as char));
             if p.join("My Drive").is_dir() || p.join("Shared drives").is_dir() {
                 roots.push(p);
             }
@@ -246,8 +450,25 @@ pub struct LocalDriveFilePayload {
     pub content_base64: Option<String>,
 }
 
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 fn is_safe_filename(name: &str) -> bool {
     if name.trim().is_empty() || name.len() > 200 {
+        return false;
+    }
+    if name != name.trim() || name.ends_with('.') || name == "." || name == ".." {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c < '\x20' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
         return false;
     }
     let p = Path::new(name);
@@ -261,6 +482,42 @@ fn is_safe_filename(name: &str) -> bool {
     count == 1
 }
 
+fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = DRIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "drivefile".to_string());
+    let tmp_path = target.with_file_name(format!(
+        ".{}.pstash.tmp.{}.{}.{}",
+        file_name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating temp file {}: {}", tmp_path.display(), e))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Failed writing temp file {}: {}", tmp_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    crate::fs_vault::atomic_replace_file(&tmp_path, target)
+}
+
 /// Write exported construct / report files into a mounted Google Drive for Desktop subfolder.
 #[tauri::command]
 pub fn write_local_drive_files(
@@ -268,7 +525,7 @@ pub fn write_local_drive_files(
     subfolder_name: Option<String>,
     files: Vec<LocalDriveFilePayload>,
 ) -> Result<Vec<String>, String> {
-    let base = PathBuf::from(&folder_path);
+    let base = crate::fs_vault::expand_tilde(&folder_path);
     let canon_base = fs::canonicalize(&base)
         .map_err(|e| format!("Google Drive folder not accessible: {}", e))?;
 
@@ -323,10 +580,9 @@ pub fn write_local_drive_files(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
                 .map_err(|e| format!("Invalid base64 payload: {}", e))?;
-            fs::write(&out_path, bytes).map_err(|e| format!("Failed writing file: {}", e))?;
+            write_bytes_atomically(&out_path, &bytes)?;
         } else if let Some(text) = file.content_utf8 {
-            fs::write(&out_path, text.as_bytes())
-                .map_err(|e| format!("Failed writing file: {}", e))?;
+            write_bytes_atomically(&out_path, text.as_bytes())?;
         } else {
             return Err(format!("File '{}' missing content", file.file_name));
         }
@@ -350,6 +606,7 @@ mod tests {
         assert!(is_allowed_proxy_url("https://gggenome.dbcls.jp/hg38/3/nogap/ACGT.json").is_ok());
         assert!(is_allowed_proxy_url("http://127.0.0.1:11434/api/chat").is_ok());
         assert!(is_allowed_proxy_url("http://localhost:47822/health").is_ok());
+        assert!(is_allowed_proxy_url("http://[::1]:11434/api/chat").is_ok());
         assert!(is_allowed_proxy_url("http://127.0.0.1:47825/health").is_ok());
         assert!(is_allowed_proxy_url("https://evil.example.com/steal").is_err());
         assert!(is_allowed_proxy_url("http://api.notion.com/v1/users/me").is_err());
@@ -366,5 +623,35 @@ mod tests {
         assert!(is_allowed_proxy_url("http://127.0.0.1/").is_err());
         assert!(is_allowed_proxy_url("http://localhost:6379/").is_err());
         assert!(is_allowed_proxy_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn blocks_https_downgrade_redirects_and_detects_cross_origin_redirects() {
+        let https_notion = url::Url::parse("https://api.notion.com/v1/pages").unwrap();
+        let http_local = url::Url::parse("http://127.0.0.1:11434/api/chat").unwrap();
+        let https_google = url::Url::parse("https://www.googleapis.com/drive/v3/files").unwrap();
+        let https_notion_2 = url::Url::parse("https://api.notion.com/v1/users/me").unwrap();
+
+        assert!(validate_redirect_hop(&https_notion, &http_local).is_err());
+        assert_eq!(validate_redirect_hop(&https_notion, &https_google).unwrap(), false);
+        assert_eq!(validate_redirect_hop(&https_notion, &https_notion_2).unwrap(), true);
+    }
+
+    #[test]
+    fn rejects_forbidden_headers_and_unsafe_cross_platform_filenames() {
+        let mut bad = HashMap::new();
+        bad.insert("Host".to_string(), "evil.com".to_string());
+        assert!(validate_and_collect_headers(Some(bad)).is_err());
+
+        let mut bad_cl = HashMap::new();
+        bad_cl.insert("Content-Length".to_string(), "999".to_string());
+        assert!(validate_and_collect_headers(Some(bad_cl)).is_err());
+
+        assert!(is_safe_filename("pUC19_λRed.dna"));
+        assert!(!is_safe_filename("CON.txt"));
+        assert!(!is_safe_filename("nul"));
+        assert!(!is_safe_filename("bad:name.dna"));
+        assert!(!is_safe_filename("trailingdot."));
+        assert!(!is_safe_filename("bad|file?.gb"));
     }
 }

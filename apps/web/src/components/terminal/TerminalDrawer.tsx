@@ -697,7 +697,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           }
           const start = feat.segments[0].start;
           const end = feat.segments[feat.segments.length - 1].end;
-          selectRange(start, end, false, true);
+          const wraps =
+            c.topology === "circular" &&
+            (end < start || feat.segments.some((s) => s.start > s.end));
+          selectRange(start, end, wraps, true);
           pushLines([
             {
               kind: "success",
@@ -963,27 +966,39 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           }
           const seg = feat.segments[0];
           const endSeg = feat.segments[feat.segments.length - 1];
-          const res = optimizeCodons(c, {
-            organism,
-            cdsStart: seg.start,
-            cdsEnd: endSeg.end,
-            avoidEnzymes: ["BsaI", "BsmBI"],
-          });
-          if (res.updatedConstruct) {
-            updateConstruct(
-              res.updatedConstruct,
-              `Codon-optimize ${feat.name} for ${organism}`,
+          try {
+            const res = optimizeCodons(c, {
+              organism,
+              featureName: feat.name,
+              cdsStart: seg.start,
+              cdsEnd: endSeg.end,
+              cdsStrand: feat.strand === -1 ? -1 : feat.strand === 1 ? 1 : undefined,
+              translationTable: feat.translationTable,
+              avoidEnzymes: ["BsaI", "BsmBI"],
+            });
+            if (res.updatedConstruct) {
+              updateConstruct(
+                res.updatedConstruct,
+                `Codon-optimize ${feat.name} for ${organism}`,
+              );
+            }
+            setLastCliEquivalent(
+              `pstash codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`,
             );
+            pushLines([
+              {
+                kind: "success",
+                text: `Optimized ${feat.name} for ${organism}: CAI ${res.originalCai.toFixed(2)}→${res.optimizedCai.toFixed(2)}, GC ${res.originalGcPercent.toFixed(1)}%→${res.optimizedGcPercent.toFixed(1)}%, ${res.codonsChanged} codons changed · Protein 100% verified: ${res.proteinIdentityVerified}`,
+              },
+            ]);
+          } catch (err) {
+            pushLines([
+              {
+                kind: "error",
+                text: err instanceof Error ? err.message : String(err),
+              },
+            ]);
           }
-          setLastCliEquivalent(
-            `pstash codon-opt "${c.name}.dna" --feature ${feat.name} --organism ${organism} --sync`,
-          );
-          pushLines([
-            {
-              kind: "success",
-              text: `Optimized ${feat.name} for ${organism}: CAI ${res.originalCai.toFixed(2)}→${res.optimizedCai.toFixed(2)}, GC ${res.originalGcPercent.toFixed(1)}%→${res.optimizedGcPercent.toFixed(1)}%, ${res.codonsChanged} codons changed · Protein 100% verified: ${res.proteinIdentityVerified}`,
-            },
-          ]);
           return;
         }
 
@@ -1022,13 +1037,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             ? c.features.find((f) => f.name.toLowerCase() === argStr.toLowerCase())
             : undefined;
           let seq = "";
-          if (feat && feat.segments[0]) {
-            seq = sliceCircular(
-              c.sequence,
-              feat.segments[0].start,
-              feat.segments[feat.segments.length - 1].end,
-            );
-            if (feat.strand === -1) seq = reverseComplement(seq);
+          if (feat && feat.segments.length > 0) {
+            const raw = feat.segments
+              .map((s) =>
+                s.start > s.end && c.topology === "circular"
+                  ? sliceCircular(c.sequence, s.start, s.end)
+                  : c.sequence.slice(s.start, s.end),
+              )
+              .join("");
+            seq = feat.strand === -1 ? reverseComplement(raw, c.moleculeType === "RNA") : raw;
           } else {
             seq = argStr.replace(/[^ACGTU]/gi, "");
           }

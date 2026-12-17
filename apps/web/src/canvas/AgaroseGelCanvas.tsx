@@ -103,6 +103,7 @@ interface GelCacheEntry {
   height: number;
   dpr: number;
   simulation: GelSimulationResult;
+  fragmentsByLane?: Record<string, DigestFragment[]>;
   themeMode: CanvasThemeMode;
   fontPreset: FontPreset;
   colorBlindSafe: boolean;
@@ -473,7 +474,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
         const lanePadX = 16;
         const laneAreaW = Math.max(40, gelW - lanePadX * 2);
         const lanePitch = laneAreaW / laneCount;
-        const wellW = Math.max(18, Math.min(54, lanePitch * 0.62));
+        const wellW = Math.max(4, Math.min(54, Math.min(lanePitch * 0.62, lanePitch - 2)));
         const wellH = 9;
         const wellY = gelTop + 14;
         const runTop = wellY + wellH + 14;
@@ -729,6 +730,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
             cache.height === height &&
             cache.dpr === dpr &&
             cache.simulation === p.simulation &&
+            cache.fragmentsByLane === p.fragmentsByLane &&
             cache.themeMode === p.themeMode &&
             cache.fontPreset === p.theme.fontPreset &&
             cache.colorBlindSafe === p.colorBlindSafe &&
@@ -751,6 +753,7 @@ export const AgaroseGelCanvas = forwardRef<AgaroseGelCanvasHandle, AgaroseGelCan
                 height,
                 dpr,
                 simulation: p.simulation,
+                fragmentsByLane: p.fragmentsByLane,
                 themeMode: p.themeMode,
                 fontPreset: p.theme.fontPreset,
                 colorBlindSafe: p.colorBlindSafe,

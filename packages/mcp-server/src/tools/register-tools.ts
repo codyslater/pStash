@@ -1,5 +1,5 @@
 /**
- * Registration of all 50 typed, Zod-validated pStash MCP tools.
+ * Registration of all 51 typed, Zod-validated pStash MCP tools.
  *
  * Every tool wraps deterministic `@pstash/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
@@ -10,6 +10,7 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
+  type AssembledContig,
   type CanvasCallout,
   type CloningPart,
   type CodonOptimizeOptions,
@@ -28,6 +29,8 @@ import {
   analyzeAntibody,
   analyzeGrowthCurve,
   analyzeHeteroDimer,
+  assembleSangerContig,
+  contigToConstruct,
   analyzeProtein,
   analyzeQpcrDdCt,
   analyzeSecondaryStructure,
@@ -166,6 +169,7 @@ export const ALL_TOOL_NAMES = [
   "protein_analyze_antibody",
   "rna_fold_mfe",
   "assay_analyze_plate",
+  "assemble_sanger_contig",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -3443,6 +3447,173 @@ export function registerAllTools(
           return okResult({ ok: true, ...fitDoseResponse4PL(args.dosePoints) });
         }
         return okResult({ ok: true, ...analyzeGrowthCurve(args.growthPoints ?? []) });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 51. assemble_sanger_contig
+  const compactAssembledContig = (contig: AssembledContig) => {
+    const {
+      consensusQualities: _consensusQualities,
+      depthByBase: _depthByBase,
+      reads,
+      ...contigSummary
+    } = contig;
+    return {
+      ...contigSummary,
+      length: contig.sequence.length,
+      reads: reads.map(
+        ({
+          alignedSequence: _alignedSequence,
+          rawReadPosByContigPos: _rawReadPosByContigPos,
+          ...readSummary
+        }) => readSummary,
+      ),
+    };
+  };
+
+  server.registerTool(
+    "assemble_sanger_contig",
+    {
+      title: "Assemble Sanger Sequencing Contig (.ab1/.scf/.ztr)",
+      description:
+        "Assemble overlapping Sanger chromatogram traces (.ab1/.scf/.ztr) into circular or linear consensus contigs using de novo OLC or reference-guided assembly, optionally comparing against a reference and saving the assembled construct.",
+      inputSchema: {
+        tracePaths: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe("Paths to Sanger trace files (.ab1, .scf, or .ztr) in the vault or workspace"),
+        reference: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional reference construct name, ID, or path for guided assembly or verification"),
+        mode: z
+          .enum(["auto", "reference_guided", "de_novo"])
+          .optional()
+          .default("auto")
+          .describe("Assembly mode: auto, reference_guided, or de_novo"),
+        contigName: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional name for the primary assembled contig"),
+        minOverlap: z
+          .number()
+          .int()
+          .min(10)
+          .optional()
+          .default(20)
+          .describe("Minimum overlap in bp for de novo OLC assembly (>= 10)"),
+        minOverlapIdentity: z
+          .number()
+          .min(50)
+          .max(100)
+          .optional()
+          .default(85)
+          .describe("Minimum overlap percent identity (50-100)"),
+        errorProbCutoff: z
+          .number()
+          .min(0)
+          .max(1)
+          .optional()
+          .default(0.05)
+          .describe("Mott quality trimming error probability cutoff (0-1)"),
+        saveTo: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional relative vault path to save the primary assembled contig construct"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Allow overwriting an existing file at saveTo"),
+        transferFeatures: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Transfer non-disrupted reference features onto the saved construct (requires reference)"),
+      },
+    },
+    async (args) => {
+      try {
+        if (args.mode === "reference_guided" && !args.reference) {
+          throw new Error('reference is required when mode is "reference_guided".');
+        }
+        if (args.transferFeatures && !args.reference) {
+          throw new Error("transferFeatures requires reference.");
+        }
+
+        let referenceConstruct: Construct | undefined;
+        if (args.reference) {
+          const loaded = vault.loadConstruct(args.reference);
+          assertDnaConstruct(loaded.construct, "assemble_sanger_contig");
+          referenceConstruct = loaded.construct;
+        }
+
+        const traces = args.tracePaths.map((p) => vault.loadTrace(p));
+        const report = assembleSangerContig(traces, {
+          mode: args.mode,
+          reference: referenceConstruct,
+          contigName: args.contigName,
+          minOverlap: args.minOverlap,
+          minOverlapIdentity: args.minOverlapIdentity,
+          errorProbCutoff: args.errorProbCutoff,
+        });
+
+        let savedPath: string | undefined;
+        if (args.saveTo) {
+          if (!report.primaryContig) {
+            throw new Error(
+              `Cannot save contig to "${args.saveTo}": no contig could be assembled (${report.placedTraces}/${report.totalTraces} traces placed).`,
+            );
+          }
+          const assembledConstruct = contigToConstruct(report.primaryContig, {
+            name: args.contigName ?? report.primaryContig.name,
+            transferFeaturesFrom: args.transferFeatures ? referenceConstruct : undefined,
+            reference: referenceConstruct,
+          });
+          const target = vault.resolveSaveTargetPath(assembledConstruct.name, {
+            relativePath: args.saveTo,
+          });
+          if (fs.existsSync(target.absolutePath) && !args.overwrite) {
+            throw new Error(
+              `Construct file "${target.relativePath}" already exists; pass overwrite: true or choose a different path.`,
+            );
+          }
+          const saved = vault.saveConstruct(assembledConstruct, {
+            relativePath: args.saveTo,
+          });
+          savedPath = saved.relativePath;
+          sync.emitConstructCreated(assembledConstruct, saved.absolutePath, true);
+        }
+
+        if (report.referenceComparison) {
+          sync.emitVerificationCompleted(report.referenceComparison);
+        }
+
+        const ok =
+          report.placedTraces > 0 &&
+          report.primaryContig !== null &&
+          (!report.referenceComparison || report.referenceComparison.passed);
+
+        return okResult({
+          ok,
+          mode: report.mode,
+          totalTraces: report.totalTraces,
+          placedTraces: report.placedTraces,
+          primaryContig: report.primaryContig
+            ? compactAssembledContig(report.primaryContig)
+            : null,
+          contigs: report.contigs.map(compactAssembledContig),
+          unplacedTraces: report.unplacedTraces,
+          referenceComparison: report.referenceComparison ?? null,
+          summary: report.summary,
+          ...(savedPath ? { savedPath } : {}),
+        });
       } catch (err) {
         return errResult(err);
       }

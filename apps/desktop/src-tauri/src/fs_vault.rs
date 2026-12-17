@@ -3,12 +3,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store", "__pycache__"];
+const MAX_VAULT_READ_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+const MAX_VAULT_ENTRIES: usize = 25_000;
+static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Stores the user-approved local vault root selected via the native OS folder picker.
 /// Every native vault read/write/delete command validates targets against this scope.
@@ -219,7 +223,7 @@ fn system_time_to_ms(time: std::io::Result<SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub fn expand_tilde(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
@@ -232,6 +236,24 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn resolve_entry_extension(name: &str, path: &Path, is_dir: bool) -> Option<String> {
+    if is_dir {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    if lower.ends_with(".pstash.json") {
+        return Some("pstash.json".to_string());
+    }
+    if lower.ends_with(".fastq.gz") {
+        return Some("fastq.gz".to_string());
+    }
+    if lower.ends_with(".fq.gz") {
+        return Some("fq.gz".to_string());
+    }
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+}
+
 fn collect_entries(
     root: &Path,
     current: &Path,
@@ -239,13 +261,16 @@ fn collect_entries(
     depth: usize,
     out: &mut Vec<VaultEntry>,
 ) -> Result<(), String> {
-    if depth > 12 {
+    if depth > 12 || out.len() >= MAX_VAULT_ENTRIES {
         return Ok(());
     }
     let read_dir = fs::read_dir(current)
         .map_err(|e| format!("Failed to read directory {}: {}", current.display(), e))?;
 
     for entry_res in read_dir {
+        if out.len() >= MAX_VAULT_ENTRIES {
+            break;
+        }
         let entry = match entry_res {
             Ok(e) => e,
             Err(_) => continue,
@@ -280,14 +305,7 @@ fn collect_entries(
             .to_string_lossy()
             .replace('\\', "/");
 
-        let extension = if is_dir {
-            None
-        } else if name.to_lowercase().ends_with(".pstash.json") {
-            Some("pstash.json".to_string())
-        } else {
-            path.extension()
-                .map(|ext| ext.to_string_lossy().to_lowercase())
-        };
+        let extension = resolve_entry_extension(&name, &path, is_dir);
 
         out.push(VaultEntry {
             name,
@@ -299,7 +317,7 @@ fn collect_entries(
             extension,
         });
 
-        if is_dir && recursive {
+        if is_dir && recursive && out.len() < MAX_VAULT_ENTRIES {
             let _ = collect_entries(root, &path, recursive, depth + 1, out);
         }
     }
@@ -373,9 +391,10 @@ pub async fn vault_read_dir(
         .map_err(|e| format!("Vault scan task failed: {}", e))?
 }
 
-pub fn vault_read_file_scoped(
+pub fn vault_read_file_scoped_with_limit(
     scope: &ApprovedVaultScope,
     path: String,
+    max_bytes: u64,
 ) -> Result<VaultFilePayload, String> {
     let raw_target = expand_tilde(&path);
     let target = scope.validate_path(&raw_target)?;
@@ -384,9 +403,25 @@ pub fn vault_read_file_scoped(
     if !metadata.is_file() {
         return Err(format!("Target is not a file: {}", target.display()));
     }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "File {} ({} bytes) exceeds maximum vault read limit ({} bytes)",
+            target.display(),
+            metadata.len(),
+            max_bytes
+        ));
+    }
 
     let bytes =
         fs::read(&target).map_err(|e| format!("Failed to read {}: {}", target.display(), e))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(format!(
+            "File {} ({} bytes) exceeds maximum vault read limit ({} bytes)",
+            target.display(),
+            bytes.len(),
+            max_bytes
+        ));
+    }
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -399,6 +434,13 @@ pub fn vault_read_file_scoped(
         size_bytes: bytes.len() as u64,
         modified_ms: system_time_to_ms(metadata.modified()),
     })
+}
+
+pub fn vault_read_file_scoped(
+    scope: &ApprovedVaultScope,
+    path: String,
+) -> Result<VaultFilePayload, String> {
+    vault_read_file_scoped_with_limit(scope, path, MAX_VAULT_READ_BYTES)
 }
 
 /// Reads a single file inside the approved vault off the UI thread.
@@ -440,18 +482,20 @@ pub fn vault_write_file_scoped(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let tmp_path = target.with_file_name(format!(
-        ".{}.pstash.tmp.{}.{}",
+        ".{}.pstash.tmp.{}.{}.{}",
         file_name,
         std::process::id(),
-        nanos
+        nanos,
+        seq
     ));
 
-    {
+    let write_res: Result<(), String> = (|| {
         let mut tmp_file = fs::File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {}", tmp_path.display(), e))?;
         tmp_file
@@ -460,6 +504,12 @@ pub fn vault_write_file_scoped(
         tmp_file
             .sync_all()
             .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     atomic_replace_file(&tmp_path, &target)?;
@@ -489,8 +539,16 @@ pub fn vault_delete_file_scoped(
 ) -> Result<(), String> {
     let raw_target = expand_tilde(&path);
     let target = scope.validate_path(&raw_target)?;
-    if !target.exists() {
-        return Ok(());
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to stat {}: {}", target.display(), e)),
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to delete directory via file delete: {}",
+            target.display()
+        ));
     }
     fs::remove_file(&target).map_err(|e| format!("Failed to delete {}: {}", target.display(), e))
 }
@@ -674,6 +732,46 @@ mod tests {
             fs::read_to_string(&tmp_file).expect("temp file must be preserved for recovery"),
             "NEW_PENDING_DATA"
         );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolves_compound_fastq_extensions_enforces_read_cap_and_deletes_broken_symlinks() {
+        let tmp_dir = unique_tmp_dir("hardening");
+        let scope = ApprovedVaultScope::with_root(tmp_dir.clone());
+
+        fs::write(tmp_dir.join("reads.fastq.gz"), b"fakegz").unwrap();
+        fs::write(tmp_dir.join("reads2.fq.gz"), b"fakegz2").unwrap();
+        fs::write(tmp_dir.join("big.fa"), vec![b'A'; 200]).unwrap();
+
+        let entries =
+            vault_read_dir_scoped(&scope, tmp_dir.to_string_lossy().into_owned(), Some(true))
+                .expect("read dir");
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "reads.fastq.gz" && e.extension.as_deref() == Some("fastq.gz")));
+        assert!(entries
+            .iter()
+            .any(|e| e.name == "reads2.fq.gz" && e.extension.as_deref() == Some("fq.gz")));
+
+        assert!(vault_read_file_scoped_with_limit(
+            &scope,
+            tmp_dir.join("big.fa").to_string_lossy().into_owned(),
+            100
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            let broken_link = tmp_dir.join("dangling.dna");
+            std::os::unix::fs::symlink(tmp_dir.join("nonexistent_target.dna"), &broken_link)
+                .expect("create broken symlink");
+            assert!(fs::symlink_metadata(&broken_link).is_ok());
+            vault_delete_file_scoped(&scope, broken_link.to_string_lossy().into_owned())
+                .expect("broken symlink inside vault should be removable");
+            assert!(fs::symlink_metadata(&broken_link).is_err());
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -633,7 +633,7 @@ describe("Hardening 5: rebase-enzymes, overhangs, digest, gel", () => {
     expect(bseLig.scarSequence).toBe("GCTGGG");
   });
 
-  it("deduplicates digest cuts by (topCut, bottomCut) and sets end=refLen, wrapsOrigin=false when circular multi-cut fragment ends at topCut=0", () => {
+  it("preserves distinct cut overhangs in findRestrictionSites while avoiding 0-bp fragments in simulateDigest on shared topCut, and handles topCut=0 circular multi-cut", () => {
     // 1. NlaIII (CATG 4,0) and FatI (CATG 0,4) on tandem CATGCATG:
     // Site 1 at 10: NlaIII -> topCut=14, bottomCut=10; FatI -> topCut=10, bottomCut=14
     // Site 2 at 14: FatI -> topCut=14, bottomCut=18; NlaIII -> topCut=18, bottomCut=14
@@ -642,9 +642,16 @@ describe("Hardening 5: rebase-enzymes, overhangs, digest, gel", () => {
       topology: "linear",
       sequence: "A".repeat(10) + "CATGCATG" + "A".repeat(10),
     });
+    const tandemSites = findRestrictionSites(tandem, { enzymeNames: ["NlaIII", "FatI"] });
+    expect(tandemSites).toHaveLength(4);
     const tandemFrags = simulateDigest(tandem, ["NlaIII", "FatI"]);
-    // Cuts: (10,14), (14,10), (14,18), (18,14) -> 4 distinct (topCut, bottomCut) pairs -> 5 fragments
-    expect(tandemFrags).toHaveLength(5);
+    // Cuts at topCut 10, 14 (merged), 18 -> 4 non-empty fragments [10, 4, 4, 10] with no 0-bp fragment
+    expect(tandemFrags).toHaveLength(4);
+    expect(tandemFrags.map((f) => f.length)).toEqual([10, 4, 4, 10]);
+    expect(tandemFrags[1].rightEnzyme).toBe("NlaIII");
+    expect(tandemFrags[1].rightEnd.type).toBe("3_prime");
+    expect(tandemFrags[2].leftEnzyme).toBe("FatI");
+    expect(tandemFrags[2].leftEnd.type).toBe("5_prime");
 
     // 2. Multi-cut circular plasmid where one cut is at topCut === 0
     // EcoRV (GAT^ATC, topCut=3): place GAT at end of plasmid and ATC at index 0 -> topCut = 0!

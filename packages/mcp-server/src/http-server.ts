@@ -524,7 +524,7 @@ export function buildPStashOpenApiSchema(baseUrl: string): Record<string, unknow
             verify: {
               type: "array",
               items: { type: "string" },
-              default: ["verify_sanger_ab1", "verify_whole_plasmid"],
+              default: ["verify_sanger_ab1", "verify_whole_plasmid", "assemble_sanger_contig"],
             },
           },
         },

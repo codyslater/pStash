@@ -18,8 +18,11 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const SUPPORTED_OPEN_EXTS: &[&str] = &[
-    "dna", "rna", "prot", "ftrs", "gb", "gbk", "ape", "fa", "fasta", "embl", "ab1", "scf", "ztr",
-    "fastq", "xdna", "geneious", "json",
+    "dna", "rna", "prot", "ftrs", "gb", "gbk", "genbank", "gp", "gbff", "ape", "ma4", "pa4",
+    "fa", "fasta", "fna", "fas", "faa", "embl", "emb", "dat", "uniprot", "swiss", "gff", "gff3",
+    "ab1", "abi", "abd", "abf", "fsa", "scf", "ztr", "fastq", "fq", "gz", "bgz", "bgzf", "xdna",
+    "geneious", "sbol", "gcg", "aln", "clustal", "seq", "txt", "csv", "tsv", "zip", "xml",
+    "json", "pstash", "sbd", "clc", "cx5", "cm5", "mv", "mvn", "cow", "alf",
 ];
 
 #[derive(Default)]
@@ -58,7 +61,7 @@ fn is_supported_open_file(path: &std::path::Path) -> bool {
         return false;
     }
     let lower = path.to_string_lossy().to_lowercase();
-    if lower.ends_with(".pstash.json") {
+    if lower.ends_with(".pstash.json") || lower.ends_with(".fastq.gz") || lower.ends_with(".fq.gz") {
         return true;
     }
     path.extension()
@@ -208,6 +211,7 @@ pub fn run() {
         .manage(HttpMcpManager::new())
         .manage(ApprovedVaultScope::new())
         .manage(ApprovedReadScope::new())
+        .manage(integrations::IntegrationHttpClient::new())
         .manage(bridge_state)
         .manage(PendingOpenFiles::default())
         .setup(move |app| {
@@ -269,6 +273,7 @@ pub fn run() {
             integrations::detect_google_drive_folders,
             integrations::write_local_drive_files,
             oauth::oauth_pkce_login,
+            oauth::oauth_pkce_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pStash desktop application");

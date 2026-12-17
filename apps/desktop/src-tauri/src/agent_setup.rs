@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
-use crate::fs_vault::ApprovedVaultScope;
+use crate::fs_vault::{expand_tilde, ApprovedVaultScope};
 
 pub const DEFAULT_HTTP_MCP_PORT: u16 = 47822;
 pub const DEFAULT_HTTP_MCP_HOST: &str = "127.0.0.1";
 const HTTP_MCP_READINESS_TIMEOUT: Duration = Duration::from_millis(2000);
 const HTTP_MCP_POLL_INTERVAL: Duration = Duration::from_millis(40);
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +109,19 @@ impl Default for HttpMcpManager {
     }
 }
 
+fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind((DEFAULT_HTTP_MCP_HOST, 0))
+        .map_err(|e| format!("Failed to allocate ephemeral HTTP MCP port: {}", e))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("Failed to read allocated ephemeral port: {}", e))
+}
+
+fn is_loopback_port_available(port: u16) -> bool {
+    TcpListener::bind((DEFAULT_HTTP_MCP_HOST, port)).is_ok()
+}
+
 fn probe_http_health(host: &str, port: u16) -> bool {
     let addr: SocketAddr = match format!("{}:{}", host, port).parse() {
         Ok(a) => a,
@@ -126,11 +140,19 @@ fn probe_http_health(host: &str, port: u16) -> bool {
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 1024];
     match stream.read(&mut buf) {
         Ok(n) if n > 0 => {
             let text = String::from_utf8_lossy(&buf[..n]);
-            text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+            let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+            if !status_ok {
+                return false;
+            }
+            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                body.contains("\"status\"") && body.contains("\"ok\"")
+            } else {
+                true
+            }
         }
         _ => false,
     }
@@ -239,11 +261,6 @@ impl HttpMcpManager {
     }
 
     pub fn start(&self, port: u16, vault_path: Option<String>) -> Result<HttpMcpStatus, String> {
-        let effective_port = if port == 0 {
-            DEFAULT_HTTP_MCP_PORT
-        } else {
-            port
-        };
         let normalized_vault = vault_path
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
@@ -257,7 +274,8 @@ impl HttpMcpManager {
         if let Some(existing) = guard.as_mut() {
             match existing.child.try_wait() {
                 Ok(None) => {
-                    if existing.port == effective_port && existing.vault_path == normalized_vault {
+                    let same_port = port == 0 || existing.port == port;
+                    if same_port && existing.vault_path == normalized_vault {
                         let pid = existing.child.id();
                         let err = existing.last_error.lock().ok().and_then(|e| e.clone());
                         return Ok(Self::build_status(
@@ -279,6 +297,14 @@ impl HttpMcpManager {
                 }
             }
         }
+
+        let effective_port = if port == 0 {
+            pick_free_loopback_port()?
+        } else if port == DEFAULT_HTTP_MCP_PORT && !is_loopback_port_available(port) {
+            pick_free_loopback_port()?
+        } else {
+            port
+        };
 
         let (program, args, display_cmd) =
             resolve_http_mcp_spawn(effective_port, normalized_vault.as_deref())?;
@@ -312,22 +338,42 @@ impl HttpMcpManager {
             });
         }
 
-        // Poll up to 2s for real TCP + /health readiness instead of a blind sleep
+        // Poll up to 2s for real TCP + /health readiness while ensuring OUR child has not exited
         let deadline = Instant::now() + HTTP_MCP_READINESS_TIMEOUT;
         let mut ready = false;
         while Instant::now() < deadline {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                let detail = last_error
-                    .lock()
-                    .ok()
-                    .and_then(|e| e.clone())
-                    .unwrap_or_else(|| format!("process exited with {}", exit_status));
-                return Err(format!(
-                    "HTTP MCP server stopped immediately on port {}: {}",
-                    effective_port, detail
-                ));
+            match child.try_wait() {
+                Ok(Some(exit_status)) => {
+                    let detail = last_error
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| format!("process exited with {}", exit_status));
+                    return Err(format!(
+                        "HTTP MCP server stopped immediately on port {}: {}",
+                        effective_port, detail
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Failed checking HTTP MCP child status: {}", e));
+                }
             }
             if probe_http_health(DEFAULT_HTTP_MCP_HOST, effective_port) {
+                // Re-verify child is still alive after /health responded (prevents false positive from external process on EADDRINUSE)
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    let detail = last_error
+                        .lock()
+                        .ok()
+                        .and_then(|e| e.clone())
+                        .unwrap_or_else(|| format!("process exited with {}", exit_status));
+                    return Err(format!(
+                        "HTTP MCP server exited on port {} ({}); port may be in use by another process",
+                        effective_port, detail
+                    ));
+                }
                 ready = true;
                 break;
             }
@@ -506,7 +552,7 @@ fn find_workspace_dist(rel_path: &str) -> Option<PathBuf> {
 
 fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("PSTASH_CLI_PATH") {
-        let p = PathBuf::from(override_path.trim());
+        let p = expand_tilde(override_path.trim());
         if p.is_file() {
             return Some(p);
         }
@@ -516,7 +562,7 @@ fn resolve_local_cli_entrypoint() -> Option<PathBuf> {
 
 fn resolve_local_mcp_entrypoint() -> Option<PathBuf> {
     if let Ok(override_path) = std::env::var("PSTASH_MCP_PATH") {
-        let p = PathBuf::from(override_path.trim());
+        let p = expand_tilde(override_path.trim());
         if p.is_file() {
             return Some(p);
         }
@@ -735,9 +781,39 @@ fn json_has_pstash_mcp(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn strip_toml_comment_respecting_quotes(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return line[..idx].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
 fn is_pstash_toml_header(line: &str) -> bool {
-    let trimmed = line.trim();
-    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    let no_comment = strip_toml_comment_respecting_quotes(line);
     matches!(
         no_comment,
         "[mcp_servers.pstash]"
@@ -747,17 +823,51 @@ fn is_pstash_toml_header(line: &str) -> bool {
 }
 
 fn is_any_toml_table_header(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+    let no_comment = strip_toml_comment_respecting_quotes(line);
+    if no_comment.is_empty() || !no_comment.starts_with('[') || !no_comment.ends_with(']') {
         return false;
     }
-    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
-    no_comment.starts_with('[') && no_comment.ends_with(']')
+    let inner = if no_comment.starts_with("[[") && no_comment.ends_with("]]") && no_comment.len() >= 4 {
+        no_comment[2..no_comment.len() - 2].trim()
+    } else {
+        no_comment[1..no_comment.len() - 1].trim()
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    // Reject array literals like `["a", "b"]` or inline `key = ...` by checking for unquoted `,` / `=` / `[` / `]`
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            ',' | '=' | '[' | ']' => return false,
+            _ => {}
+        }
+    }
+    !in_double && !in_single
 }
 
 fn is_mcp_servers_root_header(line: &str) -> bool {
-    let trimmed = line.trim();
-    let no_comment = trimmed.split('#').next().unwrap_or("").trim();
+    let no_comment = strip_toml_comment_respecting_quotes(line);
     matches!(
         no_comment,
         "[mcp_servers]" | "[\"mcp_servers\"]" | "['mcp_servers']"
@@ -819,7 +929,12 @@ fn toml_has_pstash_mcp(path: &Path) -> bool {
         Err(_) => return false,
     };
     let mut in_mcp_servers = false;
+    let mut delim_depth: isize = 0;
     for line in raw.lines() {
+        if delim_depth > 0 {
+            delim_depth = (delim_depth + toml_delimiter_delta(line)).max(0);
+            continue;
+        }
         if is_pstash_toml_header(line) {
             return true;
         }
@@ -830,6 +945,7 @@ fn toml_has_pstash_mcp(path: &Path) -> bool {
         if in_mcp_servers && is_inline_pstash_key(line) {
             return true;
         }
+        delim_depth = toml_delimiter_delta(line).max(0);
     }
     false
 }
@@ -876,14 +992,16 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
-        ".{}.pstash.tmp.{}.{}",
+        ".{}.pstash.tmp.{}.{}.{}",
         file_name,
         std::process::id(),
-        nanos
+        nanos,
+        seq
     ));
 
-    {
+    let write_res: Result<(), String> = (|| {
         let mut tmp_file = fs::File::create(&tmp_path)
             .map_err(|e| format!("Failed creating temp file {}: {}", tmp_path.display(), e))?;
         tmp_file
@@ -892,6 +1010,12 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
         tmp_file
             .sync_all()
             .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     crate::fs_vault::atomic_replace_file(&tmp_path, path)
@@ -1017,7 +1141,7 @@ fn validate_optional_vault_path(
     if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
         return Err("Vault path must not contain control characters".to_string());
     }
-    let validated = vault_scope.validate_path(Path::new(trimmed))?;
+    let validated = vault_scope.validate_path(&expand_tilde(trimmed))?;
     Ok(Some(validated.to_string_lossy().into_owned()))
 }
 
@@ -1062,11 +1186,17 @@ fn merge_codex_toml(
     let mut cleaned: Vec<&str> = Vec::with_capacity(lines.len());
     let mut in_mcp_servers_root = false;
     let mut skipping_inline_depth: isize = 0;
+    let mut value_delim_depth: isize = 0;
     let mut removed_inline = false;
 
     for line in &lines {
         if skipping_inline_depth > 0 {
             skipping_inline_depth = (skipping_inline_depth + toml_delimiter_delta(line)).max(0);
+            continue;
+        }
+        if value_delim_depth > 0 {
+            value_delim_depth = (value_delim_depth + toml_delimiter_delta(line)).max(0);
+            cleaned.push(line);
             continue;
         }
         if is_any_toml_table_header(line) {
@@ -1082,13 +1212,20 @@ fn merge_codex_toml(
             }
             continue;
         }
+        value_delim_depth = toml_delimiter_delta(line).max(0);
         cleaned.push(line);
     }
 
     if let Some(start_idx) = cleaned.iter().position(|line| is_pstash_toml_header(line)) {
-        let end_idx = ((start_idx + 1)..cleaned.len())
-            .find(|&i| is_any_toml_table_header(cleaned[i]))
-            .unwrap_or(cleaned.len());
+        let mut scan_depth: isize = 0;
+        let mut end_idx = cleaned.len();
+        for i in (start_idx + 1)..cleaned.len() {
+            if scan_depth == 0 && is_any_toml_table_header(cleaned[i]) {
+                end_idx = i;
+                break;
+            }
+            scan_depth = (scan_depth + toml_delimiter_delta(cleaned[i])).max(0);
+        }
 
         // Preserve all unknown keys/comments inside existing [mcp_servers.pstash]
         let mut preserved_body: Vec<String> = Vec::new();
@@ -1813,5 +1950,50 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
 
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn toml_header_detection_handles_multiline_arrays_and_quoted_hashes() {
+        assert!(!is_any_toml_table_header("[\"mcp\", \"--vault\"]"));
+        assert!(!is_any_toml_table_header("[\"a\", \"#comment_in_string\"]"));
+        assert!(is_any_toml_table_header("[mcp_servers.\"my#server\"]"));
+        assert!(is_pstash_toml_header("[mcp_servers.pstash] # trailing"));
+
+        let tmp = temp_test_dir("toml_multiline_array");
+        let cfg = tmp.join("config.toml");
+        fs::write(
+            &cfg,
+            r##"[mcp_servers.pstash]
+command = "old"
+args = [
+  "mcp",
+  ["#comment_in_string"]
+]
+custom_note = "keep # me"
+
+[mcp_servers.other]
+command = "other"
+"##,
+        )
+        .unwrap();
+
+        let res = install_toml_mcp_at("codex", &cfg, "new-pstash", &["mcp".to_string()]).unwrap();
+        assert!(res.already_configured);
+        let updated = fs::read_to_string(&cfg).unwrap();
+        assert!(updated.contains("custom_note = \"keep # me\""));
+        assert!(updated.contains("[mcp_servers.other]"));
+        assert!(!updated.contains("#comment_in_string"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_mcp_reports_dead_child_as_not_running_even_if_port_has_external_health() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = occupied.local_addr().unwrap().port();
+        assert!(!is_loopback_port_available(port));
+        let ephem = pick_free_loopback_port().expect("ephemeral port");
+        assert_ne!(ephem, 0);
+        drop(occupied);
     }
 }

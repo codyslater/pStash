@@ -396,6 +396,30 @@ function heatColor(norm: number, isDark: boolean): string {
   return `rgb(${Math.round(68 + k * 177)}, ${Math.round(190 - k * 38)}, ${Math.round(210 - k * 170)})`;
 }
 
+function safeEval<T>(fn: () => T): { data: T | null; error: string | null } {
+  try {
+    return { data: fn(), error: null };
+  } catch (err) {
+    return {
+      data: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function InlineComputeAlert({ error }: { error: string | null }) {
+  if (!error) return null;
+  return (
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-400"
+    >
+      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+      <span className="break-words">{error}</span>
+    </div>
+  );
+}
+
 // ============================================================================
 // Main Modal Component
 // ============================================================================
@@ -457,15 +481,20 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     }
   }, [isOpen, activeConstruct?.id, selection?.start]);
 
-  const cas13Result = useMemo(() => {
-    if (!activeConstruct || activeConstruct.moleculeType === "protein") return null;
-    return designCas13Guides(activeConstruct, {
-      casEnzyme: cas13Enzyme,
-      targetFeatureName: cas13FeatureName || undefined,
-      excludePolyT: cas13ExcludePolyT,
-      maxGuides: 20,
-    });
-  }, [activeConstruct, cas13Enzyme, cas13FeatureName, cas13ExcludePolyT]);
+  const cas13Eval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!activeConstruct || activeConstruct.moleculeType === "protein") return null;
+        return designCas13Guides(activeConstruct, {
+          casEnzyme: cas13Enzyme,
+          targetFeatureName: cas13FeatureName || undefined,
+          excludePolyT: cas13ExcludePolyT,
+          maxGuides: 20,
+        });
+      }),
+    [activeConstruct, cas13Enzyme, cas13FeatureName, cas13ExcludePolyT],
+  );
+  const cas13Result = cas13Eval.data;
 
   const selectedCas13Guide: Cas13Guide | null = useMemo(() => {
     if (!cas13Result || cas13Result.guides.length === 0) return null;
@@ -474,33 +503,43 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     );
   }, [cas13Result, selectedCas13Id]);
 
-  const selectedCas13CrRnaFold = useMemo(() => {
-    if (!selectedCas13Guide) return null;
-    return foldRnaMfe(selectedCas13Guide.cas13.fullCrRna, 120);
-  }, [selectedCas13Guide]);
+  const selectedCas13CrRnaFoldEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!selectedCas13Guide) return null;
+        return foldRnaMfe(selectedCas13Guide.cas13.fullCrRna, 120);
+      }),
+    [selectedCas13Guide],
+  );
+  const selectedCas13CrRnaFold = selectedCas13CrRnaFoldEval.data;
 
-  const primeResult = useMemo(() => {
-    if (!activeConstruct || activeConstruct.moleculeType === "protein") return null;
-    return designPrimeEditing(activeConstruct, {
-      editPosition: Math.max(0, primeEditPos1 - 1),
-      mode: primeMode,
-      refLength: primeRefLen,
-      newSequence: primeNewSeq,
-      epegMotif: primeMotif,
-      useSpRY: primeUseSpRY,
-      rttHomologyLength: primeRttHomology,
-      maxDesigns: 8,
-    });
-  }, [
-    activeConstruct,
-    primeEditPos1,
-    primeMode,
-    primeRefLen,
-    primeNewSeq,
-    primeMotif,
-    primeUseSpRY,
-    primeRttHomology,
-  ]);
+  const primeEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!activeConstruct || activeConstruct.moleculeType === "protein") return null;
+        return designPrimeEditing(activeConstruct, {
+          editPosition: Math.max(0, primeEditPos1 - 1),
+          mode: primeMode,
+          refLength: primeRefLen,
+          newSequence: primeNewSeq,
+          epegMotif: primeMotif,
+          useSpRY: primeUseSpRY,
+          rttHomologyLength: primeRttHomology,
+          maxDesigns: 8,
+        });
+      }),
+    [
+      activeConstruct,
+      primeEditPos1,
+      primeMode,
+      primeRefLen,
+      primeNewSeq,
+      primeMotif,
+      primeUseSpRY,
+      primeRttHomology,
+    ],
+  );
+  const primeResult = primeEval.data;
 
   // --------------------------------------------------------------------------
   // Tab 2: ICE & Amplicon NGS state
@@ -517,26 +556,36 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   const [ngsHdr, setNgsHdr] = useState<string>(DEMO_NGS_HDR);
   const [ngsFastqText, setNgsFastqText] = useState<string>(() => buildDemoFastq());
 
-  const iceResult = useMemo(() => {
-    if (!iceControlTrace || !iceEditedTrace || iceSpacer.trim().length < 10) return null;
-    return deconvolveSangerEditing(iceControlTrace, iceEditedTrace, {
-      guideSpacer: iceSpacer,
-      hdrSequence: iceHdrSeq.trim() || undefined,
-      maxIndelSize: iceMaxIndel,
-    });
-  }, [iceControlTrace, iceEditedTrace, iceSpacer, iceHdrSeq, iceMaxIndel]);
+  const iceEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!iceControlTrace || !iceEditedTrace || iceSpacer.trim().length < 10) return null;
+        return deconvolveSangerEditing(iceControlTrace, iceEditedTrace, {
+          guideSpacer: iceSpacer,
+          hdrSequence: iceHdrSeq.trim() || undefined,
+          maxIndelSize: iceMaxIndel,
+        });
+      }),
+    [iceControlTrace, iceEditedTrace, iceSpacer, iceHdrSeq, iceMaxIndel],
+  );
+  const iceResult = iceEval.data;
 
-  const ngsResult = useMemo(() => {
-    if (!ngsFastqText.trim() || ngsRef.trim().length < 25 || ngsSpacer.trim().length < 10) {
-      return null;
-    }
-    return quantifyAmpliconNgs(ngsFastqText, {
-      referenceAmplicon: ngsRef,
-      guideSpacer: ngsSpacer,
-      hdrAmplicon: ngsHdr.trim() || undefined,
-      maxReads: 2000,
-    });
-  }, [ngsFastqText, ngsRef, ngsSpacer, ngsHdr]);
+  const ngsEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!ngsFastqText.trim() || ngsRef.trim().length < 25 || ngsSpacer.trim().length < 10) {
+          return null;
+        }
+        return quantifyAmpliconNgs(ngsFastqText, {
+          referenceAmplicon: ngsRef,
+          guideSpacer: ngsSpacer,
+          hdrAmplicon: ngsHdr.trim() || undefined,
+          maxReads: 2000,
+        });
+      }),
+    [ngsFastqText, ngsRef, ngsSpacer, ngsHdr],
+  );
+  const ngsResult = ngsEval.data;
 
   // --------------------------------------------------------------------------
   // Tab 3: qPCR & LAMP state
@@ -559,41 +608,51 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
         : Math.max(0, selection.end - selection.start)
       : 0;
 
-  const qpcrAssays = useMemo(() => {
-    if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
-    const range =
-      qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= qpcrMinAmp
-        ? { targetStart: selection.start, targetEnd: selection.end }
-        : {};
-    return designQpcrAssays(activeConstruct, {
-      ...range,
-      minAmpliconBp: qpcrMinAmp,
-      maxAmpliconBp: qpcrMaxAmp,
-      targetPrimerTm: qpcrTargetTm,
-      spanExonJunctionBp: qpcrSpanExon ? Math.max(0, qpcrExonBp1 - 1) : undefined,
-      maxAssays: 6,
-    });
-  }, [
-    activeConstruct,
-    qpcrUseSelection,
-    selection,
-    selectionWraps,
-    selectionBpLen,
-    qpcrMinAmp,
-    qpcrMaxAmp,
-    qpcrTargetTm,
-    qpcrSpanExon,
-    qpcrExonBp1,
-  ]);
+  const qpcrEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
+        const range =
+          qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= qpcrMinAmp
+            ? { targetStart: selection.start, targetEnd: selection.end }
+            : {};
+        return designQpcrAssays(activeConstruct, {
+          ...range,
+          minAmpliconBp: qpcrMinAmp,
+          maxAmpliconBp: qpcrMaxAmp,
+          targetPrimerTm: qpcrTargetTm,
+          spanExonJunctionBp: qpcrSpanExon ? Math.max(0, qpcrExonBp1 - 1) : undefined,
+          maxAssays: 6,
+        });
+      }),
+    [
+      activeConstruct,
+      qpcrUseSelection,
+      selection,
+      selectionWraps,
+      selectionBpLen,
+      qpcrMinAmp,
+      qpcrMaxAmp,
+      qpcrTargetTm,
+      qpcrSpanExon,
+      qpcrExonBp1,
+    ],
+  );
+  const qpcrAssays = qpcrEval.data ?? [];
 
-  const lampSets = useMemo(() => {
-    if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
-    const range =
-      qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= 210
-        ? { targetStart: selection.start, targetEnd: selection.end }
-        : {};
-    return designLampPrimers(activeConstruct, { ...range, maxSets: 4 });
-  }, [activeConstruct, qpcrUseSelection, selection, selectionWraps, selectionBpLen]);
+  const lampEval = useMemo(
+    () =>
+      safeEval(() => {
+        if (!activeConstruct || activeConstruct.moleculeType === "protein") return [];
+        const range =
+          qpcrUseSelection && selection && !selectionWraps && selectionBpLen >= 210
+            ? { targetStart: selection.start, targetEnd: selection.end }
+            : {};
+        return designLampPrimers(activeConstruct, { ...range, maxSets: 4 });
+      }),
+    [activeConstruct, qpcrUseSelection, selection, selectionWraps, selectionBpLen],
+  );
+  const lampSets = lampEval.data ?? [];
 
   // --------------------------------------------------------------------------
   // Tab 4: 3D · Antibody · Viral · RNA state
@@ -633,20 +692,30 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     }
   }, [isOpen, activeConstruct?.id]);
 
-  const antibodyResult = useMemo(() => analyzeAntibody(antibodyInput), [antibodyInput]);
-  const structureMatchesAntibody = useMemo(
-    () => doesStructureMatchAntibody(loaded3dStructure, antibodyInput),
-    [loaded3dStructure, antibodyInput],
+  const antibodyEval = useMemo(
+    () => safeEval(() => analyzeAntibody(antibodyInput)),
+    [antibodyInput],
   );
+  const antibodyResult = antibodyEval.data;
+
+  const structureMatchesAntibody = useMemo(() => {
+    try {
+      return doesStructureMatchAntibody(loaded3dStructure, antibodyInput);
+    } catch {
+      return false;
+    }
+  }, [loaded3dStructure, antibodyInput]);
+
   const highlightedResidues3D = useMemo(() => {
-    const res: number[] = structureMatchesAntibody
-      ? antibodyResult.liabilities.map((l) => l.residueStart1)
-      : [];
+    const res: number[] =
+      structureMatchesAntibody && antibodyResult
+        ? antibodyResult.liabilities.map((l) => l.residueStart1)
+        : [];
     if (selected3dResidue !== null && !res.includes(selected3dResidue.resSeq)) {
       res.push(selected3dResidue.resSeq);
     }
     return res;
-  }, [structureMatchesAntibody, antibodyResult.liabilities, selected3dResidue]);
+  }, [structureMatchesAntibody, antibodyResult, selected3dResidue]);
 
   const viralTargetConstruct = useMemo(() => {
     if (viralDemoMode === "demo_aav") return buildDemoViralConstruct("aav");
@@ -654,28 +723,40 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     return activeConstruct;
   }, [viralDemoMode, activeConstruct]);
 
-  const viralQc = useMemo(
-    () => (viralTargetConstruct ? auditViralVector(viralTargetConstruct) : null),
+  const viralQcEval = useMemo(
+    () =>
+      safeEval(() => (viralTargetConstruct ? auditViralVector(viralTargetConstruct) : null)),
     [viralTargetConstruct],
   );
+  const viralQc = viralQcEval.data;
 
-  const rnaFold = useMemo(() => foldRnaMfe(rnaInput, 260), [rnaInput]);
-  const mrnaIvt = useMemo(() => {
-    const cdsSeq =
-      activeConstruct && activeConstruct.moleculeType !== "protein"
-        ? (() => {
-            const cds = activeConstruct.features.find(
-              (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
-            );
-            if (cds) {
-              const dna = extractFeatureDna(activeConstruct.sequence, cds);
-              if (dna.length > 0) return dna;
-            }
-            return rnaInput;
-          })()
-        : rnaInput;
-    return optimizeMrnaIvt(cdsSeq, { organism: ivtOrganism, polyALength: ivtPolyALen });
-  }, [activeConstruct, rnaInput, ivtOrganism, ivtPolyALen]);
+  const rnaFoldEval = useMemo(
+    () => safeEval(() => foldRnaMfe(rnaInput, 260)),
+    [rnaInput],
+  );
+  const rnaFold = rnaFoldEval.data;
+
+  const mrnaIvtEval = useMemo(
+    () =>
+      safeEval(() => {
+        const cdsSeq =
+          activeConstruct && activeConstruct.moleculeType !== "protein"
+            ? (() => {
+                const cds = activeConstruct.features.find(
+                  (f) => (f.type === "CDS" || f.type === "reporter") && f.segments.length > 0,
+                );
+                if (cds) {
+                  const dna = extractFeatureDna(activeConstruct.sequence, cds);
+                  if (dna.length > 0) return dna;
+                }
+                return rnaInput;
+              })()
+            : rnaInput;
+        return optimizeMrnaIvt(cdsSeq, { organism: ivtOrganism, polyALength: ivtPolyALen });
+      }),
+    [activeConstruct, rnaInput, ivtOrganism, ivtPolyALen],
+  );
+  const mrnaIvt = mrnaIvtEval.data;
 
   // --------------------------------------------------------------------------
   // Tab 5: Assay Studio state
@@ -687,56 +768,75 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   const [ic50Text, setIc50Text] = useState<string>(DEMO_IC50_TEXT);
   const [growthText, setGrowthText] = useState<string>(DEMO_GROWTH_TEXT);
 
-  const parsedPlate = useMemo(() => parsePlateTable(plateText), [plateText]);
+  const parsedPlateEval = useMemo(
+    () => safeEval(() => parsePlateTable(plateText)),
+    [plateText],
+  );
+  const parsedPlate = parsedPlateEval.data;
 
-  const ddCtResults = useMemo(() => {
-    const samples: QpcrSampleInput[] = [];
-    for (const line of ddCtText.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const parts = trimmed.split(",").map((s) => s.trim());
-      if (parts.length < 4) continue;
-      const targetCt = parts[2]
-        .split(/[;\s]+/)
-        .map(Number)
-        .filter((n) => Number.isFinite(n));
-      const referenceCt = parts[3]
-        .split(/[;\s]+/)
-        .map(Number)
-        .filter((n) => Number.isFinite(n));
-      if (targetCt.length > 0 && referenceCt.length > 0) {
-        samples.push({
-          sampleName: parts[0],
-          isControl: parts[1].toLowerCase() === "true" || parts[1] === "1",
-          targetCt,
-          referenceCt,
-        });
-      }
-    }
-    return analyzeQpcrDdCt(samples);
-  }, [ddCtText]);
+  const ddCtEval = useMemo(
+    () =>
+      safeEval(() => {
+        const samples: QpcrSampleInput[] = [];
+        for (const line of ddCtText.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          const parts = trimmed.split(",").map((s) => s.trim());
+          if (parts.length < 4) continue;
+          const targetCt = parts[2]
+            .split(/[;\s]+/)
+            .map(Number)
+            .filter((n) => Number.isFinite(n));
+          const referenceCt = parts[3]
+            .split(/[;\s]+/)
+            .map(Number)
+            .filter((n) => Number.isFinite(n));
+          if (targetCt.length > 0 && referenceCt.length > 0) {
+            samples.push({
+              sampleName: parts[0],
+              isControl: parts[1].toLowerCase() === "true" || parts[1] === "1",
+              targetCt,
+              referenceCt,
+            });
+          }
+        }
+        return analyzeQpcrDdCt(samples);
+      }),
+    [ddCtText],
+  );
+  const ddCtResults = ddCtEval.data ?? [];
 
-  const ic50Data = useMemo(() => {
-    const pts: DoseResponsePoint[] = [];
-    for (const line of ic50Text.split(/\r?\n/)) {
-      const parts = line.trim().split(/[,\t\s]+/).map(Number);
-      if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0) {
-        pts.push({ concentration: parts[0], response: parts[1] });
-      }
-    }
-    return { points: pts, fit: fitDoseResponse4PL(pts) };
-  }, [ic50Text]);
+  const ic50Eval = useMemo(
+    () =>
+      safeEval(() => {
+        const pts: DoseResponsePoint[] = [];
+        for (const line of ic50Text.split(/\r?\n/)) {
+          const parts = line.trim().split(/[,\t\s]+/).map(Number);
+          if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0) {
+            pts.push({ concentration: parts[0], response: parts[1] });
+          }
+        }
+        return { points: pts, fit: fitDoseResponse4PL(pts) };
+      }),
+    [ic50Text],
+  );
+  const ic50Data = ic50Eval.data;
 
-  const growthData = useMemo(() => {
-    const pts: GrowthPoint[] = [];
-    for (const line of growthText.split(/\r?\n/)) {
-      const parts = line.trim().split(/[,\t\s]+/).map(Number);
-      if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > 0) {
-        pts.push({ timeHours: parts[0], od600: parts[1] });
-      }
-    }
-    return { points: pts, result: analyzeGrowthCurve(pts) };
-  }, [growthText]);
+  const growthEval = useMemo(
+    () =>
+      safeEval(() => {
+        const pts: GrowthPoint[] = [];
+        for (const line of growthText.split(/\r?\n/)) {
+          const parts = line.trim().split(/[,\t\s]+/).map(Number);
+          if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[1] > 0) {
+            pts.push({ timeHours: parts[0], od600: parts[1] });
+          }
+        }
+        return { points: pts, result: analyzeGrowthCurve(pts) };
+      }),
+    [growthText],
+  );
+  const growthData = growthEval.data;
 
   if (!isOpen) return null;
 
@@ -1063,6 +1163,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                   </div>
 
                   {/* Selected Guide Detail + Oligos + crRNA Arc Fold */}
+                  <InlineComputeAlert error={cas13Eval.error ?? selectedCas13CrRnaFoldEval.error} />
                   {selectedCas13Guide && (
                     <div className={`grid grid-cols-1 gap-4 rounded-xl border p-3.5 lg:grid-cols-12 ${cardBg}`}>
                       <div className="space-y-3 lg:col-span-6">
@@ -1349,6 +1450,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     </div>
                   </div>
 
+                  <InlineComputeAlert error={primeEval.error} />
+
                   {primeResult?.warnings.map((w, i) => (
                     <div
                       key={i}
@@ -1615,7 +1718,9 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     </div>
                   </div>
 
-                  {!iceResult ? (
+                  {iceEval.error ? (
+                    <InlineComputeAlert error={iceEval.error} />
+                  ) : !iceResult ? (
                     <div className={`rounded-xl border p-8 text-center text-xs ${cardBg} ${mutedText}`}>
                       Upload wild-type control &amp; edited <code>.ab1</code> chromatograms — or click{" "}
                       <strong>Load Demo Synthetic Traces</strong> above — to run Synthego ICE NNLS indel deconvolution.
@@ -1817,6 +1922,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       />
                     </div>
                   </div>
+
+                  <InlineComputeAlert error={ngsEval.error} />
 
                   {ngsResult && (
                     <div className="space-y-4">
@@ -2081,6 +2188,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     </div>
                   </div>
 
+                  <InlineComputeAlert error={qpcrEval.error} />
                   {qpcrAssays.length === 0 ? (
                     <div className={`rounded-xl border p-6 text-center text-xs ${cardBg} ${mutedText}`}>
                       No TaqMan assays matched these Tm/GC bounds in this window. Try broadening amplicon range or disabling selection restriction.
@@ -2174,6 +2282,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
               ) : (
                 /* LAMP 6-PRIMER SETS */
                 <div className="space-y-3">
+                  <InlineComputeAlert error={lampEval.error} />
                   {lampSets.length === 0 ? (
                     <div className={`rounded-xl border p-6 text-center text-xs ${cardBg} ${mutedText}`}>
                       Target window must be at least 210 bp for canonical 6-primer LAMP design.
@@ -2370,6 +2479,9 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       className={`w-full rounded-md border p-2 font-mono text-[11px] ${inputBg}`}
                     />
 
+                    <InlineComputeAlert error={antibodyEval.error} />
+                    {antibodyResult && (
+                    <>
                     {/* Summary & Developability Score */}
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-2">
                       <div className="text-xs">
@@ -2474,6 +2586,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         </div>
                       )}
                     </div>
+                    </>
+                    )}
                   </div>
                 </div>
               )}
@@ -2511,6 +2625,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                     </div>
                   </div>
 
+                  <InlineComputeAlert error={viralQcEval.error} />
                   {viralQc && viralQc.status === "not_applicable" ? (
                     <div className={`rounded-lg border p-5 text-center text-xs ${isDark ? "border-slate-800 bg-slate-950/60" : "border-slate-200 bg-white"} ${mutedText}`}>
                       No AAV ITRs or Lentiviral 5&apos;/3&apos; LTR boundaries were detected on{" "}
@@ -2595,7 +2710,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         RNA MFE Secondary Structure Folding (Turner Nearest-Neighbor DP)
                       </label>
                       <span className={`font-mono text-[11px] ${mutedText}`}>
-                        {rnaFold.sequence.length} nt folded (cap 260 nt for real-time speed)
+                        {rnaFold ? `${rnaFold.sequence.length} nt folded (cap 260 nt for real-time speed)` : "Invalid RNA input"}
                       </span>
                     </div>
                     <textarea
@@ -2604,7 +2719,10 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       onChange={(e) => setRnaInput(e.target.value.toUpperCase())}
                       className={`w-full rounded-md border p-2 font-mono text-xs ${inputBg}`}
                     />
-                    <RnaArcCanvas fold={rnaFold} theme={theme} height={240} title="RNA Base-Pair Arc Diagram" />
+                    <InlineComputeAlert error={rnaFoldEval.error} />
+                    {rnaFold && (
+                      <RnaArcCanvas fold={rnaFold} theme={theme} height={240} title="RNA Base-Pair Arc Diagram" />
+                    )}
                   </div>
 
                   {/* mRNA IVT Uridine Depletion */}
@@ -2615,7 +2733,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                           mRNA Therapeutic IVT Uridine Depletion (N1-methylpseudouridine Ready)
                         </div>
                         <div className={`text-[11px] ${mutedText}`}>
-                          Minimizes TLR7/8 innate immunogenicity while keeping 100% amino-acid identity + {mrnaIvt.utr5Preset} + {mrnaIvt.utr3Preset}
+                          Minimizes TLR7/8 innate immunogenicity while keeping 100% amino-acid identity
+                          {mrnaIvt ? ` + ${mrnaIvt.utr5Preset} + ${mrnaIvt.utr3Preset}` : ""}
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
@@ -2640,37 +2759,42 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                           className={`w-20 rounded-md border px-2 py-1 font-mono text-xs ${inputBg}`}
                           title="Poly(A) tail length"
                         />
-                        <button
-                          type="button"
-                          onClick={() => void copyToClipboard(mrnaIvt.fullIvtTranscript, "Full IVT mRNA transcript")}
-                          className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                          Copy Full IVT mRNA
-                        </button>
+                        {mrnaIvt && (
+                          <button
+                            type="button"
+                            onClick={() => void copyToClipboard(mrnaIvt.fullIvtTranscript, "Full IVT mRNA transcript")}
+                            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                            Copy Full IVT mRNA
+                          </button>
+                        )}
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
-                        <div className={`text-[10px] ${mutedText}`}>Original Uridine %</div>
-                        <div className="font-mono text-lg font-bold text-amber-400">
-                          {mrnaIvt.originalUridinePercent}%
+                    <InlineComputeAlert error={mrnaIvtEval.error} />
+                    {mrnaIvt && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
+                          <div className={`text-[10px] ${mutedText}`}>Original Uridine %</div>
+                          <div className="font-mono text-lg font-bold text-amber-400">
+                            {mrnaIvt.originalUridinePercent}%
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
+                          <div className={`text-[10px] ${mutedText}`}>Depleted Uridine %</div>
+                          <div className="font-mono text-lg font-bold text-emerald-400">
+                            {mrnaIvt.optimizedUridinePercent}%
+                          </div>
+                        </div>
+                        <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
+                          <div className={`text-[10px] ${mutedText}`}>Full IVT Transcript Length</div>
+                          <div className="font-mono text-lg font-bold text-indigo-400">
+                            {mrnaIvt.fullIvtTranscript.length.toLocaleString()} nt (PolyA {mrnaIvt.polyALength})
+                          </div>
                         </div>
                       </div>
-                      <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
-                        <div className={`text-[10px] ${mutedText}`}>Depleted Uridine %</div>
-                        <div className="font-mono text-lg font-bold text-emerald-400">
-                          {mrnaIvt.optimizedUridinePercent}%
-                        </div>
-                      </div>
-                      <div className={`rounded-lg border p-2.5 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
-                        <div className={`text-[10px] ${mutedText}`}>Full IVT Transcript Length</div>
-                        <div className="font-mono text-lg font-bold text-indigo-400">
-                          {mrnaIvt.fullIvtTranscript.length.toLocaleString()} nt (PolyA {mrnaIvt.polyALength})
-                        </div>
-                      </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -2752,6 +2876,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       onChange={(e) => setPlateText(e.target.value)}
                       className={`w-full rounded-md border p-2 font-mono text-[10px] ${inputBg}`}
                     />
+                    {parsedPlate && (
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
@@ -2789,9 +2914,13 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         Save to ELN
                       </button>
                     </div>
+                    )}
                   </div>
 
                   <div className={`space-y-3 rounded-xl border p-3.5 lg:col-span-7 ${cardBg}`}>
+                    <InlineComputeAlert error={parsedPlateEval.error} />
+                    {parsedPlate && (
+                    <>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div className="font-bold">
                         Interactive {parsedPlate.format} Heatmap ({parsedPlate.wells.length} wells)
@@ -2863,6 +2992,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         </div>
                       );
                     })()}
+                    </>
+                    )}
                   </div>
                 </div>
               )}
@@ -2932,6 +3063,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
 
                   <div className={`space-y-3 rounded-xl border p-3.5 lg:col-span-7 ${cardBg}`}>
                     <div className="text-xs font-bold">Relative Expression (Livak 2^-ΔΔCt)</div>
+                    <InlineComputeAlert error={ddCtEval.error} />
                     {/* Inline SVG Fold-Change Bar Chart with Error Bars */}
                     {ddCtResults.length > 0 && (() => {
                       const maxFc = Math.max(1.2, ...ddCtResults.map((r) => r.foldChangeHigh));
@@ -3074,6 +3206,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       onChange={(e) => setIc50Text(e.target.value)}
                       className={`w-full rounded-md border p-2 font-mono text-xs ${inputBg}`}
                     />
+                    {ic50Data && (
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
@@ -3110,9 +3243,13 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         Save to ELN
                       </button>
                     </div>
+                    )}
                   </div>
 
                   <div className={`space-y-3 rounded-xl border p-3.5 lg:col-span-8 ${cardBg}`}>
+                    <InlineComputeAlert error={ic50Eval.error} />
+                    {ic50Data && (
+                    <>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                       <div className={`rounded-lg border p-2 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
                         <div className={`text-[10px] ${mutedText}`}>IC50 / EC50</div>
@@ -3214,6 +3351,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         </svg>
                       );
                     })()}
+                    </>
+                    )}
                   </div>
                 </div>
               )}
@@ -3229,6 +3368,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                       onChange={(e) => setGrowthText(e.target.value)}
                       className={`w-full rounded-md border p-2 font-mono text-xs ${inputBg}`}
                     />
+                    {growthData && (
                     <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
@@ -3265,9 +3405,13 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         Save to ELN
                       </button>
                     </div>
+                    )}
                   </div>
 
                   <div className={`space-y-3 rounded-xl border p-3.5 lg:col-span-8 ${cardBg}`}>
+                    <InlineComputeAlert error={growthEval.error} />
+                    {growthData && (
+                    <>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                       <div className={`rounded-lg border p-2 ${isDark ? "border-slate-800 bg-slate-950/70" : "border-slate-200 bg-white"}`}>
                         <div className={`text-[10px] ${mutedText}`}>Doubling Time t_d</div>
@@ -3338,6 +3482,8 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
                         </svg>
                       );
                     })()}
+                    </>
+                    )}
                   </div>
                 </div>
               )}

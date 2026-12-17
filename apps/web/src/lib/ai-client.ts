@@ -13,12 +13,18 @@ import {
   type BioProposal,
   type Construct,
   type HttpTransport,
+  type HttpTransportRequest,
+  type HttpTransportResponse,
   type Primer,
   type UiContextSnapshot,
   type VerificationReport,
+  GoogleWorkspaceClient,
+  bytesToBase64,
   composeCloningPlan,
+  decodeUtf8,
   diagnoseConstruct,
   executeSelectionIntent,
+  refreshGoogleAccessToken,
   sliceCircular,
   translateDna,
 } from "@pstash/bio-core";
@@ -49,10 +55,70 @@ export interface NotionIntegrationConfig {
 
 export interface GoogleIntegrationConfig {
   accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
   defaultDriveFolderId: string;
   defaultSpreadsheetId: string;
   localDriveFolderPath: string;
   userEmail?: string;
+}
+
+const GOOGLE_OAUTH_SESSION_KEY = "pstash.google.oauth.session.v1";
+
+export interface GoogleOAuthSessionSecrets {
+  refreshToken?: string;
+  expiresAt?: number;
+  clientId?: string;
+}
+
+/** Persist ephemeral Google OAuth session secrets in sessionStorage only (never localStorage). */
+export function saveGoogleOAuthSession(secrets: GoogleOAuthSessionSecrets): void {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = loadGoogleOAuthSession();
+    const merged: GoogleOAuthSessionSecrets = {
+      ...(prev.refreshToken ? { refreshToken: prev.refreshToken } : {}),
+      ...(prev.expiresAt !== undefined ? { expiresAt: prev.expiresAt } : {}),
+      ...(prev.clientId ? { clientId: prev.clientId } : {}),
+      ...(secrets.refreshToken !== undefined ? { refreshToken: secrets.refreshToken } : {}),
+      ...(secrets.expiresAt !== undefined ? { expiresAt: secrets.expiresAt } : {}),
+      ...(secrets.clientId !== undefined ? { clientId: secrets.clientId } : {}),
+    };
+    window.sessionStorage.setItem(GOOGLE_OAUTH_SESSION_KEY, JSON.stringify(merged));
+  } catch {
+    // ignore storage quota/privacy-mode errors
+  }
+}
+
+/** Load ephemeral Google OAuth session secrets from sessionStorage. */
+export function loadGoogleOAuthSession(): GoogleOAuthSessionSecrets {
+  try {
+    if (typeof window === "undefined") return {};
+    const raw = window.sessionStorage.getItem(GOOGLE_OAUTH_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<GoogleOAuthSessionSecrets>;
+    return {
+      ...(typeof parsed.refreshToken === "string" && parsed.refreshToken
+        ? { refreshToken: parsed.refreshToken }
+        : {}),
+      ...(typeof parsed.expiresAt === "number" ? { expiresAt: parsed.expiresAt } : {}),
+      ...(typeof parsed.clientId === "string" && parsed.clientId
+        ? { clientId: parsed.clientId }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function clearGoogleOAuthSession(): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(GOOGLE_OAUTH_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 export interface AiChatMessage {
@@ -112,7 +178,7 @@ export function createIntegrationTransport(): HttpTransport {
   return async (req) => {
     const invoke = getTauriInvoke();
     if (invoke) {
-      const res = await invoke<{ status: number; ok: boolean; text: string }>(
+      const res = await invoke<HttpTransportResponse>(
         "api_proxy_request",
         {
           req: {
@@ -130,12 +196,122 @@ export function createIntegrationTransport(): HttpTransport {
       headers: req.headers,
       body: req.body,
     });
+    const headers: Record<string, string> = {};
+    resp.headers?.forEach((v, k) => {
+      headers[k.toLowerCase()] = v;
+    });
+    let text = "";
+    let bytesBase64: string | undefined;
+    if (typeof resp.arrayBuffer === "function") {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      bytesBase64 = bytesToBase64(buf);
+      text = decodeUtf8(buf);
+    } else {
+      text = await resp.text();
+    }
     return {
       status: resp.status,
       ok: resp.ok,
-      text: await resp.text(),
+      text,
+      headers,
+      bytesBase64,
     };
   };
+}
+
+/**
+ * Create a GoogleWorkspaceClient wired with automatic 401 token refresh via sessionStorage PKCE secrets.
+ */
+export function createGoogleWorkspaceClient(
+  accessToken: string,
+  options: {
+    clientId?: string;
+    clientSecret?: string;
+    onTokenRefreshed?: (token: string, expiresAt?: number, newRefreshToken?: string) => void;
+  } = {},
+): GoogleWorkspaceClient {
+  const transport = createIntegrationTransport();
+  return new GoogleWorkspaceClient(accessToken, transport, {
+    onUnauthorizedRefresh: async () => {
+      const session = loadGoogleOAuthSession();
+      const refreshToken = session.refreshToken;
+      const clientId = options.clientId?.trim() || session.clientId;
+      if (!refreshToken || !clientId) {
+        return null;
+      }
+      const refreshed = await refreshGoogleAccessToken({
+        clientId,
+        refreshToken,
+        clientSecret: options.clientSecret,
+        transport,
+      });
+      saveGoogleOAuthSession({
+        expiresAt: refreshed.expiresAt,
+        ...(refreshed.refreshToken ? { refreshToken: refreshed.refreshToken } : {}),
+      });
+      options.onTokenRefreshed?.(refreshed.accessToken, refreshed.expiresAt, refreshed.refreshToken);
+      return refreshed.accessToken;
+    },
+  });
+}
+
+function parseRetryAfterMs(headers?: Record<string, string>): number | undefined {
+  if (!headers) return undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "retry-after") {
+      const trimmed = v.trim();
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        return Math.min(30_000, Math.round(Number(trimmed) * 1000));
+      }
+      const dateMs = Date.parse(trimmed);
+      if (Number.isFinite(dateMs)) {
+        return Math.min(30_000, Math.max(0, dateMs - Date.now()));
+      }
+    }
+  }
+  return undefined;
+}
+
+function formatLlmError(provider: string, res: HttpTransportResponse): string {
+  const trimmed = (res.text ?? "").trim();
+  if (!trimmed) {
+    return `${provider} HTTP ${res.status}: empty response body`;
+  }
+  if (/^\s*(<!doctype|<html|<head|<body)/i.test(trimmed)) {
+    const clean = trimmed.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
+    return `${provider} HTTP ${res.status}: non-JSON HTML error (${clean})`;
+  }
+  return `${provider} ${res.status}: ${trimmed.slice(0, 240)}`;
+}
+
+function parseLlmJson<T>(provider: string, res: HttpTransportResponse): T {
+  const trimmed = (res.text ?? "").trim();
+  if (res.status === 204 || !trimmed) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`${provider} returned non-JSON response (HTTP ${res.status}): ${trimmed.slice(0, 200)}`);
+  }
+}
+
+async function transportWithRetry(
+  transport: HttpTransport,
+  req: HttpTransportRequest,
+  maxRetries = 2,
+): Promise<HttpTransportResponse> {
+  const retryStatuses = new Set([429, 502, 503, 504]);
+  for (let attempt = 0; ; attempt++) {
+    const res = await transport(req);
+    if (!retryStatuses.has(res.status) || attempt >= maxRetries) {
+      return res;
+    }
+    const waitMs = parseRetryAfterMs(res.headers) ?? 250 * Math.pow(2, attempt);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
 }
 
 /**
@@ -246,7 +422,7 @@ async function callExternalLlm(
 
   if (config.mode === "anthropic") {
     if (!config.apiKey.trim()) throw new Error("Add your Anthropic API key in Settings → AI & Integrations.");
-    const res = await transport({
+    const res = await transportWithRetry(transport, {
       url: "https://api.anthropic.com/v1/messages",
       method: "POST",
       headers: {
@@ -261,14 +437,14 @@ async function callExternalLlm(
         messages: [{ role: "user", content: userPrompt }],
       }),
     });
-    if (!res.ok) throw new Error(`Anthropic API ${res.status}: ${res.text.slice(0, 240)}`);
-    const data = JSON.parse(res.text) as { content?: Array<{ text?: string }> };
+    if (!res.ok) throw new Error(formatLlmError("Anthropic API", res));
+    const data = parseLlmJson<{ content?: Array<{ text?: string }> }>("Anthropic API", res);
     return (data.content ?? []).map((c) => c.text ?? "").join("\n").trim();
   }
 
   if (config.mode === "openai") {
     if (!config.apiKey.trim()) throw new Error("Add your OpenAI API key in Settings → AI & Integrations.");
-    const res = await transport({
+    const res = await transportWithRetry(transport, {
       url: "https://api.openai.com/v1/chat/completions",
       method: "POST",
       headers: {
@@ -283,17 +459,17 @@ async function callExternalLlm(
         ],
       }),
     });
-    if (!res.ok) throw new Error(`OpenAI API ${res.status}: ${res.text.slice(0, 240)}`);
-    const data = JSON.parse(res.text) as {
+    if (!res.ok) throw new Error(formatLlmError("OpenAI API", res));
+    const data = parseLlmJson<{
       choices?: Array<{ message?: { content?: string } }>;
-    };
+    }>("OpenAI API", res);
     return data.choices?.[0]?.message?.content?.trim() ?? "";
   }
 
   if (config.mode === "gemini") {
     if (!config.apiKey.trim()) throw new Error("Add your Gemini API key in Settings → AI & Integrations.");
     const model = encodeURIComponent(config.model || "gemini-2.5-flash");
-    const res = await transport({
+    const res = await transportWithRetry(transport, {
       url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
       method: "POST",
       headers: {
@@ -305,16 +481,16 @@ async function callExternalLlm(
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       }),
     });
-    if (!res.ok) throw new Error(`Gemini API ${res.status}: ${res.text.slice(0, 240)}`);
-    const data = JSON.parse(res.text) as {
+    if (!res.ok) throw new Error(formatLlmError("Gemini API", res));
+    const data = parseLlmJson<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
+    }>("Gemini API", res);
     return (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("\n").trim();
   }
 
   // Ollama local loopback
   const base = (config.endpoint || "http://127.0.0.1:11434").replace(/\/+$/, "");
-  const res = await transport({
+  const res = await transportWithRetry(transport, {
     url: `${base}/api/chat`,
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -327,8 +503,8 @@ async function callExternalLlm(
       ],
     }),
   });
-  if (!res.ok) throw new Error(`Ollama ${res.status}: ${res.text.slice(0, 240)}`);
-  const data = JSON.parse(res.text) as { message?: { content?: string } };
+  if (!res.ok) throw new Error(formatLlmError("Ollama", res));
+  const data = parseLlmJson<{ message?: { content?: string } }>("Ollama", res);
   return data.message?.content?.trim() ?? "";
 }
 

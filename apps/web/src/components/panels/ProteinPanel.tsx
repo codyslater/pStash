@@ -29,9 +29,9 @@ import {
   copyToClipboard,
   downloadDataUrl,
   downloadTextFile,
-  getFeatureSpan,
   getPanelPalette,
   isDnaConstruct,
+  mapFeatureOffsetToConstructRange,
 } from "./panelTheme";
 
 const ALL_PROTEASE_IDS: ProteaseId[] = [
@@ -254,16 +254,14 @@ export const ProteinPanel: React.FC<InspectorPanelProps> = ({
 
   const handleCanvasResidueClick = (aaIndex: number) => {
     if (!resolvedSource.feature) return;
-    const span = getFeatureSpan(resolvedSource.feature, construct.sequence.length);
-    if (resolvedSource.feature.strand === -1) {
-      const ntEnd = Math.max(0, span.end - aaIndex * 3);
-      const ntStart = Math.max(0, ntEnd - 3);
-      onSelectRange(ntStart, ntEnd);
-    } else {
-      const ntStart = (span.start + aaIndex * 3) % Math.max(1, construct.sequence.length);
-      const ntEnd = Math.min(construct.sequence.length, ntStart + 3);
-      onSelectRange(ntStart, ntEnd);
-    }
+    const mapped = mapFeatureOffsetToConstructRange(
+      resolvedSource.feature,
+      aaIndex * 3,
+      aaIndex * 3 + 3,
+      construct.sequence.length,
+      construct.topology,
+    );
+    onSelectRange(mapped.start, mapped.end);
   };
 
   const phQuickPoints = useMemo(() => {

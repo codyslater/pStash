@@ -2,10 +2,14 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
+
+const PTY_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const PTY_COALESCE_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +38,7 @@ struct PtySession {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
+    child_pid: Option<u32>,
 }
 
 pub struct PtyManager {
@@ -44,6 +49,22 @@ pub struct PtyManager {
 impl Default for PtyManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn terminate_pty_session(session: PtySession) {
+    if let Ok(mut killer) = session.killer.lock() {
+        let _ = killer.kill();
+    }
+    #[cfg(unix)]
+    if let Some(pid) = session.child_pid {
+        if pid > 0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{}", pid)])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -58,10 +79,16 @@ impl PtyManager {
     pub fn kill_all(&self) {
         if let Ok(mut guard) = self.sessions.lock() {
             for (_, session) in guard.drain() {
-                if let Ok(mut killer) = session.killer.lock() {
-                    let _ = killer.kill();
-                }
+                terminate_pty_session(session);
             }
+        }
+    }
+}
+
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.sessions) == 1 {
+            self.kill_all();
         }
     }
 }
@@ -159,7 +186,7 @@ pub fn pty_spawn(
     cmd.env("PSTASH_DESKTOP", "1");
 
     let working_dir = cwd
-        .map(PathBuf::from)
+        .map(|raw| crate::fs_vault::expand_tilde(&raw))
         .filter(|p| p.is_dir())
         .or_else(dirs::home_dir);
     if let Some(dir) = working_dir {
@@ -174,6 +201,7 @@ pub fn pty_spawn(
     // Release slave fd in parent process so reader observes EOF cleanly when child exits
     drop(pair.slave);
 
+    let child_pid = child.process_id();
     let killer = child.clone_killer();
     let mut reader = pair
         .master
@@ -191,6 +219,7 @@ pub fn pty_spawn(
         master: Arc::new(Mutex::new(pair.master)),
         writer: Arc::new(Mutex::new(writer)),
         killer: Arc::new(Mutex::new(killer)),
+        child_pid,
     };
 
     {
@@ -201,46 +230,72 @@ pub fn pty_spawn(
         sessions.insert(session_id.clone(), session);
     }
 
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+    let sid_emitter = session_id.clone();
+    let app_emitter = app.clone();
+
+    let emitter_handle = std::thread::spawn(move || {
+        let mut pending_utf8: Vec<u8> = Vec::with_capacity(8);
+        while let Ok(first) = rx.recv() {
+            let mut batch = decode_utf8_stream_chunk(&mut pending_utf8, &first);
+            let started = Instant::now();
+            while batch.len() < PTY_COALESCE_MAX_BYTES {
+                let remaining = PTY_COALESCE_WINDOW.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(next) => {
+                        batch.push_str(&decode_utf8_stream_chunk(&mut pending_utf8, &next));
+                    }
+                    Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if !batch.is_empty() {
+                let payload = PtyDataEvent {
+                    session_id: sid_emitter.clone(),
+                    data: batch,
+                };
+                let _ = app_emitter.emit("pty://data", &payload);
+            }
+        }
+
+        if !pending_utf8.is_empty() {
+            let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
+            let payload = PtyDataEvent {
+                session_id: sid_emitter,
+                data: tail,
+            };
+            let _ = app_emitter.emit("pty://data", &payload);
+        }
+    });
+
     let sessions_ref = Arc::clone(&state.sessions);
     let sid_reader = session_id.clone();
     let app_reader = app.clone();
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        let mut pending_utf8: Vec<u8> = Vec::with_capacity(8);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let chunk = decode_utf8_stream_chunk(&mut pending_utf8, &buf[..n]);
-                    if !chunk.is_empty() {
-                        let payload = PtyDataEvent {
-                            session_id: sid_reader.clone(),
-                            data: chunk,
-                        };
-                        let _ = app_reader.emit("pty://data", &payload);
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
                     }
                 }
                 Err(_) => break,
             }
         }
-
-        // Flush any trailing incomplete bytes at EOF
-        if !pending_utf8.is_empty() {
-            let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
-            let payload = PtyDataEvent {
-                session_id: sid_reader.clone(),
-                data: tail,
-            };
-            let _ = app_reader.emit("pty://data", &payload);
-        }
+        drop(tx);
+        let _ = emitter_handle.join();
 
         let exit_code = child.wait().ok().map(|status| status.exit_code());
         if let Ok(mut guard) = sessions_ref.lock() {
             guard.remove(&sid_reader);
         }
         let exit_payload = PtyExitEvent {
-            session_id: sid_reader.clone(),
+            session_id: sid_reader,
             code: exit_code,
         };
         let _ = app_reader.emit("pty://exit", &exit_payload);
@@ -329,9 +384,7 @@ pub fn pty_kill(state: State<'_, PtyManager>, session_id: String) -> Result<(), 
     };
 
     if let Some(session) = removed {
-        if let Ok(mut killer) = session.killer.lock() {
-            let _ = killer.kill();
-        }
+        terminate_pty_session(session);
     }
     Ok(())
 }

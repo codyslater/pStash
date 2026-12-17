@@ -34,10 +34,10 @@ import type {
   Primer,
 } from "../types/construct";
 import type { TargetOrganism } from "../types/crispr";
-import type { DigestFragment, RestrictionEnzyme } from "../types/enzymes";
+import type { CutSite, DigestFragment, RestrictionEnzyme } from "../types/enzymes";
 import type { ThermoParams } from "../types/thermo";
 import { findSilentDomesticationCandidates } from "../codon/optimizer";
-import { findRestrictionSites, simulateDigest } from "../enzymes/digest";
+import { findRestrictionSites, resolveEnzymes, simulateDigest } from "../enzymes/digest";
 import { canLigate } from "../enzymes/overhangs";
 import { gcContent, reverseComplement } from "../sequence/iupac";
 import { translateFeature } from "../sequence/translation";
@@ -262,6 +262,61 @@ function siteSpansPosition(
 }
 
 /**
+ * Scan all internal recognition motifs on a construct (circular or linear), including
+ * linear edge sites whose distal Type IIS cut offsets extend past [0, seq.length] and
+ * become active once cloning adapters/primers or circular junctions are attached.
+ */
+function scanInternalRecognitionSites(
+  seq: string,
+  topology: Construct["topology"],
+  enzymeNames: readonly string[],
+): CutSite[] {
+  if (seq.length === 0) return [];
+  const opts = {
+    enzymeNames,
+    includeBlocked: true,
+    includeNicking: false,
+    methylationOverride: { dam: false, dcm: false, cpg: false },
+  };
+  if (topology === "circular") {
+    return findRestrictionSites({ sequence: seq, topology }, opts);
+  }
+  const enzymes = resolveEnzymes(enzymeNames);
+  let padLen = 40;
+  for (const enz of enzymes) {
+    padLen = Math.max(
+      padLen,
+      Math.abs(enz.topCutOffset) + enz.recognitionSeq.length + 4,
+      Math.abs(enz.bottomCutOffset) + enz.recognitionSeq.length + 4,
+      Math.abs(enz.upstreamTopCutOffset ?? 0) + enz.recognitionSeq.length + 4,
+      Math.abs(enz.upstreamBottomCutOffset ?? 0) + enz.recognitionSeq.length + 4,
+    );
+  }
+  const pad = "A".repeat(padLen);
+  const padded = pad + seq + pad;
+  const minStart = padLen;
+  const maxEnd = padLen + seq.length;
+  const filtered = findRestrictionSites({ sequence: padded, topology: "linear" }, opts)
+    .filter((s) => s.recognitionStart >= minStart && s.recognitionEnd <= maxEnd)
+    .map((s) => ({
+      ...s,
+      recognitionStart: s.recognitionStart - padLen,
+      recognitionEnd: s.recognitionEnd - padLen,
+      topCut: s.topCut - padLen,
+      bottomCut: s.bottomCut - padLen,
+    }));
+
+  const countByEnzyme = new Map<string, number>();
+  for (const s of filtered) {
+    countByEnzyme.set(s.enzymeName, (countByEnzyme.get(s.enzymeName) ?? 0) + 1);
+  }
+  for (const s of filtered) {
+    s.totalCutsForEnzyme = countByEnzyme.get(s.enzymeName) ?? 0;
+  }
+  return filtered;
+}
+
+/**
  * Detect and eliminate ALL internal Type IIS (or restriction) recognition sites from a
  * Construct or DNA sequence using codon-aware synonymous mutations inside CDS features
  * (guaranteeing 100% protein identity) and minimal single-base edits in non-coding regions.
@@ -315,15 +370,7 @@ export function domesticateSequence(
   const warnings: string[] = [];
 
   const scanSites = (seq: string) =>
-    findRestrictionSites(
-      { sequence: seq, topology: originalConstruct.topology },
-      {
-        enzymeNames: targetEnzymeNames,
-        includeBlocked: true,
-        includeNicking: false,
-        methylationOverride: { dam: false, dcm: false, cpg: false },
-      },
-    );
+    scanInternalRecognitionSites(seq, originalConstruct.topology, targetEnzymeNames);
 
   const initialSites = scanSites(currentSeq);
   const maxIterations = Math.max(10, initialSites.length * 4 + 8);
@@ -934,12 +981,11 @@ export function cloneGoldenGate(
       methylation: { dam: false, dcm: false, cpg: false },
     });
 
-    const foundSites = findRestrictionSites(partConstruct, {
-      enzymeNames: [enzInfo.enzyme.name],
-      includeBlocked: true,
-      includeNicking: false,
-      methylationOverride: { dam: false, dcm: false, cpg: false },
-    });
+    const foundSites = scanInternalRecognitionSites(
+      partConstruct.sequence,
+      "linear",
+      [enzInfo.enzyme.name],
+    );
 
     if (foundSites.length > 0) {
       if (autoDomesticate) {
@@ -951,12 +997,11 @@ export function cloneGoldenGate(
         partConstruct = domRes.domesticatedConstruct;
 
         if (domRes.sitesRemaining > 0) {
-          const rem = findRestrictionSites(partConstruct, {
-            enzymeNames: [enzInfo.enzyme.name],
-            includeBlocked: true,
-            includeNicking: false,
-            methylationOverride: { dam: false, dcm: false, cpg: false },
-          });
+          const rem = scanInternalRecognitionSites(
+            partConstruct.sequence,
+            "linear",
+            [enzInfo.enzyme.name],
+          );
           for (const s of rem) {
             internalSites.push({
               partName: ep.label,
@@ -997,13 +1042,32 @@ export function cloneGoldenGate(
   let overhangs: string[];
   const recUpper = enzInfo.enzyme.recognitionSeq.toUpperCase();
   const rcRecUpper = reverseComplement(recUpper, false);
+  const safeClampLen = Math.max(2, Math.min(8, clampLength));
+  const clamp = "TTACGACT".slice(0, safeClampLen);
+  const rec = recUpper;
+  const spacer = "AATG".slice(0, enzInfo.spacerLength);
+  const rcSpacer = reverseComplement(spacer, false);
+
   const createsJunctionSite = (oh: string, leftPartSeq: string, rightPartSeq: string): boolean => {
-    const leftTail = leftPartSeq.slice(-Math.max(0, recUpper.length - 1));
+    const overlap = Math.max(0, recUpper.length - 1);
+    const leftTail = leftPartSeq.slice(-overlap);
     const rightHead = rightPartSeq.startsWith(oh)
-      ? rightPartSeq.slice(oh.length, oh.length + Math.max(0, recUpper.length - 1))
-      : rightPartSeq.slice(0, Math.max(0, recUpper.length - 1));
+      ? rightPartSeq.slice(oh.length, oh.length + overlap)
+      : rightPartSeq.slice(0, overlap);
     const joined = leftTail + oh + rightHead;
-    return joined.includes(recUpper) || joined.includes(rcRecUpper);
+    if (joined.includes(recUpper) || joined.includes(rcRecUpper)) {
+      return true;
+    }
+    // Also guard both primer-flank + part-edge junctions inside PCR amplicons
+    const fwdAmpliconEdge = recUpper.slice(1) + spacer + oh + rightHead;
+    if (fwdAmpliconEdge.includes(recUpper) || fwdAmpliconEdge.includes(rcRecUpper)) {
+      return true;
+    }
+    const revAmpliconEdge = leftTail + oh + rcSpacer + rcRecUpper.slice(0, -1);
+    if (revAmpliconEdge.includes(recUpper) || revAmpliconEdge.includes(rcRecUpper)) {
+      return true;
+    }
+    return false;
   };
 
   if (options.overhangs && options.overhangs.length > 0) {
@@ -1058,11 +1122,6 @@ export function cloneGoldenGate(
   }
 
   // 3. Design flanking Type IIS tailed PCR primers for every part & simulate digestion
-  const safeClampLen = Math.max(2, Math.min(8, clampLength));
-  const clamp = "TTACGACT".slice(0, safeClampLen);
-  const rec = enzInfo.enzyme.recognitionSeq.toUpperCase();
-  const spacer = "AATG".slice(0, enzInfo.spacerLength);
-
   const designedPrimers: Primer[] = [];
   const primerOrders: PrimerOrderEntry[] = [];
   const digestedParts: Array<{
@@ -1219,11 +1278,18 @@ export function cloneGoldenGate(
             methylationOverride: { dam: false, dcm: false, cpg: false },
           },
         );
-        if (ampliconSites.length > 2) {
+        const expected5PrimeStart = safeClampLen;
+        const expected3PrimeStart = ampliconSeq.length - safeClampLen - rec.length;
+        const extraSites = ampliconSites.filter(
+          (s) =>
+            !(s.recognitionStart === expected5PrimeStart && s.strand === 1) &&
+            !(s.recognitionStart === expected3PrimeStart && s.strand === -1),
+        );
+        if (ampliconSites.length > 2 || extraSites.length > 0) {
           warnings.push(
             `Junction overhang (${ohLeft}/${ohRight}) on part "${wp.label}" creates an extra ${enzInfo.enzyme.name} recognition site across the primer-part boundary; using intended full-length fragment for preview.`,
           );
-          for (const extraSite of ampliconSites.slice(1, -1)) {
+          for (const extraSite of extraSites) {
             internalSites.push({
               partName: wp.label,
               position: Math.max(0, extraSite.recognitionStart - fwdTail.length),

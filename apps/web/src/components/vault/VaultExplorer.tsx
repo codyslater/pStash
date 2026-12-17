@@ -11,9 +11,11 @@ import {
   Copy,
   Download,
   FileUp,
+  FolderOpen,
   Pencil,
   Plus,
   RefreshCw,
+  Save,
   Search,
   Sparkles,
   Trash2,
@@ -35,27 +37,41 @@ import {
 
 export const SUPPORTED_IMPORT_EXTENSIONS = [
   ".dna",
+  ".rna",
+  ".prot",
   ".gb",
   ".gbk",
+  ".gp",
   ".ape",
   ".fa",
   ".fasta",
+  ".fna",
+  ".fas",
+  ".faa",
   ".embl",
+  ".emb",
+  ".gff",
+  ".gff3",
   ".xdna",
   ".geneious",
   ".ma4",
   ".sbol",
-  ".gff3",
   ".pstash.json",
+  ".json",
   ".ab1",
+  ".abi",
+  ".fsa",
+  ".scf",
+  ".ztr",
   ".fastq",
+  ".fq",
+  ".fastq.gz",
+  ".fq.gz",
   ".zip",
 ] as const;
 
 const FILE_INPUT_ACCEPT = [
   ...SUPPORTED_IMPORT_EXTENSIONS,
-  ".json",
-  ".fq",
   ".gbff",
 ].join(",");
 
@@ -68,6 +84,8 @@ const EXPORT_FORMAT_OPTIONS: ReadonlyArray<{
   { format: "gb", ext: ".gb", label: "GenBank" },
   { format: "ape", ext: ".ape", label: "ApE Plasmid" },
   { format: "fasta", ext: ".fa", label: "FASTA" },
+  { format: "embl", ext: ".embl", label: "EMBL" },
+  { format: "gff3", ext: ".gff3", label: "GFF3" },
   { format: "pstash", ext: ".pstash.json", label: "pStash JSON" },
   { format: "svg", ext: ".svg", label: "Publication SVG" },
 ];
@@ -183,6 +201,10 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
   onToggleTopology,
   onExportConstruct,
   onOpenMigrationWizard,
+  vaultFolderPath,
+  diskSourcesByConstructId,
+  onOpenVaultFolder,
+  onSaveConstructToDisk,
 }) => {
   const t = getRailTheme(theme);
   const [query, setQuery] = useState("");
@@ -398,6 +420,18 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
               },
             ]
           : []),
+        ...(onSaveConstructToDisk &&
+        (diskSourcesByConstructId?.[contextMenu.construct.id] || vaultFolderPath)
+          ? [
+              {
+                id: "save-disk",
+                label: "Save Back to Vault Disk",
+                icon: <Save className="w-3.5 h-3.5" />,
+                separatorBefore: true,
+                onSelect: () => onSaveConstructToDisk(contextMenu.construct.id),
+              },
+            ]
+          : []),
         {
           id: "export-dna",
           label: "Export SnapGene (.dna)",
@@ -410,6 +444,18 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
           label: "Export GenBank (.gb)",
           icon: <Download className="w-3.5 h-3.5" />,
           onSelect: () => onExportConstruct(contextMenu.construct, "gb"),
+        },
+        {
+          id: "export-embl",
+          label: "Export EMBL (.embl)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => onExportConstruct(contextMenu.construct, "embl"),
+        },
+        {
+          id: "export-gff3",
+          label: "Export GFF3 (.gff3)",
+          icon: <Download className="w-3.5 h-3.5" />,
+          onSelect: () => onExportConstruct(contextMenu.construct, "gff3"),
         },
         {
           id: "export-svg",
@@ -466,7 +512,41 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
             <Upload className="h-3.5 w-3.5" />
             <span>Import File</span>
           </button>
+          {onOpenVaultFolder && (
+            <button
+              type="button"
+              onClick={onOpenVaultFolder}
+              title={vaultFolderPath ? `Vault folder: ${vaultFolderPath}` : "Open Vault Folder..."}
+              aria-label="Open Vault Folder"
+              className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors cursor-pointer ${t.buttonSecondary}`}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
+        {vaultFolderPath && (
+          <div
+            className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1 text-[10.5px] font-mono ${
+              t.isDark
+                ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                : "border-emerald-300 bg-emerald-50 text-emerald-800"
+            }`}
+            title={vaultFolderPath}
+          >
+            <span className="truncate">Disk Vault: {vaultFolderPath.split(/[/\\]/).pop() || vaultFolderPath}</span>
+            {activeConstructId &&
+              onSaveConstructToDisk &&
+              (diskSourcesByConstructId?.[activeConstructId] || vaultFolderPath) && (
+                <button
+                  type="button"
+                  onClick={() => onSaveConstructToDisk(activeConstructId)}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-sans font-medium bg-emerald-600 text-white hover:bg-emerald-500 cursor-pointer"
+                >
+                  Save Disk
+                </button>
+              )}
+          </div>
+        )}
 
         <button
           type="button"

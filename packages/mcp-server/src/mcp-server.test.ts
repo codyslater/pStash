@@ -216,12 +216,12 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 50 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(50);
+  it("registers all 51 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(51);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(50);
+    expect(names).toHaveLength(51);
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();

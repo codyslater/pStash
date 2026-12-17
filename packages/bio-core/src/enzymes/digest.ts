@@ -184,16 +184,29 @@ export function findRestrictionSites(
     const rec = enzyme.recognitionSeq.toUpperCase();
     const recLen = rec.length;
     if (recLen === 0 || recLen > len) continue;
+    const rcRec = reverseComplement(rec, false);
+    const hasUpstream =
+      enzyme.upstreamTopCutOffset !== undefined && enzyme.upstreamBottomCutOffset !== undefined;
+    const isSymmetricDualPalindrome =
+      hasUpstream &&
+      rcRec === rec &&
+      recLen - enzyme.bottomCutOffset === enzyme.upstreamTopCutOffset &&
+      recLen - enzyme.topCutOffset === enzyme.upstreamBottomCutOffset;
 
     const maxStart = topology === "circular" ? len : len - recLen + 1;
     const enzymeHits: CutSite[] = [];
 
-    const addSite = (recStart: number, strand: 1 | -1) => {
+    const emitCut = (
+      recStart: number,
+      strand: 1 | -1,
+      topOffset: number,
+      bottomOffset: number,
+    ) => {
       const recEndRaw = recStart + recLen;
       const rawTopCut =
-        strand === 1 ? recStart + enzyme.topCutOffset : recEndRaw - enzyme.bottomCutOffset;
+        strand === 1 ? recStart + topOffset : recEndRaw - bottomOffset;
       const rawBottomCut =
-        strand === 1 ? recStart + enzyme.bottomCutOffset : recEndRaw - enzyme.topCutOffset;
+        strand === 1 ? recStart + bottomOffset : recEndRaw - topOffset;
 
       if (topology === "linear") {
         if (rawTopCut < 0 || rawTopCut > len || rawBottomCut < 0 || rawBottomCut > len) {
@@ -256,6 +269,18 @@ export function findRestrictionSites(
       });
     };
 
+    const addSite = (recStart: number, strand: 1 | -1) => {
+      emitCut(recStart, strand, enzyme.topCutOffset, enzyme.bottomCutOffset);
+      if (hasUpstream && !isSymmetricDualPalindrome) {
+        emitCut(
+          recStart,
+          strand,
+          enzyme.upstreamTopCutOffset!,
+          enzyme.upstreamBottomCutOffset!,
+        );
+      }
+    };
+
     // Forward strand scan
     const fwdPositions = findPatternPositions(searchStr, rec, maxStart);
     for (const pos of fwdPositions) {
@@ -264,7 +289,6 @@ export function findRestrictionSites(
 
     // Reverse strand scan for asymmetric enzymes (including palindromic recognition sequences with asymmetric cleavage)
     if (!enzyme.isPalindromic) {
-      const rcRec = reverseComplement(rec, false);
       const revPositions =
         rcRec === rec ? fwdPositions : findPatternPositions(searchStr, rcRec, maxStart);
       for (const pos of revPositions) {
@@ -346,6 +370,19 @@ function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangEnd {
   };
 }
 
+function signedOverhangOffset(cut: CutSite): number {
+  if (cut.overhang.type === "blunt" || cut.overhang.length === 0) return 0;
+  return cut.overhang.type === "5_prime" ? cut.overhang.length : -cut.overhang.length;
+}
+
+interface MergedDigestCut {
+  topCut: number;
+  /** Cut defining the right end of the upstream fragment ending at `topCut` (leftmost bottomCut). */
+  leftFragRightCut: CutSite;
+  /** Cut defining the left end of the downstream fragment starting at `topCut` (rightmost bottomCut). */
+  rightFragLeftCut: CutSite;
+}
+
 /**
  * Simulate an in-silico restriction digest of a circular or linear construct.
  * Returns exact `DigestFragment[]` with overhangs, coordinates, wrap-around flags, and GC%.
@@ -377,22 +414,35 @@ export function simulateDigest(
         })
       : [];
 
-  // Deduplicate identical (topCut, bottomCut) pairs (e.g. isoschizomers cutting at the exact same phosphodiester bonds)
-  const uniqueCuts: CutSite[] = [];
-  const seenPos = new Set<string>();
+  // Filter linear edge hits whose top or bottom strand cleavage falls on/past a DNA terminus,
+  // and merge cuts sharing the same `topCut` (e.g. FseI+HaeIII or EcoRI+XmnI) without emitting 0-bp fragments.
+  const cutGroups: MergedDigestCut[] = [];
   for (const cut of rawCuts) {
-    if (construct.topology === "linear" && (cut.topCut <= 0 || cut.topCut >= len)) {
+    if (
+      construct.topology === "linear" &&
+      (cut.topCut <= 0 || cut.topCut >= len || cut.bottomCut <= 0 || cut.bottomCut >= len)
+    ) {
       continue;
     }
-    const key = `${cut.topCut}:${cut.bottomCut}`;
-    if (!seenPos.has(key)) {
-      seenPos.add(key);
-      uniqueCuts.push(cut);
+    const last = cutGroups[cutGroups.length - 1];
+    if (last && last.topCut === cut.topCut) {
+      if (signedOverhangOffset(cut) < signedOverhangOffset(last.leftFragRightCut)) {
+        last.leftFragRightCut = cut;
+      }
+      if (signedOverhangOffset(cut) > signedOverhangOffset(last.rightFragLeftCut)) {
+        last.rightFragLeftCut = cut;
+      }
+    } else {
+      cutGroups.push({
+        topCut: cut.topCut,
+        leftFragRightCut: cut,
+        rightFragLeftCut: cut,
+      });
     }
   }
 
   // Uncut construct (0 active double-strand cuts)
-  if (uniqueCuts.length === 0) {
+  if (cutGroups.length === 0) {
     return [
       {
         index: 0,
@@ -411,31 +461,31 @@ export function simulateDigest(
   const fragments: DigestFragment[] = [];
 
   if (construct.topology === "circular") {
-    if (uniqueCuts.length === 1) {
-      const cut = uniqueCuts[0];
-      const fragSeq = seq.slice(cut.topCut) + seq.slice(0, cut.topCut);
+    if (cutGroups.length === 1) {
+      const group = cutGroups[0];
+      const fragSeq = seq.slice(group.topCut) + seq.slice(0, group.topCut);
       fragments.push({
         index: 0,
         length: fragSeq.length,
-        start: cut.topCut,
-        end: cut.topCut === 0 ? len : cut.topCut,
-        wrapsOrigin: cut.topCut > 0,
+        start: group.topCut,
+        end: group.topCut === 0 ? len : group.topCut,
+        wrapsOrigin: group.topCut > 0,
         sequence: fragSeq,
-        leftEnd: makeFragmentEnd(cut, "left"),
-        rightEnd: makeFragmentEnd(cut, "right"),
-        leftEnzyme: cut.enzymeName,
-        rightEnzyme: cut.enzymeName,
+        leftEnd: makeFragmentEnd(group.rightFragLeftCut, "left"),
+        rightEnd: makeFragmentEnd(group.leftFragRightCut, "right"),
+        leftEnzyme: group.rightFragLeftCut.enzymeName,
+        rightEnzyme: group.leftFragRightCut.enzymeName,
         gcPercent: Number(gcContent(fragSeq).toFixed(2)),
       });
       return fragments;
     }
 
-    for (let i = 0; i < uniqueCuts.length; i++) {
-      const leftCut = uniqueCuts[i];
-      const rightCut = uniqueCuts[(i + 1) % uniqueCuts.length];
-      const start = leftCut.topCut;
-      const rawEnd = rightCut.topCut;
-      const isLast = i === uniqueCuts.length - 1;
+    for (let i = 0; i < cutGroups.length; i++) {
+      const leftGroup = cutGroups[i];
+      const rightGroup = cutGroups[(i + 1) % cutGroups.length];
+      const start = leftGroup.topCut;
+      const rawEnd = rightGroup.topCut;
+      const isLast = i === cutGroups.length - 1;
       const wrapsOrigin = isLast && rawEnd > 0 && rawEnd <= start;
       const end = isLast && rawEnd === 0 ? len : rawEnd;
       const fragSeq = wrapsOrigin ? seq.slice(start) + seq.slice(0, end) : seq.slice(start, end);
@@ -447,23 +497,23 @@ export function simulateDigest(
         end,
         wrapsOrigin,
         sequence: fragSeq,
-        leftEnd: makeFragmentEnd(leftCut, "left"),
-        rightEnd: makeFragmentEnd(rightCut, "right"),
-        leftEnzyme: leftCut.enzymeName,
-        rightEnzyme: rightCut.enzymeName,
+        leftEnd: makeFragmentEnd(leftGroup.rightFragLeftCut, "left"),
+        rightEnd: makeFragmentEnd(rightGroup.leftFragRightCut, "right"),
+        leftEnzyme: leftGroup.rightFragLeftCut.enzymeName,
+        rightEnzyme: rightGroup.leftFragRightCut.enzymeName,
         gcPercent: Number(gcContent(fragSeq).toFixed(2)),
       });
     }
     return fragments;
   }
 
-  // Linear construct: k cuts yield k + 1 fragments
+  // Linear construct: k distinct top-strand cut sites yield k + 1 fragments
   let prevPos = 0;
   let prevCut: CutSite | undefined;
 
-  for (let i = 0; i <= uniqueCuts.length; i++) {
-    const nextCut = i < uniqueCuts.length ? uniqueCuts[i] : undefined;
-    const nextPos = nextCut ? nextCut.topCut : len;
+  for (let i = 0; i <= cutGroups.length; i++) {
+    const nextGroup = i < cutGroups.length ? cutGroups[i] : undefined;
+    const nextPos = nextGroup ? nextGroup.topCut : len;
     const fragSeq = seq.slice(prevPos, nextPos);
 
     fragments.push({
@@ -474,14 +524,16 @@ export function simulateDigest(
       wrapsOrigin: false,
       sequence: fragSeq,
       leftEnd: prevCut ? makeFragmentEnd(prevCut, "left") : { ...BLUNT_END },
-      rightEnd: nextCut ? makeFragmentEnd(nextCut, "right") : { ...BLUNT_END },
+      rightEnd: nextGroup
+        ? makeFragmentEnd(nextGroup.leftFragRightCut, "right")
+        : { ...BLUNT_END },
       leftEnzyme: prevCut?.enzymeName,
-      rightEnzyme: nextCut?.enzymeName,
+      rightEnzyme: nextGroup?.leftFragRightCut.enzymeName,
       gcPercent: Number(gcContent(fragSeq).toFixed(2)),
     });
 
     prevPos = nextPos;
-    prevCut = nextCut;
+    prevCut = nextGroup?.rightFragLeftCut;
   }
 
   return fragments;

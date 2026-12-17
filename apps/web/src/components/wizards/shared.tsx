@@ -5,6 +5,7 @@ import {
   exportPrimerOrder,
   type CloningPart,
   type Construct,
+  type Feature,
   type PolymeraseId,
   type Primer,
   type PrimerOrderEntry,
@@ -233,6 +234,72 @@ export interface PartDraft {
   reverseComplement: boolean;
 }
 
+export function resolveFeatureCloningPart(
+  construct: Construct,
+  feat: Feature,
+  reverseComplement = false,
+  label?: string,
+): CloningPart {
+  const seqLen = construct.sequence.length;
+  const partLabel = label || feat.name;
+  const isTwoSegCircularOriginWrap =
+    feat.segments.length === 2 &&
+    construct.topology === "circular" &&
+    feat.segments[0].end === seqLen &&
+    feat.segments[1].start === 0;
+
+  if (feat.segments.length === 1 || isTwoSegCircularOriginWrap) {
+    const span = getFeatureSpan(feat, seqLen);
+    return {
+      construct,
+      start: span.start,
+      end: span.end,
+      reverseComplement,
+      label: partLabel,
+    };
+  }
+
+  // Multi-exon feature: splice exon segments directly (omitting introns) into a linear part construct
+  const splicedSeq = feat.segments
+    .map((seg) => {
+      const s = Math.max(0, Math.min(seqLen, seg.start));
+      const e = Math.max(0, Math.min(seqLen, seg.end));
+      if (s <= e) return construct.sequence.slice(s, e);
+      return construct.topology === "circular"
+        ? construct.sequence.slice(s) + construct.sequence.slice(0, e)
+        : "";
+    })
+    .join("");
+
+  if (!splicedSeq) {
+    const span = getFeatureSpan(feat, seqLen);
+    return {
+      construct,
+      start: span.start,
+      end: span.end,
+      reverseComplement,
+      label: partLabel,
+    };
+  }
+
+  const splicedConstruct = createCustomDnaConstruct(
+    `${construct.id}__${feat.id}`,
+    partLabel,
+    splicedSeq,
+  );
+  splicedConstruct.features = [
+    {
+      ...feat,
+      segments: [{ start: 0, end: splicedConstruct.sequence.length }],
+    },
+  ];
+  return {
+    construct: splicedConstruct,
+    reverseComplement,
+    label: partLabel,
+  };
+}
+
 export function resolvePartDraft(
   draft: PartDraft,
   constructs: Construct[],
@@ -257,14 +324,12 @@ export function resolvePartDraft(
   if (draft.featureId) {
     const feat = construct.features.find((f) => f.id === draft.featureId);
     if (feat && feat.segments.length > 0) {
-      const span = getFeatureSpan(feat, construct.sequence.length);
-      return {
+      return resolveFeatureCloningPart(
         construct,
-        start: span.start,
-        end: span.end,
-        reverseComplement: draft.reverseComplement,
-        label: feat.name,
-      };
+        feat,
+        draft.reverseComplement,
+        feat.name,
+      );
     }
   }
 

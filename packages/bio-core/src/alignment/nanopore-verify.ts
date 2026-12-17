@@ -613,6 +613,37 @@ function verifyNanoporeReadPile(
       : Math.min(5, Math.max(1, acceptedReads));
   const minAltReads = effectiveMinDepth <= 2 ? 1 : 2;
 
+  let coveredBases = 0;
+  let callableCoveredBases = 0;
+  for (let i = 0; i < refLen; i++) {
+    if (coverageByBase[i] > 0) coveredBases++;
+    if (coverageByBase[i] >= effectiveMinDepth) callableCoveredBases++;
+  }
+  const coveragePercent =
+    refLen > 0 ? Math.round((coveredBases / refLen) * 10000) / 100 : 0;
+  const callableCoveragePercent =
+    refLen > 0 ? Math.round((callableCoveredBases / refLen) * 10000) / 100 : 0;
+  const meanReadIdentity =
+    acceptedReads > 0 ? Math.round((acceptedIdentitySum / acceptedReads) * 100) / 100 : 0;
+  const coverageSufficient =
+    acceptedReads > 0 &&
+    coveragePercent >= minCoveragePercent &&
+    callableCoveragePercent >= minCoveragePercent;
+
+  // Never silently pass clonal variants inside 1..4x low-depth pockets when overall callable
+  // coverage meets minCoveragePercent (or when minDepth was not explicitly constrained).
+  const allowLowDepthPocket = options.minDepth === undefined || coverageSufficient;
+  const pocketMinAlleleFraction = Math.max(0.75, minAlleleFraction);
+  const meetsVariantSupport = (depth: number, support: number): boolean => {
+    if (depth <= 0 || support <= 0) return false;
+    if (depth >= effectiveMinDepth) {
+      return support >= minAltReads && support / depth >= minAlleleFraction;
+    }
+    if (!allowLowDepthPocket) return false;
+    if (depth === 1) return support === 1;
+    return support >= 2 && support / depth >= pocketMinAlleleFraction;
+  };
+
   // Call true consensus variants from pileup using a 2-pass loop so origin-wrapping deletions
   // populate `deletedMask[0..k]` BEFORE bases `0..k` are emitted into `consensusParts`.
   const rawVariants: VariantCall[] = [];
@@ -685,7 +716,7 @@ function verifyNanoporeReadPile(
     if (deletedMask[pos] === 1) continue;
     const depth = coverageByBase[pos];
     const dMap = delCounts[pos];
-    if (!dMap || depth < effectiveMinDepth) continue;
+    if (!dMap || depth <= 0) continue;
 
     let bestDel = "";
     let bestCount = 0;
@@ -697,10 +728,7 @@ function verifyNanoporeReadPile(
         bestDel = seq;
       }
     }
-    if (
-      (bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) ||
-      (totalDelCount >= minAltReads && totalDelCount / depth >= minAlleleFraction)
-    ) {
+    if (meetsVariantSupport(depth, bestCount) || meetsVariantSupport(depth, totalDelCount)) {
       const rawEnd = pos + bestDel.length;
       const normEnd = circular && rawEnd > refLen ? mod(rawEnd, refLen) : rawEnd;
       rawVariants.push({
@@ -726,9 +754,9 @@ function verifyNanoporeReadPile(
 
     // 1. Check insertions immediately before pos
     const iMap = insCounts[pos];
-    if (iMap && depth >= effectiveMinDepth) {
+    if (iMap && depth > 0) {
       const { seq: bestIns, count: bestCount } = resolveInsertionCall(iMap);
-      if (bestIns.length > 0 && bestCount >= minAltReads && bestCount / depth >= minAlleleFraction) {
+      if (bestIns.length > 0 && meetsVariantSupport(depth, bestCount)) {
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: pos,
@@ -765,12 +793,7 @@ function verifyNanoporeReadPile(
       }
     }
 
-    if (
-      depth >= effectiveMinDepth &&
-      bestAltIdx >= 0 &&
-      bestAltCount >= minAltReads &&
-      bestAltCount / depth >= minAlleleFraction
-    ) {
+    if (bestAltIdx >= 0 && meetsVariantSupport(depth, bestAltCount)) {
       const altBase = BASES[bestAltIdx];
       const qualSum = baseQualSums[offset + bestAltIdx];
       const meanAltQual =
@@ -788,12 +811,17 @@ function verifyNanoporeReadPile(
         quality: meanAltQual,
       });
       consensusParts.push(altBase);
-    } else if (depth >= effectiveMinDepth && refCount / depth < 0.5) {
-      // Reference allele has <50% support (e.g. split multi-allelic SNPs, all-N bases, or
-      // staggered deletions spanning pos): never silently verify as reference!
+    } else if (
+      depth > 0 &&
+      ((depth >= effectiveMinDepth && refCount / depth < 0.5) ||
+        (depth < effectiveMinDepth && allowLowDepthPocket && refCount === 0))
+    ) {
+      // Reference allele has <50% support (or 0% in an allowed low-depth pocket):
+      // never silently verify as reference!
       const delSpan = delSpanCounts[pos];
       const ambig = ambigCounts[pos];
-      if (delSpan >= minAltReads && delSpan >= bestAltCount && delSpan >= ambig) {
+      const minSpanThreshold = depth >= effectiveMinDepth ? minAltReads : 1;
+      if (delSpan >= minSpanThreshold && delSpan >= bestAltCount && delSpan >= ambig) {
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: pos,
@@ -845,13 +873,9 @@ function verifyNanoporeReadPile(
   if (!circular && refLen > 0) {
     const endInsMap = insCounts[refLen];
     const endDepth = coverageByBase[refLen - 1];
-    if (endInsMap && endDepth >= effectiveMinDepth) {
+    if (endInsMap && endDepth > 0) {
       const { seq: bestIns, count: bestCount } = resolveInsertionCall(endInsMap);
-      if (
-        bestIns.length > 0 &&
-        bestCount >= minAltReads &&
-        bestCount / endDepth >= minAlleleFraction
-      ) {
+      if (bestIns.length > 0 && meetsVariantSupport(endDepth, bestCount)) {
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: refLen,
@@ -873,19 +897,6 @@ function verifyNanoporeReadPile(
   const impactSummary = summarizeVariantImpacts(classifiedVariants);
   const coverageIntervals = buildCoverageIntervals(coverageByBase);
   const depthStats = computeDepthStats(coverageByBase);
-
-  let coveredBases = 0;
-  let callableCoveredBases = 0;
-  for (let i = 0; i < refLen; i++) {
-    if (coverageByBase[i] > 0) coveredBases++;
-    if (coverageByBase[i] >= effectiveMinDepth) callableCoveredBases++;
-  }
-  const coveragePercent =
-    refLen > 0 ? Math.round((coveredBases / refLen) * 10000) / 100 : 0;
-  const callableCoveragePercent =
-    refLen > 0 ? Math.round((callableCoveredBases / refLen) * 10000) / 100 : 0;
-  const meanReadIdentity =
-    acceptedReads > 0 ? Math.round((acceptedIdentitySum / acceptedReads) * 100) / 100 : 0;
 
   let status: VerificationReport["status"];
   let verificationStatus: VerificationStatus;

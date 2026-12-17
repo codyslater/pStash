@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FileUp,
+  GitMerge,
   Link2,
   Play,
   RotateCcw,
@@ -40,7 +41,8 @@ import {
   type ChromatogramCanvasHandle,
   type ChromatogramCanvasProps,
 } from "../../canvas";
-import type { InspectorPanelProps } from "./types";
+import type { VerificationPanelProps } from "./types";
+import { ContigAssemblyView } from "./ContigAssemblyView";
 import { getFeatureSpan, getPanelPalette, isDnaConstruct } from "./panelTheme";
 import {
   MetricHelpPopover,
@@ -355,12 +357,18 @@ function impactBadge(
   }
 }
 
-export const VerificationPanel: React.FC<InspectorPanelProps> = ({
+export const VerificationPanel: React.FC<VerificationPanelProps> = ({
   construct,
   theme,
   colorBlindSafe,
   storedVerificationReport,
   storedTraces,
+  pendingContigTraces = [],
+  verifySubMode,
+  onVerifySubModeChange,
+  onClearPendingContigTraces,
+  onCreateConstruct,
+  onExportConstruct,
   onSelectRange,
   onUpdateConstruct,
 }) => {
@@ -369,7 +377,27 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
   const chromRef = useRef<ChromatogramCanvasHandle | null>(null);
   const pendingScrollReadPosRef = useRef<number | null>(null);
 
-  const prevConstructIdRef = useRef<string>(construct.id);
+  const [subMode, setSubMode] = useState<"verify" | "contig">(
+    verifySubMode ?? (!construct ? "contig" : "verify"),
+  );
+  useEffect(() => {
+    if (verifySubMode) {
+      setSubMode(verifySubMode);
+    }
+  }, [verifySubMode]);
+  useEffect(() => {
+    if (!construct && subMode !== "contig") {
+      setSubMode("contig");
+    }
+  }, [construct, subMode]);
+
+  const setActiveSubMode = (next: "verify" | "contig") => {
+    setSubMode(next);
+    onVerifySubModeChange?.(next);
+  };
+
+  const constructId = construct?.id ?? "__none__";
+  const prevConstructIdRef = useRef<string>(constructId);
   const prevStoredReportRef = useRef<VerificationReport | null | undefined>(
     storedVerificationReport
   );
@@ -378,14 +406,16 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [traces, setTraces] = useState<Ab1TraceData[]>(() => {
     const matches =
-      !storedVerificationReport ||
-      storedVerificationReport.constructId === construct.id;
+      Boolean(construct) &&
+      (!storedVerificationReport ||
+        storedVerificationReport.constructId === constructId);
     return storedTraces && storedTraces.length > 0 && matches
       ? [...storedTraces]
       : [];
   });
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
   const [activeReport, setActiveReport] = useState<ActiveReport | null>(() =>
+    construct &&
     storedVerificationReport &&
     storedVerificationReport.constructId === construct.id
       ? toActiveReport(storedVerificationReport)
@@ -398,15 +428,17 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
   // Sync / hydrate from storedVerificationReport & storedTraces (e.g. window drag-drop)
   // and cleanly reset session on construct.id switch.
   useEffect(() => {
-    const constructChanged = prevConstructIdRef.current !== construct.id;
+    const constructChanged = prevConstructIdRef.current !== constructId;
     const reportChanged =
       prevStoredReportRef.current !== storedVerificationReport;
     const tracesChanged = prevStoredTracesRef.current !== storedTraces;
 
     const reportMatchesConstruct =
+      Boolean(construct) &&
       !!storedVerificationReport &&
-      storedVerificationReport.constructId === construct.id;
+      storedVerificationReport.constructId === constructId;
     const nextStoredTraces =
+      construct &&
       storedTraces &&
       storedTraces.length > 0 &&
       (!storedVerificationReport || reportMatchesConstruct)
@@ -418,7 +450,9 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
       setTraces(nextStoredTraces);
       setSelectedTraceIdx(0);
       setActiveReport(
-        reportMatchesConstruct ? toActiveReport(storedVerificationReport) : null
+        reportMatchesConstruct && storedVerificationReport
+          ? toActiveReport(storedVerificationReport)
+          : null
       );
       setErrorMsg(null);
       setAttachedNotice(false);
@@ -443,13 +477,16 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
       }
     }
 
-    prevConstructIdRef.current = construct.id;
+    prevConstructIdRef.current = constructId;
     prevStoredReportRef.current = storedVerificationReport;
     prevStoredTracesRef.current = storedTraces;
-  }, [construct.id, storedVerificationReport, storedTraces]);
+  }, [construct, constructId, storedVerificationReport, storedTraces]);
 
   const activeTrace = traces[selectedTraceIdx] ?? null;
-  const isGfpConstruct = useMemo(() => hasGfpConstruct(construct), [construct]);
+  const isGfpConstruct = useMemo(
+    () => (construct ? hasGfpConstruct(construct) : false),
+    [construct],
+  );
 
   // Execute deferred chromatogram scroll after switching trace tabs in multi-trace jump
   useEffect(() => {
@@ -482,19 +519,38 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
   // Align ONLY the Mott-trimmed slice so low-quality 5'/3' junk never creates fake mismatches,
   // offset read coordinates by trimStart, handle strand === -1 orientation for ChromatogramCanvas,
   // and build exact rawReadPos -> reference coordinate lookup for click-to-jump.
-  const { activeTraceAlignment, readPosToRefPos } = useMemo<{
+  const { activeTraceAlignment, activeDisplayTrace, readPosToRefPos } = useMemo<{
     activeTraceAlignment: AlignmentResult | null;
+    activeDisplayTrace: Ab1TraceData | null;
     readPosToRefPos: Map<number, number>;
   }>(() => {
     const coordMap = new Map<number, number>();
-    if (!activeTrace || construct.sequence.length === 0 || !isDnaConstruct(construct)) {
-      return { activeTraceAlignment: null, readPosToRefPos: coordMap };
+    if (
+      !activeTrace ||
+      !construct ||
+      construct.sequence.length === 0 ||
+      !isDnaConstruct(construct)
+    ) {
+      return {
+        activeTraceAlignment: null,
+        activeDisplayTrace: activeTrace,
+        readPosToRefPos: coordMap,
+      };
     }
     try {
       const { trimStart, trimEnd } = resolveMottTrimBounds(activeTrace);
+      const syncedTrace: Ab1TraceData = {
+        ...activeTrace,
+        trimStart,
+        trimEnd,
+      };
       const trimmedSeq = activeTrace.sequence.slice(trimStart, trimEnd);
       if (trimmedSeq.length < 10) {
-        return { activeTraceAlignment: null, readPosToRefPos: coordMap };
+        return {
+          activeTraceAlignment: null,
+          activeDisplayTrace: syncedTrace,
+          readPosToRefPos: coordMap,
+        };
       }
 
       const circular = construct.topology === "circular";
@@ -554,10 +610,15 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
 
       return {
         activeTraceAlignment: canvasAlignment,
+        activeDisplayTrace: syncedTrace,
         readPosToRefPos: coordMap,
       };
     } catch {
-      return { activeTraceAlignment: null, readPosToRefPos: coordMap };
+      return {
+        activeTraceAlignment: null,
+        activeDisplayTrace: activeTrace,
+        readPosToRefPos: coordMap,
+      };
     }
   }, [activeTrace, construct]);
 
@@ -571,6 +632,7 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
 
   // Aggregated variants from saved construct.alignments when no active session report
   const savedAlignmentsSummary = useMemo(() => {
+    if (!construct) return null;
     const alns = construct.alignments;
     if (alns.length === 0) return null;
     const dedup = new Map<string, AlignmentVariant>();
@@ -598,15 +660,80 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
       passedCount,
       status,
     };
-  }, [construct.alignments, construct.metadata.inventory?.sequenceVerified]);
+  }, [construct]);
 
-  if (!isDnaConstruct(construct)) {
+  const effectiveSubMode: "verify" | "contig" = !construct ? "contig" : subMode;
+
+  const renderModeSwitcher = () => (
+    <div
+      className={`grid grid-cols-2 gap-1 border-b ${p.border} ${p.surface} p-1.5`}
+      role="tablist"
+      aria-label="Verification workspace mode"
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveSubMode === "verify"}
+        disabled={!construct}
+        onClick={() => setActiveSubMode("verify")}
+        title={!construct ? "Open a plasmid to verify against a reference" : undefined}
+        className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+          effectiveSubMode === "verify" ? p.chipActive : p.chipInactive
+        }`}
+      >
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+        <span>Verify</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveSubMode === "contig"}
+        onClick={() => setActiveSubMode("contig")}
+        className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+          effectiveSubMode === "contig" ? p.chipActive : p.chipInactive
+        }`}
+      >
+        <GitMerge className="h-3.5 w-3.5 shrink-0" />
+        <span>Make Contig</span>
+      </button>
+    </div>
+  );
+
+  if (effectiveSubMode === "contig") {
     return (
-      <NonDnaGuard
-        construct={construct}
-        panelName="Verification"
-        theme={theme}
-      />
+      <div className={`flex h-full flex-col ${p.root}`}>
+        {renderModeSwitcher()}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <ContigAssemblyView
+            construct={construct}
+            theme={theme}
+            colorBlindSafe={colorBlindSafe}
+            pendingContigTraces={pendingContigTraces}
+            loadedVerifyTraces={traces}
+            onSelectRange={onSelectRange}
+            onCreateConstruct={onCreateConstruct}
+            onClearPendingContigTraces={onClearPendingContigTraces}
+            onExportConstruct={onExportConstruct}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (!construct || !isDnaConstruct(construct)) {
+    return (
+      <div className={`flex h-full flex-col ${p.root}`}>
+        {renderModeSwitcher()}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {construct ? (
+            <NonDnaGuard
+              construct={construct}
+              panelName="Verification"
+              theme={theme}
+            />
+          ) : null}
+        </div>
+      </div>
     );
   }
 
@@ -767,10 +894,10 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
 
   const handleJumpVariant = (variant: AlignmentVariant) => {
     const start = Math.max(0, variant.refPos);
-    const end = Math.min(
-      construct.sequence.length,
-      Math.max(start + 1, variant.refEnd)
-    );
+    const wraps = construct.topology === "circular" && variant.refPos > variant.refEnd;
+    const end = wraps
+      ? Math.max(0, variant.refEnd)
+      : Math.min(construct.sequence.length, Math.max(start + 1, variant.refEnd));
     onSelectRange(start, end);
 
     if (activeReport?.kind === "sanger" && traces.length > 0) {
@@ -819,6 +946,7 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
 
   return (
     <div className={`flex h-full flex-col ${p.root}`}>
+      {renderModeSwitcher()}
       {/* Header */}
       <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
         <div className="flex items-center justify-between gap-2">
@@ -1276,11 +1404,15 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                       aria-label="Previous mismatch"
                       onClick={() => {
                         const hit = chromRef.current?.jumpToPrevMismatch();
-                        if (hit)
+                        if (hit) {
+                          const wraps = construct.topology === "circular" && hit.refPos > hit.refEnd;
                           onSelectRange(
                             hit.refPos,
-                            Math.max(hit.refPos + 1, hit.refEnd)
+                            wraps
+                              ? Math.max(0, hit.refEnd)
+                              : Math.min(construct.sequence.length, Math.max(hit.refPos + 1, hit.refEnd))
                           );
+                        }
                       }}
                       className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium ${p.buttonSecondary}`}
                       title="Previous mismatch"
@@ -1293,11 +1425,15 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                       aria-label="Next mismatch"
                       onClick={() => {
                         const hit = chromRef.current?.jumpToNextMismatch();
-                        if (hit)
+                        if (hit) {
+                          const wraps = construct.topology === "circular" && hit.refPos > hit.refEnd;
                           onSelectRange(
                             hit.refPos,
-                            Math.max(hit.refPos + 1, hit.refEnd)
+                            wraps
+                              ? Math.max(0, hit.refEnd)
+                              : Math.min(construct.sequence.length, Math.max(hit.refPos + 1, hit.refEnd))
                           );
+                        }
                       }}
                       className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium ${p.buttonPrimary}`}
                       title="Jump to next mismatch"
@@ -1350,11 +1486,13 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 <div className="h-[230px] w-full">
                   <ChromatogramCanvas
                     ref={chromRef}
-                    trace={activeTrace}
+                    trace={activeDisplayTrace ?? activeTrace}
                     alignment={activeTraceAlignment}
                     variants={activeTraceVariants}
                     mixedPeaks={activeMixedPeaks?.peaks}
                     referenceSequence={construct.sequence}
+                    isPreOriented
+                    alignedOffset={0}
                     theme={theme}
                     showQualityBars={showQualityBars}
                     showTrimRegions
@@ -1475,19 +1613,24 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                 </span>
               </div>
               <div className={`divide-y ${p.divider}`}>
-                {savedAlignmentsSummary.alignments.map((aln) => (
+                {savedAlignmentsSummary.alignments.map((aln, idx) => (
                   <button
-                    key={aln.id}
+                    key={`${aln.id}-${idx}`}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      const wraps =
+                        aln.wrapsOrigin ??
+                        (construct.topology === "circular" && aln.refStart > aln.refEnd);
                       onSelectRange(
                         Math.max(0, aln.refStart),
-                        Math.min(
-                          construct.sequence.length,
-                          Math.max(aln.refStart + 1, aln.refEnd)
-                        )
-                      )
-                    }
+                        wraps
+                          ? Math.max(0, aln.refEnd)
+                          : Math.min(
+                              construct.sequence.length,
+                              Math.max(aln.refStart + 1, aln.refEnd)
+                            )
+                      );
+                    }}
                     className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors ${p.surfaceHover}`}
                   >
                     <div className="min-w-0">
@@ -1526,7 +1669,11 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                             : "bg-rose-50 text-rose-800 border border-rose-200"
                       }`}
                     >
-                      {aln.passed ? "Pass" : `${aln.variants.length} diff`}
+                      {aln.passed
+                        ? "Pass"
+                        : aln.variants.length > 0
+                          ? `${aln.variants.length} diff`
+                          : "Mixed Peaks"}
                     </span>
                   </button>
                 ))}
@@ -1549,21 +1696,25 @@ export const VerificationPanel: React.FC<InspectorPanelProps> = ({
                   </span>
                 </div>
                 <div className={`divide-y ${p.divider}`}>
-                  {savedAlignmentsSummary.variants.map((v) => {
+                  {savedAlignmentsSummary.variants.map((v, idx) => {
                     const badge = impactBadge(v.impact, p.isDark);
                     return (
                       <button
-                        key={v.id}
+                        key={`${v.id}-${idx}`}
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const wraps =
+                            construct.topology === "circular" && v.refPos > v.refEnd;
                           onSelectRange(
                             Math.max(0, v.refPos),
-                            Math.min(
-                              construct.sequence.length,
-                              Math.max(v.refPos + 1, v.refEnd)
-                            )
-                          )
-                        }
+                            wraps
+                              ? Math.max(0, v.refEnd)
+                              : Math.min(
+                                  construct.sequence.length,
+                                  Math.max(v.refPos + 1, v.refEnd)
+                                )
+                          );
+                        }}
                         className={`flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors ${p.surfaceHover}`}
                       >
                         <div className="min-w-0">

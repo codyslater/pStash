@@ -6,9 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
+
+static PVGENOME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PVGENOME_MAGIC: &[u8; 8] = b"PVGENOM1";
 const PVGENOME_VERSION: u32 = 1;
@@ -116,6 +119,14 @@ impl CasEnzyme {
             CasEnzyme::SpCas9 => "SpCas9",
             CasEnzyme::SaCas9 => "SaCas9",
             CasEnzyme::Cas12a => "Cas12a",
+        }
+    }
+
+    fn file_slug(&self) -> &'static str {
+        match self {
+            CasEnzyme::SpCas9 => "spcas9",
+            CasEnzyme::SaCas9 => "sacas9",
+            CasEnzyme::Cas12a => "cas12a",
         }
     }
 
@@ -850,24 +861,40 @@ struct ParsedAnnotations {
     by_chrom: HashMap<String, ChromIntervals>,
 }
 
+fn parse_attribute_pair(raw_attr: &str) -> Option<(&str, &str)> {
+    let trimmed = raw_attr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((k, v)) = trimmed.split_once('=') {
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim();
+        if !key.is_empty() && !val.is_empty() {
+            return Some((key, val));
+        }
+        return None;
+    }
+    if let Some((k, v)) = trimmed.split_once(|c: char| c.is_whitespace()) {
+        let key = k.trim();
+        let val_trimmed = v.trim();
+        let val = if let Some(inner) = val_trimmed.strip_prefix('"') {
+            inner.split('"').next().unwrap_or("").trim()
+        } else {
+            val_trimmed.split_whitespace().next().unwrap_or("").trim()
+        };
+        if !key.is_empty() && !val.is_empty() {
+            return Some((key, val));
+        }
+    }
+    None
+}
+
 fn extract_gtf_gene_name(attrs: &str) -> Option<String> {
     for key in ["gene_name", "gene", "Name", "gene_id", "ID"] {
-        if let Some(idx) = attrs.find(key) {
-            let rest = &attrs[idx + key.len()..];
-            let trimmed = rest.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let val = after_eq.split(';').next().unwrap_or("").trim();
-                let clean = val.trim_matches('"').trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_string());
-                }
-            } else if let Some(q_start) = trimmed.find('"') {
-                let inner = &trimmed[q_start + 1..];
-                if let Some(q_end) = inner.find('"') {
-                    let clean = inner[..q_end].trim();
-                    if !clean.is_empty() {
-                        return Some(clean.to_string());
-                    }
+        for segment in attrs.split(';') {
+            if let Some((attr_key, attr_val)) = parse_attribute_pair(segment) {
+                if attr_key == key {
+                    return Some(attr_val.to_string());
                 }
             }
         }
@@ -915,6 +942,12 @@ fn parse_gtf_annotations(path: &Path) -> Result<ParsedAnnotations, String> {
                 if let Some(&existing) = gene_map.get(&gname) {
                     existing
                 } else {
+                    if genes.len() >= MAX_NUM_GENES as usize {
+                        return Err(format!(
+                            "GTF/GFF gene count exceeds maximum ({})",
+                            MAX_NUM_GENES
+                        ));
+                    }
                     let id = genes.len() as u32;
                     genes.push(gname.clone());
                     gene_map.insert(gname, id);
@@ -1065,6 +1098,29 @@ fn build_and_save_pvgenome(
         },
     };
 
+    let gid_bytes = genome_id.as_bytes();
+    if gid_bytes.len() > MAX_GID_LEN {
+        return Err(format!(
+            "Genome identifier length {} exceeds maximum {}",
+            gid_bytes.len(),
+            MAX_GID_LEN
+        ));
+    }
+    if fasta_records.len() > MAX_NUM_CHROMS as usize {
+        return Err(format!(
+            "Chromosome count {} exceeds maximum {}",
+            fasta_records.len(),
+            MAX_NUM_CHROMS
+        ));
+    }
+    if annotations.genes.len() > MAX_NUM_GENES as usize {
+        return Err(format!(
+            "Gene count {} exceeds maximum {}",
+            annotations.genes.len(),
+            MAX_NUM_GENES
+        ));
+    }
+
     let spacer_len = enzyme.spacer_len();
     let pam_len = enzyme.pam_len();
     let mut chroms = Vec::with_capacity(fasta_records.len());
@@ -1075,6 +1131,21 @@ fn build_and_save_pvgenome(
     for (chr_idx, rec) in fasta_records.iter().enumerate() {
         if chr_idx > u16::MAX as usize {
             return Err("Too many chromosomes (>65535)".to_string());
+        }
+        if rec.name.len() > MAX_NAME_LEN {
+            return Err(format!(
+                "Chromosome name '{}' length {} exceeds maximum {}",
+                rec.name,
+                rec.name.len(),
+                MAX_NAME_LEN
+            ));
+        }
+        if rec.sequence.len() > u32::MAX as usize {
+            return Err(format!(
+                "Chromosome '{}' length {} exceeds u32 maximum",
+                rec.name,
+                rec.sequence.len()
+            ));
         }
         let chr_id = chr_idx as u16;
         let seq = &rec.sequence;
@@ -1232,6 +1303,23 @@ fn build_and_save_pvgenome(
         }
     }
 
+    if (sites.len() as u64) > MAX_NUM_SITES || sites.len() > u32::MAX as usize {
+        return Err(format!(
+            "Indexed PAM site count {} exceeds maximum supported capacity",
+            sites.len()
+        ));
+    }
+    for gene in &annotations.genes {
+        if gene.len() > MAX_NAME_LEN {
+            return Err(format!(
+                "Gene name '{}' length {} exceeds maximum {}",
+                gene,
+                gene.len(),
+                MAX_NAME_LEN
+            ));
+        }
+    }
+
     let seed_offsets = enzyme.seed_offsets();
     let mut seed_offsets_csr: [Vec<u64>; NUM_SEED_PARTITIONS] =
         std::array::from_fn(|_| vec![0u64; SEED_BUCKETS + 1]);
@@ -1263,12 +1351,27 @@ fn build_and_save_pvgenome(
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create '{}': {}", parent.display(), e))?;
     }
-    let tmp_path = output_path.with_extension("pvgenome.tmp");
-    {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PVGENOME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let out_name = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "index.pvgenome".to_string());
+    let tmp_path = output_path.with_file_name(format!(
+        ".{}.tmp.{}.{}.{}",
+        out_name,
+        std::process::id(),
+        nanos,
+        seq
+    ));
+
+    let write_res: Result<(), String> = (|| {
         let file = File::create(&tmp_path)
             .map_err(|e| format!("Failed to create '{}': {}", tmp_path.display(), e))?;
         let mut w = BufWriter::new(file);
-        let gid_bytes = genome_id.as_bytes();
 
         w.write_all(PVGENOME_MAGIC).map_err(|e| e.to_string())?;
         w.write_all(&PVGENOME_VERSION.to_le_bytes())
@@ -1292,7 +1395,9 @@ fn build_and_save_pvgenome(
 
         for chr in &chroms {
             let nb = chr.name.as_bytes();
-            w.write_all(&(nb.len() as u16).to_le_bytes())
+            let nb_len = u16::try_from(nb.len())
+                .map_err(|_| format!("Chromosome name '{}' exceeds u16 length", chr.name))?;
+            w.write_all(&nb_len.to_le_bytes())
                 .map_err(|e| e.to_string())?;
             w.write_all(nb).map_err(|e| e.to_string())?;
             w.write_all(&chr.length.to_le_bytes())
@@ -1300,7 +1405,9 @@ fn build_and_save_pvgenome(
         }
         for gene in &annotations.genes {
             let gb = gene.as_bytes();
-            w.write_all(&(gb.len() as u16).to_le_bytes())
+            let gb_len = u16::try_from(gb.len())
+                .map_err(|_| format!("Gene name '{}' exceeds u16 length", gene))?;
+            w.write_all(&gb_len.to_le_bytes())
                 .map_err(|e| e.to_string())?;
             w.write_all(gb).map_err(|e| e.to_string())?;
         }
@@ -1327,9 +1434,16 @@ fn build_and_save_pvgenome(
             }
         }
         w.flush().map_err(|e| e.to_string())?;
+        w.get_ref().sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, output_path)
-        .map_err(|e| format!("Failed to save '{}': {}", output_path.display(), e))?;
+
+    crate::fs_vault::atomic_replace_file(&tmp_path, output_path)?;
     let meta = fs::metadata(output_path).map_err(|e| e.to_string())?;
 
     Ok(GenomeIndexInfo {
@@ -1645,7 +1759,95 @@ pub async fn crispr_list_genomes() -> Result<Vec<GenomeIndexInfo>, String> {
     .map_err(|e| format!("Failed joining genome list task: {}", e))?
 }
 
-/// Build a `.pvgenome` index from FASTA (+ optional GTF/GFF3) into `~/.pstash/genomes/<genome_id>.pvgenome`.
+fn resolve_genome_index_path(
+    dir: &Path,
+    clean_id: &str,
+    raw_id: &str,
+    requested_enzyme: Option<CasEnzyme>,
+) -> Result<PathBuf, String> {
+    if let Some(req_cas) = requested_enzyme {
+        let keyed_path = dir.join(format!("{}.{}.pvgenome", clean_id, req_cas.file_slug()));
+        if keyed_path.is_file() {
+            return Ok(keyed_path);
+        }
+        let legacy_path = dir.join(format!("{}.pvgenome", clean_id));
+        if legacy_path.is_file() {
+            if let Ok(f) = File::open(&legacy_path) {
+                let mut r = BufReader::new(f);
+                if let Ok(hdr) = read_header_from_reader(&mut r) {
+                    if hdr.enzyme == req_cas {
+                        return Ok(legacy_path);
+                    }
+                }
+            }
+        }
+    } else {
+        for slug in ["spcas9", "sacas9", "cas12a"] {
+            let candidate = dir.join(format!("{}.{}.pvgenome", clean_id, slug));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        let legacy_path = dir.join(format!("{}.pvgenome", clean_id));
+        if legacy_path.is_file() {
+            return Ok(legacy_path);
+        }
+    }
+
+    let mut available_enzymes = Vec::new();
+    if dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("pvgenome") {
+                    if let Ok(f) = File::open(&p) {
+                        let mut r = BufReader::new(f);
+                        if let Ok(hdr) = read_header_from_reader(&mut r) {
+                            if hdr.genome_id == clean_id || hdr.genome_id == raw_id {
+                                if let Some(req_cas) = requested_enzyme {
+                                    if hdr.enzyme == req_cas {
+                                        return Ok(p);
+                                    }
+                                    available_enzymes.push(hdr.enzyme.as_str().to_string());
+                                } else {
+                                    return Ok(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(req_cas) = requested_enzyme {
+        if !available_enzymes.is_empty() {
+            return Err(format!(
+                "Genome index '{}' for {} not found in '{}' (available enzymes for '{}': {})",
+                clean_id,
+                req_cas.as_str(),
+                dir.display(),
+                clean_id,
+                available_enzymes.join(", ")
+            ));
+        }
+        return Err(format!(
+            "Genome index '{}.{}.pvgenome' for {} not found in '{}'",
+            clean_id,
+            req_cas.file_slug(),
+            req_cas.as_str(),
+            dir.display()
+        ));
+    }
+
+    Err(format!(
+        "Genome index '{}.pvgenome' not found in '{}'",
+        clean_id,
+        dir.display()
+    ))
+}
+
+/// Build a `.pvgenome` index from FASTA (+ optional GTF/GFF3) into `~/.pstash/genomes/<genome_id>.<enzyme>.pvgenome`.
 #[tauri::command]
 pub async fn crispr_build_genome_index(
     fasta_path: String,
@@ -1673,7 +1875,7 @@ pub async fn crispr_build_genome_index(
             }
         }
         let genomes_dir = default_genomes_dir()?;
-        let out_path = genomes_dir.join(format!("{}.pvgenome", clean_id));
+        let out_path = genomes_dir.join(format!("{}.{}.pvgenome", clean_id, cas.file_slug()));
         build_and_save_pvgenome(
             &fasta,
             gtf_buf.as_deref(),
@@ -1693,6 +1895,12 @@ pub async fn crispr_search_offtargets(
     request: SearchOffTargetsRequest,
 ) -> Result<Vec<OffTargetSearchReport>, String> {
     let clean_id = sanitize_genome_id(&request.genome_id)?;
+    let requested_enzyme = request
+        .cas_enzyme
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(CasEnzyme::from_str_name)
+        .transpose()?;
     let max_mm = request.max_mismatches.unwrap_or(4);
     let include_nag = request.include_nag.unwrap_or(true);
     let allow_bulge = request.allow_bulge.unwrap_or(false);
@@ -1700,38 +1908,8 @@ pub async fn crispr_search_offtargets(
 
     tokio::task::spawn_blocking(move || {
         let dir = default_genomes_dir()?;
-        let direct_path = dir.join(format!("{}.pvgenome", clean_id));
-        let index_path = if direct_path.is_file() {
-            direct_path
-        } else {
-            // Also scan headers in case filename differs from header genome_id
-            let mut matched: Option<PathBuf> = None;
-            if dir.is_dir() {
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.extension().and_then(|s| s.to_str()) == Some("pvgenome") {
-                            if let Ok(f) = File::open(&p) {
-                                let mut r = BufReader::new(f);
-                                if let Ok(hdr) = read_header_from_reader(&mut r) {
-                                    if hdr.genome_id == clean_id || hdr.genome_id == request.genome_id {
-                                        matched = Some(p);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            matched.ok_or_else(|| {
-                format!(
-                    "Genome index '{}.pvgenome' not found in '{}'",
-                    clean_id,
-                    dir.display()
-                )
-            })?
-        };
+        let index_path =
+            resolve_genome_index_path(&dir, &clean_id, &request.genome_id, requested_enzyme)?;
 
         let index = load_pvgenome(&index_path)?;
         let mut reports = Vec::with_capacity(request.spacers.len());
@@ -1906,5 +2084,57 @@ mod tests {
             seed_entries: std::array::from_fn(|p| if p == 0 { vec![0u32] } else { vec![] }),
         };
         assert!(search_index(&bad_chr_index, spacer, 4, true, false, 100).is_err());
+    }
+
+    #[test]
+    fn gtf_gene_name_uses_exact_key_match_not_substring() {
+        // "PMID" and "Parent_ID" must NOT match "ID"
+        assert_eq!(extract_gtf_gene_name("PMID=12345;Parent_ID=p0"), None);
+        assert_eq!(
+            extract_gtf_gene_name("PMID=12345;Parent_ID=p0;ID=BRCA1"),
+            Some("BRCA1".to_string())
+        );
+        assert_eq!(
+            extract_gtf_gene_name("transcript_id \"T1\"; gene_id \"G1\"; gene_name \"TP53\";"),
+            Some("TP53".to_string())
+        );
+    }
+
+    #[test]
+    fn resolves_distinct_cas_enzyme_pvgenome_indices_without_overwrite() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pstash_pvgenome_multi_cas_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let fasta = dir.join("mini.fa");
+        fs::write(
+            &fasta,
+            ">chr1\nTTTAAAGAGTCCGAGCAGAAGAAGAATGGATCGTACGTACGTACGTAAGG\n",
+        )
+        .unwrap();
+
+        let sp_out = dir.join("hg38.spcas9.pvgenome");
+        let cas12_out = dir.join("hg38.cas12a.pvgenome");
+        build_and_save_pvgenome(&fasta, None, &sp_out, "hg38", CasEnzyme::SpCas9, true).unwrap();
+        build_and_save_pvgenome(&fasta, None, &cas12_out, "hg38", CasEnzyme::Cas12a, true).unwrap();
+
+        assert_eq!(
+            resolve_genome_index_path(&dir, "hg38", "hg38", Some(CasEnzyme::SpCas9)).unwrap(),
+            sp_out
+        );
+        assert_eq!(
+            resolve_genome_index_path(&dir, "hg38", "hg38", Some(CasEnzyme::Cas12a)).unwrap(),
+            cas12_out
+        );
+        assert!(resolve_genome_index_path(&dir, "hg38", "hg38", Some(CasEnzyme::SaCas9)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

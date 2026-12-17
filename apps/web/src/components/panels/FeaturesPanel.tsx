@@ -17,6 +17,7 @@ import {
 import {
   autoAnnotateConstruct,
   reverseComplement,
+  type Construct,
   type Feature,
   type FeatureTemplate,
   type FeatureType,
@@ -110,7 +111,9 @@ function makeDefaultForm(
 function extractFeatureSequence(
   sequence: string,
   feature: Feature,
-  isProtein: boolean
+  isProtein: boolean,
+  topology: Construct["topology"] = "circular",
+  isRna = false
 ): string {
   const seqLen = sequence.length;
   if (seqLen === 0 || !feature.segments || feature.segments.length === 0) {
@@ -120,12 +123,12 @@ function extractFeatureSequence(
   for (const seg of feature.segments) {
     if (seg.start <= seg.end) {
       raw += sequence.slice(seg.start, seg.end);
-    } else {
+    } else if (topology === "circular") {
       raw += sequence.slice(seg.start) + sequence.slice(0, seg.end);
     }
   }
   if (!isProtein && feature.strand === -1) {
-    return reverseComplement(raw, false);
+    return reverseComplement(raw, isRna);
   }
   return raw;
 }
@@ -399,7 +402,13 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   };
 
   const handleCopyFeatureSeq = async (feature: Feature) => {
-    const seq = extractFeatureSequence(construct.sequence, feature, isProtein);
+    const seq = extractFeatureSequence(
+      construct.sequence,
+      feature,
+      isProtein,
+      construct.topology,
+      construct.moleculeType === "RNA"
+    );
     if (!seq) return;
     await copyToClipboard(seq);
     setCopiedId(feature.id);

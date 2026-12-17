@@ -157,3 +157,74 @@ export interface MsaResult {
   conservation: number[];
   alignmentLength: number;
 }
+
+export type ContigAssemblyMode = "auto" | "reference_guided" | "de_novo";
+
+export interface ContigReadPlacement {
+  traceIndex: number;
+  readName: string;
+  fileName: string;
+  strand: 1 | -1;
+  contigStart: number;
+  contigEnd: number;
+  wrapsOrigin: boolean;
+  trimStart: number;
+  trimEnd: number;
+  trimmedLength: number;
+  meanQuality: number;
+  identityToConsensus: number;
+  alignedSequence: string;
+  rawReadPosByContigPos: number[];
+}
+
+export interface ContigConflict {
+  id: string;
+  contigPos: number;
+  refPos?: number;
+  consensusBase: string;
+  reason: "high_q_disagreement" | "mixed_peak" | "indel_conflict" | "low_quality";
+  observations: Array<{
+    traceIndex: number;
+    readName: string;
+    strand: 1 | -1;
+    base: string;
+    quality: number;
+    rawReadPos: number;
+    mixedPeakIupac?: string;
+  }>;
+}
+
+export interface AssembledContig {
+  id: string;
+  name: string;
+  sequence: string;
+  consensusQualities: number[];
+  depthByBase: number[];
+  topology: "circular" | "linear";
+  isCircularClosed: boolean;
+  circularOverlapBp: number;
+  meanDepth: number;
+  minDepth: number;
+  meanQuality: number;
+  coveredPercent: number;
+  gaps: Array<{ start: number; end: number }>;
+  reads: ContigReadPlacement[];
+  conflicts: ContigConflict[];
+}
+
+export interface SangerContigReport {
+  mode: "reference_guided" | "de_novo";
+  createdAt: string;
+  totalTraces: number;
+  placedTraces: number;
+  unplacedTraces: Array<{
+    traceIndex: number;
+    readName: string;
+    fileName: string;
+    reason: string;
+  }>;
+  contigs: AssembledContig[];
+  primaryContig: AssembledContig | null;
+  referenceComparison?: VerificationReport;
+  summary: string;
+}

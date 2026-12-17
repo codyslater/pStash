@@ -2,7 +2,7 @@
 /**
  * @pstash/mcp-server
  * Deterministic MCP server for AI agents (Claude, Codex, Antigravity, Cursor).
- * Exposes 50 Zod-validated bioinformatics & vault tools, resources, and prompts.
+ * Exposes 51 Zod-validated bioinformatics & vault tools, resources, and prompts.
  */
 
 import fs from "node:fs";

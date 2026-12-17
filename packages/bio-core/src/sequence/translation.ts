@@ -59,6 +59,11 @@ const YEAST_MITO_CODONS: Record<string, string> = {
   TGA: "W",
 };
 
+const MOLD_PROTOZOAN_MITO_CODONS: Record<string, string> = {
+  ...STANDARD_CODONS,
+  TGA: "W",
+};
+
 function buildStopSet(codons: Record<string, string>): ReadonlySet<string> {
   return new Set(Object.entries(codons).filter(([, aa]) => aa === "*").map(([c]) => c));
 }
@@ -85,6 +90,13 @@ export const GENETIC_CODES: Readonly<Record<number, GeneticCodeTable>> = {
     startCodons: new Set(["ATG", "ATA", "GTG"]),
     stopCodons: buildStopSet(YEAST_MITO_CODONS),
   },
+  4: {
+    id: 4,
+    name: "Mold, Protozoan, and Coelenterate Mitochondrial; Mycoplasma/Spiroplasma",
+    codons: MOLD_PROTOZOAN_MITO_CODONS,
+    startCodons: new Set(["TTA", "TTG", "CTG", "ATT", "ATC", "ATA", "ATG", "GTG"]),
+    stopCodons: buildStopSet(MOLD_PROTOZOAN_MITO_CODONS),
+  },
   5: {
     id: 5,
     name: "Invertebrate Mitochondrial",
@@ -106,8 +118,8 @@ export function getGeneticCode(tableId = 1): GeneticCodeTable {
 }
 
 /**
- * Translate a single 3-nt codon (supports RNA U and degenerate IUPAC codons
- * whose resolutions all encode the same amino acid, e.g. GGN -> G).
+ * Translate a single 3-nt codon (supports RNA U, degenerate IUPAC codons whose
+ * resolutions encode a single amino acid, and IUPAC ambiguity amino acids B/Z/J).
  */
 export function translateCodon(codon: string, tableId = 1): string {
   if (codon.length !== 3) return "X";
@@ -121,25 +133,35 @@ export function translateCodon(codon: string, tableId = 1): string {
   const b2 = IUPAC_DNA_CODES[c[2]];
   if (!b0 || !b1 || !b2) return "X";
 
-  let resolvedAa: string | null = null;
+  let aa1: string | null = null;
+  let aa2: string | null = null;
   for (let i = 0; i < b0.length; i++) {
     for (let j = 0; j < b1.length; j++) {
       for (let k = 0; k < b2.length; k++) {
         const aa = code.codons[b0[i] + b1[j] + b2[k]];
         if (!aa) return "X";
-        if (resolvedAa === null) {
-          resolvedAa = aa;
-        } else if (resolvedAa !== aa) {
-          return "X";
+        if (aa1 === null) {
+          aa1 = aa;
+        } else if (aa !== aa1) {
+          if (aa2 === null) {
+            aa2 = aa;
+          } else if (aa !== aa2) {
+            return "X";
+          }
         }
       }
     }
   }
-  return resolvedAa ?? "X";
+  if (aa1 === null) return "X";
+  if (aa2 === null) return aa1;
+  if ((aa1 === "D" && aa2 === "N") || (aa1 === "N" && aa2 === "D")) return "B";
+  if ((aa1 === "E" && aa2 === "Q") || (aa1 === "Q" && aa2 === "E")) return "Z";
+  if ((aa1 === "I" && aa2 === "L") || (aa1 === "L" && aa2 === "I")) return "J";
+  return "X";
 }
 
 export interface TranslateOptions {
-  /** NCBI genetic code table ID (1=Standard, 2=Vertebrate Mito, 5=Invertebrate Mito, 11=Bacterial). */
+  /** NCBI genetic code table ID (1=Standard, 2=Vertebrate Mito, 3=Yeast Mito, 4=Mold/Protozoan Mito & Mycoplasma, 5=Invertebrate Mito, 11=Bacterial). */
   table?: number;
   /** Reading frame offset 0, 1, or 2 (default: 0). */
   frame?: 0 | 1 | 2;

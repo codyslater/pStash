@@ -308,7 +308,13 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
       opts.targetStart = selection.start;
       opts.targetEnd = selection.end;
     } else if (targetMode === "auto") {
-      if (selection && Math.abs(selection.end - selection.start) >= 24) {
+      const selLen = selection
+        ? (selection.wrapsOrigin ??
+            (construct.topology === "circular" && selection.start > selection.end))
+          ? seqLen - selection.start + selection.end
+          : Math.max(0, selection.end - selection.start)
+        : 0;
+      if (selection && selLen >= 24) {
         opts.targetStart = selection.start;
         opts.targetEnd = selection.end;
       } else {
@@ -770,18 +776,31 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
 
         {/* Cas Enzyme Selector Pills */}
         <div className="flex flex-wrap gap-1">
-          {CAS_LIST.map((cas) => (
-            <button
-              key={cas}
-              type="button"
-              onClick={() => handleSelectCas(cas)}
-              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                casEnzyme === cas ? p.chipActive : p.chipInactive
-              }`}
-            >
-              {cas}
-            </button>
-          ))}
+          {CAS_LIST.map((cas) => {
+            const rnaBlocked =
+              construct.moleculeType === "RNA" && !isCas13Enzyme(cas);
+            return (
+              <button
+                key={cas}
+                type="button"
+                disabled={rnaBlocked}
+                title={
+                  rnaBlocked
+                    ? `${cas} targets DNA only (switch to Cas13 for RNA)`
+                    : undefined
+                }
+                onClick={() => handleSelectCas(cas)}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  casEnzyme === cas ? p.chipActive : p.chipInactive
+                } ${rnaBlocked ? "opacity-45 cursor-not-allowed" : "cursor-pointer"}`}
+              >
+                <span>{cas}</span>
+                {rnaBlocked && (
+                  <span className="text-[9px] uppercase opacity-75">DNA</span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <div
@@ -840,19 +859,22 @@ export const CrisprPanel: React.FC<InspectorPanelProps> = ({
               }
               className={`w-full rounded-md px-2 py-1 text-[11px] ${p.input}`}
             >
-              {casEnzyme === "Cas12a" && (
-                <option value="cas12a_default">
-                  Cas12a Default (pY010 BsmBI)
-                </option>
-              )}
-              {isCas13Enzyme(casEnzyme) && (
+              {isCas13Enzyme(casEnzyme) ? (
                 <>
                   <option value="pXR003_BbsI">pXR003 CasRx (BbsI)</option>
                   <option value="pLentiRNAGuide_BsmBI">pLentiRNAGuide (BsmBI)</option>
                 </>
+              ) : (
+                <>
+                  {casEnzyme === "Cas12a" && (
+                    <option value="cas12a_default">
+                      Cas12a Default (pY010 BsmBI)
+                    </option>
+                  )}
+                  <option value="pX330_BbsI">pX330 (BbsI)</option>
+                  <option value="lentiCRISPRv2_BsmBI">lentiCRISPRv2 (BsmBI)</option>
+                </>
               )}
-              <option value="pX330_BbsI">pX330 (BbsI)</option>
-              <option value="lentiCRISPRv2_BsmBI">lentiCRISPRv2 (BsmBI)</option>
               <option value="none">None (Spacer Only)</option>
             </select>
           </div>

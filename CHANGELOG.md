@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.1.3] - 2026-12-17
+
+### Added
+
+- **Benchling-Style Sanger `.ab1` Contig Assembly (Circular & Small-Model Specialist):**
+  - Added `assembleSangerContig` & `contigToConstruct` in `@pstash/bio-core` supporting both **Reference-Guided** and ***De Novo* Overlap-Layout-Consensus (OLC)** assembly across `.ab1`, `.abi`, `.fsa`, `.scf`, and `.ztr` traces.
+  - Explicitly solves circular and small-plasmid (< 1–2 kb) assembly edge cases: deduplicates `>1×` wrapped reads in reference-guided mode, detects & folds single-read self-overlap periods (`>1.5×` read length on tiny circles instead of building tandem dimers), closes head-to-tail circular unitigs across bp 1 (`Circular · Closed`), votes overlapping forward/reverse reads by Phred quality weights (`∑ Q`), calls IUPAC heterozygous mixed-peak & strand conflicts with raw trace coordinates, preserves uncovered spans as explicit `gaps`, and compares assembled contigs against a plasmid model to catch large deletions/insertions/inversions with full CDS variant classification.
+  - Added **Verify → Make Contig** UI (`ContigAssemblyView.tsx` + `VerificationPanel.tsx`) with interactive coverage & read-tiling bar, clickable conflict/variant navigator synced to **stacked vertically aligned `ChromatogramCanvas` tracks** (`+1` Fwd and auto-flipped `-1` Rev), **Demo Circular Contig** generator, **Open Contig as Construct**, and `.gb`/`.fasta` export.
+  - Added full stack parity: `pstash contig` CLI, `pstash verify --contig`, and MCP tool **#51 `assemble_sanger_contig`**.
+- **Biopython 1.85 Differential Oracle & Wild Bio-File Regression Suites:**
+  - Added `scripts/biopython_diff_fuzz.py` (`20,250` IUPAC codon checks across 6 translation tables + `541` REBASE enzymes vs `Bio.Restriction` + `1,500` seeded oracle cases -> `0` divergences), `packages/bio-core/src/differential-fuzz.test.ts` (CI property fuzzing), and `packages/bio-core/src/parsers/realworld-corpus.test.ts` backed by 19 open-licensed Biopython vendor test fixtures (`<200 KB`).
+
+### Fixed & Hardened
+
+- **Biopython Oracle & Core Bio Engine Fixes:** Added missing NCBI Genetic Code **Table 4** (`TGA → W`) + IUPAC `B`/`Z`/`J` amino acid codes; fixed `verifyWholePlasmid` low-depth pocket bypass where `1–4×` clonal mutant pockets inside `≥5×` piles could false-verify; fixed `cloneGoldenGate`/`domesticateSequence` missing near-end Type IIS sites before PCR primer clamp addition; wrapped circular `deleteRange`/`replaceRange` CRISPR `cutPosition` into `[0, seqLen)`; eliminated spurious `0`-bp digest fragments on shared `topCut` and terminal `bottomCut` overhangs; corrected `RruI` (`TCGCGA`), `SgeI` m5C flag, and Type IIB dual-cutter offsets.
+- **Wild Vendor File Codecs & Compression:** Enabled `.gb.gz`/`.gb.bgz`/`.fasta.gz`/`.embl.gz`/`.gff3.gz` auto-detection & multi-member gzip dispatch; fixed unjoined circular origin-wrapping GenBank/EMBL locations (`242..45`); fixed `.xdna`/`.xprt` binary feature & `"R,G,B,"` color parsing; fixed SnapGene `findNextTag` quote-aware XML scanning, `<BindingSite meltingTemperature>`, and `<!--...-->` HTML comment/markup stripping; added classic Mac `\r` line ending & Windows-1252/Latin-1 decoding across parsers; fixed ABI `DATA` `uint16`/`int32` tags, `PBAS1` priority, `gunzip` CRC-32/ISIZE/trailing-bytes validation, ZIP EOCD comment-collision guards, GFF3 `phase`/region qualifiers/`+` exon sorting, EMBL 4-space `FT` / pre-2019 UniProt coords, GenBank `one-of`/valueless qualifiers, and FASTQ quality ASCII validation.
+- **Web GUI, Store & Retina Canvases:** Fixed Desktop OS Finder/CLI file-open crash (`entry.bytesBase64` vs `base64`); wired `Open Vault Folder...` (`fs_vault`) with multi-record `.gb`/`.fasta`/`.gff3`/`.embl` splice-save preservation; fixed `editActiveSequence` & `SelectionHud` origin-wrapping circular delete/replace; fixed mixed-peak Sanger drop status misclassification & trace deduplication; guarded `Wave2BioStudioModal` against live-typing FASTQ crashes; fixed `BioDiagnosticsBar` codon-optimize deleting origin-wrapping CDSs; hardened `ChromatogramCanvas` (`-1` circular wrap & negative `int16` scaling), `LinearMapCanvas` (wrapping brush & `<=40 bp` zoom), `SequenceCanvas` (`-1` strand `len % 3` frames & wrapping cut sites/primers), `CircularMapCanvas` (O(N log N) sweep-line lane packing & culled enzyme hit targets), and `ProteinCanvas` (tooltip coordinates).
+- **Notion, Google Workspace & Desktop Rust/Tauri:** Removed silent `richText` (1,990 char) and `tableBlock` (40 row) Notion truncation; added dynamic Notion database `title` property discovery, `429`/`5xx` retries, and partial-page URL error reporting; added Google OAuth PKCE `refreshToken`/`expiresAt` session storage + `401` refresh, binary Drive downloads (`bytesBase64`), UTF-8 multipart encoding, and Sheets formula-injection protection; synced `SUPPORTED_OPEN_EXTS` & `tauri.conf.json` extensions; hardened Rust SSRF redirect checks, `[::1]` loopback support, `PtyManager` `Drop`/process-group cleanup, `HttpMcpManager` port/PID guards, `fs_vault` read/scan bounds, and `crispr_offtarget` `(genome_id, cas_enzyme)` keyed caches.
+
+---
+
 ## [0.1.2] - 2026-12-17
 
 ### Fixed & Hardened

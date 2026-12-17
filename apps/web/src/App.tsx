@@ -61,6 +61,7 @@ function decodeBase64ToBytes(base64: string): Uint8Array {
 
 export function App() {
   const constructs = useWorkbenchStore((s) => s.constructs);
+  const openTabIds = useWorkbenchStore((s) => s.openTabIds);
   const constructRevisions = useWorkbenchStore((s) => s.constructRevisions);
   const activeConstructId = useWorkbenchStore((s) => s.activeConstructId);
   const selection = useWorkbenchStore((s) => s.selection);
@@ -75,6 +76,10 @@ export function App() {
   const activeNoteId = useWorkbenchStore((s) => s.activeNoteId);
   const loadedTracesByConstruct = useWorkbenchStore((s) => s.loadedTracesByConstruct);
   const verificationReports = useWorkbenchStore((s) => s.verificationReports);
+  const vaultFolderPath = useWorkbenchStore((s) => s.vaultFolderPath);
+  const diskSourcesByConstructId = useWorkbenchStore((s) => s.diskSourcesByConstructId);
+  const pendingContigTraces = useWorkbenchStore((s) => s.pendingContigTraces);
+  const verifySubMode = useWorkbenchStore((s) => s.verifySubMode);
 
   const leftSidebarOpen = useWorkbenchStore((s) => s.leftSidebarOpen);
   const rightInspectorOpen = useWorkbenchStore((s) => s.rightInspectorOpen);
@@ -119,6 +124,10 @@ export function App() {
   const importFiles = useWorkbenchStore((s) => s.importFiles);
   const exportConstruct = useWorkbenchStore((s) => s.exportConstruct);
   const exportWorkspaceJson = useWorkbenchStore((s) => s.exportWorkspaceJson);
+  const openVaultFolder = useWorkbenchStore((s) => s.openVaultFolder);
+  const saveConstructToVault = useWorkbenchStore((s) => s.saveConstructToVault);
+  const clearPendingContigTraces = useWorkbenchStore((s) => s.clearPendingContigTraces);
+  const setVerifySubMode = useWorkbenchStore((s) => s.setVerifySubMode);
   const retryPersist = useWorkbenchStore((s) => s.retryPersist);
   const setMigrationWizardOpen = useWorkbenchStore((s) => s.setMigrationWizardOpen);
   const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
@@ -147,7 +156,18 @@ export function App() {
   const [dismissedCorruptBanner, setDismissedCorruptBanner] = useState(false);
   const [resizingPane, setResizingPane] = useState<"left" | "right" | null>(null);
   const hiddenOpenFileRef = useRef<HTMLInputElement>(null);
-  const openedPathsRef = useRef<Set<string>>(new Set());
+  const openedPathToConstructIdsRef = useRef<Map<string, string[]>>(new Map());
+
+  useEffect(() => {
+    const existingIds = new Set(constructs.map((c) => c.id));
+    const openIds = new Set(openTabIds);
+    for (const [nativePath, cIds] of openedPathToConstructIdsRef.current.entries()) {
+      const stillOpen = cIds.some((cid) => existingIds.has(cid) && openIds.has(cid));
+      if (!stillOpen) {
+        openedPathToConstructIdsRef.current.delete(nativePath);
+      }
+    }
+  }, [constructs, openTabIds]);
 
   const activeConstruct = useMemo(
     () => constructs.find((c) => c.id === activeConstructId) ?? null,
@@ -279,27 +299,58 @@ export function App() {
     const invoke = getTauriInvoke();
     if (!invoke || paths.length === 0) return;
 
-    const fresh = paths.filter((p) => {
-      if (!p || openedPathsRef.current.has(p)) return false;
-      openedPathsRef.current.add(p);
-      return true;
-    });
+    const fresh = paths.filter((p) => Boolean(p) && !openedPathToConstructIdsRef.current.has(p));
     if (fresh.length === 0) return;
 
     try {
       const readEntries = await invoke<
-        Array<{ relativePath: string; base64: string; modifiedAt?: string }>
+        Array<{
+          relativePath: string;
+          bytesBase64?: string;
+          base64?: string;
+          error?: string;
+          modifiedAt?: string;
+        }>
       >("read_migration_files", { paths: fresh });
 
-      const files: File[] = readEntries.map((entry) => {
-        const bytes = decodeBase64ToBytes(entry.base64);
+      const files: File[] = [];
+      const readOkPaths: string[] = [];
+      const readErrors: string[] = [];
+
+      readEntries.forEach((entry, idx) => {
+        const b64 = entry.bytesBase64 ?? entry.base64;
+        if (!b64 || entry.error) {
+          readErrors.push(entry.error || `Missing file payload for ${entry.relativePath}`);
+          return;
+        }
+        const bytes = decodeBase64ToBytes(b64);
         const name = entry.relativePath.split(/[/\\]/).pop() || entry.relativePath;
         const copyBuf = new ArrayBuffer(bytes.byteLength);
         new Uint8Array(copyBuf).set(bytes);
-        return new File([copyBuf], name);
+        files.push(new File([copyBuf], name));
+        if (fresh[idx]) readOkPaths.push(fresh[idx]);
       });
+
+      if (readErrors.length > 0) {
+        useWorkbenchStore.getState().addToast({
+          kind: "warning",
+          title: "Some native file(s) could not be read",
+          description: readErrors[0],
+        });
+      }
+
       if (files.length > 0) {
+        const beforeIds = new Set(useWorkbenchStore.getState().constructs.map((c) => c.id));
         await useWorkbenchStore.getState().importFiles(files);
+        const afterConstructs = useWorkbenchStore.getState().constructs;
+        const createdIds = afterConstructs
+          .filter((c) => !beforeIds.has(c.id))
+          .map((c) => c.id);
+        if (createdIds.length > 0) {
+          for (const p of readOkPaths) {
+            openedPathToConstructIdsRef.current.set(p, createdIds);
+          }
+        }
       }
     } catch (err) {
       useWorkbenchStore.getState().addToast({
@@ -364,16 +415,21 @@ export function App() {
               break;
             case "file.open_vault":
               void invoke<string | null>("vault_pick_folder")
-                .then((folder) => {
+                .then(async (folder) => {
                   if (folder) {
-                    store.addToast({
-                      kind: "success",
-                      title: "Vault folder selected",
-                      description: folder,
-                    });
+                    await useWorkbenchStore.getState().openVaultFolder(folder, invoke);
                   }
                 })
-                .catch(() => {});
+                .catch((err) => {
+                  store.addToast({
+                    kind: "error",
+                    title: "Could not open vault folder",
+                    description: err instanceof Error ? err.message : String(err),
+                  });
+                });
+              break;
+            case "file.save":
+              void useWorkbenchStore.getState().saveConstructToVault(undefined, invoke);
               break;
             case "file.migrate":
               store.setMigrationWizardOpen(true);
@@ -815,7 +871,7 @@ export function App() {
         type="file"
         multiple
         className="hidden"
-        accept=".dna,.gb,.gbk,.ape,.fa,.fasta,.embl,.xdna,.geneious,.pstash.json,.ab1,.fastq,.zip"
+        accept=".gb,.gbk,.gp,.dna,.rna,.prot,.ape,.fasta,.fa,.fna,.fas,.faa,.embl,.emb,.gff,.gff3,.xdna,.fastq,.fq,.fastq.gz,.fq.gz,.ab1,.abi,.fsa,.scf,.ztr,.json,.pstash.json,.zip"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             void importFiles(e.target.files);
@@ -950,6 +1006,25 @@ export function App() {
                   onToggleTopology={toggleTopology}
                   onExportConstruct={exportConstruct}
                   onOpenMigrationWizard={() => setMigrationWizardOpen(true)}
+                  vaultFolderPath={vaultFolderPath}
+                  diskSourcesByConstructId={diskSourcesByConstructId}
+                  onOpenVaultFolder={
+                    isTauriEnvironment()
+                      ? () => {
+                          const invoke = getTauriInvoke();
+                          if (!invoke) return;
+                          void invoke<string | null>("vault_pick_folder").then((folder) => {
+                            if (folder) {
+                              void openVaultFolder(folder, invoke);
+                            }
+                          });
+                        }
+                      : undefined
+                  }
+                  onSaveConstructToDisk={(id) => {
+                    const invoke = getTauriInvoke();
+                    void saveConstructToVault(id, invoke);
+                  }}
                   onAddOligo={addOligo}
                   onDeleteOligo={deleteOligo}
                   onSelectNote={selectNote}
@@ -1024,7 +1099,10 @@ export function App() {
         </main>
 
         {/* Right Contextual Inspector Panel (Resizable; RightInspectorPanel owns its <aside>) */}
-        {rightInspectorOpen && activeConstruct && (
+        {rightInspectorOpen &&
+          (activeConstruct ||
+            (rightInspectorTab === "verify" &&
+              (pendingContigTraces.length > 0 || verifySubMode === "contig"))) && (
           <>
             <div
               role="separator"
@@ -1073,8 +1151,8 @@ export function App() {
                 variant="panel"
                 paneName="Right Inspector"
                 isDark={isDark}
-                resetKey={`${activeConstruct.id}:${rightInspectorTab}`}
-                onRecoverCloseTab={() => closeTab(activeConstruct.id)}
+                resetKey={`${activeConstruct?.id ?? "no-construct"}:${rightInspectorTab}`}
+                onRecoverCloseTab={() => activeConstruct && closeTab(activeConstruct.id)}
               >
                 <RightInspectorPanel
                   activeTab={rightInspectorTab}
@@ -1088,6 +1166,11 @@ export function App() {
                   colorBlindSafe={colorBlindSafe}
                   storedVerificationReport={activeVerificationReport}
                   storedTraces={activeEvidence?.traces}
+                  pendingContigTraces={pendingContigTraces}
+                  verifySubMode={verifySubMode}
+                  onVerifySubModeChange={setVerifySubMode}
+                  onClearPendingContigTraces={clearPendingContigTraces}
+                  onExportConstruct={(c, fmt) => exportConstruct(c, fmt)}
                   activeEnzymes={activeEnzymes}
                   customFeatures={customFeatures}
                   customEnzymeSets={customEnzymeSets}

@@ -199,10 +199,18 @@ interface CdsInterval {
   start: number;
   end: number;
   strand: 1 | -1;
+  wrapsOrigin?: boolean;
+  headRemainder?: number;
+  tailStart?: number;
+  headEnd?: number;
 }
 
 interface IndexedCutSite {
   site: CutSite;
+  segStart: number;
+  segEnd: number;
+  wrapsOrigin: boolean;
+  showPill: boolean;
   minPos: number;
   maxPos: number;
 }
@@ -212,6 +220,8 @@ interface PrecomputedPrimer {
   start: number;
   end: number;
   lane: number;
+  isStartSegment: boolean;
+  isEndSegment: boolean;
   mismatchBps: number[];
 }
 
@@ -345,18 +355,50 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     const seqLength = seq.length;
     const activeAlignments = alignments ?? construct.alignments ?? [];
 
-    // Precompute CDS intervals for CDS-aligned translation mode
+    // Precompute CDS intervals for CDS-aligned translation mode (including circular origin boundary metadata!)
     const cdsIntervals = useMemo<CdsInterval[]>(() => {
       const list: CdsInterval[] = [];
       for (const f of construct.features) {
         if (f.type !== "CDS" && f.type !== "gene" && f.type !== "reporter") continue;
         const strand: 1 | -1 = f.strand === -1 ? -1 : 1;
-        for (const span of getLinearFeatureSpans(f, seqLength)) {
-          list.push({ feature: f, start: span.start, end: span.end, strand });
+        const spans = getLinearFeatureSpans(f, seqLength);
+        const wrapsOrigin =
+          construct.topology === "circular" &&
+          spans.length === 2 &&
+          spans[0].end === seqLength &&
+          spans[1].start === 0;
+        if (wrapsOrigin) {
+          const tailLen = spans[0].end - spans[0].start;
+          const headLen = spans[1].end;
+          const tailRem = strand === 1 ? tailLen % 3 : (3 - (headLen % 3)) % 3;
+          list.push({
+            feature: f,
+            start: spans[0].start,
+            end: spans[0].end,
+            strand,
+            wrapsOrigin: true,
+            headRemainder: (3 - tailRem) % 3,
+            tailStart: spans[0].start,
+            headEnd: spans[1].end,
+          });
+          list.push({
+            feature: f,
+            start: spans[1].start,
+            end: spans[1].end,
+            strand,
+            wrapsOrigin: true,
+            headRemainder: strand === 1 ? (3 - (tailLen % 3)) % 3 : headLen % 3,
+            tailStart: spans[0].start,
+            headEnd: spans[1].end,
+          });
+        } else {
+          for (const span of spans) {
+            list.push({ feature: f, start: span.start, end: span.end, strand });
+          }
         }
       }
       return list;
-    }, [construct.features, seqLength]);
+    }, [construct.features, construct.topology, seqLength]);
 
     // Precompute lane-packed features
     const packedFeatures = useMemo(() => {
@@ -374,26 +416,65 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       });
     }, [construct.features, seqLength]);
 
-    // Precompute lane-packed primers AND mismatch bp indices (zero per-frame reverseComplement!)
+    // Precompute lane-packed primers AND mismatch bp indices (splits origin-wrapping primers cleanly!)
     const precomputedPrimers = useMemo<{ items: PrecomputedPrimer[]; laneCount: number }>(() => {
       if (!tracks.primers || construct.primers.length === 0) {
         return { items: [], laneCount: 0 };
       }
-      const packed = packIntervalsIntoLanes(
-        construct.primers.map((pr) => ({
-          id: pr.id,
-          start: Math.min(pr.start, pr.end),
-          end: Math.max(pr.start, pr.end),
-          priority: 1,
-          data: pr,
-        })),
-        Math.max(1, seqLength),
-        { circular: false, minGapBp: 2, maxLanes: 3 }
-      );
+      const primerSpans: Array<{
+        id: string;
+        start: number;
+        end: number;
+        priority: number;
+        data: {
+          primer: Primer;
+          annealOffset: number;
+          isStartSegment: boolean;
+          isEndSegment: boolean;
+        };
+      }> = [];
+
+      for (const pr of construct.primers) {
+        if (construct.topology === "circular" && pr.start > pr.end && seqLength > 0) {
+          const tailLen = seqLength - pr.start;
+          primerSpans.push({
+            id: `${pr.id}:0`,
+            start: pr.start,
+            end: seqLength,
+            priority: 1,
+            data: { primer: pr, annealOffset: 0, isStartSegment: true, isEndSegment: false },
+          });
+          if (pr.end > 0) {
+            primerSpans.push({
+              id: `${pr.id}:1`,
+              start: 0,
+              end: pr.end,
+              priority: 1,
+              data: { primer: pr, annealOffset: tailLen, isStartSegment: false, isEndSegment: true },
+            });
+          }
+        } else {
+          const s = Math.min(pr.start, pr.end);
+          const e = Math.max(pr.start, pr.end);
+          primerSpans.push({
+            id: pr.id,
+            start: s,
+            end: e,
+            priority: 1,
+            data: { primer: pr, annealOffset: 0, isStartSegment: true, isEndSegment: true },
+          });
+        }
+      }
+
+      const packed = packIntervalsIntoLanes(primerSpans, Math.max(1, seqLength), {
+        circular: false,
+        minGapBp: 2,
+        maxLanes: 3,
+      });
 
       const upperSeq = seq.toUpperCase();
       const items: PrecomputedPrimer[] = packed.items.map((item) => {
-        const pr = item.data;
+        const { primer: pr, annealOffset, isStartSegment, isEndSegment } = item.data;
         const tail = pr.tailLength ?? 0;
         const annealSeq =
           pr.strand === 1
@@ -401,7 +482,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
             : reverseComplement(pr.sequence.slice(tail)).toUpperCase();
         const mismatchBps: number[] = [];
         for (let bp = item.start; bp < Math.min(item.end, seqLength); bp++) {
-          const idx = bp - item.start;
+          const idx = annealOffset + (bp - item.start);
           if (idx >= 0 && idx < annealSeq.length && annealSeq[idx] !== upperSeq[bp]) {
             mismatchBps.push(bp);
           }
@@ -411,27 +492,64 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           start: item.start,
           end: item.end,
           lane: item.lane,
+          isStartSegment,
+          isEndSegment,
           mismatchBps,
         };
       });
 
       return { items, laneCount: packed.laneCount };
-    }, [construct.primers, seq, seqLength, tracks.primers]);
+    }, [construct.primers, construct.topology, seq, seqLength, tracks.primers]);
 
-    // Precompute sorted visible cut sites indexed for binary search per row
+    // Precompute sorted visible cut sites indexed for binary search per row (splits origin-wrapping recognition motifs!)
     const indexedCutSites = useMemo<IndexedCutSite[]>(() => {
       if (!tracks.enzymes || cutSites.length === 0) return [];
       const list = tracks.uniqueCuttersOnly
         ? cutSites.filter((s) => (s.totalCutsForEnzyme ?? 1) === 1)
         : cutSites;
-      return list
-        .map((site) => ({
-          site,
-          minPos: Math.min(site.recognitionStart, site.topCut, site.bottomCut),
-          maxPos: Math.max(site.recognitionEnd, site.topCut, site.bottomCut),
-        }))
-        .sort((a, b) => a.minPos - b.minPos);
-    }, [cutSites, tracks.enzymes, tracks.uniqueCuttersOnly]);
+      const entries: IndexedCutSite[] = [];
+      for (const site of list) {
+        if (site.recognitionStart > site.recognitionEnd && seqLength > 0) {
+          entries.push({
+            site,
+            segStart: site.recognitionStart,
+            segEnd: seqLength,
+            wrapsOrigin: true,
+            showPill: true,
+            minPos: site.topCut >= site.recognitionStart
+              ? Math.min(site.recognitionStart, site.topCut)
+              : site.recognitionStart,
+            maxPos: seqLength,
+          });
+          if (site.recognitionEnd > 0) {
+            entries.push({
+              site,
+              segStart: 0,
+              segEnd: site.recognitionEnd,
+              wrapsOrigin: true,
+              showPill: false,
+              minPos: 0,
+              maxPos: Math.max(
+                site.recognitionEnd,
+                site.topCut <= site.recognitionEnd ? site.topCut : 0,
+                site.bottomCut <= site.recognitionEnd ? site.bottomCut : 0,
+              ),
+            });
+          }
+        } else {
+          entries.push({
+            site,
+            segStart: site.recognitionStart,
+            segEnd: site.recognitionEnd,
+            wrapsOrigin: false,
+            showPill: true,
+            minPos: Math.min(site.recognitionStart, site.topCut, site.bottomCut),
+            maxPos: Math.max(site.recognitionEnd, site.topCut, site.bottomCut),
+          });
+        }
+      }
+      return entries.sort((a, b) => a.minPos - b.minPos);
+    }, [cutSites, seqLength, tracks.enzymes, tracks.uniqueCuttersOnly]);
 
     // Precompute variant lookup map for O(1) per-base verification highlight
     const variantByPos = useMemo(() => {
@@ -991,9 +1109,9 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                     ? t.selectionStroke
                     : t.enzymeMulti;
 
-              // Subtle recognition motif box tint (clamped to this row)
-              const recOverlapStart = Math.max(rowStartBp, site.recognitionStart);
-              const recOverlapEnd = Math.min(rowEndBp, site.recognitionEnd);
+              // Subtle recognition motif box tint (clamped to this row & segment!)
+              const recOverlapStart = Math.max(rowStartBp, entry.segStart);
+              const recOverlapEnd = Math.min(rowEndBp, entry.segEnd);
               const sCol = Math.max(0, recOverlapStart - rowStartBp);
               const eCol = Math.min(rowLen, recOverlapEnd - rowStartBp);
               const recX1 = bpToRowX(sCol);
@@ -1013,12 +1131,22 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 );
               }
 
-              // Staggered top/bottom cleavage bracket (supports BOTH same-row AND row-wrapping cut sites like NdeI!)
+              // Staggered top/bottom cleavage bracket (supports BOTH same-row AND row/origin-wrapping cut sites!)
+              const topInSegment =
+                site.topCut >= entry.segStart &&
+                (site.topCut < entry.segEnd ||
+                  (site.topCut === entry.segEnd && entry.segEnd === p.seqLength));
+              const botInSegment =
+                site.bottomCut >= entry.segStart &&
+                (site.bottomCut < entry.segEnd ||
+                  (site.bottomCut === entry.segEnd && entry.segEnd === p.seqLength));
               const topInRow =
+                topInSegment &&
                 site.topCut >= rowStartBp &&
                 (site.topCut < rowEndBp ||
                   (site.topCut === rowEndBp && rowEndBp === p.seqLength));
               const botInRow =
+                botInSegment &&
                 site.bottomCut >= rowStartBp &&
                 (site.bottomCut < rowEndBp ||
                   (site.bottomCut === rowEndBp && rowEndBp === p.seqLength));
@@ -1066,9 +1194,12 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                     ctx.fill();
                   }
                 } else if (topInRow) {
-                  // Top cut on this row, bottom cut wraps to next (or previous) row
+                  // Top cut on this row, bottom cut wraps to next (or previous) row / origin
                   const topCutX = cutPosToX(site.topCut);
-                  const edgeX = site.bottomCut > site.topCut ? rowRightX : rowLeftX;
+                  const goesRight = entry.wrapsOrigin
+                    ? site.bottomCut < site.topCut
+                    : site.bottomCut > site.topCut;
+                  const edgeX = goesRight ? rowRightX : rowLeftX;
                   ctx.beginPath();
                   ctx.moveTo(topCutX, yTop);
                   ctx.lineTo(topCutX, yMid);
@@ -1084,9 +1215,12 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                   ctx.closePath();
                   ctx.fill();
                 } else if (botInRow) {
-                  // Bottom cut on this row, top cut came from previous (or next) row
+                  // Bottom cut on this row, top cut came from previous (or next) row / origin
                   const botCutX = cutPosToX(site.bottomCut);
-                  const edgeX = site.bottomCut > site.topCut ? rowLeftX : rowRightX;
+                  const comesFromLeft = entry.wrapsOrigin
+                    ? site.bottomCut < site.topCut
+                    : site.bottomCut > site.topCut;
+                  const edgeX = comesFromLeft ? rowLeftX : rowRightX;
                   ctx.beginPath();
                   ctx.moveTo(edgeX, yMid);
                   ctx.lineTo(botCutX, yMid);
@@ -1109,7 +1243,9 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
               // Draw enzyme label pill ONLY on the row where recognitionStart sits (zero duplicate pills!)
               const isPillRow =
-                site.recognitionStart >= rowStartBp && site.recognitionStart < rowEndBp;
+                entry.showPill &&
+                site.recognitionStart >= rowStartBp &&
+                site.recognitionStart < rowEndBp;
               if (isPillRow) {
                 const label = isBlocked ? `${site.enzymeName}*` : site.enzymeName;
                 ctx.font = `${isUnique ? 600 : 500} 10.5px ${t.fontMono}`;
@@ -1213,26 +1349,77 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 const overlapEnd = Math.min(cds.end, rowEndBp);
 
                 if (cds.strand === 1) {
-                  // Back up 1 codon if a codon starts on the previous row and wraps into this row
-                  const firstCodonIdx = Math.max(0, Math.floor((overlapStart - cds.start) / 3));
-                  const startBpLoop = cds.start + firstCodonIdx * 3;
-                  const backBp = startBpLoop - 3 >= cds.start && startBpLoop > rowStartBp ? startBpLoop - 3 : startBpLoop;
+                  const segPhaseOffset =
+                    cds.wrapsOrigin && cds.start === 0 ? (cds.headRemainder ?? 0) : 0;
+                  const anchorStart = cds.start + segPhaseOffset;
+                  const firstCodonIdx = Math.max(
+                    0,
+                    Math.floor((overlapStart - anchorStart) / 3)
+                  );
+                  const startBpLoop = anchorStart + firstCodonIdx * 3;
+                  const backBp =
+                    startBpLoop - 3 >= anchorStart && startBpLoop > rowStartBp
+                      ? startBpLoop - 3
+                      : startBpLoop;
                   for (let bp = backBp; bp + 3 <= cds.end && bp < overlapEnd; bp += 3) {
                     if (bp + 3 <= rowStartBp) continue;
-                    const idx = Math.floor((bp - cds.start) / 3);
+                    const idx = Math.floor((bp - anchorStart) / 3);
                     drawCodonBox(bp, p.seq.slice(bp, bp + 3), 0, idx, false);
                   }
+                  // Draw circular origin-bridging codon on tail end / head start
+                  if (cds.wrapsOrigin && (cds.headRemainder ?? 0) > 0 && p.seqLength >= 3) {
+                    const tailBases = 3 - (cds.headRemainder ?? 0);
+                    const originStart = p.seqLength - tailBases;
+                    const crossCodon =
+                      p.seq.slice(originStart) +
+                      p.seq.slice(0, cds.headRemainder ?? 0);
+                    if (
+                      crossCodon.length === 3 &&
+                      cds.tailStart !== undefined &&
+                      originStart >= cds.tailStart
+                    ) {
+                      const idx = Math.floor((originStart - cds.tailStart) / 3);
+                      if (rowEndBp === p.seqLength && tailBases >= 2) {
+                        drawCodonBox(originStart, crossCodon, 0, idx, false);
+                      } else if (rowStartBp === 0 && (cds.headRemainder ?? 0) >= 2) {
+                        drawCodonBox(-tailBases, crossCodon, 0, idx, false);
+                      }
+                    }
+                  }
                 } else {
-                  const rem = (cds.end - overlapStart) % 3;
-                  const firstBp = overlapStart + (rem === 0 ? 0 : rem - 3);
+                  const effectiveEnd =
+                    cds.wrapsOrigin && cds.end === p.seqLength
+                      ? p.seqLength - (cds.headRemainder ?? 0)
+                      : cds.end;
+                  const rem = (((effectiveEnd - overlapStart) % 3) + 3) % 3;
+                  const alignedStart = overlapStart + rem;
+                  const backBp =
+                    alignedStart - 3 >= cds.start && alignedStart > rowStartBp
+                      ? alignedStart - 3
+                      : alignedStart;
                   for (
-                    let bp = Math.max(cds.start, firstBp);
-                    bp + 3 <= cds.end && bp < overlapEnd;
+                    let bp = Math.max(cds.start, backBp);
+                    bp + 3 <= effectiveEnd && bp < overlapEnd;
                     bp += 3
                   ) {
                     if (bp + 3 <= rowStartBp) continue;
-                    const idx = Math.floor((cds.end - (bp + 3)) / 3);
+                    const idx = Math.floor((effectiveEnd - (bp + 3)) / 3);
                     drawCodonBox(bp, p.seq.slice(bp, bp + 3), 0, idx, true);
+                  }
+                  if (cds.wrapsOrigin && (cds.headRemainder ?? 0) > 0 && p.seqLength >= 3) {
+                    const tailBases = cds.headRemainder ?? 0;
+                    const headBases = 3 - tailBases;
+                    const originStart = p.seqLength - tailBases;
+                    const crossCodon =
+                      p.seq.slice(originStart) + p.seq.slice(0, headBases);
+                    if (crossCodon.length === 3 && cds.headEnd !== undefined && headBases <= cds.headEnd) {
+                      const idx = Math.floor(cds.headEnd / 3);
+                      if (rowEndBp === p.seqLength && tailBases >= 2) {
+                        drawCodonBox(originStart, crossCodon, 0, idx, true);
+                      } else if (rowStartBp === 0 && headBases >= 2) {
+                        drawCodonBox(-tailBases, crossCodon, 0, idx, true);
+                      }
+                    }
                   }
                 }
               }
@@ -1265,17 +1452,39 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
                 ctx.font = codonFont;
                 ctx.textAlign = "center";
-                const firstMod = (rowStartBp - fr.offset) % 3;
+                // For reverse strand frames (-1/-2/-3), anchor codons 5'->3' from seqLength backwards!
+                const phase = fr.rev
+                  ? (((p.seqLength - fr.offset) % 3) + 3) % 3
+                  : fr.offset;
+                const firstMod = (rowStartBp - phase) % 3;
                 const alignedStart =
                   firstMod === 0 ? rowStartBp : rowStartBp + (3 - ((firstMod + 3) % 3));
                 const loopStart =
-                  alignedStart - 3 >= fr.offset && alignedStart > rowStartBp
+                  alignedStart - 3 >= phase && alignedStart > rowStartBp
                     ? alignedStart - 3
                     : alignedStart;
                 for (let bp = loopStart; bp + 3 <= p.seqLength && bp < rowEndBp; bp += 3) {
                   if (bp + 3 <= rowStartBp) continue;
-                  const idx = Math.floor((bp - fr.offset) / 3);
+                  const idx = fr.rev
+                    ? Math.floor((p.seqLength - fr.offset - (bp + 3)) / 3)
+                    : Math.floor((bp - phase) / 3);
                   drawCodonBox(bp, p.seq.slice(bp, bp + 3), laneIdx, idx, fr.rev);
+                }
+                if (
+                  p.construct.topology === "circular" &&
+                  phase > 0 &&
+                  p.seqLength >= 3
+                ) {
+                  const tailBases = 3 - phase;
+                  const originStart = p.seqLength - tailBases;
+                  const crossCodon = p.seq.slice(originStart) + p.seq.slice(0, phase);
+                  if (crossCodon.length === 3) {
+                    if (rowEndBp === p.seqLength && tailBases >= 2) {
+                      drawCodonBox(originStart, crossCodon, laneIdx, 0, fr.rev);
+                    } else if (rowStartBp === 0 && phase >= 2) {
+                      drawCodonBox(-tailBases, crossCodon, laneIdx, 0, fr.rev);
+                    }
+                  }
                 }
               });
             }
@@ -1381,14 +1590,14 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               ctx.lineTo(x2, y);
               ctx.stroke();
 
-              if (pr.strand === 1 && item.end <= rowEndBp) {
+              if (pr.strand === 1 && item.isEndSegment && item.end <= rowEndBp) {
                 ctx.beginPath();
                 ctx.moveTo(x2, y);
                 ctx.lineTo(x2 - 6, y - 4);
                 ctx.lineTo(x2 - 6, y + 4);
                 ctx.closePath();
                 ctx.fill();
-              } else if (pr.strand === -1 && item.start >= rowStartBp) {
+              } else if (pr.strand === -1 && item.isStartSegment && item.start >= rowStartBp) {
                 ctx.beginPath();
                 ctx.moveTo(x1, y);
                 ctx.lineTo(x1 + 6, y - 4);
@@ -1398,8 +1607,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               }
 
               if (pr.tailLength && pr.tailLength > 0) {
-                const fiveAtStart = pr.strand === 1 && item.start >= rowStartBp;
-                const fiveAtEnd = pr.strand === -1 && item.end <= rowEndBp;
+                const fiveAtStart = pr.strand === 1 && item.isStartSegment && item.start >= rowStartBp;
+                const fiveAtEnd = pr.strand === -1 && item.isEndSegment && item.end <= rowEndBp;
                 if (fiveAtStart || fiveAtEnd) {
                   const fx = fiveAtStart ? x1 : x2;
                   const dir = fiveAtStart ? -1 : 1;

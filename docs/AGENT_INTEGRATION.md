@@ -5,7 +5,7 @@ pStash is built from the ground up as an **AI-agent-native molecular biology pla
 pStash solves this by exposing its deterministic `@pstash/bio-core` engine through **three complementary interfaces**:
 
 1. **First-class `pstash` CLI** (`--json`, `--sync`, `pstash install-agent`, `pstash init-agent`, `pstash git-init`) — fast, composable, zero-context-bloat shell pipelines.
-2. **50-Tool `pstash-mcp` STDIO & Streamable HTTP Server** (plus 4 Resources, 2 Guided Prompts, `/health`, and OpenAPI 3.1.0 `/openapi.json`) — typed, Zod-validated Model Context Protocol tools for local agents and ChatGPT Work / Web Connectors.
+2. **51-Tool `pstash-mcp` STDIO & Streamable HTTP Server** (plus 4 Resources, 2 Guided Prompts, `/health`, and OpenAPI 3.1.0 `/openapi.json`) — typed, Zod-validated Model Context Protocol tools for local agents and ChatGPT Work / Web Connectors.
 3. **Live Canvas WebSocket Bridge (`ws://127.0.0.1:47821`)** — non-blocking real-time sync so constructs created or verified by an agent appear immediately in pStash Desktop.
 
 ---
@@ -95,7 +95,7 @@ pstash-mcp --http --port 47822 --host 127.0.0.1 --vault ~/LabVault --token "$PST
 
 Endpoints exposed by the HTTP server:
 - `POST` / `GET` / `DELETE /mcp` — Official `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` with `Mcp-Session-Id` session management (30-min idle TTL, 64 concurrent session cap), strict localhost-only `Origin` / `Host` validation (no wildcard `*` CORS), and Bearer token authentication (`401` on unauthorized calls; auto-generated and required automatically when binding non-loopback or passing `--auth`).
-- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.1.2", transport: "streamable-http", tools: 50, mcpEndpoint: "/mcp" }`).
+- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.1.3", transport: "streamable-http", tools: 51, mcpEndpoint: "/mcp" }`).
 - `GET /openapi.json` — OpenAPI 3.1.0 schema documenting pStash's cloning, inspection, digest, and verification capabilities.
 
 2. **Expose an HTTPS URL** for ChatGPT Work / Web Connectors:
@@ -175,7 +175,7 @@ Or manually add `pstash` to your Claude Desktop / Cowork config file:
 }
 ```
 
-Restart Claude Desktop / Cowork. You will see all **50 pStash tools**, **4 resources**, and **2 cloning/verification prompts** registered under the `pstash` server.
+Restart Claude Desktop / Cowork. You will see all **51 pStash tools**, **4 resources**, and **2 cloning/verification prompts** registered under the `pstash` server.
 
 ---
 
@@ -267,7 +267,11 @@ pstash primers order assembled.dna --format idt_bulk_csv --json
 
 # Sanger .ab1 and Plasmidsaurus Nanopore verification (CI exit code: 0 = pass, 1 = mismatch)
 pstash verify pET28a-eBFP.dna clone1_fwd.ab1 clone1_rev.ab1 --json
+pstash verify pET28a-eBFP.dna clone1_fwd.ab1 clone1_rev.ab1 --contig --json
 pstash verify pET28a-eBFP.dna plasmidsaurus_consensus.fasta --json
+
+# Assemble overlapping Sanger .ab1 traces into a de novo circular or reference-guided contig
+pstash contig clone1_fwd.ab1 clone1_rev.ab1 --out assembled_plasmid.pstash.json --json
 
 # CRISPR SpCas9/Cas12a Doench RS2 guide design & human/E. coli codon optimization
 pstash crispr pET28a-eGFP.dna --cas SpCas9 --feature eGFP --top 10 --json
@@ -296,9 +300,9 @@ From then on, `git diff` and `git log -p` show clean, human- and agent-readable 
 
 ---
 
-## 5. Complete 50-Tool `pstash-mcp` Reference
+## 5. Complete 51-Tool `pstash-mcp` Reference
 
-All 50 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
+All 51 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/mcp-server/src/tools/register-tools.ts) accept strict Zod-validated JSON arguments and return structured JSON payloads.
 
 ### Vault & Construct Management (7 tools)
 | Tool | Purpose |
@@ -338,10 +342,11 @@ All 50 tools in [`packages/mcp-server/src/tools/register-tools.ts`](../packages/
 | `clone_combinatorial_batch` | Cartesian multi-slot library assembly (e.g., 4×4 constructs) with 96-well IDT plate layout (`A1`–`H12`). |
 | `oligo_thermodynamics` | Nearest-neighbor SantaLucia + Owczarzy $T_m$, pair $T_a$, self-hairpin $\Delta G$, and hetero-dimer check. |
 
-### Verification, CRISPR, Codon Optimization, Diff & Migration (7 tools)
+### Verification, CRISPR, Codon Optimization, Diff & Migration (8 tools)
 | Tool | Purpose |
 | :--- | :--- |
 | `verify_sanger_ab1` | Mott quality trimming + circular auto-oriented alignment + CDS variant impact classification (silent/missense/nonsense/frameshift). |
+| `assemble_sanger_contig` | De novo OLC or reference-guided Sanger `.ab1/.scf/.ztr` contig assembly with circular closure, conflict detection, reference verification, and optional feature transfer/save. |
 | `verify_whole_plasmid` | Plasmidsaurus rotated/RC consensus FASTA and raw Nanopore FASTQ pileup verification with depth stats. |
 | `crispr_design_guides` | DNA-targeting (SpCas9, SaCas9, Cas12a, SpRY, xCas9) & RNA-targeting Cas13 (`RfxCas13d`/CasRx, `LwaCas13a`, `PspCas13b`) guide ranking, base-editing windows, cloning oligos, and IVT crRNA. |
 | `crispr_design_prime_editing` | Ranked Prime Editing pegRNAs with $T_m$-matched PBS, RT template, optional `tevopreQ1`/`mpknot` epegRNA motif, PE3 ngRNA, and `BsaI` cloning oligos. |
@@ -399,7 +404,7 @@ When pStash Desktop is open, it runs a local-only WebSocket server on `ws://127.
 | `construct.created` | `construct_create`, `clone_*`, `mutagenesis_design`, `sequence_domesticate` |
 | `construct.updated` | `construct_edit_sequence`, `construct_auto_annotate`, `codon_optimize` |
 | `construct.opened` | `pstash open <file>` (focuses/opens the file in Desktop) |
-| `verification.completed` | `verify_sanger_ab1`, `verify_whole_plasmid`, `pstash verify --sync` |
+| `verification.completed` | `verify_sanger_ab1`, `verify_whole_plasmid`, `assemble_sanger_contig`, `pstash verify --sync`, `pstash contig --sync` |
 | `migration.completed` | `vault_migrate_import`, `pstash migrate --sync` |
 
 ### Vault Containment & Environment Variables

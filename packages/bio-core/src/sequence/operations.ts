@@ -431,12 +431,16 @@ export function deleteRange(construct: Construct, start: number, end: number): C
     ? construct.crisprGuides.flatMap((g) => {
         const span = deleteSpan(g.start, g.end);
         if (!span) return [];
-        const newCut =
+        const rawCut =
           g.cutPosition < delStart
             ? g.cutPosition
             : g.cutPosition >= delEnd
               ? g.cutPosition - delLen
               : Math.min(delStart, newSeq.length);
+        const newCut =
+          construct.topology === "circular" && newSeq.length > 0
+            ? mod(rawCut, newSeq.length)
+            : rawCut;
         return [
           {
             ...g,
@@ -799,12 +803,16 @@ export function replaceRange(
     ? construct.crisprGuides.flatMap((g) => {
         const span = replaceSpan(g.start, g.end);
         if (!span) return [];
-        const newCut =
+        const rawCut =
           g.cutPosition < repStart
             ? g.cutPosition
             : g.cutPosition >= repEnd
               ? g.cutPosition + delta
               : Math.min(newSeq.length, repStart + Math.min(g.cutPosition - repStart, insLen));
+        const newCut =
+          construct.topology === "circular" && newSeq.length > 0
+            ? mod(rawCut, newSeq.length)
+            : rawCut;
         return [
           {
             ...g,

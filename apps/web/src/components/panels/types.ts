@@ -32,6 +32,11 @@ export interface InspectorPanelProps {
   colorBlindSafe?: boolean;
   storedVerificationReport?: VerificationReport | null;
   storedTraces?: Ab1TraceData[];
+  pendingContigTraces?: Ab1TraceData[];
+  verifySubMode?: "verify" | "contig";
+  onVerifySubModeChange?: (mode: "verify" | "contig") => void;
+  onClearPendingContigTraces?: () => void;
+  onExportConstruct?: (construct: Construct, format: "gb" | "fasta") => void;
   onSelectRange: (start: number, end: number) => void;
   onUpdateConstruct: (updated: Construct, summary?: string) => void;
   onSelectEnzymes: (enzymes: string[]) => void;
@@ -45,7 +50,12 @@ export interface InspectorPanelProps {
   onRotateOrigin?: (newOrigin: number) => void;
 }
 
-export interface RightInspectorPanelProps extends InspectorPanelProps {
+export interface VerificationPanelProps extends Omit<InspectorPanelProps, "construct"> {
+  construct: Construct | null;
+}
+
+export interface RightInspectorPanelProps extends Omit<InspectorPanelProps, "construct"> {
+  construct: Construct | null;
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
 }

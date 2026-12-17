@@ -19,8 +19,6 @@ import {
   diagnoseConstruct,
   domesticateSequence,
   optimizeCodons,
-  replaceRange,
-  reverseComplement,
 } from "@pstash/bio-core";
 import { useWorkbenchStore } from "../../store/workbench-store";
 
@@ -106,21 +104,22 @@ export const BioDiagnosticsBar: React.FC = () => {
       if (fix.kind === "codon_optimize") {
         const feat = activeConstruct.features.find((f) => f.id === fix.featureId);
         if (!feat || feat.segments.length === 0) return;
-        const seg = feat.segments[0];
-        const raw = activeConstruct.sequence.slice(seg.start, seg.end);
-        const coding = feat.strand === -1 ? reverseComplement(raw) : raw;
-        const opt = optimizeCodons(coding, {
+        const opt = optimizeCodons(activeConstruct, {
           organism: fix.organism,
+          featureName: feat.name,
+          cdsStart: feat.segments[0].start,
+          cdsEnd: feat.segments[feat.segments.length - 1].end,
+          cdsStrand: feat.strand === -1 ? -1 : feat.strand === 1 ? 1 : undefined,
+          translationTable: feat.translationTable,
           avoidEnzymes: ["BsaI", "BsmBI"],
         });
-        const repl = feat.strand === -1 ? reverseComplement(opt.optimizedSequence) : opt.optimizedSequence;
-        const updated = replaceRange(activeConstruct, seg.start, seg.end, repl);
+        if (!opt.updatedConstruct) return;
         const proposal = createBioProposal({
           title: `Codon-optimize ${feat.name} (${fix.organism})`,
           rationale: `Balanced GC window (${opt.originalGcPercent.toFixed(1)}% → ${opt.optimizedGcPercent.toFixed(1)}%) and CAI (${opt.originalCai.toFixed(2)} → ${opt.optimizedCai.toFixed(2)}) with 100% protein identity.`,
           source: "quick_fix",
           beforeConstruct: activeConstruct,
-          afterConstruct: updated,
+          afterConstruct: opt.updatedConstruct,
           invariants: { preserveProteinIdentity: true, noNewFrameshiftsOrStops: true },
         });
         proposeBioEdit(proposal, true);

@@ -634,4 +634,112 @@ describe("LOD culling, hit-testing, and sequence helpers", () => {
       }
     }
   });
+
+  it("handles out-of-order origin-touching segments in getFeatureCircularSpan", () => {
+    const feat = {
+      id: "ori-wrap-feat",
+      name: "WrapCDS",
+      type: "CDS" as const,
+      strand: 1 as const,
+      segments: [
+        { start: 0, end: 120 },
+        { start: 2500, end: 2686 },
+      ],
+      color: "#6366f1",
+    };
+    const span = getFeatureCircularSpan(feat, 2686);
+    expect(span.wrapsOrigin).toBe(true);
+    expect(span.start).toBe(2500);
+    expect(span.end).toBe(120);
+    expect(span.length).toBe(306);
+  });
+
+  it("packs large batches cleanly with O(N log N) sweep-line and zero lane collisions under minGapBp", () => {
+    const seqLen = 10000;
+    const intervals = Array.from({ length: 1500 }, (_, i) => {
+      const start = (i * 37) % (seqLen - 60);
+      return {
+        id: `iv-${i}`,
+        data: i,
+        start,
+        end: start + 25 + (i % 15),
+        priority: i % 3,
+      };
+    });
+
+    const t0 = performance.now();
+    const res = packIntervalsIntoLanes(intervals, seqLen, {
+      circular: false,
+      minGapBp: 5,
+      maxLanes: 64,
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(res.items.length).toBe(1500);
+
+    // Group non-overflow lanes and assert pairwise zero collisions under intervalsOverlap(minGapBp)
+    const byLane = new Map<number, typeof res.items>();
+    for (const item of res.items) {
+      if (item.lane >= 63) continue; // cap bucket allowed to overlap
+      const arr = byLane.get(item.lane) ?? [];
+      arr.push(item);
+      byLane.set(item.lane, arr);
+    }
+    for (const laneItems of byLane.values()) {
+      laneItems.sort((a, b) => a.start - b.start);
+      for (let i = 1; i < laneItems.length; i++) {
+        const prev = laneItems[i - 1];
+        const curr = laneItems[i];
+        expect(
+          intervalsOverlap(
+            prev.start,
+            prev.end,
+            prev.wrapsOrigin ?? false,
+            curr.start,
+            curr.end,
+            curr.wrapsOrigin ?? false,
+            seqLen,
+            5,
+          ),
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("respects circular origin wrapping & boundary minGapBp padding and maxLanes capping", () => {
+    const seqLen = 1000;
+    const res = packIntervalsIntoLanes(
+      [
+        { id: "near-start", data: "a", start: 2, end: 40 },
+        { id: "near-end", data: "b", start: 965, end: 998 },
+        { id: "wraps-origin", data: "c", start: 950, end: 50, wrapsOrigin: true },
+        { id: "separate", data: "d", start: 200, end: 280 },
+      ],
+      seqLen,
+      { circular: true, minGapBp: 10, maxLanes: 8 },
+    );
+
+    const byId = new Map(res.items.map((x) => [x.id, x]));
+    // near-start & near-end are within 10bp across origin (dist = 4bp) -> cannot share lane
+    expect(byId.get("near-start")!.lane).not.toBe(byId.get("near-end")!.lane);
+    // wraps-origin overlaps both near-start and near-end -> distinct third lane
+    expect(byId.get("wraps-origin")!.lane).not.toBe(byId.get("near-start")!.lane);
+    expect(byId.get("wraps-origin")!.lane).not.toBe(byId.get("near-end")!.lane);
+    // distant [200, 280) shares lane 0 cleanly
+    expect(byId.get("separate")!.lane).toBe(0);
+
+    // Overflow capping respects maxLanes
+    const capped = packIntervalsIntoLanes(
+      [
+        { id: "o1", data: 1, start: 10, end: 100 },
+        { id: "o2", data: 2, start: 10, end: 100 },
+        { id: "o3", data: 3, start: 10, end: 100 },
+        { id: "o4", data: 4, start: 10, end: 100 },
+      ],
+      seqLen,
+      { circular: false, minGapBp: 0, maxLanes: 2 },
+    );
+    expect(capped.laneCount).toBeLessThanOrEqual(2);
+    expect(capped.items.every((x) => x.lane < 2)).toBe(true);
+  });
 });

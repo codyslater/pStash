@@ -18,7 +18,10 @@ import {
 import {
   AI_PROVIDER_DEFAULTS,
   type AiProviderMode,
+  createGoogleWorkspaceClient,
   createIntegrationTransport,
+  loadGoogleOAuthSession,
+  saveGoogleOAuthSession,
 } from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { getTauriInvoke } from "../common";
@@ -42,10 +45,18 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   const [testingNotion, setTestingNotion] = useState(false);
   const [notionTargets, setNotionTargets] = useState<NotionTargetSummary[]>([]);
   const [testingGoogle, setTestingGoogle] = useState(false);
-  const [oauthBusy, setOauthBusy] = useState<"google" | "notion" | null>(null);
-  const [googleClientId, setGoogleClientId] = useState("");
+  const [oauthBusy, setOauthBusy] = useState<"google" | null>(null);
+  const [googleClientId, setGoogleClientId] = useState(() => loadGoogleOAuthSession().clientId ?? "");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [localDrives, setLocalDrives] = useState<LocalDriveFolder[]>([]);
+
+  const normalizeNotionUuid = (id: string) => id.trim().toLowerCase().replace(/-/g, "");
+  const matchedNotionTarget = notionTargets.find(
+    (t) => normalizeNotionUuid(t.id) === normalizeNotionUuid(notionConfig.defaultParentId),
+  );
+  const notionSelectValue = matchedNotionTarget
+    ? matchedNotionTarget.id
+    : notionConfig.defaultParentId.trim();
 
   const cardClass = isDark
     ? "p-4 rounded-xl border border-white/[0.08] bg-[#0B0D12] space-y-3"
@@ -66,13 +77,18 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
       const conn = await client.testConnection();
       const targets = await client.searchTargets();
       setNotionTargets(targets);
+      const currentNorm = normalizeNotionUuid(notionConfig.defaultParentId);
+      const matched = currentNorm
+        ? targets.find((t) => normalizeNotionUuid(t.id) === currentNorm)
+        : undefined;
+      const chosen = matched ?? (!notionConfig.defaultParentId.trim() ? targets[0] : undefined);
       setNotionConfig({
         workspaceName: conn.workspaceName ?? conn.botName,
-        ...(targets[0] && !notionConfig.defaultParentId
+        ...(chosen
           ? {
-              defaultParentId: targets[0].id,
-              defaultParentType: targets[0].object,
-              defaultParentTitle: targets[0].title,
+              defaultParentId: chosen.id,
+              defaultParentType: chosen.object,
+              defaultParentTitle: chosen.title,
             }
           : {}),
       });
@@ -93,16 +109,23 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   };
 
   const handleTestGoogle = async () => {
-    if (!googleConfig.accessToken.trim()) {
+    const session = loadGoogleOAuthSession();
+    if (!googleConfig.accessToken.trim() && !session.refreshToken) {
       addToast({ kind: "info", title: "Paste a Google OAuth Access Token first" });
       return;
     }
     setTestingGoogle(true);
     try {
-      const client = new GoogleWorkspaceClient(
-        googleConfig.accessToken,
-        createIntegrationTransport(),
-      );
+      const client = createGoogleWorkspaceClient(googleConfig.accessToken, {
+        clientId: googleClientId.trim() || session.clientId,
+        clientSecret: googleClientSecret.trim() || undefined,
+        onTokenRefreshed: (token, expiresAt) => {
+          setGoogleConfig({
+            accessToken: token,
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+          });
+        },
+      });
       const user = await client.testConnection();
       setGoogleConfig({ userEmail: user.emailAddress ?? user.displayName });
       addToast({
@@ -141,7 +164,13 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
     }
     setOauthBusy("google");
     try {
-      const res = await invoke<{ accessToken: string }>("oauth_pkce_login", {
+      const res = await invoke<{
+        provider: string;
+        accessToken: string;
+        refreshToken?: string;
+        expiresIn?: number;
+        redirectUri: string;
+      }>("oauth_pkce_login", {
         req: {
           provider: "google",
           clientId: googleClientId.trim(),
@@ -150,8 +179,33 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
             : {}),
         },
       });
-      setGoogleConfig({ accessToken: res.accessToken });
-      addToast({ kind: "success", title: "Signed in with Google Workspace (PKCE)" });
+      const expiresAt =
+        typeof res.expiresIn === "number" ? Date.now() + res.expiresIn * 1000 : undefined;
+      saveGoogleOAuthSession({
+        ...(res.refreshToken ? { refreshToken: res.refreshToken } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        clientId: googleClientId.trim(),
+      });
+
+      let userEmail: string | undefined;
+      try {
+        const client = new GoogleWorkspaceClient(res.accessToken, createIntegrationTransport());
+        const user = await client.testConnection();
+        userEmail = user.emailAddress ?? user.displayName;
+      } catch {
+        // Token still valid for drive.file even if userinfo lookup fails offline
+      }
+
+      setGoogleConfig({
+        accessToken: res.accessToken,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        ...(userEmail ? { userEmail } : {}),
+      });
+      addToast({
+        kind: "success",
+        title: "Signed in with Google Workspace (PKCE)",
+        ...(userEmail ? { description: userEmail } : {}),
+      });
     } catch (err) {
       addToast({
         kind: "error",
@@ -333,7 +387,7 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
               Default Notion Destination Page / Database
             </label>
             <select
-              value={notionConfig.defaultParentId}
+              value={notionSelectValue}
               onChange={(e) => {
                 const picked = notionTargets.find((t) => t.id === e.target.value);
                 if (picked) {
@@ -342,10 +396,20 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
                     defaultParentType: picked.object,
                     defaultParentTitle: picked.title,
                   });
+                } else {
+                  setNotionConfig({ defaultParentId: e.target.value });
                 }
               }}
               className={inputClass}
             >
+              {!notionSelectValue && (
+                <option value="">Select a Notion page or database…</option>
+              )}
+              {notionSelectValue && !matchedNotionTarget && (
+                <option value={notionSelectValue}>
+                  Custom / Saved ID ({notionSelectValue})
+                </option>
+              )}
               {notionTargets.map((t) => (
                 <option key={t.id} value={t.id}>
                   [{t.object.toUpperCase()}] {t.title}

@@ -157,7 +157,8 @@ export const ProteinCanvas = forwardRef<ProteinCanvasHandle, ProteinCanvasProps>
       ctx.fillStyle = t.bgElevated;
       ctx.fillRect(0, 0, w, h);
 
-      const n = Math.max(1, sequence.length);
+      const actualLen = sequence.length;
+      const n = Math.max(1, actualLen);
       const padL = 32;
       const padR = 12;
       const plotW = Math.max(40, w - padL - padR);
@@ -209,21 +210,29 @@ export const ProteinCanvas = forwardRef<ProteinCanvasHandle, ProteinCanvasProps>
       ctx.font = `500 9.5px ${t.fontMono}`;
       ctx.fillStyle = t.textMuted;
       ctx.textBaseline = "bottom";
-      const approxStep = n <= 80 ? 20 : n <= 250 ? 50 : n <= 600 ? 100 : 200;
+      const approxStep = actualLen <= 80 ? 20 : actualLen <= 250 ? 50 : actualLen <= 600 ? 100 : 200;
       const ticks: number[] = [0];
-      for (let pos = approxStep - 1; pos < n - approxStep * 0.35; pos += approxStep) {
+      for (let pos = approxStep - 1; pos < actualLen - approxStep * 0.35; pos += approxStep) {
         ticks.push(pos);
       }
-      if (n > 1) ticks.push(n - 1);
+      if (actualLen > 1) ticks.push(actualLen - 1);
 
       ticks.forEach((aaIdx, idx) => {
-        const x = snapHairline(toSpanX(aaIdx + (idx === ticks.length - 1 ? 1 : 0)), dpr);
+        const x = snapHairline(
+          actualLen === 0 ? padL : toSpanX(aaIdx + (idx === ticks.length - 1 ? 1 : 0)),
+          dpr,
+        );
         ctx.strokeStyle = t.ringTickMajor;
         ctx.beginPath();
         ctx.moveTo(x, rulerY - 3);
         ctx.lineTo(x, rulerY);
         ctx.stroke();
-        const label = idx === ticks.length - 1 ? `${n} aa` : `${aaIdx + 1}`;
+        const label =
+          actualLen === 0
+            ? "0 aa"
+            : idx === ticks.length - 1
+              ? `${actualLen} aa`
+              : `${aaIdx + 1}`;
         ctx.textAlign = idx === 0 ? "left" : idx === ticks.length - 1 ? "right" : "center";
         ctx.fillText(label, x, rulerY - 4);
       });
@@ -525,10 +534,10 @@ export const ProteinCanvas = forwardRef<ProteinCanvasHandle, ProteinCanvasProps>
         drawCanvasTooltip(
           ctx,
           t,
-          hoverPos.x,
-          hoverPos.y,
           w,
           h,
+          hoverPos.x,
+          hoverPos.y,
           `Res ${idx + 1} (${sequence[idx]})`,
           lines,
         );

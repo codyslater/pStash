@@ -271,6 +271,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     const featureTargetsRef = useRef<CircularArcHitTarget<Feature>[]>([]);
     const primerTargetsRef = useRef<CircularArcHitTarget<Primer>[]>([]);
     const crisprTargetsRef = useRef<PointHitTarget<CrisprGuide>[]>([]);
+    const enzymeTickTargetsRef = useRef<
+      Array<{ x1: number; y1: number; x2: number; y2: number; site: CutSite }>
+    >([]);
     const labelHitBoxesRef = useRef<LabelHitBox[]>([]);
     const selHandlesRef = useRef<SelectionHandleCache | null>(null);
     const geomCacheRef = useRef({ cx: 320, cy: 260, baseRadius: 150 });
@@ -655,12 +658,21 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           ctx.strokeStyle = t.verificationOk;
           for (const interval of p.verification.coverageIntervals) {
             if (interval.depth <= 0) continue;
-            const a1 = bpToAngle(interval.start, len);
-            const a2 = Math.min(revealEndAngle, bpToAngle(interval.end, len));
-            if (a2 <= a1) continue;
-            ctx.beginPath();
-            ctx.arc(cx, cy, verR, a1, a2, false);
-            ctx.stroke();
+            const segs: Array<[number, number]> =
+              interval.start > interval.end
+                ? [
+                    [interval.start, len],
+                    ...(interval.end > 0 ? ([[0, interval.end]] as Array<[number, number]>) : []),
+                  ]
+                : [[interval.start, interval.end]];
+            for (const [s, e] of segs) {
+              const a1 = bpToAngle(s, len);
+              const a2 = Math.min(revealEndAngle, bpToAngle(e, len));
+              if (a2 <= a1) continue;
+              ctx.beginPath();
+              ctx.arc(cx, cy, verR, a1, a2, false);
+              ctx.stroke();
+            }
           }
 
           // Mismatch ticks + outward radial triangles (color-blind-safe redundant shape!)
@@ -1170,6 +1182,13 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         }
 
         // Draw restriction cut site ticks: full spoke to enzymeTickR ONLY if labeled; short 5px backbone tick if culled!
+        const nextEnzymeTickTargets: Array<{
+          x1: number;
+          y1: number;
+          x2: number;
+          y2: number;
+          site: CutSite;
+        }> = [];
         if (p.visibleCutSites.length > 0) {
           ctx.save();
           // Fast batched pass for unlabeled non-blocked short backbone ticks
@@ -1183,6 +1202,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             const p1 = polarToCartesian(cx, cy, baseRadius + 5, a);
             ctx.moveTo(p0.x, p0.y);
             ctx.lineTo(p1.x, p1.y);
+            if (!opts.isExport) {
+              nextEnzymeTickTargets.push({ x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y, site });
+            }
           }
           ctx.strokeStyle = withAlpha(t.enzymeMulti, 0.42);
           ctx.lineWidth = 0.85;
@@ -1207,6 +1229,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               isLabeled ? enzymeTickR : baseRadius + 5,
               a
             );
+            if (!opts.isExport) {
+              nextEnzymeTickTargets.push({ x1: p0.x, y1: p0.y, x2: p1.x, y2: p1.y, site });
+            }
 
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
@@ -1227,6 +1252,9 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           }
           ctx.restore();
         }
+        if (!opts.isExport) {
+          enzymeTickTargetsRef.current = nextEnzymeTickTargets;
+        }
 
         // Draw positioned radial labels with crisp ellipsis truncation & staggered entrance fade
         if (positioned.length > 0 && opts.labelAlpha > 0.01) {
@@ -1246,13 +1274,16 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
                   lbl.data?.kind === "enzyme" &&
                   getCutSiteKey(hover.site) === getCutSiteKey(lbl.data.site)));
 
-            // Keep label column outside outer arcs while staying inside viewport
-            const minRightX = cx + outerCursorR + 6;
-            const maxLeftX = cx - outerCursorR - 6;
+            // Keep label column outside outer arcs while staying safely inside narrow viewports
+            const minLabelRoom = edgePad + 40;
+            const rightCap = Math.max(cx + outerCursorR * 0.5, width - minLabelRoom);
+            const minRightX = Math.min(cx + outerCursorR + 6, rightCap);
+            const leftCap = Math.min(cx - outerCursorR * 0.5, minLabelRoom);
+            const maxLeftX = Math.max(cx - outerCursorR - 6, leftCap);
             const clampedLabelX =
               lbl.side === "right"
-                ? Math.max(minRightX, Math.min(lbl.labelPoint.x, width - 48))
-                : Math.min(maxLeftX, Math.max(lbl.labelPoint.x, 48));
+                ? Math.max(minRightX, Math.min(lbl.labelPoint.x, rightCap))
+                : Math.min(maxLeftX, Math.max(lbl.labelPoint.x, leftCap));
             const clampedKneeX =
               lbl.side === "right"
                 ? Math.min(lbl.knee.x, clampedLabelX - 4)
@@ -1294,7 +1325,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
             const textX = clampedLabelX + (lbl.side === "right" ? 5 : -5);
             const availW = Math.max(
-              36,
+              14,
               lbl.side === "right" ? width - edgePad - textX : textX - edgePad
             );
 
@@ -1392,12 +1423,13 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           ctx.font = `500 ${subFontSize}px ${t.fontMono}`;
           ctx.fillStyle = t.textSecondary;
 
+          const actualSeqLen = p.construct.sequence.length;
           if (pub) {
             // Publication Mode: clean typographic subtitle without UI badge chrome
             const topoTitle =
               p.construct.topology === "circular" ? "Circular" : "Linear";
             ctx.fillText(
-              truncateTextWithEllipsis(ctx, `${formatBp(len)} · ${topoTitle}`, maxCenterW),
+              truncateTextWithEllipsis(ctx, `${formatBp(actualSeqLen)} · ${topoTitle}`, maxCenterW),
               cx,
               cy + 7
             );
@@ -1409,8 +1441,8 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           } else if (compactHub) {
             const compactSub =
               maxCenterW >= 104
-                ? `${formatBp(len)} · ${p.gcPercent.toFixed(0)}% GC`
-                : formatBp(len);
+                ? `${formatBp(actualSeqLen)} · ${p.gcPercent.toFixed(0)}% GC`
+                : formatBp(actualSeqLen);
             ctx.fillText(
               truncateTextWithEllipsis(ctx, compactSub, maxCenterW),
               cx,
@@ -1420,7 +1452,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             ctx.fillText(
               truncateTextWithEllipsis(
                 ctx,
-                `${formatBp(len)} · ${p.gcPercent.toFixed(1)}% GC`,
+                `${formatBp(actualSeqLen)} · ${p.gcPercent.toFixed(1)}% GC`,
                 maxCenterW
               ),
               cx,
@@ -1784,9 +1816,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       (factor: number) => {
         const cam = cameraRef.current;
         cam.targetZoom = Math.max(0.55, Math.min(6, cam.targetZoom * factor));
+        const clamped = clampPan(cam.targetPanX, cam.targetPanY);
+        cam.targetPanX = clamped.x;
+        cam.targetPanY = clamped.y;
         scheduleRender();
       },
-      [scheduleRender]
+      [clampPan, scheduleRender]
     );
 
     const resetView = useCallback(() => {
@@ -1862,6 +1897,29 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         if (Math.hypot(x - pin.x, y - pin.y) <= pin.radius) {
           return { kind: "crispr", guide: pin.data, x, y };
         }
+      }
+
+      // 2b. Cut site ticks (including unlabeled/culled short backbone ticks!)
+      let bestTickDistSq = 25; // 5px hit radius
+      let bestTickSite: CutSite | null = null;
+      for (const tick of enzymeTickTargetsRef.current) {
+        const vx = tick.x2 - tick.x1;
+        const vy = tick.y2 - tick.y1;
+        const lenSq = vx * vx + vy * vy;
+        const tProj =
+          lenSq > 0
+            ? Math.max(0, Math.min(1, ((x - tick.x1) * vx + (y - tick.y1) * vy) / lenSq))
+            : 0;
+        const px = tick.x1 + tProj * vx;
+        const py = tick.y1 + tProj * vy;
+        const dSq = (x - px) * (x - px) + (y - py) * (y - py);
+        if (dSq <= bestTickDistSq) {
+          bestTickDistSq = dSq;
+          bestTickSite = tick.site;
+        }
+      }
+      if (bestTickSite) {
+        return { kind: "enzyme", site: bestTickSite, x, y };
       }
 
       // 3. Primers (with angular minSweepRad padding)

@@ -26,6 +26,10 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
   onToggleTopology,
   onExportConstruct,
   onOpenMigrationWizard,
+  vaultFolderPath,
+  diskSourcesByConstructId,
+  onOpenVaultFolder,
+  onSaveConstructToDisk,
   onAddOligo,
   onDeleteOligo,
   onSelectNote,
@@ -141,6 +145,10 @@ export const LeftSidebarRail: React.FC<LeftSidebarRailProps> = ({
             onToggleTopology={onToggleTopology}
             onExportConstruct={onExportConstruct}
             onOpenMigrationWizard={onOpenMigrationWizard}
+            vaultFolderPath={vaultFolderPath}
+            diskSourcesByConstructId={diskSourcesByConstructId}
+            onOpenVaultFolder={onOpenVaultFolder}
+            onSaveConstructToDisk={onSaveConstructToDisk}
           />
         )}
 

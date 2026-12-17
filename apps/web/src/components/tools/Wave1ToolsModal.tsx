@@ -72,6 +72,7 @@ import {
 import { createIntegrationTransport } from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
 import { useModalFocusTrap } from "../common";
+import { mapFeatureOffsetToConstructRange } from "../panels/panelTheme";
 
 export type Wave1ToolsTab =
   | "databases"
@@ -748,19 +749,19 @@ export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
 
   const handleFocusSynthesisIssue = (start: number, end: number) => {
     if (!activeConstruct) return;
-    let absStart = start;
-    let absEnd = end;
     if (resolvedSynthFeature && resolvedSynthFeature.segments.length > 0) {
-      const seg = resolvedSynthFeature.segments[0];
-      if (resolvedSynthFeature.strand === -1) {
-        absStart = Math.max(seg.start, seg.end - end);
-        absEnd = Math.min(seg.end, seg.end - start);
-      } else {
-        absStart = seg.start + start;
-        absEnd = Math.min(seg.end, seg.start + end);
-      }
+      const mapped = mapFeatureOffsetToConstructRange(
+        resolvedSynthFeature,
+        start,
+        end,
+        activeConstruct.sequence.length,
+        activeConstruct.topology,
+      );
+      selectRange(mapped.start, mapped.end, mapped.wrapsOrigin, true);
+      onClose();
+      return;
     }
-    selectRange(absStart, Math.max(absStart + 1, absEnd), false, true);
+    selectRange(start, Math.max(start + 1, end), false, true);
     onClose();
   };
 

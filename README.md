@@ -10,17 +10,17 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6D28D9?style=flat-square" alt="MIT License" /></a>
   <a href="https://github.com/jameshyojaelee/pStash/releases/latest"><img src="https://img.shields.io/badge/Desktop-macOS%20%7C%20Windows-0D9488?style=flat-square" alt="macOS and Windows Desktop" /></a>
   <a href="docs/FORMAT_SPEC.md"><img src="https://img.shields.io/badge/Formats-25%2B-4F46E5?style=flat-square" alt="25+ Bio Formats" /></a>
-  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-50%20Tools-059669?style=flat-square" alt="50-Tool MCP Server" /></a>
+  <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-51%20Tools-059669?style=flat-square" alt="51-Tool MCP Server" /></a>
 </p>
 
 <br />
 
 <p>
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_universal.dmg">
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_universal.dmg">
     <img src="docs/assets/btn-macos.svg" alt="Download for macOS (Apple Silicon & Intel)" height="54" />
   </a>
   &nbsp;
-  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64-setup.exe">
+  <a href="https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_x64-setup.exe">
     <img src="docs/assets/btn-windows.svg" alt="Download for Windows" height="54" />
   </a>
 </p>
@@ -53,9 +53,9 @@
 ---
 
 - **Plasmid Maps & Sequence Editor** — Retina circular/linear maps, 6-frame translation, Dark & Light print SVG export.
-- **Lossless 25+ Format Codecs** — Full Read/Write for SnapGene `.dna`/`.rna`/`.prot`, GenBank, ApE, FASTA, plus `.ab1` & Nanopore FASTQ.
-- **In-Silico Cloning & QC** — Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger/Nanopore verification & virtual gels.
-- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 50-tool MCP server with live canvas sync.
+- **Lossless 25+ Format Codecs** — Full Read/Write for SnapGene `.dna`/`.rna`/`.prot`, GenBank, ApE, FASTA, plus `.ab1` Sanger Contigs & Nanopore FASTQ.
+- **In-Silico Cloning & QC** — Golden Gate + 1-click domestication, Gibson, PCR/SDM, CRISPR, Sanger `.ab1` Contigs & Nanopore verification, virtual gels.
+- **Local-First & AI-Native** — Offline `.pstash.json` vaults, Git `.dna` diffing, `pstash` CLI (`--json`), and 51-tool MCP server with live canvas sync.
 
 ---
 
@@ -69,7 +69,7 @@
 
 ## Run Locally
 
-**Desktop App:** Direct downloads — [**macOS Universal — Apple Silicon + Intel (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_universal.dmg) · [**Windows x64 Setup (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.2_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
+**Desktop App:** Direct downloads — [**macOS Universal — Apple Silicon + Intel (.dmg)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_universal.dmg) · [**Windows x64 Setup (.exe)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_x64-setup.exe) · [**Windows MSI (.msi)**](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash_0.1.3_x64_en-US.msi) · [**All GitHub Releases**](https://github.com/jameshyojaelee/pStash/releases/latest).
 
 **Web Workbench:**
 ```bash

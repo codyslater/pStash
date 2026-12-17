@@ -25,6 +25,10 @@ export interface RestrictionEnzyme {
   topCutOffset: number;
   /** Cut offset on bottom (3'->5') strand relative to index 0 of recognitionSeq. */
   bottomCutOffset: number;
+  /** Optional upstream top-strand cut offset for Type IIB dual-cutting enzymes. */
+  upstreamTopCutOffset?: number;
+  /** Optional upstream bottom-strand cut offset for Type IIB dual-cutting enzymes. */
+  upstreamBottomCutOffset?: number;
   overhangType: OverhangType;
   enzymeClass: EnzymeClass;
   /** Palindromic recognition sequence (same on reverse complement). */

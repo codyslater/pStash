@@ -984,7 +984,7 @@ export function optimizeCodons(
       rightFlank = extracted.rightFlank;
       exonFlanks = extracted.exonFlanks;
       translationTable =
-        extracted.matchedFeature?.translationTable ?? options.translationTable ?? 1;
+        options.translationTable ?? extracted.matchedFeature?.translationTable ?? 1;
       originalSequence = extracted.cdsSeq;
       if (originalSequence.length % 3 !== 0) {
         warnings.push(
@@ -1450,10 +1450,12 @@ export function optimizeCodons(
       const origFeatProtein = translateFeature(
         constructInput,
         constructRange.matchedFeature,
+        { table: translationTable },
       );
       const updatedFeatProtein = translateFeature(
         updatedConstruct,
         constructRange.matchedFeature,
+        { table: translationTable },
       );
       if (origFeatProtein !== updatedFeatProtein) {
         throw new Error(

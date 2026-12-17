@@ -1,4 +1,4 @@
-import type { Construct, Feature, FeatureType } from "@pstash/bio-core";
+import { reverseComplement, type Construct, type Feature, type FeatureType } from "@pstash/bio-core";
 
 export type PanelThemeMode = "dark" | "light";
 
@@ -295,6 +295,87 @@ export function getFeatureSpan(
     length: totalLen,
     wrapsOrigin,
   };
+}
+
+export function extractFeatureExonDna(
+  sequence: string,
+  feature: Feature,
+  topology: Construct["topology"] = "circular",
+  moleculeType: Construct["moleculeType"] = "dsDNA"
+): string {
+  const seqLen = sequence.length;
+  if (seqLen === 0 || !feature.segments || feature.segments.length === 0) {
+    return "";
+  }
+  let raw = "";
+  for (const seg of feature.segments) {
+    const s = Math.max(0, Math.min(seqLen, seg.start));
+    const e = Math.max(0, Math.min(seqLen, seg.end));
+    if (s <= e) {
+      raw += sequence.slice(s, e);
+    } else if (topology === "circular") {
+      raw += sequence.slice(s) + sequence.slice(0, e);
+    }
+  }
+  if (moleculeType !== "protein" && feature.strand === -1) {
+    return reverseComplement(raw, moleculeType === "RNA");
+  }
+  return raw;
+}
+
+export function mapFeatureOffsetToConstructRange(
+  feature: Feature,
+  offsetStart: number,
+  offsetEnd: number,
+  seqLen: number,
+  topology: Construct["topology"] = "circular"
+): { start: number; end: number; wrapsOrigin: boolean } {
+  if (seqLen === 0 || !feature.segments || feature.segments.length === 0) {
+    return { start: 0, end: 0, wrapsOrigin: false };
+  }
+  const segLengths = feature.segments.map((seg) => {
+    if (seg.start <= seg.end) return seg.end - seg.start;
+    return topology === "circular" ? Math.max(0, seqLen - seg.start + seg.end) : 0;
+  });
+  const totalLen = segLengths.reduce((sum, len) => sum + len, 0);
+  if (totalLen === 0) {
+    return { start: 0, end: 0, wrapsOrigin: false };
+  }
+
+  const clampStart = Math.max(0, Math.min(totalLen, offsetStart));
+  const clampEnd = Math.max(clampStart, Math.min(totalLen, offsetEnd));
+  const fwdStart =
+    feature.strand === -1 ? Math.max(0, totalLen - clampEnd) : clampStart;
+  const fwdEnd =
+    feature.strand === -1
+      ? Math.max(fwdStart, totalLen - clampStart)
+      : clampEnd;
+
+  const mapForwardPos = (pos: number, isEnd: boolean): number => {
+    let acc = 0;
+    for (let i = 0; i < feature.segments.length; i++) {
+      const seg = feature.segments[i];
+      const len = segLengths[i];
+      if (len === 0) continue;
+      if ((!isEnd && pos < acc + len) || (isEnd && pos <= acc + len)) {
+        const local = Math.max(0, Math.min(len, pos - acc));
+        if (seg.start <= seg.end) {
+          return Math.min(seqLen, seg.start + local);
+        }
+        const sum = seg.start + local;
+        if (isEnd && sum === seqLen) return seqLen;
+        return ((sum % seqLen) + seqLen) % seqLen;
+      }
+      acc += len;
+    }
+    const last = feature.segments[feature.segments.length - 1];
+    return Math.min(seqLen, last.end);
+  };
+
+  const start = mapForwardPos(fwdStart, false);
+  const end = fwdEnd > fwdStart ? mapForwardPos(fwdEnd, true) : Math.min(seqLen, start + 1);
+  const wrapsOrigin = topology === "circular" && start > end;
+  return { start, end, wrapsOrigin };
 }
 
 export function formatBpCompact(bp: number, unit: "bp" | "aa" = "bp"): string {

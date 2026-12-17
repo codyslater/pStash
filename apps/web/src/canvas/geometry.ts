@@ -263,23 +263,42 @@ export function getFeatureCircularSpan(
     return normalizeCircularRange(seg.start, seg.end, seqLength, true);
   }
 
-  // Handle canonical origin-wrapping pair: [{ start: 2500, end: 2686 }, { start: 0, end: 120 }]
-  const first = feature.segments[0];
-  const last = feature.segments[feature.segments.length - 1];
-  const hasOriginTouch =
-    feature.segments.some((s) => s.end >= seqLength) &&
-    feature.segments.some((s) => s.start === 0);
-
-  if (hasOriginTouch && first.start > last.end) {
-    return normalizeCircularRange(first.start, last.end, seqLength, true, true);
-  }
-
-  let minStart = seqLength;
-  let maxEnd = 0;
   for (const seg of feature.segments) {
     if (seg.start > seg.end) {
       return normalizeCircularRange(seg.start, seg.end, seqLength, true, true);
     }
+  }
+
+  const sortedSegs = [...feature.segments].sort((a, b) => a.start - b.start);
+  const firstSorted = sortedSegs[0];
+  const lastSorted = sortedSegs[sortedSegs.length - 1];
+  const hasOriginTouch =
+    firstSorted.start === 0 && lastSorted.end >= seqLength;
+
+  if (hasOriginTouch) {
+    let maxGap = 0;
+    let gapIdx = -1;
+    for (let i = 0; i < sortedSegs.length - 1; i++) {
+      const gap = sortedSegs[i + 1].start - sortedSegs[i].end;
+      if (gap > maxGap) {
+        maxGap = gap;
+        gapIdx = i;
+      }
+    }
+    if (maxGap > 0 && gapIdx >= 0) {
+      return normalizeCircularRange(
+        sortedSegs[gapIdx + 1].start,
+        sortedSegs[gapIdx].end,
+        seqLength,
+        true,
+        true
+      );
+    }
+  }
+
+  let minStart = seqLength;
+  let maxEnd = 0;
+  for (const seg of sortedSegs) {
     minStart = Math.min(minStart, seg.start);
     maxEnd = Math.max(maxEnd, seg.end);
   }
@@ -378,15 +397,16 @@ export function packIntervalsIntoLanes<T>(
     return { items: [], laneCount: 0 };
   }
 
+  const L = Math.max(1, seqLength);
   const circular = options?.circular ?? false;
-  const minGapBp = options?.minGapBp ?? 0;
-  const maxLanes = options?.maxLanes ?? 32;
+  const minGapBp = Math.max(0, options?.minGapBp ?? 0);
+  const maxLanes = Math.max(1, options?.maxLanes ?? 32);
 
   const normalized = intervals.map((item) => {
     const norm = normalizeCircularRange(
       item.start,
       item.end,
-      Math.max(1, seqLength),
+      L,
       circular,
       item.wrapsOrigin
     );
@@ -399,8 +419,79 @@ export function packIntervalsIntoLanes<T>(
     };
   });
 
-  // Sort by priority desc, then length desc, then start asc for clean packing
-  const sorted = [...normalized].sort((a, b) => {
+  // Track active lanes ordered by earliest headEnd and freed lanes ordered by lowest lane index (O(N log N))
+  interface LaneState {
+    lane: number;
+    headEnd: number;
+    tailBound: number;
+  }
+  const heapCompareHead = (a: LaneState, b: LaneState) => a.headEnd - b.headEnd;
+  const heapCompareLane = (a: LaneState, b: LaneState) => a.lane - b.lane;
+  const activeHeap: LaneState[] = [];
+  const freeLaneHeap: LaneState[] = [];
+  const laneStates: LaneState[] = [];
+
+  const minHeapPush = (
+    heap: LaneState[],
+    node: LaneState,
+    cmp: (a: LaneState, b: LaneState) => number,
+  ) => {
+    heap.push(node);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (cmp(heap[parent], heap[idx]) <= 0) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+
+  const minHeapPop = (
+    heap: LaneState[],
+    cmp: (a: LaneState, b: LaneState) => number,
+  ): LaneState | undefined => {
+    if (heap.length === 0) return undefined;
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      const n = heap.length;
+      while (true) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let smallest = idx;
+        if (left < n && cmp(heap[left], heap[smallest]) < 0) smallest = left;
+        if (right < n && cmp(heap[right], heap[smallest]) < 0) smallest = right;
+        if (smallest === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[smallest];
+        heap[smallest] = tmp;
+        idx = smallest;
+      }
+    }
+    return top;
+  };
+
+  const packed: PackedInterval<T>[] = [];
+  const wrapping: typeof normalized = [];
+  const interior: typeof normalized = [];
+
+  for (const item of normalized) {
+    if (
+      circular &&
+      (item.wrapsOrigin || item.start - minGapBp < 0 || item.end + minGapBp > L)
+    ) {
+      wrapping.push(item);
+    } else {
+      interior.push(item);
+    }
+  }
+
+  // Place origin/boundary-wrapping circular items first so tail bounds are established cleanly
+  wrapping.sort((a, b) => {
     const prioDiff = (b.priority ?? 0) - (a.priority ?? 0);
     if (prioDiff !== 0) return prioDiff;
     const lenDiff = b.length - a.length;
@@ -408,62 +499,130 @@ export function packIntervalsIntoLanes<T>(
     return a.start - b.start;
   });
 
-  const lanes: Array<Array<{ start: number; end: number; wrapsOrigin: boolean }>> = [];
-  const packed: PackedInterval<T>[] = [];
-
-  for (const item of sorted) {
+  const wrapPlaced: Array<Array<{ start: number; end: number; wrapsOrigin: boolean }>> = [];
+  for (const item of wrapping) {
     let assignedLane = -1;
-    for (let laneIdx = 0; laneIdx < lanes.length; laneIdx++) {
-      const laneItems = lanes[laneIdx];
-      let collides = false;
-      for (const existing of laneItems) {
-        if (
-          intervalsOverlap(
-            item.start,
-            item.end,
-            item.wrapsOrigin,
-            existing.start,
-            existing.end,
-            existing.wrapsOrigin,
-            Math.max(1, seqLength),
-            minGapBp,
-            circular
-          )
-        ) {
-          collides = true;
-          break;
-        }
-      }
+    for (let laneIdx = 0; laneIdx < wrapPlaced.length; laneIdx++) {
+      const collides = wrapPlaced[laneIdx].some((ex) =>
+        intervalsOverlap(
+          item.start,
+          item.end,
+          item.wrapsOrigin,
+          ex.start,
+          ex.end,
+          ex.wrapsOrigin,
+          L,
+          minGapBp,
+          true
+        )
+      );
       if (!collides) {
         assignedLane = laneIdx;
         break;
       }
     }
 
+    const padS = item.start - minGapBp;
+    const padE = item.end + minGapBp;
+    const headEnd = item.wrapsOrigin
+      ? Math.min(L, padE)
+      : padE > L
+        ? Math.min(L, padE - L)
+        : Math.min(L, padE);
+    const tailBound = item.wrapsOrigin
+      ? Math.max(0, padS)
+      : padS < 0
+        ? Math.max(0, L + padS)
+        : Math.max(0, padS);
+
     if (assignedLane === -1) {
-      if (lanes.length < maxLanes) {
-        assignedLane = lanes.length;
-        lanes.push([]);
+      if (laneStates.length < maxLanes) {
+        assignedLane = laneStates.length;
+        const st: LaneState = { lane: assignedLane, headEnd, tailBound };
+        laneStates.push(st);
+        wrapPlaced.push([]);
+        minHeapPush(activeHeap, st, heapCompareHead);
       } else {
         assignedLane = maxLanes - 1;
+        const st = laneStates[assignedLane];
+        st.headEnd = Math.max(st.headEnd, headEnd);
+        st.tailBound = Math.min(st.tailBound, tailBound);
       }
+    } else {
+      const st = laneStates[assignedLane];
+      st.headEnd = Math.max(st.headEnd, headEnd);
+      st.tailBound = Math.min(st.tailBound, tailBound);
     }
-
-    lanes[assignedLane].push({
+    wrapPlaced[assignedLane].push({
       start: item.start,
       end: item.end,
       wrapsOrigin: item.wrapsOrigin,
     });
+    packed.push({ ...item, lane: assignedLane });
+  }
 
-    packed.push({
-      ...item,
-      lane: assignedLane,
-    });
+  // Sweep non-wrapping intervals in ascending start order (O(N log N)), reusing lowest free lane index
+  interior.sort((a, b) => {
+    const startDiff = a.start - b.start;
+    if (startDiff !== 0) return startDiff;
+    const prioDiff = (b.priority ?? 0) - (a.priority ?? 0);
+    if (prioDiff !== 0) return prioDiff;
+    return b.length - a.length;
+  });
+
+  const deferred: LaneState[] = [];
+  for (const item of interior) {
+    const needStart = item.start - minGapBp;
+    const needEnd = item.end + minGapBp;
+
+    while (activeHeap.length > 0 && activeHeap[0].headEnd <= needStart) {
+      const cand = minHeapPop(activeHeap, heapCompareHead)!;
+      if (circular && needStart >= cand.tailBound) {
+        continue;
+      }
+      minHeapPush(freeLaneHeap, cand, heapCompareLane);
+    }
+
+    let chosen: LaneState | undefined;
+    while (freeLaneHeap.length > 0) {
+      const cand = minHeapPop(freeLaneHeap, heapCompareLane)!;
+      if (circular && needStart >= cand.tailBound) {
+        continue;
+      }
+      if (circular && needEnd > cand.tailBound) {
+        deferred.push(cand);
+        continue;
+      }
+      chosen = cand;
+      break;
+    }
+
+    while (deferred.length > 0) {
+      minHeapPush(freeLaneHeap, deferred.pop()!, heapCompareLane);
+    }
+
+    if (chosen) {
+      chosen.headEnd = needEnd;
+      minHeapPush(activeHeap, chosen, heapCompareHead);
+      packed.push({ ...item, lane: chosen.lane });
+    } else if (laneStates.length < maxLanes) {
+      const laneIdx = laneStates.length;
+      const tailBound = circular ? L + needStart : Infinity;
+      const st: LaneState = { lane: laneIdx, headEnd: needEnd, tailBound };
+      laneStates.push(st);
+      minHeapPush(activeHeap, st, heapCompareHead);
+      packed.push({ ...item, lane: laneIdx });
+    } else {
+      const overflowIdx = maxLanes - 1;
+      const st = laneStates[overflowIdx];
+      st.headEnd = Math.max(st.headEnd, needEnd);
+      packed.push({ ...item, lane: overflowIdx });
+    }
   }
 
   return {
     items: packed,
-    laneCount: lanes.length,
+    laneCount: laneStates.length,
   };
 }
 

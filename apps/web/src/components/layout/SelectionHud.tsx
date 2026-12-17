@@ -147,24 +147,35 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
     const seqLen = construct.sequence.length;
     if (seqLen === 0) return null;
 
-    const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
+    const isCircular = construct.topology === "circular";
+    const isProtein = construct.moleculeType === "protein";
+    const isRna = construct.moleculeType === "RNA";
+    const unit = isProtein ? "aa" : isRna ? "nt" : "bp";
+
+    const wraps =
+      selection.wrapsOrigin ?? (isCircular && selection.start > selection.end);
     const selectedSeq = wraps
       ? sliceCircular(construct.sequence, selection.start, selection.end)
-      : construct.sequence.slice(selection.start, selection.end);
+      : selection.start <= selection.end
+        ? construct.sequence.slice(selection.start, selection.end)
+        : "";
 
     if (!selectedSeq) return null;
 
     const bpLen = selectedSeq.length;
-    const gc = gcContent(selectedSeq);
+    const gc = isProtein ? 0 : gcContent(selectedSeq);
     const tmResult =
-      bpLen <= 200
+      !isProtein && bpLen <= 200
         ? calculateTm(selectedSeq, { polymerase: defaultPolymerase })
         : null;
-    const aaCount = Math.floor(bpLen / 3);
+    const aaCount = isProtein ? 0 : Math.floor(bpLen / 3);
 
     return {
       selectedSeq,
       bpLen,
+      unit,
+      isProtein,
+      isRna,
       displayStart: selection.start + 1,
       displayEnd: selection.end === 0 ? seqLen : selection.end,
       gc,
@@ -175,13 +186,17 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
 
   // Defer tooltip translation so live selection drags never stall translating large slices (M4)
   const deferredAaPreview = useMemo(() => {
-    if (!construct || !deferredSelection) return "";
+    if (!construct || !deferredSelection || construct.moleculeType === "protein") return "";
     const seqLen = construct.sequence.length;
     if (seqLen === 0) return "";
-    const wraps = deferredSelection.wrapsOrigin ?? deferredSelection.start > deferredSelection.end;
+    const wraps =
+      deferredSelection.wrapsOrigin ??
+      (construct.topology === "circular" && deferredSelection.start > deferredSelection.end);
     const raw = wraps
       ? sliceCircular(construct.sequence, deferredSelection.start, deferredSelection.end)
-      : construct.sequence.slice(deferredSelection.start, deferredSelection.end);
+      : deferredSelection.start <= deferredSelection.end
+        ? construct.sequence.slice(deferredSelection.start, deferredSelection.end)
+        : "";
     if (raw.length < 3) return "";
     const capped = raw.slice(0, 240);
     const aa = translateDna(capped, { frame: 0 });
@@ -189,24 +204,44 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
   }, [construct, deferredSelection]);
 
   const overallGc = useMemo(() => {
-    if (!construct || construct.sequence.length === 0) return 0;
+    if (!construct || construct.sequence.length === 0 || construct.moleculeType === "protein") {
+      return 0;
+    }
     return gcContent(construct.sequence);
   }, [construct]);
 
-  const cleanedEdit = useMemo(() => cleanPastedDna(editSeqInput, true), [editSeqInput]);
+  const cleanedEdit = useMemo(() => {
+    if (construct?.moleculeType === "RNA") {
+      const cleaned = cleanPastedDna(editSeqInput, true);
+      return {
+        ...cleaned,
+        sequence: cleaned.sequence.replace(/T/g, "U"),
+        convertedRnaU: false,
+      };
+    }
+    return cleanPastedDna(editSeqInput, true);
+  }, [editSeqInput, construct?.moleculeType]);
 
   const editImpact = useMemo(() => {
-    if (!editingBases || !construct || !selection) return null;
-    const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
-    if (wraps) return null;
+    if (!editingBases || !construct || !selection || construct.moleculeType === "protein") {
+      return null;
+    }
+    const isCircular = construct.topology === "circular";
+    const wraps =
+      selection.wrapsOrigin ?? (isCircular && selection.start > selection.end);
+    if (wraps && !isCircular) return null;
     const start = selection.start;
     const end = editMode === "insert" ? selection.start : selection.end;
     const rep = editMode === "delete" ? "" : cleanedEdit.sequence;
-    return checkEditCdsImpact(construct, start, end, rep);
+    try {
+      return checkEditCdsImpact(construct, start, end, rep);
+    } catch {
+      return null;
+    }
   }, [editingBases, construct, selection, editMode, cleanedEdit.sequence]);
 
   const openEditBases = () => {
-    if (!metrics || !selectionTargetKey) return;
+    if (!metrics || !selectionTargetKey || metrics.isProtein) return;
     setAddingFeature(false);
     setFeatureTargetKey(null);
     setMoreOpen(false);
@@ -226,20 +261,37 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       setEditTargetKey(null);
       return;
     }
-    const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
-    if (wraps) {
+    if (construct.moleculeType === "protein") {
       addToast({
         kind: "warning",
-        title: "Origin-wrapping selection cannot be edited directly",
-        description: "Rotate origin first or select a contiguous range.",
+        title: "Protein sequences cannot be edited directly here",
+      });
+      return;
+    }
+    const isCircular = construct.topology === "circular";
+    const wraps =
+      selection.wrapsOrigin ?? (isCircular && selection.start > selection.end);
+    if (wraps && !isCircular) {
+      addToast({
+        kind: "warning",
+        title: "Invalid linear selection",
+        description: "Origin-wrapping edits require a circular construct.",
       });
       return;
     }
     if (editMode !== "delete" && cleanedEdit.sequence.length === 0) return;
-    editActiveSequence(editMode, selection.start, selection.end, editSeqInput);
-    setEditingBases(false);
-    setEditTargetKey(null);
-    setEditSeqInput("");
+    try {
+      editActiveSequence(editMode, selection.start, selection.end, editSeqInput);
+      setEditingBases(false);
+      setEditTargetKey(null);
+      setEditSeqInput("");
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Sequence edit failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
   const handleQuickAddPrimer = () => {
@@ -284,13 +336,16 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
       setFeatureTargetKey(null);
       return;
     }
-    const wraps = selection.wrapsOrigin ?? selection.start > selection.end;
-    const segments = wraps
-      ? [
-          { start: selection.start, end: construct.sequence.length },
-          { start: 0, end: selection.end },
-        ]
-      : [{ start: selection.start, end: selection.end }];
+    const wraps =
+      selection.wrapsOrigin ??
+      (construct.topology === "circular" && selection.start > selection.end);
+    const segments =
+      wraps && construct.topology === "circular"
+        ? [
+            { start: selection.start, end: construct.sequence.length },
+            { start: 0, end: selection.end },
+          ]
+        : [{ start: selection.start, end: selection.end }];
 
     const newFeat = {
       id: `feat-${Date.now()}`,
@@ -404,9 +459,9 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             {editMode !== "delete" && (
               <div className="space-y-1">
                 <div className={`flex items-center justify-between text-[11px] ${isDark ? "text-slate-400" : "text-slate-600"}`}>
-                  <span>DNA Sequence (auto-cleaned)</span>
+                  <span>{metrics.isRna ? "RNA Sequence (auto-cleaned)" : "DNA Sequence (auto-cleaned)"}</span>
                   <span className={`font-mono tabular-nums ${isDark ? "text-cyan-400" : "text-cyan-700"}`}>
-                    {cleanedEdit.sequence.length} bp
+                    {cleanedEdit.sequence.length} {metrics.unit}
                   </span>
                 </div>
                 <textarea
@@ -434,7 +489,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             )}
 
             {/* Live CDS Frame-Safety Banner */}
-            {wraps ? (
+            {wraps && construct.topology !== "circular" ? (
               <div
                 className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
                   isDark
@@ -442,9 +497,21 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                     : "border-amber-300 bg-amber-50 text-amber-900"
                 }`}
               >
-                Origin-wrapping range selected — rotate origin first to edit across bp 1.
+                Origin-wrapping range selected on a linear construct.
               </div>
-            ) : editImpact ? (
+            ) : null}
+            {wraps && construct.topology === "circular" && (
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                  isDark
+                    ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-200"
+                    : "border-cyan-300 bg-cyan-50 text-cyan-900"
+                }`}
+              >
+                Origin-wrapping circular edit ({metrics.displayStart} → {metrics.displayEnd}, {metrics.bpLen} {metrics.unit}).
+              </div>
+            )}
+            {editImpact ? (
               <div
                 className={`rounded-lg border px-2.5 py-2 text-[11px] space-y-1 ${
                   hasDanger
@@ -509,7 +576,10 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               </button>
               <button
                 type="submit"
-                disabled={wraps || (editMode !== "delete" && cleanedEdit.sequence.length === 0)}
+                disabled={
+                  (wraps && construct.topology !== "circular") ||
+                  (editMode !== "delete" && cleanedEdit.sequence.length === 0)
+                }
                 className={`cg-press h-7 px-3 rounded-md text-[11px] font-semibold text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   hasDanger
                     ? "bg-rose-600 hover:bg-rose-500"
@@ -519,7 +589,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 {hasDanger
                   ? "Apply Anyway"
                   : editMode === "delete"
-                    ? `Delete ${metrics.bpLen} bp`
+                    ? `Delete ${metrics.bpLen} ${metrics.unit}`
                     : "Apply Edit"}
               </button>
             </div>
@@ -645,24 +715,28 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                 : "bg-indigo-600/15 text-indigo-800"
             }`}
           >
-            {metrics.bpLen.toLocaleString()} bp
+            {metrics.bpLen.toLocaleString()} {metrics.unit}
           </span>
           <span className={isDark ? "text-slate-300" : "text-slate-700"}>
             ({metrics.displayStart.toLocaleString()}..
             {metrics.displayEnd.toLocaleString()})
           </span>
-          <span className={isDark ? "text-slate-500" : "text-slate-400"}>·</span>
-          <span className="shrink-0">
-            <span className={isDark ? "text-slate-400" : "text-slate-600"}>GC </span>
-            <span
-              className={`font-semibold ${
-                isDark ? "text-cyan-400" : "text-cyan-700"
-              }`}
-            >
-              {metrics.gc.toFixed(1)}%
-            </span>
-          </span>
-          {metrics.tm !== null && (
+          {!metrics.isProtein && (
+            <>
+              <span className={isDark ? "text-slate-500" : "text-slate-400"}>·</span>
+              <span className="shrink-0">
+                <span className={isDark ? "text-slate-400" : "text-slate-600"}>GC </span>
+                <span
+                  className={`font-semibold ${
+                    isDark ? "text-cyan-400" : "text-cyan-700"
+                  }`}
+                >
+                  {metrics.gc.toFixed(1)}%
+                </span>
+              </span>
+            </>
+          )}
+          {!metrics.isProtein && metrics.tm !== null && (
             <>
               <span className={isDark ? "text-slate-500" : "text-slate-400"}>·</span>
               <span className="shrink-0">
@@ -679,7 +753,7 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
               </span>
             </>
           )}
-          {metrics.aaCount > 0 && (
+          {!metrics.isProtein && metrics.aaCount > 0 && (
             <>
               <span className={`hidden md:inline ${isDark ? "text-slate-500" : "text-slate-400"}`}>·</span>
               <span
@@ -699,7 +773,12 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
         <div className="flex items-center gap-1 flex-wrap">
           <button
             type="button"
-            onClick={() => void copyToClipboard(metrics.selectedSeq, `${metrics.bpLen} bp DNA`)}
+            onClick={() =>
+              void copyToClipboard(
+                metrics.selectedSeq,
+                `${metrics.bpLen} ${metrics.unit}`,
+              )
+            }
             className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
               isDark
                 ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
@@ -710,41 +789,45 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             Copy
           </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              void copyToClipboard(
-                reverseComplement(metrics.selectedSeq),
-                `${metrics.bpLen} bp RevComp`,
-              )
-            }
-            title={`Copy Reverse Complement (${formatShortcut("C", { alt: true, shift: true })})`}
-            className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
-                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
-            }`}
-          >
-            <ArrowLeftRight className="w-3 h-3" />
-            RevComp
-          </button>
-
-          <button
-            type="button"
-            onClick={openEditBases}
-            aria-pressed={editingBases}
-            title="Edit selected bases with live CDS frameshift & stop-codon check"
-            className={`cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
-              editingBases
-                ? "bg-indigo-600 text-white"
-                : isDark
-                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+          {!metrics.isProtein && (
+            <button
+              type="button"
+              onClick={() =>
+                void copyToClipboard(
+                  reverseComplement(metrics.selectedSeq, metrics.isRna),
+                  `${metrics.bpLen} ${metrics.unit} RevComp`,
+                )
+              }
+              title={`Copy Reverse Complement (${formatShortcut("C", { alt: true, shift: true })})`}
+              className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                isDark
+                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200"
                   : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
-            }`}
-          >
-            <Pencil className={`w-3 h-3 ${editingBases ? "text-white" : isDark ? "text-cyan-400" : "text-cyan-700"}`} />
-            Edit
-          </button>
+              }`}
+            >
+              <ArrowLeftRight className="w-3 h-3" />
+              RevComp
+            </button>
+          )}
+
+          {!metrics.isProtein && (
+            <button
+              type="button"
+              onClick={openEditBases}
+              aria-pressed={editingBases}
+              title="Edit selected bases with live CDS frameshift & stop-codon check"
+              className={`cg-press min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                editingBases
+                  ? "bg-indigo-600 text-white"
+                  : isDark
+                    ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+                    : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
+              }`}
+            >
+              <Pencil className={`w-3 h-3 ${editingBases ? "text-white" : isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+              Edit
+            </button>
+          )}
 
           {construct.topology === "circular" && (
             <button
@@ -798,19 +881,21 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             AI Edit
           </button>
 
-          <button
-            type="button"
-            onClick={() => openWizard("pcr_sdm", "sdm")}
-            title="Site-Directed Mutagenesis (SDM)"
-            className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-              isDark
-                ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
-                : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
-            }`}
-          >
-            <FlaskConical className={`w-3 h-3 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
-            SDM
-          </button>
+          {!metrics.isProtein && (
+            <button
+              type="button"
+              onClick={() => openWizard("pcr_sdm", "sdm")}
+              title="Site-Directed Mutagenesis (SDM)"
+              className={`min-h-6 py-0.5 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                isDark
+                  ? "bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 border border-white/[0.08]"
+                  : "bg-white hover:bg-slate-100 text-slate-800 border border-slate-300"
+              }`}
+            >
+              <FlaskConical className={`w-3 h-3 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
+              SDM
+            </button>
+          )}
 
           {/* More ▾ Overflow Menu (keeps Translate, + Primer, Design Primers, CRISPR, Bio Console ALWAYS reachable) */}
           <div ref={moreRef} className="relative">
@@ -842,64 +927,68 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                     : "bg-white border-slate-200 text-slate-900"
                 }`}
               >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    const aa = translateDna(metrics.selectedSeq, { frame: 0 });
-                    void copyToClipboard(aa, `${metrics.aaCount} aa translation`);
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
-                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Sparkles className={`w-3.5 h-3.5 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
-                  <span>Copy Translation (AA)</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    handleQuickAddPrimer();
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
-                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Plus className={`w-3.5 h-3.5 ${isDark ? "text-teal-400" : "text-teal-700"}`} />
-                  <span>+ Add as Primer</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    setRightInspectorTab("primers");
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
-                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Scissors className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
-                  <span>Design Primers</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    setRightInspectorTab("crispr");
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
-                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Crosshair className={`w-3.5 h-3.5 ${isDark ? "text-rose-400" : "text-rose-700"}`} />
-                  <span>Design CRISPR gRNA</span>
-                </button>
-                <div className={`my-1 h-px ${isDark ? "bg-white/10" : "bg-slate-200"}`} />
+                {!metrics.isProtein && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        const aa = translateDna(metrics.selectedSeq, { frame: 0 });
+                        void copyToClipboard(aa, `${metrics.aaCount} aa translation`);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                        isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                      }`}
+                    >
+                      <Sparkles className={`w-3.5 h-3.5 ${isDark ? "text-amber-400" : "text-amber-700"}`} />
+                      <span>Copy Translation (AA)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        handleQuickAddPrimer();
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                        isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                      }`}
+                    >
+                      <Plus className={`w-3.5 h-3.5 ${isDark ? "text-teal-400" : "text-teal-700"}`} />
+                      <span>+ Add as Primer</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setRightInspectorTab("primers");
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                        isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                      }`}
+                    >
+                      <Scissors className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+                      <span>Design Primers</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        setRightInspectorTab("crispr");
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                        isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                      }`}
+                    >
+                      <Crosshair className={`w-3.5 h-3.5 ${isDark ? "text-rose-400" : "text-rose-700"}`} />
+                      <span>Design CRISPR gRNA</span>
+                    </button>
+                    <div className={`my-1 h-px ${isDark ? "bg-white/10" : "bg-slate-200"}`} />
+                  </>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -959,8 +1048,12 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
             <span>{construct.sequence.length.toLocaleString()} bp</span>
             <span className="opacity-40">·</span>
             <span className="capitalize">{construct.topology}</span>
-            <span className="opacity-40 hidden sm:inline">·</span>
-            <span className="hidden sm:inline">GC {overallGc.toFixed(1)}%</span>
+            {construct.moleculeType !== "protein" && (
+              <>
+                <span className="opacity-40 hidden sm:inline">·</span>
+                <span className="hidden sm:inline">GC {overallGc.toFixed(1)}%</span>
+              </>
+            )}
             <span className="opacity-40 hidden md:inline">·</span>
             <span className="hidden md:inline">
               {construct.features.length} features · {construct.primers.length}{" "}

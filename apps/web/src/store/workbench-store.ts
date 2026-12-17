@@ -25,6 +25,7 @@ import {
   type CustomEnzymeSet,
   type CustomFeatureEntry,
   type ExistingVaultState,
+  type ExportFormat,
   type Feature,
   type MigrationBundle,
   type MigrationConflictStrategy,
@@ -39,6 +40,7 @@ import {
   createBaseConstruct,
   deleteRange,
   detectFormat,
+  detectMixedPeaks,
   exportCircularMapSvg,
   exportConstructPdf,
   exportLinearMapSvg,
@@ -51,6 +53,7 @@ import {
   reverseComplementConstruct,
   rotateOrigin,
   serializeConstruct,
+  serializeMultipleConstructs,
   verifySangerTraces,
 } from "@pstash/bio-core";
 import {
@@ -101,7 +104,28 @@ export type WizardTab =
   | "gateway"
   | "topo_ta";
 export type WizardSubMode = "pcr" | "sdm";
-export type ExportFileFormat = "dna" | "gb" | "ape" | "fasta" | "pstash" | "svg" | "pdf";
+export type ExportFileFormat =
+  | "dna"
+  | "gb"
+  | "ape"
+  | "fasta"
+  | "embl"
+  | "gff3"
+  | "pstash"
+  | "svg"
+  | "pdf";
+
+export interface VaultDiskSource {
+  path: string;
+  format: ExportFormat;
+  recordIndex: number;
+  recordName: string;
+}
+
+export type TauriInvokeFn = <T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+) => Promise<T>;
 export type WsBridgeStatus = "disconnected" | "connected";
 export type PersistenceStatus = "saved" | "saving" | "failed";
 
@@ -741,6 +765,265 @@ function triggerDownload(data: string | Uint8Array, filename: string, mimeType: 
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const VAULT_FOLDER_SESSION_KEY = "pstash.vaultFolderPath.v1";
+
+function loadSessionVaultFolderPath(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(VAULT_FOLDER_SESSION_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionVaultFolderPath(path: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (path) {
+      window.sessionStorage.setItem(VAULT_FOLDER_SESSION_KEY, path);
+    } else {
+      window.sessionStorage.removeItem(VAULT_FOLDER_SESSION_KEY);
+    }
+  } catch {
+    // ignore sessionStorage quota errors
+  }
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function cleanSequenceForMolecule(
+  rawSeq: string,
+  moleculeType: Construct["moleculeType"],
+): string {
+  if (moleculeType === "protein") return "";
+  if (moleculeType === "RNA") {
+    const lines = rawSeq.split(/\r?\n/);
+    const body = lines[0]?.trimStart().startsWith(">") ? lines.slice(1).join("") : rawSeq;
+    return body
+      .toUpperCase()
+      .replace(/[^ACGTURYSWKMBDHVN]/g, "")
+      .replace(/T/g, "U");
+  }
+  return cleanPastedDna(rawSeq, true).sequence;
+}
+
+export function resolveTraceVerifyStatus(
+  report: VerificationReport,
+): "verified" | "mismatches" | "unverified" {
+  if (report.status === "verified") return "verified";
+  if (report.status === "mismatches") return "mismatches";
+  if (report.status === "insufficient_coverage") return "unverified";
+  if (report.passed) return "verified";
+  if (report.variants.length > 0) return "mismatches";
+  return "unverified";
+}
+
+export function deduplicateTraceAlignments(
+  existing: Construct["alignments"],
+  incoming: Construct["alignments"],
+  traceFileNames: string[],
+  traceSampleNames: string[],
+): Construct["alignments"] {
+  const keys = new Set<string>();
+  for (const name of traceFileNames) {
+    if (name) keys.add(name.toLowerCase());
+  }
+  for (const sample of traceSampleNames) {
+    if (sample) keys.add(sample.toLowerCase());
+  }
+  for (const aln of incoming) {
+    if (aln.readName) keys.add(aln.readName.toLowerCase());
+    if (aln.sourceFile) keys.add(aln.sourceFile.toLowerCase());
+  }
+  const retained = existing.filter((prev) => {
+    const r = prev.readName?.toLowerCase();
+    const f = prev.sourceFile?.toLowerCase();
+    return !(r && keys.has(r)) && !(f && keys.has(f));
+  });
+  const dedupedIncoming: Construct["alignments"] = [];
+  const seenIncoming = new Set<string>();
+  for (const aln of incoming) {
+    const k = (aln.sourceFile ?? aln.readName ?? aln.id).toLowerCase();
+    if (seenIncoming.has(k)) continue;
+    seenIncoming.add(k);
+    dedupedIncoming.push(aln);
+  }
+  return [...retained, ...dedupedIncoming];
+}
+
+export function mapDiskPathToExportFormat(
+  filePath: string,
+  fallbackSourceFormat?: Construct["metadata"]["sourceFormat"],
+): ExportFormat {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".pstash.json") || lower.endsWith(".json")) return "pstash";
+  if (lower.endsWith(".dna")) return "dna";
+  if (lower.endsWith(".rna")) return "rna";
+  if (lower.endsWith(".prot")) return "prot";
+  if (lower.endsWith(".ape")) return "ape";
+  if (lower.endsWith(".gb") || lower.endsWith(".gbk") || lower.endsWith(".gbff")) {
+    return "genbank";
+  }
+  if (lower.endsWith(".embl") || lower.endsWith(".emb")) return "embl";
+  if (lower.endsWith(".gff") || lower.endsWith(".gff3")) return "gff3";
+  if (
+    lower.endsWith(".fasta") ||
+    lower.endsWith(".fa") ||
+    lower.endsWith(".fna") ||
+    lower.endsWith(".fas") ||
+    lower.endsWith(".faa")
+  ) {
+    return "fasta";
+  }
+  switch (fallbackSourceFormat as string | undefined) {
+    case "dna":
+      return "dna";
+    case "rna":
+      return "rna";
+    case "prot":
+      return "prot";
+    case "ape":
+      return "ape";
+    case "genbank":
+      return "genbank";
+    case "embl":
+      return "embl";
+    case "gff3":
+      return "gff3";
+    case "fasta":
+      return "fasta";
+    default:
+      return "pstash";
+  }
+}
+
+function isSupportedVaultConstructPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return (
+    lower.endsWith(".pstash.json") ||
+    lower.endsWith(".gb") ||
+    lower.endsWith(".gbk") ||
+    lower.endsWith(".gbff") ||
+    lower.endsWith(".gp") ||
+    lower.endsWith(".dna") ||
+    lower.endsWith(".rna") ||
+    lower.endsWith(".prot") ||
+    lower.endsWith(".ape") ||
+    lower.endsWith(".fasta") ||
+    lower.endsWith(".fa") ||
+    lower.endsWith(".fna") ||
+    lower.endsWith(".fas") ||
+    lower.endsWith(".faa") ||
+    lower.endsWith(".embl") ||
+    lower.endsWith(".emb") ||
+    lower.endsWith(".gff") ||
+    lower.endsWith(".gff3") ||
+    lower.endsWith(".xdna")
+  );
+}
+
+export function spliceConstructIntoMultiRecordPayload(
+  existingBytes: Uint8Array | string | null,
+  editedConstruct: Construct,
+  source: VaultDiskSource,
+): {
+  payload: Uint8Array | string;
+  sidecar?: { path: string; text: string };
+  recordCount: number;
+  redirectedFeaturesToSidecar: boolean;
+} {
+  const isMultiCapable =
+    source.format === "genbank" ||
+    source.format === "ape" ||
+    source.format === "fasta" ||
+    source.format === "embl" ||
+    source.format === "gff3";
+
+  let records: Construct[] = [editedConstruct];
+  if (isMultiCapable && existingBytes !== null) {
+    try {
+      const parsed = parseMultipleConstructs(existingBytes, source.path);
+      if (parsed.length > 0) {
+        records = [...parsed];
+        let targetIdx = -1;
+        if (
+          source.recordIndex >= 0 &&
+          source.recordIndex < records.length &&
+          (records[source.recordIndex].name === source.recordName ||
+            records[source.recordIndex].name === editedConstruct.name ||
+            records.length === 1)
+        ) {
+          targetIdx = source.recordIndex;
+        }
+        if (targetIdx === -1) {
+          targetIdx = records.findIndex(
+            (r) =>
+              r.name === source.recordName ||
+              r.name === editedConstruct.name ||
+              r.id === editedConstruct.id,
+          );
+        }
+        if (targetIdx === -1 && source.recordIndex >= 0 && source.recordIndex < records.length) {
+          targetIdx = source.recordIndex;
+        }
+        if (targetIdx >= 0) {
+          records[targetIdx] = editedConstruct;
+        } else {
+          records.push(editedConstruct);
+        }
+      }
+    } catch {
+      records = [editedConstruct];
+    }
+  }
+
+  const payload =
+    records.length > 1
+      ? serializeMultipleConstructs(records, source.format)
+      : serializeConstruct(editedConstruct, source.format);
+
+  const hasAnnotations =
+    editedConstruct.features.length > 0 || editedConstruct.primers.length > 0;
+  const redirectedFeaturesToSidecar = source.format === "fasta" && hasAnnotations;
+  let sidecar: { path: string; text: string } | undefined;
+
+  if (redirectedFeaturesToSidecar) {
+    const baseNoExt = source.path.replace(/\.(fasta|fa|fna|fas|faa)$/i, "");
+    const sidecarPath =
+      records.length > 1
+        ? `${baseNoExt}.${sanitizeFileName(editedConstruct.name)}.pstash.json`
+        : `${baseNoExt}.pstash.json`;
+    const serialized = serializeConstruct(editedConstruct, "pstash");
+    sidecar = {
+      path: sidecarPath,
+      text: typeof serialized === "string" ? serialized : new TextDecoder().decode(serialized),
+    };
+  }
+
+  return {
+    payload,
+    sidecar,
+    recordCount: records.length,
+    redirectedFeaturesToSidecar,
+  };
+}
+
 export interface WorkbenchState {
   constructs: Construct[];
   constructRevisions: Record<string, number>;
@@ -770,6 +1053,10 @@ export interface WorkbenchState {
   activeNoteId: string | null;
   verificationReports: Record<string, VerificationReport>;
   loadedTracesByConstruct: Record<string, StoredVerificationEvidence>;
+  vaultFolderPath: string | null;
+  diskSourcesByConstructId: Record<string, VaultDiskSource>;
+  pendingContigTraces: Ab1TraceData[];
+  verifySubMode: "verify" | "contig";
 
   leftSidebarOpen: boolean;
   rightInspectorOpen: boolean;
@@ -937,6 +1224,14 @@ export interface WorkbenchState {
   importFiles: (files: FileList | File[]) => Promise<void>;
   exportConstruct: (construct: Construct, format: ExportFileFormat) => void;
   exportWorkspaceJson: () => void;
+  setVaultFolderPath: (path: string | null) => void;
+  openVaultFolder: (folderPath: string, invoke: TauriInvokeFn) => Promise<number>;
+  saveConstructToVault: (
+    constructId?: string,
+    invoke?: TauriInvokeFn | null,
+  ) => Promise<boolean>;
+  clearPendingContigTraces: () => void;
+  setVerifySubMode: (mode: "verify" | "contig") => void;
   retryPersist: () => boolean;
   flushPersistence: () => void;
   applyMigrationBundle: (
@@ -1081,6 +1376,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       : (initialNotes[0]?.id ?? null),
   verificationReports: {},
   loadedTracesByConstruct: {},
+  vaultFolderPath: loadSessionVaultFolderPath(),
+  diskSourcesByConstructId: {},
+  pendingContigTraces: [],
+  verifySubMode: "verify",
 
   leftSidebarOpen: persistedPrefs.leftSidebarOpen ?? true,
   rightInspectorOpen: persistedPrefs.rightInspectorOpen ?? true,
@@ -1706,6 +2005,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const { [id]: _removedTr, ...loadedTracesByConstruct } =
         state.loadedTracesByConstruct;
       const { [id]: _removedRev, ...constructRevisions } = state.constructRevisions;
+      const { [id]: _removedDisk, ...diskSourcesByConstructId } =
+        state.diskSourcesByConstructId;
 
       return {
         constructs,
@@ -1717,6 +2018,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         dirtyConstructIds,
         verificationReports,
         loadedTracesByConstruct,
+        diskSourcesByConstructId,
         selection: null,
         selectedFeatureId: null,
       };
@@ -1787,29 +2089,79 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const active = state.constructs.find((c) => c.id === state.activeConstructId);
     if (!active) return;
 
-    const cleaned = cleanPastedDna(rawSeq, true).sequence;
+    if (active.moleculeType === "protein") {
+      state.addToast({
+        kind: "warning",
+        title: "Protein sequence edits are not supported directly",
+        description: "Edit the coding DNA sequence instead or update features/annotations.",
+      });
+      return;
+    }
+
+    const cleaned = cleanSequenceForMolecule(rawSeq, active.moleculeType);
+    const len = active.sequence.length;
+    const isCircular = active.topology === "circular";
+    const normStart = Math.max(0, Math.min(len, Math.floor(start)));
+    const normEnd = Math.max(0, Math.min(len, Math.floor(end)));
+    const wraps = isCircular && normStart > normEnd;
+    const deletedLen = wraps
+      ? len - normStart + normEnd
+      : Math.max(0, normEnd - normStart);
+
+    if (!isCircular && normStart > normEnd && (mode === "delete" || mode === "replace")) {
+      state.addToast({
+        kind: "error",
+        title: "Invalid linear selection",
+        description: "Origin-wrapping edits require a circular construct.",
+      });
+      return;
+    }
+
     let updated: Construct;
     let summary: string;
     let nextSelection: BaseSelection | null = null;
+    const unit = active.moleculeType === "RNA" ? "nt" : "bp";
 
-    if (mode === "delete") {
-      if (end <= start) return;
-      updated = deleteRange(active, start, end);
-      summary = `Delete ${end - start} bp (${start + 1}..${end})`;
-      nextSelection = null;
-    } else if (mode === "insert") {
-      if (!cleaned) return;
-      updated = insertSequence(active, start, cleaned);
-      summary = `Insert ${cleaned.length} bp at bp ${start + 1}`;
-      nextSelection = { start, end: start + cleaned.length, wrapsOrigin: false };
-    } else {
-      if (end <= start && !cleaned) return;
-      updated = replaceRange(active, start, end, cleaned);
-      summary = `Replace ${end - start} bp with ${cleaned.length} bp at bp ${start + 1}`;
-      nextSelection =
-        cleaned.length > 0
-          ? { start, end: start + cleaned.length, wrapsOrigin: false }
-          : null;
+    try {
+      if (mode === "delete") {
+        if (deletedLen <= 0) return;
+        updated = deleteRange(active, normStart, normEnd);
+        summary = wraps
+          ? `Delete ${deletedLen} ${unit} across origin (${normStart + 1}..${normEnd})`
+          : `Delete ${deletedLen} ${unit} (${normStart + 1}..${normEnd})`;
+        nextSelection = null;
+      } else if (mode === "insert") {
+        if (!cleaned) return;
+        updated = insertSequence(active, normStart, cleaned);
+        summary = `Insert ${cleaned.length} ${unit} at ${unit} ${normStart + 1}`;
+        nextSelection = {
+          start: normStart,
+          end: Math.min(updated.sequence.length, normStart + cleaned.length),
+          wrapsOrigin: false,
+        };
+      } else {
+        if (deletedLen <= 0 && !cleaned) return;
+        updated = replaceRange(active, normStart, normEnd, cleaned);
+        summary = wraps
+          ? `Replace ${deletedLen} ${unit} across origin with ${cleaned.length} ${unit}`
+          : `Replace ${deletedLen} ${unit} with ${cleaned.length} ${unit} at ${unit} ${normStart + 1}`;
+        if (cleaned.length > 0 && updated.sequence.length > 0) {
+          const selStart = wraps
+            ? Math.max(0, Math.min(updated.sequence.length - 1, normStart - normEnd))
+            : Math.min(normStart, updated.sequence.length);
+          const selEnd = Math.min(updated.sequence.length, selStart + cleaned.length);
+          nextSelection = { start: selStart, end: selEnd, wrapsOrigin: false };
+        } else {
+          nextSelection = null;
+        }
+      }
+    } catch (err) {
+      state.addToast({
+        kind: "error",
+        title: "Sequence edit failed",
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return;
     }
 
     state.updateConstruct(updated, summary);
@@ -1817,7 +2169,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     state.addToast({
       kind: "success",
       title: summary,
-      description: `${updated.sequence.length.toLocaleString()} bp total`,
+      description: `${updated.sequence.length.toLocaleString()} ${unit} total`,
     });
   },
 
@@ -2354,6 +2706,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (
         lower.endsWith(".ab1") ||
         lower.endsWith(".abi") ||
+        lower.endsWith(".fsa") ||
         lower.endsWith(".scf") ||
         lower.endsWith(".ztr")
       ) {
@@ -2430,11 +2783,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const target = targetConstructId
         ? currentState.constructs.find((c) => c.id === targetConstructId)
         : null;
-      if (!target) {
-        get().addToast({
-          kind: "warning",
-          title: "Open a plasmid before verifying Sanger traces",
-        });
+      if (!target || target.moleculeType === "protein") {
+        try {
+          const parsedPending = traceFiles.map((tf) =>
+            parseTrace(tf.bytes, tf.name),
+          );
+          set((state) => {
+            const incomingKeys = new Set(
+              parsedPending.map((t) => (t.fileName || t.sampleName || "").toLowerCase()),
+            );
+            const kept = state.pendingContigTraces.filter(
+              (prev) => !incomingKeys.has((prev.fileName || prev.sampleName || "").toLowerCase()),
+            );
+            return {
+              pendingContigTraces: [...kept, ...parsedPending],
+              verifySubMode: "contig",
+              rightInspectorTab: "verify",
+              rightInspectorOpen: true,
+            };
+          });
+          get().addToast({
+            kind: target?.moleculeType === "protein" ? "warning" : "info",
+            title: `Staged ${parsedPending.length} Sanger trace(s) for Contig Assembly`,
+            description:
+              target?.moleculeType === "protein"
+                ? "Active construct is protein — switched to Verify → Make Contig so you can assemble the reads directly."
+                : "No plasmid open — switched to Verify → Make Contig so you can assemble or compare traces.",
+          });
+        } catch (err) {
+          get().addToast({
+            kind: "error",
+            title: "Failed to parse Sanger trace(s)",
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
       const currentRev = currentState.constructRevisions[target.id] ?? 1;
@@ -2447,30 +2829,36 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         });
         return;
       }
-      if (target.moleculeType === "protein") {
-        get().addToast({
-          kind: "warning",
-          title: "Sanger trace verification requires a DNA construct",
-        });
-        return;
-      }
 
       try {
         const parsedTraces = traceFiles.map((tf) =>
           parseTrace(tf.bytes, tf.name),
         );
         const report = verifySangerTraces(target, parsedTraces);
-        // Honor exact verification status (distinguish insufficient coverage vs mismatches!)
-        const nextVerifyStatus: "verified" | "mismatches" | "unverified" =
-          report.passed
-            ? "verified"
-            : report.variants.length > 0
-              ? "mismatches"
-              : "unverified";
+        const nextVerifyStatus = resolveTraceVerifyStatus(report);
+        const nextAlignments = deduplicateTraceAlignments(
+          target.alignments,
+          report.alignments,
+          traceFiles.map((tf) => tf.name),
+          parsedTraces.map((tr) => tr.sampleName || "").filter(Boolean),
+        );
+        const hasMixedFailure =
+          !report.passed &&
+          report.variants.length === 0 &&
+          (report.status === "mismatches" ||
+            /mixed\s+peak|indel\s+onset/i.test(report.summary ?? "") ||
+            parsedTraces.some((tr) => {
+              try {
+                const mp = detectMixedPeaks(tr);
+                return mp.peaks.length > 0 || mp.indelOnsetPosition !== null;
+              } catch {
+                return false;
+              }
+            }));
 
         const updated: Construct = {
           ...target,
-          alignments: [...target.alignments, ...report.alignments],
+          alignments: nextAlignments,
           metadata: {
             ...target.metadata,
             inventory: {
@@ -2484,31 +2872,47 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           `Verify with ${traceFiles.length} Sanger trace(s)`,
         );
         const postRev = get().constructRevisions[target.id] ?? currentRev + 1;
-        set((state) => ({
-          activeConstructId: target.id,
-          verificationReports: {
-            ...state.verificationReports,
-            [target.id]: report,
-          },
-          loadedTracesByConstruct: {
-            ...state.loadedTracesByConstruct,
-            [target.id]: {
-              constructId: target.id,
-              revision: postRev,
-              report,
-              traces: parsedTraces,
+        set((state) => {
+          const prevEv = state.loadedTracesByConstruct[target.id];
+          const prevTraces = prevEv ? prevEv.traces : [];
+          const newTraceNames = new Set(
+            parsedTraces.map((t) => (t.fileName || t.sampleName || "").toLowerCase()),
+          );
+          const mergedTraces = [
+            ...prevTraces.filter(
+              (pt) => !newTraceNames.has((pt.fileName || pt.sampleName || "").toLowerCase()),
+            ),
+            ...parsedTraces,
+          ];
+          return {
+            activeConstructId: target.id,
+            verificationReports: {
+              ...state.verificationReports,
+              [target.id]: report,
             },
-          },
-          rightInspectorTab: "verify",
-          rightInspectorOpen: true,
-        }));
+            loadedTracesByConstruct: {
+              ...state.loadedTracesByConstruct,
+              [target.id]: {
+                constructId: target.id,
+                revision: postRev,
+                report,
+                traces: mergedTraces,
+              },
+            },
+            verifySubMode: "verify",
+            rightInspectorTab: "verify",
+            rightInspectorOpen: true,
+          };
+        });
         get().addToast({
           kind: report.passed ? "success" : "warning",
           title: report.passed
             ? `Sanger Verified (${report.coveragePercent.toFixed(1)}% cov)`
             : report.variants.length > 0
               ? `Sanger Mismatches Detected (${report.variants.length})`
-              : `Insufficient Coverage (${report.coveragePercent.toFixed(1)}%)`,
+              : hasMixedFailure
+                ? `Sanger Mixed Peaks / Verification Failed (${report.coveragePercent.toFixed(1)}% cov)`
+                : `Insufficient Coverage (${report.coveragePercent.toFixed(1)}%)`,
           description: `${traceFiles.map((t) => t.name).join(", ")}`,
         });
       } catch (err) {
@@ -2551,13 +2955,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const pdfBytes = exportConstructPdf(construct);
         triggerDownload(pdfBytes, `${safeName}.pdf`, "application/pdf");
       } else {
-        const mapFmt = format === "gb" ? "genbank" : format;
+        const mapFmt: ExportFormat = format === "gb" ? "genbank" : format;
         const payload = serializeConstruct(construct, mapFmt);
         const extMap: Record<Exclude<ExportFileFormat, "svg" | "pdf">, string> = {
           dna: ".dna",
           gb: ".gb",
           ape: ".ape",
           fasta: ".fasta",
+          embl: ".embl",
+          gff3: ".gff3",
           pstash: ".pstash.json",
         };
         const mimeMap: Record<Exclude<ExportFileFormat, "svg" | "pdf">, string> = {
@@ -2565,6 +2971,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           gb: "text/plain;charset=utf-8",
           ape: "text/plain;charset=utf-8",
           fasta: "text/plain;charset=utf-8",
+          embl: "text/plain;charset=utf-8",
+          gff3: "text/plain;charset=utf-8",
           pstash: "application/json;charset=utf-8",
         };
         triggerDownload(
@@ -2585,6 +2993,204 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       });
     }
   },
+
+  setVaultFolderPath: (path) => {
+    saveSessionVaultFolderPath(path);
+    set({ vaultFolderPath: path });
+  },
+
+  openVaultFolder: async (folderPath, invoke) => {
+    saveSessionVaultFolderPath(folderPath);
+    set({ vaultFolderPath: folderPath });
+    try {
+      const entries = await invoke<
+        Array<{
+          name: string;
+          path: string;
+          relativePath: string;
+          isDir: boolean;
+          sizeBytes: number;
+          modifiedMs: number;
+          extension?: string | null;
+        }>
+      >("vault_read_dir", { rootPath: folderPath, recursive: true });
+
+      const candidates = entries.filter(
+        (e) =>
+          !e.isDir &&
+          e.sizeBytes <= 12 * 1024 * 1024 &&
+          isSupportedVaultConstructPath(e.relativePath || e.name),
+      );
+
+      const loaded: Construct[] = [];
+      const nextDiskSources: Record<string, VaultDiskSource> = {};
+      const reservedIds = new Set(get().constructs.map((c) => c.id));
+
+      for (const entry of candidates) {
+        try {
+          const payload = await invoke<{
+            path: string;
+            name: string;
+            bytesBase64: string;
+          }>("vault_read_file", { path: entry.path });
+          const bytes = base64ToBytes(payload.bytesBase64);
+          const records = parseMultipleConstructs(bytes, entry.name);
+          const diskFormat = mapDiskPathToExportFormat(entry.path);
+          records.forEach((rawRec, recordIndex) => {
+            const clean = sanitizeConstruct(rawRec);
+            if (!clean) return;
+            clean.id = allocateUniqueId(clean.id, reservedIds);
+            loaded.push(clean);
+            nextDiskSources[clean.id] = {
+              path: entry.path,
+              format: diskFormat,
+              recordIndex,
+              recordName: clean.name,
+            };
+          });
+        } catch {
+          // Skip unparseable individual vault file cleanly
+        }
+      }
+
+      if (loaded.length > 0) {
+        get().addConstructsBatch(loaded);
+        set((state) => ({
+          diskSourcesByConstructId: {
+            ...state.diskSourcesByConstructId,
+            ...nextDiskSources,
+          },
+        }));
+      }
+
+      get().addToast({
+        kind: loaded.length > 0 ? "success" : "info",
+        title:
+          loaded.length > 0
+            ? `Opened vault folder (${loaded.length} construct${loaded.length === 1 ? "" : "s"})`
+            : "Vault folder linked",
+        description: folderPath,
+      });
+      return loaded.length;
+    } catch (err) {
+      get().addToast({
+        kind: "error",
+        title: "Failed opening vault folder",
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return 0;
+    }
+  },
+
+  saveConstructToVault: async (constructId, invokeOpt) => {
+    const state = get();
+    const targetId = constructId ?? state.activeConstructId;
+    const target = targetId
+      ? state.constructs.find((c) => c.id === targetId)
+      : null;
+    if (!target) return false;
+
+    const invokeFn: TauriInvokeFn | null =
+      invokeOpt ??
+      (typeof window !== "undefined"
+        ? ((
+            window as unknown as {
+              __TAURI__?: { core?: { invoke?: TauriInvokeFn } };
+            }
+          ).__TAURI__?.core?.invoke ?? null)
+        : null);
+
+    if (!invokeFn || !state.vaultFolderPath) {
+      get().addToast({
+        kind: "warning",
+        title: "No desktop vault folder selected",
+        description: "Pick a folder via File → Open Vault Folder... first.",
+      });
+      return false;
+    }
+
+    const existingSource = state.diskSourcesByConstructId[target.id];
+    const source: VaultDiskSource = existingSource ?? {
+      path: `${state.vaultFolderPath.replace(/[/\\]+$/, "")}/${sanitizeFileName(target.name)}.pstash.json`,
+      format: "pstash",
+      recordIndex: 0,
+      recordName: target.name,
+    };
+
+    try {
+      let existingBytes: Uint8Array | null = null;
+      if (
+        source.format === "genbank" ||
+        source.format === "ape" ||
+        source.format === "fasta" ||
+        source.format === "embl" ||
+        source.format === "gff3"
+      ) {
+        try {
+          const existingPayload = await invokeFn<{ bytesBase64?: string }>(
+            "vault_read_file",
+            { path: source.path },
+          );
+          if (existingPayload?.bytesBase64) {
+            existingBytes = base64ToBytes(existingPayload.bytesBase64);
+          }
+        } catch {
+          existingBytes = null;
+        }
+      }
+
+      const { payload, sidecar, recordCount, redirectedFeaturesToSidecar } =
+        spliceConstructIntoMultiRecordPayload(existingBytes, target, source);
+
+      if (typeof payload === "string") {
+        await invokeFn("vault_write_file", {
+          path: source.path,
+          text: payload,
+        });
+      } else {
+        await invokeFn("vault_write_file", {
+          path: source.path,
+          bytesBase64: bytesToBase64(payload),
+        });
+      }
+
+      if (sidecar) {
+        await invokeFn("vault_write_file", {
+          path: sidecar.path,
+          text: sidecar.text,
+        });
+      }
+
+      set((prev) => ({
+        dirtyConstructIds: prev.dirtyConstructIds.filter((d) => d !== target.id),
+        diskSourcesByConstructId: {
+          ...prev.diskSourcesByConstructId,
+          [target.id]: { ...source, recordName: target.name },
+        },
+      }));
+
+      get().addToast({
+        kind: "success",
+        title: redirectedFeaturesToSidecar
+          ? `Saved ${target.name} + feature sidecar (.pstash.json)`
+          : recordCount > 1
+            ? `Saved ${target.name} (preserved ${recordCount} records in file)`
+            : `Saved ${target.name} to vault disk`,
+        description: sidecar ? sidecar.path : source.path,
+      });
+      return true;
+    } catch (err) {
+      get().addToast({
+        kind: "error",
+        title: `Failed saving ${target.name} to vault`,
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  },
+
+  clearPendingContigTraces: () => set({ pendingContigTraces: [] }),
+  setVerifySubMode: (verifySubMode) => set({ verifySubMode }),
 
   exportWorkspaceJson: () => {
     const state = get();
@@ -3053,6 +3659,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       customEnzymeSets: [],
       verificationReports: {},
       loadedTracesByConstruct: {},
+      diskSourcesByConstructId: {},
+      pendingContigTraces: [],
+      verifySubMode: "verify",
       undoStack: [],
       redoStack: [],
       dirtyConstructIds: [],

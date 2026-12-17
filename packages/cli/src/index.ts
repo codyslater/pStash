@@ -13,6 +13,7 @@ import { printError } from "./formatters";
 import { registerAnnotateCommand } from "./commands/annotate";
 import { registerCloneCommand } from "./commands/clone";
 import { registerCodonOptCommand } from "./commands/codon-opt";
+import { registerContigCommand } from "./commands/contig";
 import { registerConvertCommand } from "./commands/convert";
 import { registerCrisprCommand } from "./commands/crispr";
 import { registerDiffCommand } from "./commands/diff";
@@ -25,7 +26,7 @@ import { registerPrimersCommand } from "./commands/primers";
 import { registerVerifyCommand } from "./commands/verify";
 import { registerWorkspaceCommands } from "./commands/workspace";
 
-export const CLI_VERSION = "0.1.2" as const;
+export const CLI_VERSION = "0.1.3" as const;
 
 export {
   ansi,
@@ -74,6 +75,7 @@ export function createProgram(): Command {
         "  $ pstash digest pUC19 -e EcoRI,HindIII --gel",
         "  $ pstash clone goldengate pUC19:400-2200 insert.gb -e BsaI -o product.dna",
         "  $ pstash verify pET28a-eGFP clone1_fwd.ab1 --json",
+        "  $ pstash contig clone1_fwd.ab1 clone1_rev.ab1 --out assembled.pstash.json --json",
         "  $ pstash migrate --from snapgene --auto-detect --vault ./vault --dry-run",
         "  $ pstash install-agent all --vault ./vault",
         "  $ pstash git-init --dir ./vault",
@@ -90,6 +92,7 @@ export function createProgram(): Command {
   registerDomesticateCommand(program);
   registerPrimersCommand(program);
   registerVerifyCommand(program);
+  registerContigCommand(program);
   registerCrisprCommand(program);
   registerCodonOptCommand(program);
   registerDiffCommand(program);

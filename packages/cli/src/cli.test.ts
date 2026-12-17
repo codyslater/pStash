@@ -8,6 +8,7 @@ import {
   type Construct,
   PET28A_EGFP_CONSTRUCT,
   PUC19_CONSTRUCT,
+  concatBytes,
   createBaseConstruct,
   createZipArchive,
   encodeUtf8,
@@ -942,5 +943,227 @@ describe("@pstash/cli E2E", () => {
     const badMcpPort = runCliCmd(["mcp", "--http", "--port", "0abc"]);
     expect(badMcpPort.status).not.toBe(0);
     expect(badMcpPort.stderr).toMatch(/Invalid --port/i);
+  });
+
+  it("assembles overlapping Sanger .ab1 traces via `pstash contig` and `pstash verify --contig`", () => {
+    const buildAb1 = (sequence: string, sampleName = "sanger_read"): Uint8Array => {
+      const n = sequence.length;
+      const qualities = new Array<number>(n).fill(45);
+      const peakLocations = Array.from({ length: n }, (_, i) => i * 4 + 2);
+      const traceLen = n * 4 + 4;
+      const traces = {
+        G: new Array<number>(traceLen).fill(10),
+        A: new Array<number>(traceLen).fill(10),
+        T: new Array<number>(traceLen).fill(10),
+        C: new Array<number>(traceLen).fill(10),
+      };
+      for (let i = 0; i < n; i++) {
+        const b = sequence[i];
+        const p = peakLocations[i];
+        if (b === "G" || b === "A" || b === "T" || b === "C") {
+          traces[b][p] = 950;
+        }
+      }
+      const encodeI16BE = (arr: number[]) => {
+        const buf = new Uint8Array(arr.length * 2);
+        const dv = new DataView(buf.buffer);
+        for (let i = 0; i < arr.length; i++) dv.setInt16(i * 2, arr[i], false);
+        return buf;
+      };
+      const smplBytes = new Uint8Array(1 + sampleName.length);
+      smplBytes[0] = sampleName.length;
+      smplBytes.set(encodeUtf8(sampleName), 1);
+      const specs = [
+        { tag: "FWO_", num: 1, elemType: 2, elemSize: 1, numElems: 4, data: encodeUtf8("GATC") },
+        { tag: "DATA", num: 9, elemType: 4, elemSize: 2, numElems: traces.G.length, data: encodeI16BE(traces.G) },
+        { tag: "DATA", num: 10, elemType: 4, elemSize: 2, numElems: traces.A.length, data: encodeI16BE(traces.A) },
+        { tag: "DATA", num: 11, elemType: 4, elemSize: 2, numElems: traces.T.length, data: encodeI16BE(traces.T) },
+        { tag: "DATA", num: 12, elemType: 4, elemSize: 2, numElems: traces.C.length, data: encodeI16BE(traces.C) },
+        { tag: "PBAS", num: 2, elemType: 2, elemSize: 1, numElems: n, data: encodeUtf8(sequence) },
+        { tag: "PCON", num: 2, elemType: 1, elemSize: 1, numElems: n, data: new Uint8Array(qualities) },
+        { tag: "PLOC", num: 2, elemType: 4, elemSize: 2, numElems: n, data: encodeI16BE(peakLocations) },
+        { tag: "SMPL", num: 1, elemType: 18, elemSize: 1, numElems: smplBytes.length, data: smplBytes },
+      ];
+      let dataOffset = 128;
+      const payloadChunks: Uint8Array[] = [];
+      const offsets: number[] = [];
+      for (const s of specs) {
+        if (s.data.length <= 4) {
+          offsets.push(0);
+        } else {
+          offsets.push(dataOffset);
+          payloadChunks.push(s.data);
+          dataOffset += s.data.length;
+        }
+      }
+      const dirBytes = new Uint8Array(specs.length * 28);
+      const dirView = new DataView(dirBytes.buffer);
+      for (let i = 0; i < specs.length; i++) {
+        const s = specs[i];
+        const off = i * 28;
+        dirBytes.set(encodeUtf8(s.tag), off);
+        dirView.setUint32(off + 4, s.num, false);
+        dirView.setUint16(off + 8, s.elemType, false);
+        dirView.setUint16(off + 10, s.elemSize, false);
+        dirView.setUint32(off + 12, s.numElems, false);
+        dirView.setUint32(off + 16, s.data.length, false);
+        if (s.data.length <= 4) {
+          dirBytes.set(s.data, off + 20);
+        } else {
+          dirView.setUint32(off + 20, offsets[i], false);
+        }
+      }
+      const header = new Uint8Array(128);
+      const hv = new DataView(header.buffer);
+      header.set(encodeUtf8("ABIF"), 0);
+      hv.setUint16(4, 101, false);
+      header.set(encodeUtf8("tdir"), 6);
+      hv.setUint32(10, 1, false);
+      hv.setUint16(14, 1023, false);
+      hv.setUint16(16, 28, false);
+      hv.setUint32(18, specs.length, false);
+      hv.setUint32(22, specs.length * 28, false);
+      hv.setUint32(26, dataOffset, false);
+      return concatBytes([header, ...payloadChunks, dirBytes]);
+    };
+
+    const circleSeq = PUC19_CONSTRUCT.sequence.slice(0, 450);
+    const ab1A = path.join(tmpDir, "c_fwd1.ab1");
+    const ab1B = path.join(tmpDir, "c_rev2.ab1");
+    const ab1C = path.join(tmpDir, "c_wrap3.ab1");
+    fs.writeFileSync(ab1A, buildAb1(circleSeq.slice(0, 210), "c_fwd1"));
+    fs.writeFileSync(ab1B, buildAb1(reverseComplement(circleSeq.slice(140, 350)), "c_rev2"));
+    fs.writeFileSync(ab1C, buildAb1(circleSeq.slice(280, 450) + circleSeq.slice(0, 70), "c_wrap3"));
+
+    // 1. De novo circular closure + --out GenBank
+    const deNovoOut = path.join(tmpDir, "contig_denovo.gb");
+    const deNovoRes = runCliJson<{
+      ok: boolean;
+      mode: string;
+      placedTraces: number;
+      primaryContig: { sequence: string; topology: string; isCircularClosed: boolean };
+      outputPath: string;
+    }>(["contig", ab1A, ab1B, ab1C, "--mode", "de_novo", "--name", "CliContig450", "-o", deNovoOut, "--json"]);
+    expect(deNovoRes.ok).toBe(true);
+    expect(deNovoRes.mode).toBe("de_novo");
+    expect(deNovoRes.placedTraces).toBe(3);
+    expect(deNovoRes.primaryContig.topology).toBe("circular");
+    expect(deNovoRes.primaryContig.isCircularClosed).toBe(true);
+    expect(deNovoRes.primaryContig.sequence).toHaveLength(450);
+    expect(fs.existsSync(deNovoOut)).toBe(true);
+
+    // 2. Small circular plasmid >1x self-wrap folding (single read spanning 260 bp of 180-bp circle)
+    const miniCircle = PUC19_CONSTRUCT.sequence.slice(100, 280);
+    const wrapReadPath = path.join(tmpDir, "mini_wrap.ab1");
+    fs.writeFileSync(wrapReadPath, buildAb1(miniCircle + miniCircle.slice(0, 80), "mini_wrap"));
+    const wrapRes = runCliJson<{
+      ok: boolean;
+      placedTraces: number;
+      primaryContig: { sequence: string; topology: string; isCircularClosed: boolean };
+    }>(["contig", wrapReadPath, "--mode", "de_novo", "--json"]);
+    expect(wrapRes.ok).toBe(true);
+    expect(wrapRes.placedTraces).toBe(1);
+    expect(wrapRes.primaryContig.isCircularClosed).toBe(true);
+    expect(wrapRes.primaryContig.sequence).toHaveLength(180);
+
+    // 3. Reference-guided + --transfer-features + pstash verify --contig
+    const refConstruct: Construct = {
+      ...createBaseConstruct({
+        name: "CliRef450",
+        sequence: circleSeq,
+        topology: "circular",
+        moleculeType: "dsDNA",
+      }),
+      features: [
+        {
+          id: "cli-feat-1",
+          name: "CliMarker",
+          type: "misc_feature",
+          segments: [{ start: 40, end: 190 }],
+          strand: 1,
+          color: "#10b981",
+        },
+      ],
+    };
+    const refGbPath = path.join(tmpDir, "cli_ref450.gb");
+    fs.writeFileSync(refGbPath, writeGenBank(refConstruct), "utf8");
+
+    const guidedOut = path.join(tmpDir, "contig_guided.gb");
+    const guidedRes = runCliJson<{
+      ok: boolean;
+      mode: string;
+      referenceComparison: { passed: boolean; status: string; variants: unknown[] };
+    }>([
+      "contig",
+      ab1A,
+      ab1B,
+      ab1C,
+      "--reference",
+      refGbPath,
+      "--mode",
+      "reference_guided",
+      "--transfer-features",
+      "-o",
+      guidedOut,
+      "--json",
+    ]);
+    expect(guidedRes.ok).toBe(true);
+    expect(guidedRes.mode).toBe("reference_guided");
+    expect(guidedRes.referenceComparison.passed).toBe(true);
+    expect(guidedRes.referenceComparison.status).toBe("verified");
+    expect(guidedRes.referenceComparison.variants).toHaveLength(0);
+    const guidedParsed = parseMultipleConstructs(new Uint8Array(fs.readFileSync(guidedOut)), "contig_guided.gb");
+    expect(guidedParsed[0].features.some((f) => f.name === "CliMarker")).toBe(true);
+
+    // 4. pstash verify <ref> <traces...> --contig --json
+    const verifyContigRes = runCliJson<{
+      ok: boolean;
+      mode: string;
+      passed: boolean;
+      status: string;
+      variants: unknown[];
+    }>(["verify", refGbPath, ab1A, ab1B, ab1C, "--contig", "--json"]);
+    expect(verifyContigRes.ok).toBe(true);
+    expect(verifyContigRes.mode).toBe("sanger_contig");
+    expect(verifyContigRes.passed).toBe(true);
+    expect(verifyContigRes.status).toBe("verified");
+    expect(verifyContigRes.variants).toHaveLength(0);
+
+    // 5. Reference mismatch -> non-zero exit code (1)
+    const flipped = circleSeq[25] === "A" ? "T" : "A";
+    const mutSeq = circleSeq.slice(0, 25) + flipped + circleSeq.slice(26);
+    const mutGbPath = path.join(tmpDir, "cli_ref450_mut.gb");
+    fs.writeFileSync(
+      mutGbPath,
+      writeGenBank(
+        createBaseConstruct({
+          name: "CliRefMut450",
+          sequence: mutSeq,
+          topology: "circular",
+          moleculeType: "dsDNA",
+        }),
+      ),
+      "utf8",
+    );
+    const mismatchProc = runCliCmd([
+      "contig",
+      ab1A,
+      ab1B,
+      ab1C,
+      "--reference",
+      mutGbPath,
+      "--mode",
+      "reference_guided",
+      "--json",
+    ]);
+    expect(mismatchProc.status).toBe(1);
+    const mismatchJson = JSON.parse(mismatchProc.stdout) as {
+      ok: boolean;
+      referenceComparison: { passed: boolean; status: string; variants: unknown[] };
+    };
+    expect(mismatchJson.ok).toBe(false);
+    expect(mismatchJson.referenceComparison.passed).toBe(false);
+    expect(mismatchJson.referenceComparison.status).toBe("mismatches");
+    expect(mismatchJson.referenceComparison.variants.length).toBeGreaterThanOrEqual(1);
   });
 });

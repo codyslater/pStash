@@ -29,6 +29,7 @@ import {
   getFeatureSpan,
   getPanelPalette,
   isDnaConstruct,
+  mapFeatureOffsetToConstructRange,
 } from "./panelTheme";
 import {
   MetricHelpPopover,
@@ -59,49 +60,6 @@ const FORBIDDEN_ENZYME_PRESETS = [
 
 function mod(n: number, m: number): number {
   return ((n % m) + m) % m;
-}
-
-function extractFeatureDna(
-  construct: Construct,
-  start: number,
-  end: number,
-  wrapsOrigin: boolean
-): string {
-  const full = construct.sequence.toUpperCase();
-  if (wrapsOrigin) {
-    return full.slice(start) + full.slice(0, end);
-  }
-  return full.slice(start, end);
-}
-
-function extractForwardFlanks(
-  construct: Construct,
-  start: number,
-  end: number,
-  cdsLength: number,
-  flankLen = 18
-): { leftFlank: string; rightFlank: string } {
-  const full = construct.sequence.toUpperCase();
-  const n = full.length;
-  const maxFlank = Math.min(flankLen, Math.max(0, n - cdsLength));
-  if (maxFlank === 0 || n === 0) {
-    return { leftFlank: "", rightFlank: "" };
-  }
-  if (construct.topology === "circular") {
-    let leftFlank = "";
-    let rightFlank = "";
-    for (let k = maxFlank; k >= 1; k--) {
-      leftFlank += full[mod(start - k, n)];
-    }
-    for (let k = 0; k < maxFlank; k++) {
-      rightFlank += full[mod(end + k, n)];
-    }
-    return { leftFlank, rightFlank };
-  }
-  return {
-    leftFlank: full.slice(Math.max(0, start - maxFlank), start),
-    rightFlank: full.slice(end, Math.min(n, end + maxFlank)),
-  };
 }
 
 function spliceStrandAwareCds(
@@ -215,16 +173,32 @@ function mapCdsOffsetToConstructRange(
   cdsStart: number,
   cdsLength: number,
   strand: 1 | -1 | 0,
-  seqLen: number
+  seqLen: number,
+  topology: Construct["topology"] = "circular",
+  feature?: Feature
 ): { start: number; end: number } {
   if (seqLen === 0) return { start: 0, end: 0 };
+  if (feature && feature.segments.length > 0) {
+    const mapped = mapFeatureOffsetToConstructRange(
+      feature,
+      offsetInCds,
+      offsetInCds + spanLen,
+      seqLen,
+      topology
+    );
+    return { start: mapped.start, end: mapped.end };
+  }
   const fwdOffset =
     strand === -1
       ? Math.max(0, cdsLength - offsetInCds - spanLen)
       : offsetInCds;
   const start = mod(cdsStart + fwdOffset, seqLen);
-  const end = Math.min(seqLen, start + spanLen);
-  return { start, end: Math.max(start + 1, end) };
+  const rawEnd = start + spanLen;
+  const end =
+    topology === "circular" && rawEnd > seqLen
+      ? mod(rawEnd, seqLen) || seqLen
+      : Math.min(seqLen, rawEnd);
+  return { start, end: end === start ? Math.min(seqLen, start + 1) : end };
 }
 
 export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
@@ -267,6 +241,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
     end: number;
     cdsLength: number;
     strand: 1 | -1 | 0;
+    feature?: Feature;
     isProteinMode: boolean;
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -303,7 +278,9 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
     if (isProtein) return null;
     if (selectedTarget === "selection") {
       if (selection && selection.end !== selection.start) {
-        const wraps = selection.start > selection.end;
+        const wraps =
+          selection.wrapsOrigin ??
+          (construct.topology === "circular" && selection.start > selection.end);
         const length = wraps
           ? seqLen - selection.start + selection.end
           : selection.end - selection.start;
@@ -314,6 +291,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
           length,
           wrapsOrigin: wraps,
           strand: 1 as const,
+          feature: undefined as Feature | undefined,
         };
       }
       return null;
@@ -330,6 +308,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
           length: span.length,
           wrapsOrigin: span.wrapsOrigin,
           strand: feat.strand,
+          feature: feat,
         };
       }
     }
@@ -372,7 +351,9 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
           result.start,
           result.cdsLength,
           result.strand,
-          seqLen
+          seqLen,
+          construct.topology,
+          result.feature
         );
         diffs.push({
           pos: i + 1,
@@ -460,72 +441,34 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
     }
 
     try {
-      let opt: CodonOptimizeResult;
-      let updatedConstruct: Construct;
-
-      if (resolvedTarget.strand === -1) {
-        // Include reverse-complemented right/left flanking context so boundary restriction sites are avoided
-        const rawFwd = extractFeatureDna(
-          construct,
-          resolvedTarget.start,
-          resolvedTarget.end,
-          resolvedTarget.wrapsOrigin
-        );
-        const codingStrand = reverseComplement(rawFwd, false);
-        const { leftFlank: fwdLeft, rightFlank: fwdRight } =
-          extractForwardFlanks(
-            construct,
-            resolvedTarget.start,
-            resolvedTarget.end,
-            resolvedTarget.length,
-            18
-          );
-        const rcLeftFlank = reverseComplement(fwdRight, false);
-        const rcRightFlank = reverseComplement(fwdLeft, false);
-
-        const syntheticContext: Construct = {
-          ...construct,
-          topology: "linear",
-          sequence: rcLeftFlank + codingStrand + rcRightFlank,
-        };
-        opt = optimizeCodons(syntheticContext, {
-          organism,
-          avoidEnzymes,
-          cdsStart: rcLeftFlank.length,
-          cdsEnd: rcLeftFlank.length + codingStrand.length,
-        });
-        updatedConstruct = spliceStrandAwareCds(
+      const opt = optimizeCodons(construct, {
+        organism,
+        avoidEnzymes,
+        ...(resolvedTarget.feature
+          ? {
+              featureName: resolvedTarget.feature.name,
+              ...(resolvedTarget.feature.translationTable
+                ? { translationTable: resolvedTarget.feature.translationTable }
+                : {}),
+            }
+          : {}),
+        cdsStart: resolvedTarget.start,
+        cdsEnd: resolvedTarget.end,
+        cdsStrand: resolvedTarget.strand === -1 ? -1 : 1,
+      });
+      const updatedConstruct =
+        opt.updatedConstruct ??
+        spliceStrandAwareCds(
           construct,
           opt.optimizedSequence,
           resolvedTarget.start,
           resolvedTarget.end,
           resolvedTarget.wrapsOrigin,
-          -1,
+          resolvedTarget.strand,
           organism,
           opt.codonsChanged,
           resolvedTarget.name
         );
-      } else {
-        opt = optimizeCodons(construct, {
-          organism,
-          avoidEnzymes,
-          cdsStart: resolvedTarget.start,
-          cdsEnd: resolvedTarget.end,
-        });
-        updatedConstruct =
-          opt.updatedConstruct ??
-          spliceStrandAwareCds(
-            construct,
-            opt.optimizedSequence,
-            resolvedTarget.start,
-            resolvedTarget.end,
-            resolvedTarget.wrapsOrigin,
-            1,
-            organism,
-            opt.codonsChanged,
-            resolvedTarget.name
-          );
-      }
 
       setResult({
         opt,
@@ -535,6 +478,7 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
         end: resolvedTarget.end,
         cdsLength: resolvedTarget.length,
         strand: resolvedTarget.strand,
+        feature: resolvedTarget.feature,
         isProteinMode: false,
       });
       onSelectRange(resolvedTarget.start, resolvedTarget.end);
@@ -846,7 +790,9 @@ export const CodonOptPanel: React.FC<InspectorPanelProps> = ({
                           result.start,
                           result.cdsLength,
                           result.strand,
-                          seqLen
+                          seqLen,
+                          construct.topology,
+                          result.feature
                         )
                       : null;
                     return siteRange ? (

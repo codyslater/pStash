@@ -40,6 +40,7 @@ import {
   getFeatureSpan,
   getWizardTheme,
   isDnaConstruct,
+  resolveFeatureCloningPart,
   safeFileSlug,
   triggerTextDownload,
 } from "./shared";
@@ -320,13 +321,9 @@ export const BatchCombinatorialWizard: React.FC<WizardPanelProps> = ({
             if (p.featureId) {
               const feat = c.features.find((f) => f.id === p.featureId);
               if (feat && feat.segments.length > 0) {
-                const span = getFeatureSpan(feat, c.sequence.length);
-                resolvedParts.push({
-                  construct: c,
-                  start: span.start,
-                  end: span.end,
-                  label: p.label || feat.name,
-                });
+                resolvedParts.push(
+                  resolveFeatureCloningPart(c, feat, false, p.label || feat.name),
+                );
                 continue;
               }
             }

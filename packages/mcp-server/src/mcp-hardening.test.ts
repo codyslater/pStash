@@ -854,4 +854,136 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
     expect(serializedSpec).not.toContain("3 resources");
     expect(serializedSpec).not.toContain("27 tools");
   });
+
+  it("assembles overlapping .ab1 traces via assemble_sanger_contig (de_novo circular closure, compact payload, reference_guided, saveTo overwrite guard)", async () => {
+    const circleSeq = PUC19_CONSTRUCT.sequence.slice(0, 450);
+    const trace1Path = path.join(vaultDir, "contig_fwd1.ab1");
+    const trace2Path = path.join(vaultDir, "contig_rev2.ab1");
+    const trace3Path = path.join(vaultDir, "contig_wrap3.ab1");
+
+    fs.writeFileSync(trace1Path, buildSyntheticAb1(circleSeq.slice(0, 210), "contig_fwd1"));
+    fs.writeFileSync(
+      trace2Path,
+      buildSyntheticAb1(reverseComplement(circleSeq.slice(140, 350)), "contig_rev2"),
+    );
+    fs.writeFileSync(
+      trace3Path,
+      buildSyntheticAb1(circleSeq.slice(280, 450) + circleSeq.slice(0, 70), "contig_wrap3"),
+    );
+
+    // 1. de_novo circular closure + compact response shape
+    const deNovo = await callOk<{
+      ok: boolean;
+      mode: string;
+      totalTraces: number;
+      placedTraces: number;
+      primaryContig: {
+        name: string;
+        length: number;
+        sequence: string;
+        topology: string;
+        isCircularClosed: boolean;
+        circularOverlapBp: number;
+        reads: Array<Record<string, unknown>>;
+      } & Record<string, unknown>;
+    }>(client, "assemble_sanger_contig", {
+      tracePaths: [trace1Path, trace2Path, trace3Path],
+      mode: "de_novo",
+      contigName: "MiniPlasmid_DeNovo",
+    });
+
+    expect(deNovo.ok).toBe(true);
+    expect(deNovo.mode).toBe("de_novo");
+    expect(deNovo.totalTraces).toBe(3);
+    expect(deNovo.placedTraces).toBe(3);
+    expect(deNovo.primaryContig.name).toBe("MiniPlasmid_DeNovo");
+    expect(deNovo.primaryContig.topology).toBe("circular");
+    expect(deNovo.primaryContig.isCircularClosed).toBe(true);
+    expect(deNovo.primaryContig.length).toBe(450);
+    expect(deNovo.primaryContig.depthByBase).toBeUndefined();
+    expect(deNovo.primaryContig.consensusQualities).toBeUndefined();
+    expect(deNovo.primaryContig.reads).toHaveLength(3);
+    for (const r of deNovo.primaryContig.reads) {
+      expect(r.alignedSequence).toBeUndefined();
+      expect(r.rawReadPosByContigPos).toBeUndefined();
+    }
+
+    // 2. Reject mode=reference_guided without reference
+    const missingRefErr = await callErr(client, "assemble_sanger_contig", {
+      tracePaths: [trace1Path],
+      mode: "reference_guided",
+    });
+    expect(missingRefErr).toMatch(/reference is required/i);
+
+    // 3. reference_guided + saveTo + transferFeatures + overwrite guard
+    const refConstruct: Construct = {
+      ...createBaseConstruct({
+        name: "MiniRef450",
+        sequence: circleSeq,
+        topology: "circular",
+        moleculeType: "dsDNA",
+      }),
+      features: [
+        {
+          id: "feat-mini-marker",
+          name: "MiniMarker",
+          type: "misc_feature" as const,
+          segments: [{ start: 50, end: 200 }],
+          strand: 1 as const,
+          color: "#0ea5e9",
+        },
+      ],
+    };
+    const refRelPath = "MiniRef450.pstash.json";
+    fs.writeFileSync(path.join(vaultDir, refRelPath), writePstash(refConstruct), "utf8");
+
+    const guided = await callOk<{
+      ok: boolean;
+      mode: string;
+      savedPath: string;
+      referenceComparison: { passed: boolean; status: string; variants: unknown[] };
+    }>(client, "assemble_sanger_contig", {
+      tracePaths: [trace1Path, trace2Path, trace3Path],
+      reference: "MiniRef450",
+      mode: "reference_guided",
+      saveTo: "AssembledMini450.gb",
+      transferFeatures: true,
+    });
+
+    expect(guided.ok).toBe(true);
+    expect(guided.mode).toBe("reference_guided");
+    expect(guided.savedPath).toBe("AssembledMini450.gb");
+    expect(guided.referenceComparison.passed).toBe(true);
+    expect(guided.referenceComparison.status).toBe("verified");
+    expect(guided.referenceComparison.variants).toHaveLength(0);
+
+    const savedBytes = fs.readFileSync(path.join(vaultDir, "AssembledMini450.gb"));
+    const parsedSaved = parseMultipleConstructs(new Uint8Array(savedBytes), "AssembledMini450.gb");
+    expect(parsedSaved).toHaveLength(1);
+    expect(parsedSaved[0].sequence.length).toBe(450);
+    expect(parsedSaved[0].features.some((f) => f.name === "MiniMarker")).toBe(true);
+
+    // Non-overwrite guard blocks saving over existing file unless overwrite=true
+    const overwriteBlocked = await callErr(client, "assemble_sanger_contig", {
+      tracePaths: [trace1Path, trace2Path, trace3Path],
+      reference: "MiniRef450",
+      mode: "reference_guided",
+      saveTo: "AssembledMini450.gb",
+    });
+    expect(overwriteBlocked).toMatch(/already exists/i);
+
+    const overwriteAllowed = await callOk<{ ok: boolean; savedPath: string }>(
+      client,
+      "assemble_sanger_contig",
+      {
+        tracePaths: [trace1Path, trace2Path, trace3Path],
+        reference: "MiniRef450",
+        mode: "reference_guided",
+        saveTo: "AssembledMini450.gb",
+        overwrite: true,
+      },
+    );
+    expect(overwriteAllowed.ok).toBe(true);
+    expect(overwriteAllowed.savedPath).toBe("AssembledMini450.gb");
+  });
 });

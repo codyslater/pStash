@@ -86,17 +86,48 @@ const SUPPORTED_MIGRATION_EXTENSIONS: &[&str] = &[
     "gb",
     "gbk",
     "genbank",
+    "gp",
+    "gbff",
     "ape",
+    "ma4",
+    "pa4",
     "fa",
     "fasta",
     "fna",
+    "fas",
     "faa",
     "embl",
+    "emb",
+    "dat",
+    "uniprot",
+    "swiss",
     "gff",
     "gff3",
+    "ab1",
+    "abi",
+    "fsa",
+    "scf",
+    "ztr",
+    "fastq",
+    "fq",
+    "gz",
+    "bgz",
+    "bgzf",
     "geneious",
     "xdna",
     "sbol",
+    "gcg",
+    "aln",
+    "clustal",
+    "seq",
+    "sbd",
+    "clc",
+    "cx5",
+    "cm5",
+    "mv",
+    "mvn",
+    "cow",
+    "alf",
     "xml",
     "zip",
     "csv",
@@ -106,6 +137,7 @@ const SUPPORTED_MIGRATION_EXTENSIONS: &[&str] = &[
     "htm",
     "md",
     "json",
+    "pstash",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +608,10 @@ pub async fn probe_legacy_apps(
 }
 
 fn is_supported_migration_file(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_lowercase();
+    if lower.ends_with(".pstash.json") || lower.ends_with(".fastq.gz") || lower.ends_with(".fq.gz") {
+        return true;
+    }
     let ext = match path.extension() {
         Some(e) => e.to_string_lossy().to_lowercase(),
         None => return false,

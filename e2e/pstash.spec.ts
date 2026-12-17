@@ -703,4 +703,83 @@ test.describe("pStash Workbench E2E & Visual Verification", () => {
     await page.keyboard.press("Escape");
     await expect(tourDialog).toBeHidden();
   });
+
+  test("11. Sanger .ab1 Contig Assembly (Make Contig -> Demo Circular Contig -> Stacked Chromatograms -> Open Construct)", async ({
+    page,
+  }) => {
+    await dismissQuickStartIfOpen(page);
+
+    const inspectorTabs = page.getByRole("tablist", { name: "Inspector panels" });
+    const rightAside = page.locator("aside").last();
+
+    await inspectorTabs.getByRole("tab", { name: /Verify/ }).click();
+    const makeContigTab = rightAside.getByRole("tab", { name: "Make Contig" });
+    await expect(makeContigTab).toBeVisible();
+    await makeContigTab.click();
+    await waitForCanvasReady(page);
+
+    const demoBtn = rightAside.getByRole("button", { name: /Demo Circular Contig/ });
+    await expect(demoBtn).toBeVisible();
+    await demoBtn.click();
+    await waitForCanvasReady(page);
+
+    // Circular head-to-tail closure + 4/4 placed traces + reference comparison + stacked chromatograms
+    await expect(rightAside.getByText(/Circular · Closed/)).toBeVisible();
+    await expect(rightAside.getByText("4/4 placed")).toBeVisible();
+    await expect(rightAside.getByText("Conflicts & Reference Variants")).toBeVisible();
+    await expect(rightAside.getByText("Fwd (+1)").first()).toBeVisible();
+    await expect(rightAside.getByText("Rev (−1 auto-flipped)").first()).toBeVisible();
+    const stackedCount = await rightAside.locator("canvas").count();
+    expect(stackedCount).toBeGreaterThanOrEqual(2);
+
+    // Clicking first conflict syncs the Consensus Summary window
+    await rightAside.getByRole("button", { name: /CONFLICT/ }).first().click();
+    await expect(rightAside.getByText(/Consensus Summary @ bp/)).toBeVisible();
+
+    // Open Contig as Construct creates & selects a new workbench tab
+    const openTabsLocator = page
+      .getByRole("tablist", { name: "Open constructs" })
+      .getByRole("tab");
+    const tabsBefore = await openTabsLocator.count();
+    await rightAside.getByRole("button", { name: /Open Contig as Construct/ }).click();
+    await waitForCanvasReady(page);
+    await expect(openTabsLocator).toHaveCount(tabsBefore + 1);
+    await expect(openTabsLocator.last()).toHaveAttribute("aria-selected", "true");
+  });
+
+  test("12. Circular Origin-Wrapping Selection Edit & Live FASTQ Guard Regression", async ({
+    page,
+  }) => {
+    await dismissQuickStartIfOpen(page);
+
+    // Switch to circular pUC19 (2,686 bp)
+    const leftAside = page.locator("aside[aria-label='Workspace sidebar']");
+    await leftAside.getByText("pUC19", { exact: true }).first().click();
+    await waitForCanvasReady(page);
+
+    // Select an origin-wrapping range 2680..10 (17 bp across bp 1) via Cmd+F
+    await page.keyboard.press("ControlOrMeta+f");
+    const findBar = page.getByRole("search", { name: "Find in active construct" });
+    const findInput = findBar.getByLabel("Search sequence, peptide, feature, or enzyme");
+    await findInput.fill("2680..10");
+    await waitForCanvasReady(page);
+    await page.keyboard.press("Escape");
+
+    const footer = page.locator("main footer");
+    await expect(footer).toContainText("17 bp");
+    await footer.getByRole("button", { name: /^Edit$/ }).click();
+    const editForm = footer.locator("form");
+    await expect(editForm).toBeVisible();
+    await editForm.getByRole("button", { name: "Delete", exact: true }).click();
+    await editForm.getByRole("button", { name: /Delete 17 bp/ }).click();
+    await waitForCanvasReady(page);
+
+    // Construct updates to 2,669 bp cleanly without crashing or dropping wrapped range
+    await expect(footer).toContainText("2,669 bp");
+
+    // Undo restores 2,686 bp cleanly
+    await page.locator("header button[aria-label^='Undo']").click();
+    await waitForCanvasReady(page);
+    await expect(footer).toContainText("2,686 bp");
+  });
 });
