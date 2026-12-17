@@ -19,6 +19,7 @@ import {
   formatIdtLimitsTsv,
   parseExperimentTable,
   safeCell,
+  isUnsafeItemName,
   parseInventorySnapshot,
 } from "./vendor-orders";
 
@@ -98,6 +99,26 @@ describe("formula injection in free-text cells", () => {
     expect(() => exportIdtOpoolsCsv([entry("p1", dna(60))], "=bad")).toThrow(/pool name/);
     const t = exportTwistClonalManifestTsv([entry("cg", dna(600), { vector: "+cmd", insertionSite: "GCTAGC" })]);
     expect(t).toContain("\t'+cmd\t");
+  });
+});
+
+describe("quote-wrapped formula names in every TSV/CSV output", () => {
+  it("neutralizes a quote-wrapped formula after a spreadsheet would strip the quotes", () => {
+    expect(safeCell('"=1+1"')).toBe(`'"=1+1"`);
+    expect(safeCell(' =1+1')).toBe(`' =1+1`);
+    expect(safeCell("-3.04")).toBe("-3.04");
+    expect(isUnsafeItemName('"=1+1"')).toBe(true);
+    expect(isUnsafeItemName("fine_name")).toBe(false);
+    const dq = '"=1+1"';
+    const tsv = exportIdtOligoOrder([{ name: dq, sequence: dna(30, 3) }], "idt_bulk_tsv");
+    expect(tsv.split("\n")[1].startsWith(`'${dq}\t`) || tsv.split("\n")[1].startsWith(`"'`)).toBe(true);
+    expect(tsv.split("\n")[1]).not.toMatch(/^"?=/);
+    const csv = exportIdtOligoOrder([{ name: dq, sequence: dna(30, 3) }], "idt_bulk_csv");
+    expect(csv.split("\n")[1]).not.toMatch(/^"?"?=/);
+    const pool = exportIdtOpoolsCsv([{ name: "p", sequence: dna(60, 3), notes: dq }], "pool");
+    expect(pool.keyTsv).toContain(`\t'${dq}`);
+    const man = exportTwistClonalManifestTsv([{ name: "cg", sequence: dna(600, 3), vector: dq, insertionSite: "GCTAGC" }]);
+    expect(man).toContain(`\t'${dq}\t`);
   });
 });
 

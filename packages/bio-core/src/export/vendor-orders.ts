@@ -103,8 +103,16 @@ export interface VendorExportOptions {
 export function safeCell(v: string | number | undefined): string {
   if (typeof v === "number") return String(v);
   const s = v === undefined ? "" : String(v);
-  if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s)) return `'${s}`;
+  // Leading quotes and spaces are skipped so a quote-wrapped value such as "=1+1" is still neutralized after a
+  // spreadsheet strips the quotes on import.
+  if (/^[\t\r]/.test(s) || (/^["'\s]*[=+\-@]/.test(s) && !/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s))) return `'${s}`;
   return s;
+}
+
+/** True for an item name that would be read as a formula (or contains control characters) when opened in a spreadsheet. */
+export function isUnsafeItemName(name: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f\u2028\u2029]/.test(name) || /^["'\s]*[=+\-@>]/.test(name);
 }
 function csvCell(v: string | number | undefined): string {
   const s = safeCell(v);

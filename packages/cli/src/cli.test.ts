@@ -1292,6 +1292,12 @@ describe("@pstash/cli E2E", () => {
     const pairChk = JSON.parse(runCliCmd(["order", "check-idt", paired, "--kind", "oligo", "--json"]).stdout) as { reports: Array<{ name: string; oligoClass: string }> };
     expect(pairChk.reports.map((r) => r.name)).toEqual(["PR_RT", "PR_F"]);
     expect(pairChk.reports[0].oligoClass).toBe("standard");
+    // names a spreadsheet would read as a formula are skipped with a warning, not imported
+    const evil = path.join(dir, "evil.csv");
+    fs.writeFileSync(evil, `Name,Sequence\n=cmd|calc,${dna(24, 61)}\n"=1+1",${dna(24, 62)}\nsafe_one,${dna(24, 63)}\n`);
+    const evilImp = runCliJson<{ addedOligos: string[]; warnings: string[] }>(["order", "import", evil, "--vault", vault, "--json"]);
+    expect(evilImp.addedOligos).toEqual(["safe_one"]);
+    expect(evilImp.warnings.filter((w) => /formula character/.test(w))).toHaveLength(2);
     // imported oligos are now owned for a later plan
     const withVault = runCliJson<{ reusedItems: Array<{ status: string; name: string }> }>([
       "order", "plan", path.join(dir, "constructs.tsv"), "--out", path.join(dir, "o5"), "--vault", vault, "--json",

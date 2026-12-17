@@ -25,6 +25,7 @@ import {
   exportTwistUploadCsv,
   formatIdtLimitsTsv,
   formatTwistLimitsTsv,
+  isUnsafeItemName,
   matchInventory,
   parseInventorySnapshot,
   planExperimentOrders,
@@ -138,6 +139,8 @@ export interface SheetPreviewRow {
   snippet: string;
   record: InventoryRecord;
   inWorkspace: boolean;
+  /** The name starts with a spreadsheet formula character or has control characters: it is not imported. */
+  unsafeName: boolean;
   matchedName?: string;
 }
 
@@ -160,6 +163,7 @@ export function previewSheet(text: string, label: string, constructs: readonly C
       snippet: bare.length > 36 ? `${bare.slice(0, 30)}…${bare.slice(-6)}` : bare,
       record: r,
       inWorkspace: m?.status === "HAVE_IT",
+      unsafeName: isUnsafeItemName(r.name),
       matchedName: m?.matchedName,
     };
   });

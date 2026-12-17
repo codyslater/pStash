@@ -27,6 +27,7 @@ import {
   exportTwistUploadCsv,
   formatIdtLimitsTsv,
   formatTwistLimitsTsv,
+  isUnsafeItemName,
   matchInventory,
   parseExperimentTable,
   parseInventorySnapshot,
@@ -519,10 +520,13 @@ export function registerOrderCommand(program: Command): void {
         const records = parseInventorySnapshot(text, label);
         if (records.length === 0) throw new Error(`${sheet}: no sequences found (need a Name/Sequence table or FASTA)`);
         const warnings: string[] = [];
+        const unsafe = records.filter((r) => isUnsafeItemName(r.name));
+        for (const r of unsafe) warnings.push(`skipped "${r.name.replace(/[\u0000-\u001f]/g, " ")}": the name starts with a spreadsheet formula character or has control characters; rename it in the sheet`);
         const existing = vaultInventory(vault, warnings);
-        const candidates: ReuseCandidate[] = records.map((r) => ({ name: r.name, sequence: r.sequence, kind: r.kind === "oligo" ? "oligo" : "fragment" }));
+        const usable = records.filter((r) => !isUnsafeItemName(r.name));
+        const candidates: ReuseCandidate[] = usable.map((r) => ({ name: r.name, sequence: r.sequence, kind: r.kind === "oligo" ? "oligo" : "fragment" }));
         const matched = matchInventory(candidates, existing);
-        const byName = new Map(records.map((r) => [r.name, r]));
+        const byName = new Map(usable.map((r) => [r.name, r]));
         const skipped = matched.filter((m) => m.status === "HAVE_IT");
         const fresh = matched.filter((m) => m.status === "ORDER");
         const oligos = vault.readOligos();

@@ -629,7 +629,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                           <td className={td}>{r.kind}</td>
                           <td className={td}>{r.length}</td>
                           <td className={`${td} font-mono`}>{r.snippet}</td>
-                          <td className={td}>{r.inWorkspace ? <Badge kind="ok" p={p}>Already in workspace{r.matchedName ? `: ${r.matchedName}` : ""}</Badge> : <Badge kind="neutral" p={p}>New</Badge>}</td>
+                          <td className={td}>{r.unsafeName ? <Badge kind="bad" p={p}>Name starts with a formula character: rename it in the sheet</Badge> : r.inWorkspace ? <Badge kind="ok" p={p}>Already in workspace{r.matchedName ? `: ${r.matchedName}` : ""}</Badge> : <Badge kind="neutral" p={p}>New</Badge>}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -638,7 +638,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const fresh = importRows.filter((r) => r.kind === "oligo" && !r.inWorkspace);
+                        const fresh = importRows.filter((r) => r.kind === "oligo" && !r.inWorkspace && !r.unsafeName);
                         fresh.forEach((r) => onAddOligo(oligoFromRecord(r.record)));
                         notify(fresh.length ? "success" : "info", fresh.length ? `Imported ${fresh.length} oligo(s)` : "No new oligos to import");
                       }}
@@ -649,7 +649,7 @@ export const OrderPlannerModal: React.FC<OrderPlannerModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const fresh = importRows.filter((r) => r.kind !== "oligo" && !r.inWorkspace);
+                        const fresh = importRows.filter((r) => r.kind !== "oligo" && !r.inWorkspace && !r.unsafeName);
                         if (fresh.length) onAddConstructs(fresh.map((r) => constructFromRecord(r.record)));
                         notify(fresh.length ? "success" : "info", fresh.length ? `Imported ${fresh.length} fragment(s)` : "No new fragments to import");
                       }}

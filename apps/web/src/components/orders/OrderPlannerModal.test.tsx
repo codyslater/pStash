@@ -152,6 +152,10 @@ describe("import past orders (preview and dedupe)", () => {
     expect(rows[0].length).toBe(24);
     expect(rows[2].snippet).toContain("…");
   });
+  it("flags names that a spreadsheet would read as a formula so they are not imported", () => {
+    const r = previewSheet(`Name,Sequence\n=cmd|calc,${dna(24, 3)}\n"=1+1",${dna(24, 4)}\n@SUM(A1),${dna(24, 5)}\nok_name,${dna(24, 6)}\n`, "x.csv", [], []);
+    expect(r.map((x) => [x.name, x.unsafeName])).toEqual([["=cmd|calc", true], ['=1+1', true], ["@SUM(A1)", true], ["ok_name", false]]);
+  });
   it("turns new records into a freezer oligo and a vault construct", () => {
     const o = oligoFromRecord(rows[0].record);
     expect(o).toMatchObject({ name: "new_primer", sequence: rows[0].record.sequence, strand: 1 });
