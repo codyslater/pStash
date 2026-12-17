@@ -415,6 +415,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     const streamedResult = await new Promise<{ status: number; body: string }>(
       (resolve, reject) => {
         let settled = false;
+        let responseStarted = false;
         const req = httpMod.request(
           {
             host: "127.0.0.1",
@@ -427,6 +428,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
             },
           },
           (res) => {
+            responseStarted = true;
             const chunks: Buffer[] = [];
             res.on("data", (c) => chunks.push(Buffer.from(c)));
             res.on("end", () => {
@@ -441,16 +443,31 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
           },
         );
         req.on("error", (err) => {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (responseStarted && (code === "EPIPE" || code === "ECONNRESET")) {
+            return;
+          }
           if (!settled) {
             settled = true;
             reject(err);
           }
         });
         const chunk = Buffer.alloc(1024 * 1024, "a");
-        for (let i = 0; i < 17; i++) {
-          req.write(chunk);
-        }
-        req.end();
+        let sent = 0;
+        const pushChunks = () => {
+          while (!responseStarted && sent < 17) {
+            sent += 1;
+            const canContinue = req.write(chunk);
+            if (!canContinue) {
+              req.once("drain", pushChunks);
+              return;
+            }
+          }
+          if (!req.writableEnded) {
+            req.end();
+          }
+        };
+        pushChunks();
       },
     );
     expect(streamedResult.status).toBe(413);
